@@ -282,8 +282,23 @@ class ExternalPresentContract(unittest.TestCase):
             "tritonPresentFlushAndWait(pD, src->IsLinearScanout)",
             "direct_scanout ? \"direct\" : \"redirected\"",
             "render queue has completed its writes",
+            "hr = ID3D11DeviceContext4_Signal(",
+            "signal failed hr=0x%08lx value=%llu",
+            "completed=%llu removed=0x%08lx",
         ):
             self.assertIn(token, DXGI)
+        wait = DXGI[
+            DXGI.index("tritonPresentFlushAndWait(") :
+            DXGI.index("tritonCopyPresentToRuntimeAllocation(")
+        ]
+        self.assertLess(
+            wait.index("hr = ID3D11DeviceContext4_Signal("),
+            wait.index("ID3D11DeviceContext1_Flush(pD->pCtx1)"),
+        )
+        self.assertLess(
+            wait.index("if (FAILED(hr))"),
+            wait.index("ID3D11DeviceContext1_Flush(pD->pCtx1)"),
+        )
         submit = DXGI[
             DXGI.index("tritonSubmitPresent(") :
             DXGI.index("tritonDxgiPresent(")

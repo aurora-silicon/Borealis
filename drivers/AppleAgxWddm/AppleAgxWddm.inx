@@ -1701,7 +1701,12 @@ Provider    = %ProviderString%
 ; the flip. This is a bounded correctness A/B with CDD still disabled and full
 ; diagnostics retained. A later zero-copy dependency may replace the CPU wait
 ; only after it proves the same completion and retirement ordering in hardware.
-DriverVer   = 08/20/2026,0.1.659.0
+; 0.1.660.0 captures and propagates the HRESULT from the direct device's
+; ID3D11DeviceContext4::Signal call instead of ignoring a potentially failed
+; signal and waiting five seconds on a fence that was never armed. A successful
+; signal that still times out now records the completed value and device-
+; removal status, separating D3D11 admission from timeline publication.
+DriverVer   = 08/20/2026,0.1.660.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

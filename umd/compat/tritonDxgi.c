@@ -151,7 +151,15 @@ tritonPresentFlushAndWait(PTRITON_DEVICE pD, BOOL direct_scanout)
     }
 
     value = ++pD->presentFenceValue;
-    ID3D11DeviceContext4_Signal(pD->pCtx4, pD->pPresentFence, value);
+    hr = ID3D11DeviceContext4_Signal(
+        pD->pCtx4, pD->pPresentFence, value);
+    if (FAILED(hr)) {
+        TR_LOG("present-fence: %s signal failed hr=0x%08lx value=%llu",
+               direct_scanout ? "direct" : "redirected",
+               (unsigned long)hr, (unsigned long long)value);
+        LeaveCriticalSection(&pD->presentLock);
+        return hr;
+    }
     ID3D11DeviceContext1_Flush(pD->pCtx1);
     if (ID3D11Fence_GetCompletedValue(pD->pPresentFence) >= value) {
         LeaveCriticalSection(&pD->presentLock);
@@ -212,14 +220,20 @@ tritonPresentFlushAndWait(PTRITON_DEVICE pD, BOOL direct_scanout)
 
     if (SUCCEEDED(hr) && ID3D11Fence_GetCompletedValue(fence) < value)
         hr = DXGI_ERROR_DEVICE_HUNG;
-    ID3D11Fence_Release(fence);
     EnterCriticalSection(&pD->presentLock);
     tritonPresentReturnEventLocked(pD, event, armed);
     LeaveCriticalSection(&pD->presentLock);
-    if (FAILED(hr))
-        TR_LOG("present-fence: %s surface blocked hr=0x%08lx value=%llu",
+    if (FAILED(hr)) {
+        UINT64 completed = ID3D11Fence_GetCompletedValue(fence);
+        HRESULT removed = ID3D11Device1_GetDeviceRemovedReason(pD->pDev1);
+
+        TR_LOG("present-fence: %s surface blocked hr=0x%08lx value=%llu "
+               "completed=%llu removed=0x%08lx",
                direct_scanout ? "direct" : "redirected",
-               (unsigned long)hr, (unsigned long long)value);
+               (unsigned long)hr, (unsigned long long)value,
+               (unsigned long long)completed, (unsigned long)removed);
+    }
+    ID3D11Fence_Release(fence);
     return hr;
 }
 
