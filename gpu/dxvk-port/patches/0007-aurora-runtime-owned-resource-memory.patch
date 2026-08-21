@@ -27,11 +27,10 @@ diff --git a/src/d3d11/d3d11_texture.cpp b/src/d3d11/d3d11_texture.cpp
 +++ b/src/d3d11/d3d11_texture.cpp
 @@ -9,5 +9,6 @@ namespace dxvk {
 
-   constexpr UINT D3D11_RESOURCE_MISC_AURORA_LINEAR_EXPORT = 0x40000000u;
+  constexpr UINT D3D11_RESOURCE_MISC_AURORA_LINEAR_EXPORT = 0x40000000u;
 +  constexpr UINT D3D11_RESOURCE_MISC_AURORA_RUNTIME_RESOURCE = 0x20000000u;
 
-
-   D3D11CommonTexture::D3D11CommonTexture(
+  D3D11CommonTexture::D3D11CommonTexture(
 @@ -25,6 +26,9 @@ namespace dxvk {
      const bool forceLinearExport =
        (m_desc.MiscFlags & D3D11_RESOURCE_MISC_AURORA_LINEAR_EXPORT) != 0;
@@ -119,7 +118,6 @@ diff --git a/src/dxvk/dxvk_image.h b/src/dxvk/dxvk_image.h
 +    // Aurora-private: allocate this image inside the outer D3D runtime's
 +    // current resource without advertising a Vulkan Win32 export handle.
 +    bool auroraRuntimeResource = false;
-+
 
      /// Common image layout
 diff --git a/src/dxvk/dxvk_image.cpp b/src/dxvk/dxvk_image.cpp
