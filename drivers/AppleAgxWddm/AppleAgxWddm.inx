@@ -1694,7 +1694,14 @@ Provider    = %ProviderString%
 ; CDD packets are now marked unsupported and retired as dropped frames before
 ; any allocation reference, mapping, cache flush, or copy. The only supported
 ; desktop publication path is the zero-copy runtime primary flip.
-DriverVer   = 08/20/2026,0.1.658.0
+; 0.1.659.0 restores the render-completion barrier before publishing a direct
+; primary through PresentCb. A 0.1.658 hardware capture showed PresentCb S_OK,
+; no subsequent DxgkDdiPresent entry, and zero source bytes; the Flush-only
+; path therefore did not establish the dependency dxgkrnl needed to dispatch
+; the flip. This is a bounded correctness A/B with CDD still disabled and full
+; diagnostics retained. A later zero-copy dependency may replace the CPU wait
+; only after it proves the same completion and retirement ordering in hardware.
+DriverVer   = 08/20/2026,0.1.659.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

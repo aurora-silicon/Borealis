@@ -67,10 +67,15 @@ class GpuDiagContract(unittest.TestCase):
         for source in (UMD_BUILD, HK_BUILD):
             self.assertRegex(source, r"0\|1\|2\)\s*;;")
 
-    def test_kmd_and_package_default_off(self) -> None:
+    def test_kmd_defaults_off_and_forensic_package_is_explicit(self) -> None:
         self.assertRegex(
             INF,
-            r"(?m)^HKR,,AgxwDiagnosticsLevel,0x00010001,0\s*$",
+            r"(?m)^HKR,,AgxwDiagnosticsLevel,0x00010001,2\s*$",
+        )
+        self.assertIn(
+            "This is a bounded correctness A/B with CDD still disabled and full\n"
+            "; diagnostics retained.",
+            INF,
         )
         self.assertIn(
             "adapter->TunableDiagnosticsLevel = (LONG)AGXW_DIAG_LEVEL_OFF;",

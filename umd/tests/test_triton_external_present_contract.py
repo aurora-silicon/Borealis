@@ -277,34 +277,22 @@ class ExternalPresentContract(unittest.TestCase):
             create,
         )
 
-    def test_direct_scanout_flushes_without_user_mode_fence_stall(self) -> None:
+    def test_direct_scanout_waits_for_render_completion(self) -> None:
         for token in (
-            "tritonPresentFlushDirect",
-            "if (src->IsLinearScanout)",
-            "ID3D11DeviceContext1_Flush(pD->pCtx1)",
-            "return DXGI_ERROR_UNSUPPORTED;",
-            "display worker defers that exact allocation",
+            "tritonPresentFlushAndWait(pD, src->IsLinearScanout)",
+            "direct_scanout ? \"direct\" : \"redirected\"",
+            "render queue has completed its writes",
         ):
             self.assertIn(token, DXGI)
-        direct = DXGI[
-            DXGI.index("tritonPresentFlushDirect(") :
-            DXGI.index("/* Redirected surfaces")
-        ]
-        for forbidden in (
-            "ID3D11Device5_CreateFence",
-            "ID3D11DeviceContext4_Signal",
-            "ID3D11Fence_SetEventOnCompletion",
-            "DXGI_ERROR_DEVICE_HUNG",
-        ):
-            self.assertNotIn(forbidden, direct)
         submit = DXGI[
             DXGI.index("tritonSubmitPresent(") :
             DXGI.index("tritonDxgiPresent(")
         ]
         self.assertLess(
-            submit.index("tritonPresentFlushDirect"),
+            submit.index("tritonPresentFlushAndWait"),
             submit.index("hr = pD->pfnPresentCb"),
         )
+        self.assertNotIn("tritonPresentFlushDirect", DXGI)
         self.assertIn("BOOL                   IsLinearScanout;", TRITON)
 
     def test_redirected_present_waits_for_render_completion(self) -> None:
@@ -312,18 +300,17 @@ class ExternalPresentContract(unittest.TestCase):
             "ID3D11Device5_CreateFence",
             "ID3D11DeviceContext4_Signal",
             "ID3D11Fence_SetEventOnCompletion",
-            "present-fence: redirected-surface completion gate ready",
-            "same-queue Present or a GPU-to-GPU fence dependency",
+            "present-fence: completion gate ready",
+            "dependency is represented by a validated kernel/GPU fence",
         ):
             self.assertIn(token, DXGI)
         submit = DXGI[
             DXGI.index("tritonSubmitPresent(") :
             DXGI.index("tritonDxgiPresent(")
         ]
-        redirected = submit[submit.index("} else {") :]
         self.assertLess(
-            redirected.index("hr = tritonPresentFlushAndWait(pD)"),
-            redirected.index("hr = pD->pfnPresentCb"),
+            submit.index("hr = tritonPresentFlushAndWait("),
+            submit.index("hr = pD->pfnPresentCb"),
         )
 
     def test_dxvk_private_flag_is_stripped_and_forces_linear_tiling(self) -> None:

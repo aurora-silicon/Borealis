@@ -44,6 +44,26 @@ case "$state" in
     exit 3 ;;
 esac
 
+# A no-GPU ACPI profile leaves the prior NTAS0024 devnode as a phantom. Merely
+# staging a newer package against that phantom preserves its old driver-node
+# metadata across the next enumeration: measured after the 0.1.659 deploy, the
+# service loaded the new SYS while DEVPKEY_Device_DriverInfPath still named the
+# removed 0.1.658 package. Remove the absent node now; the next real ACPI
+# enumeration will create it cleanly and select the sole remaining package.
+if [ "$state" = CM_PROB_PHANTOM ]; then
+  echo "removing stale phantom driver node ..."
+  "$HERE/guest-ps.sh" '
+    pnputil /remove-device "ACPI\NTAS0024\0" 2>&1 |
+      ForEach-Object { "  " + $_ }' || true
+  remaining=$("$HERE/guest-ps.sh" '
+    $d = Get-PnpDevice -InstanceId "ACPI\NTAS0024\0" -ErrorAction SilentlyContinue
+    if ($d) { $d.Problem } else { "ABSENT" }' | tr -d '\r' | head -1)
+  [ "$remaining" = ABSENT ] || {
+    echo "REFUSING: NTAS0024 remained after phantom removal ($remaining)" >&2
+    exit 4
+  }
+fi
+
 # 2. Copy the package over.
 remote="C:\\AuroraDeploy\\agxw-$ver"
 echo "copying to $remote ..."
@@ -99,6 +119,53 @@ echo
 # one breaks. Never skip this: two of the three fail SILENTLY by running the
 # previous build.
 "$HERE/repoint-registrations.sh" || true
+
+# InstalledDisplayDrivers is a basename table. On this Windows build the D3D
+# runtime resolves that legacy table from System32 even though the parallel
+# UserModeDriverName entries are absolute DriverStore paths. Leaving an older
+# System32 copy produced a split stack: 0.1.658 Triton with the 0.1.659 KMD and
+# backend, and every hardware CreateDevice failed before presentation. Because
+# this deployer already refuses a live GPU, no AGX client can have these files
+# mapped. Stage and hash the complete bundle before replacing any member, then
+# verify the final set byte-for-byte so a partial update can never be booted.
+echo
+echo "--- synchronizing legacy System32 render bundle ---"
+"$HERE/guest-ps.sh" "
+\$ErrorActionPreference = 'Stop'
+\$source = '$remote'
+\$destination = Join-Path \$env:SystemRoot 'System32'
+\$members = @(
+  'AuroraD3D11Triton.dll', 'dxvk_d3d11.dll', 'dxvk_dxgi.dll',
+  'vulkan_asahi.dll', 'asahi_d3dkmt_icd.json'
+)
+foreach (\$name in \$members) {
+  \$from = Join-Path \$source \$name
+  \$temp = Join-Path \$destination (\$name + '.aurora-new')
+  if (-not (Test-Path -LiteralPath \$from -PathType Leaf)) {
+    throw ('missing render-bundle source ' + \$from)
+  }
+  Copy-Item -LiteralPath \$from -Destination \$temp -Force
+  if ((Get-FileHash -LiteralPath \$from -Algorithm SHA256).Hash -ne
+      (Get-FileHash -LiteralPath \$temp -Algorithm SHA256).Hash) {
+    throw ('staged render-bundle hash mismatch for ' + \$name)
+  }
+}
+foreach (\$name in \$members) {
+  \$temp = Join-Path \$destination (\$name + '.aurora-new')
+  \$to = Join-Path \$destination \$name
+  Move-Item -LiteralPath \$temp -Destination \$to -Force
+}
+foreach (\$name in \$members) {
+  \$from = Join-Path \$source \$name
+  \$to = Join-Path \$destination \$name
+  \$want = (Get-FileHash -LiteralPath \$from -Algorithm SHA256).Hash
+  \$got = (Get-FileHash -LiteralPath \$to -Algorithm SHA256).Hash
+  if (\$want -ne \$got) {
+    throw ('installed render-bundle hash mismatch for ' + \$name)
+  }
+  Write-Output ('  ' + \$name + ' ' + \$got)
+}
+"
 
 echo "Deployed. The devnode was NOT restarted -- cold boot to bind:"
 echo "  abg boot run --profile internal-storage --gpu-initdata"
