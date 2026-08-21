@@ -244,8 +244,18 @@ static int iomfb_memdesc_alloc_slot(struct asi_dcp_iomfb_client *client)
     uint32_t i;
 
     /* find_first_zero_bit(memdesc_map, DCP_MAX_MAPPINGS), Asahi
-     * iomfb_template.c:346-357. */
-    for (i = 0u; i < ASI_DCP_IOMFB_MAX_MEMDESC; i++) {
+     * iomfb_template.c:346-357 -- with slot 0 RESERVED, never allocated.
+     *
+     * mem_desc_id 0 is the wire's FAILURE sentinel: Asahi's own overflow
+     * path replies {dva_size 0, mem_desc_id 0} (iomfb_template.c:350-356)
+     * and its bind marks id 0 permanently used ("mem_desc IDs start at 1",
+     * dcp.c:1071-1073); m1n1's allocate_buffer pre-increments mapid so its
+     * first id is 1 (manager.py:299-310).  Handing out slot 0 for the
+     * FIRST D451 of the boot made DCP read a successful allocation as a
+     * failed one and silently abandon late_init: J414s 0.1.331/332, both
+     * bit-identical -- 178 boot-storm callbacks ending on D451, then
+     * silence, A000 never answered. */
+    for (i = 1u; i < ASI_DCP_IOMFB_MAX_MEMDESC; i++) {
         if (!client->memdesc[i].used)
             return (int)i;
     }
@@ -558,6 +568,36 @@ static int iomfb_cb_map_piodma(struct asi_dcp_iomfb_client *client,
     client->memdesc[buffer].piodma_mapped = 1u;
     if (!wr_u64(output, output_len, 8u, piodma_dva))
         return ASI_DCP_IOMFB_UNHANDLED;
+    return ASI_DCP_IOMFB_OK;
+}
+
+/* D202 unmap_piodma (iomfb_template.c:301-332 dcpep_cb_unmap_piodma).
+ * req (Asahi struct dcp_unmap_buf_resp, iomfb.h:206-212): buffer u64@0,
+ * vaddr u64@8, dva u64@16, unk u8@24, buf_null u8@25; the reply is void.
+ * Asahi warns and returns without unmapping on an out-of-range buffer, a
+ * buffer that was never piodma-mapped, or a dva mismatch; the void reply is
+ * the answer either way, so those cases are OK here, not UNHANDLED. */
+static int iomfb_cb_unmap_piodma(struct asi_dcp_iomfb_client *client,
+                                 const uint8_t *input, uint32_t input_len)
+{
+    uint64_t buffer;
+    uint64_t dva;
+
+    if (!rd_u64(input, input_len, 0u, &buffer) ||
+        !rd_u64(input, input_len, 16u, &dva)) {
+        return ASI_DCP_IOMFB_UNHANDLED;
+    }
+    if (buffer >= ASI_DCP_IOMFB_MAX_MEMDESC ||
+        !client->memdesc[buffer].used ||
+        !client->memdesc[buffer].piodma_mapped ||
+        client->memdesc[buffer].dva != dva) {
+        return ASI_DCP_IOMFB_OK;
+    }
+    if (client->ops.unmap_piodma != NULL) {
+        client->ops.unmap_piodma(client->opaque,
+                                 client->memdesc[buffer].cookie);
+    }
+    client->memdesc[buffer].piodma_mapped = 0u;
     return ASI_DCP_IOMFB_OK;
 }
 
@@ -898,9 +938,7 @@ int asi_dcp_iomfb_client_callback(struct asi_dcp_iomfb_client *client,
                                      output_len);
         break;
     case ASI_DCP_IOMFB_CB_UNMAP_PIODMA:
-        /* dcpep_cb_unmap_piodma (iomfb_template.c:303-334): void reply; the
-         * lazy unmap is left to reset since our piodma stream is not owned. */
-        status = ASI_DCP_IOMFB_OK;
+        status = iomfb_cb_unmap_piodma(client, input, input_len);
         break;
     case ASI_DCP_IOMFB_CB_HOTPLUG:
         status = iomfb_cb_hotplug(client, input, input_len);

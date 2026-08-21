@@ -356,6 +356,57 @@ int ntasi_tas2764_build_init_script(const struct ntasi_tas2764_init_params *para
                                     size_t *out_count);
 
 /*
+ * Bring one amplifier out of SHUTDOWN, in the two separable steps the hardware
+ * actually has.
+ *
+ * ==========================================================================
+ * WHY THESE ARE TWO FUNCTIONS AND NOT ONE
+ * ==========================================================================
+ * `SHUTDOWN`, `MUTE` and `ACTIVE` differ in two independent ways, and the
+ * thing this driver needs most is the combination that sits between them:
+ * powered and clocked, I/V sense running, output silent.
+ *
+ *   ntasi_tas2764_build_sense_arm_script()   -> MUTE,   sense powered UP
+ *   ntasi_tas2764_build_output_enable_script() -> ACTIVE, sense powered UP
+ *
+ * Until an amplifier leaves SHUTDOWN its I/V sense ADCs are off and the
+ * twelve-channel sense stream is exactly zero, so the thermal model runs on
+ * nothing. The first function is what changes that, and it makes no sound: it
+ * is the state in which the sense path, the DART mapping, the ring accounting
+ * and the channel map can all be checked against real hardware before anything
+ * is ever driven.
+ *
+ * The second function is the only one in this file that can produce an audible
+ * result, which is why the driver gates it on a render authorisation token and
+ * this one on nothing but the amplifier being initialised.
+ *
+ * Both re-emit the DVC clamp before touching PWR_CTRL. Whatever attenuation
+ * the caller asks for, it is clamped to the floor first, so a part cannot
+ * enter MUTE or ACTIVE louder than the supervisor's current verdict even if
+ * the caller's arithmetic is wrong. Both preserve BOP_SRC, which the init
+ * script sets and which selects the brown-out protection source.
+ *
+ * Ordering, and the delays the caller must insert:
+ *
+ *   sense arm:      DVC, then SHUTDOWN -> MUTE.  Sleep 2-3 ms afterwards for
+ *                   the sense ADCs to settle.
+ *   output enable:  DVC, then MUTE -> ACTIVE.  Sleep 6-7 ms afterwards for the
+ *                   output ramp, mirroring the shutdown script's own ramp.
+ *
+ * Going straight from SHUTDOWN to ACTIVE is not offered. The output stage
+ * ramps between MUTE and ACTIVE and skipping MUTE puts a step into the voice
+ * coil, which is exactly the excursion event the rest of this file exists to
+ * avoid.
+ */
+int ntasi_tas2764_build_sense_arm_script(unsigned int dvc,
+                                         struct ntasi_tas2764_write *out,
+                                         size_t capacity, size_t *out_count);
+
+int ntasi_tas2764_build_output_enable_script(unsigned int dvc,
+                                             struct ntasi_tas2764_write *out,
+                                             size_t capacity, size_t *out_count);
+
+/*
  * Build the mute/shutdown transition script.  tas2764 requires ordered steps
  * with delays between them; this returns the register writes and the caller
  * inserts the delays named in the comments:

@@ -663,7 +663,7 @@ static void test_command_encoding(void)
     check((issued & NTASI_SDHOST_XFER_READ) != 0u, "CMD17 reads");
     check((issued & NTASI_SDHOST_XFER_MULTI_BLOCK) == 0u, "CMD17 is single block");
     check((issued & NTASI_SDHOST_XFER_DMA_ENABLE) == 0u,
-          "no DMA is ever requested by this driver");
+          "PIO command does not request DMA");
     check(((issued >> 16) & NTASI_SDHOST_CMD_DATA_PRESENT) != 0u,
           "CMD17 sets DATA_PRESENT");
 
@@ -776,6 +776,7 @@ static void test_required_state_and_events(void)
               (NTASI_SDHOST_INT_CMD_COMPLETE |
                NTASI_SDHOST_INT_BUFFER_WRITE_READY),
           "a PIO write command completes on the first writable block");
+
 }
 
 /* ------------------------------------------------------------------------ */
@@ -944,6 +945,155 @@ static void test_telemetry_zero_is_never_ambiguous(void)
     check(record.base_clock_khz == 0u, "and reads zero, which means nothing");
 }
 
+/*
+ * SDPORT reaps a request whose own timeout expires and never tells the
+ * miniport.  Everything this driver completes after that lands on an object
+ * SDPORT already unlinked, which is what corrupts its outstanding-request
+ * list.  So the only contract that matters here is: for every request class,
+ * this driver's deadline is strictly earlier than SDPORT's budget.
+ */
+static void test_request_deadline_always_precedes_sdport(void)
+{
+    /* The classification SdhostSetRequestTimeout uses. */
+    check(ntasi_sdhost_sdport_timeout_ms(NTASI_SDHOST_TRANSFER_NONE, 0u, 0u) ==
+              NTASI_SDHOST_SDPORT_TIMEOUT_COMMAND_MS,
+          "a no-transfer command gets SDPORT's one-second budget");
+    check(ntasi_sdhost_sdport_timeout_ms(NTASI_SDHOST_TRANSFER_UNDEFINED, 0u, 0u) ==
+              NTASI_SDHOST_SDPORT_TIMEOUT_COMMAND_MS,
+          "so does an undefined transfer type");
+    check(ntasi_sdhost_sdport_timeout_ms(NTASI_SDHOST_TRANSFER_SINGLE_BLOCK, 17u, 0u) ==
+              NTASI_SDHOST_SDPORT_TIMEOUT_TRANSFER_MS,
+          "a single-block transfer gets ten seconds");
+    check(ntasi_sdhost_sdport_timeout_ms(NTASI_SDHOST_TRANSFER_MULTI_BLOCK, 18u, 0u) ==
+              NTASI_SDHOST_SDPORT_TIMEOUT_TRANSFER_MS,
+          "a multi-block transfer gets ten seconds");
+    check(ntasi_sdhost_sdport_timeout_ms(NTASI_SDHOST_TRANSFER_MULTI_BLOCK_NO_STOP, 25u, 0u) ==
+              NTASI_SDHOST_SDPORT_TIMEOUT_TRANSFER_MS,
+          "so does a multi-block transfer with no stop");
+    check(ntasi_sdhost_sdport_timeout_ms(NTASI_SDHOST_TRANSFER_NONE,
+                                         NTASI_SDHOST_COMMAND_ERASE, 0u) ==
+              NTASI_SDHOST_SDPORT_TIMEOUT_LONG_MS,
+          "an erase gets the long budget");
+    check(ntasi_sdhost_sdport_timeout_ms(NTASI_SDHOST_TRANSFER_NONE,
+                                         NTASI_SDHOST_COMMAND_SWITCH,
+                                         NTASI_SDHOST_LONG_SWITCH_ARGUMENT) ==
+              NTASI_SDHOST_SDPORT_TIMEOUT_LONG_MS,
+          "so does the one switch argument SDPORT special-cases");
+
+    /* A switch with any other argument is an ordinary command.  Getting this
+     * wrong would hand a one-second request a sixty-second deadline, which is
+     * the exact shape of the defect this guards. */
+    check(ntasi_sdhost_sdport_timeout_ms(NTASI_SDHOST_TRANSFER_NONE,
+                                         NTASI_SDHOST_COMMAND_SWITCH,
+                                         NTASI_SDHOST_LONG_SWITCH_ARGUMENT + 1u) ==
+              NTASI_SDHOST_SDPORT_TIMEOUT_COMMAND_MS,
+          "a switch with a different argument is not the long case");
+
+    /* The invariant itself, across every class. */
+    {
+        static const uint32_t types[] = {
+            NTASI_SDHOST_TRANSFER_UNDEFINED, NTASI_SDHOST_TRANSFER_NONE,
+            NTASI_SDHOST_TRANSFER_SINGLE_BLOCK, NTASI_SDHOST_TRANSFER_MULTI_BLOCK,
+            NTASI_SDHOST_TRANSFER_MULTI_BLOCK_NO_STOP,
+        };
+        static const uint32_t indices[] = {
+            0u, 6u, 17u, 18u, 25u, 38u, 55u,
+        };
+        static const uint32_t arguments[] = {
+            0u, 1u, NTASI_SDHOST_LONG_SWITCH_ARGUMENT, 0xFFFFFFFFu,
+        };
+        static const uint64_t nows[] = {
+            0ull, 1ull, 0x00000000FFFFFFFFull, 0x0000FFFFFFFFFFFFull,
+        };
+        size_t t, i, a, n;
+
+        for (t = 0; t < sizeof(types) / sizeof(types[0]); ++t) {
+            for (i = 0; i < sizeof(indices) / sizeof(indices[0]); ++i) {
+                for (a = 0; a < sizeof(arguments) / sizeof(arguments[0]); ++a) {
+                    uint32_t budget = ntasi_sdhost_sdport_timeout_ms(
+                        types[t], indices[i], arguments[a]);
+
+                    for (n = 0; n < sizeof(nows) / sizeof(nows[0]); ++n) {
+                        uint64_t now = nows[n];
+                        uint64_t deadline = ntasi_sdhost_request_deadline(
+                            now, types[t], indices[i], arguments[a]);
+                        uint64_t sdport = now +
+                            (uint64_t)budget * NTASI_SDHOST_MS_TO_100NS;
+
+                        check(deadline > now,
+                              "a deadline is always in the future");
+                        check(deadline < sdport,
+                              "and always strictly before SDPORT reaps the request");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/*
+ * ADMA2 changes two things about a data command, and getting either wrong is
+ * the difference between the controller moving the payload and the driver
+ * waiting forever for a buffer-ready event that will never arrive.
+ */
+static void test_dma_command_encoding(void)
+{
+    struct ntasi_sdhost_command command;
+
+    memset(&command, 0, sizeof(command));
+    command.index = 18u;
+    command.response = NtasiSdhostResponseR1;
+    command.direction = NtasiSdhostDirectionRead;
+    command.has_data = true;
+    command.multi_block = true;
+    command.block_size = 512u;
+    command.block_count = 8u;
+
+    /* PIO: no DMA enable, and the request advances on buffer-ready. */
+    check((ntasi_sdhost_encode_transfer_mode(&command) &
+           NTASI_SDHOST_XFER_DMA_ENABLE) == 0u,
+          "a PIO transfer never sets DMA Enable");
+    check((ntasi_sdhost_required_events(&command) &
+           NTASI_SDHOST_INT_BUFFER_READ_READY) != 0u,
+          "a PIO read waits for buffer-read-ready");
+    check((ntasi_sdhost_required_events(&command) &
+           NTASI_SDHOST_INT_TRANSFER_COMPLETE) == 0u,
+          "and not for transfer-complete, which arrives only at the end");
+
+    command.use_dma = true;
+    check((ntasi_sdhost_encode_transfer_mode(&command) &
+           NTASI_SDHOST_XFER_DMA_ENABLE) != 0u,
+          "an ADMA2 transfer sets DMA Enable");
+    check((ntasi_sdhost_required_events(&command) &
+           NTASI_SDHOST_INT_TRANSFER_COMPLETE) != 0u,
+          "an ADMA2 transfer finishes on transfer-complete");
+    check((ntasi_sdhost_required_events(&command) &
+           (NTASI_SDHOST_INT_BUFFER_READ_READY |
+            NTASI_SDHOST_INT_BUFFER_WRITE_READY)) == 0u,
+          "and never waits on a buffer-ready event the controller will not raise");
+
+    /* Multi-block bookkeeping is unchanged by the transfer method. */
+    check((ntasi_sdhost_encode_transfer_mode(&command) &
+           NTASI_SDHOST_XFER_MULTI_BLOCK) != 0u,
+          "ADMA2 keeps the multi-block bit");
+    check((ntasi_sdhost_encode_transfer_mode(&command) &
+           NTASI_SDHOST_XFER_READ) != 0u,
+          "and the direction bit");
+
+    /* A command with no data must not acquire a DMA enable just because the
+     * flag is set: DMA Enable on a command that moves nothing would start the
+     * controller reading a descriptor table that was never built. */
+    memset(&command, 0, sizeof(command));
+    command.index = 7u;
+    command.response = NtasiSdhostResponseR1;
+    command.use_dma = true;
+    check(ntasi_sdhost_encode_transfer_mode(&command) == 0u,
+          "a command with no data encodes an empty transfer mode");
+    check((ntasi_sdhost_required_events(&command) &
+           NTASI_SDHOST_INT_TRANSFER_COMPLETE) == 0u,
+          "and does not wait for a transfer that will not happen");
+}
+
 /* ------------------------------------------------------------------------ */
 
 int main(void)
@@ -975,10 +1125,14 @@ int main(void)
     test_error_reset_selection();
     test_width_verdict();
     test_telemetry_zero_is_never_ambiguous();
+    test_request_deadline_always_precedes_sdport();
+    test_dma_command_encoding();
 
     printf("AppleSdHostCore: dword-only read contract passed\n");
     printf("AppleSdHostCore: bounded poll contract passed\n");
     printf("AppleSdHostCore: SDHCI encode/decode contract passed\n");
     printf("AppleSdHostCore: telemetry sampled-bit contract passed\n");
+    printf("AppleSdHostCore: request deadlines precede SDPORT's contract passed\n");
+    printf("AppleSdHostCore: ADMA2 command encoding contract passed\n");
     return 0;
 }

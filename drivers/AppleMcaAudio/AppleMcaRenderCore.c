@@ -263,9 +263,23 @@ int ntasi_mca_render_validate_against_sense(const struct ntasi_mca_render_desc *
     if (s->admac_channel != r->admac_channel + 1u) {
         return NTASI_MCA_RENDER_ERR_LINK_MISMATCH;
     }
-    /* One bit clock, one frame rate.  internal-bclk-loopback means the receive
-     * side is literally clocked by the transmit side; a disagreement here is
-     * not a preference, it is impossible. */
+    /*
+     * One bit clock, one frame rate.  These two descriptors name the two
+     * halves of a single physical bus, so a disagreement is not a preference
+     * to reconcile, it is impossible.
+     *
+     * Note what internal-bclk-loopback does NOT mean here.  Both directions
+     * are programmed with SERDES_CONF.SYNC_SEL = cluster + 1, which is the
+     * cluster's own syncgen -- mca.c:443-444 does that unconditionally, for
+     * receive and transmit alike.  The receive side is therefore clocked by
+     * the syncgen, not by the transmit SERDES, and capture runs perfectly well
+     * with the transmit unit disabled.
+     *
+     * That is load-bearing rather than trivia: the I/V sense capture has to
+     * arm the thermal supervisor BEFORE any render stream may start, and if
+     * receive genuinely depended on transmit the two would deadlock on each
+     * other and bring-up phase 1 could not exist.
+     */
     if (r->bclk_ratio != s->bclk_ratio) {
         return NTASI_MCA_RENDER_ERR_LINK_MISMATCH;
     }
@@ -333,10 +347,10 @@ int ntasi_mca_render_build_serdes_plan(struct ntasi_mca_render_auth auth,
     return NTASI_MCA_RENDER_OK;
 }
 
-int ntasi_mca_render_build_port_plan(struct ntasi_mca_render_auth auth,
-                                     const struct ntasi_mca_render_desc *d,
-                                     ntasi_mca_render_write *out,
-                                     size_t capacity, size_t *out_count)
+int ntasi_mca_render_build_port_clocks_plan(struct ntasi_mca_render_auth auth,
+                                           const struct ntasi_mca_render_desc *d,
+                                           ntasi_mca_render_write *out,
+                                           size_t capacity, size_t *out_count)
 {
     uint32_t data_sel = 0;
     uint32_t clock_sel = 0;
@@ -369,15 +383,46 @@ int ntasi_mca_render_build_port_plan(struct ntasi_mca_render_auth auth,
     EMIT(NTASI_MCA_REG_PORT_DATA_SEL, 0xFFFFFFFFu, data_sel);
     EMIT(NTASI_MCA_REG_PORT_CLOCK_SEL, NTASI_MCA_PORT_CLOCK_SEL_MASK, clock_sel);
     /*
-     * The last write in the whole render bring-up, and the only one anywhere in
-     * this driver that sets PORT_ENABLES_TX_DATA.  Until this lands, the
-     * SERDES can be running and no current reaches an amplifier.
+     * CLOCKS only, and the mask says so: TX_DATA is outside it, so replaying
+     * this plan can neither set that bit nor clear one that is already set.
+     * ntasi_mca_render_build_port_connect() is the only function that touches
+     * it.
      */
-    EMIT(NTASI_MCA_REG_PORT_ENABLES,
-         NTASI_MCA_PORT_ENABLES_CLOCKS | NTASI_MCA_PORT_ENABLES_TX_DATA,
-         NTASI_MCA_PORT_ENABLES_CLOCKS | NTASI_MCA_PORT_ENABLES_TX_DATA);
+    EMIT(NTASI_MCA_REG_PORT_ENABLES, NTASI_MCA_PORT_ENABLES_CLOCKS,
+         NTASI_MCA_PORT_ENABLES_CLOCKS);
 
     *out_count = n;
+    return NTASI_MCA_RENDER_OK;
+}
+
+int ntasi_mca_render_build_port_connect(struct ntasi_mca_render_auth auth,
+                                        const struct ntasi_mca_render_desc *d,
+                                        ntasi_mca_render_write *out)
+{
+    int rc;
+
+    rc = render_auth_check(auth);
+    if (rc != NTASI_MCA_RENDER_OK) {
+        return rc;
+    }
+    if (d == NULL || out == NULL) {
+        return NTASI_MCA_RENDER_ERR_ARGUMENT;
+    }
+    rc = ntasi_mca_render_validate(d);
+    if (rc != NTASI_MCA_RENDER_OK) {
+        return rc;
+    }
+    if (d->unit_b) {
+        return NTASI_MCA_RENDER_ERR_DIRECTION;
+    }
+
+    /*
+     * The whole function.  One register, one bit, and the exact inverse of
+     * ntasi_mca_render_build_port_disable() below.
+     */
+    out->offset = NTASI_MCA_REG_PORT_ENABLES;
+    out->mask = NTASI_MCA_PORT_ENABLES_TX_DATA;
+    out->value = NTASI_MCA_PORT_ENABLES_TX_DATA;
     return NTASI_MCA_RENDER_OK;
 }
 
@@ -620,6 +665,88 @@ int ntasi_mca_render_format_supported(uint32_t channels, uint32_t rate,
  * 8, 10 and speakersafetyd numbers its channels imon_slot/2.  A host test pins
  * the two against each other so this comment cannot rot.
  */
+int ntasi_mca_render_packet_verdict(uint32_t current_packet,
+                                    uint32_t packet_count,
+                                    bool eos_already_seen, uint32_t packet,
+                                    uint32_t flags)
+{
+    uint32_t ahead;
+
+    if (packet_count == 0u) {
+        return NTASI_MCA_RENDER_PACKET_OVERRUN;
+    }
+    if ((flags & ~(uint32_t)NTASI_MCA_RENDER_PACKET_FLAG_EOS) != 0u) {
+        return NTASI_MCA_RENDER_PACKET_BAD_FLAGS;
+    }
+    if (eos_already_seen) {
+        return NTASI_MCA_RENDER_PACKET_AFTER_EOS;
+    }
+
+    /* Modulo 2^32, so the answer stays right across the counter's wrap. */
+    ahead = packet - current_packet;
+
+    if (ahead == 0u) {
+        /* The packet being rendered.  Late only once something has actually
+         * been rendered; see the header on the pre-roll. */
+        return (current_packet != 0u) ? NTASI_MCA_RENDER_PACKET_LATE
+                                      : NTASI_MCA_RENDER_PACKET_OK;
+    }
+    if (ahead >= packet_count) {
+        /*
+         * Either genuinely too far ahead, or behind -- which wraps to a huge
+         * difference and lands here.  Behind is reported as LATE rather than
+         * OVERRUN because that is what it is; the split is by how far.
+         */
+        return (ahead > (uint32_t)0x80000000u)
+                   ? NTASI_MCA_RENDER_PACKET_LATE
+                   : NTASI_MCA_RENDER_PACKET_OVERRUN;
+    }
+
+    return NTASI_MCA_RENDER_PACKET_OK;
+}
+
+int ntasi_mca_render_slot_levels(const int32_t *frames, size_t frame_count,
+                                 uint32_t channels, uint32_t *peak_out,
+                                 uint64_t *energy_out)
+{
+    uint32_t channel;
+    size_t frame;
+
+    if (frames == NULL || peak_out == NULL || energy_out == NULL) {
+        return NTASI_MCA_RENDER_ERR_ARGUMENT;
+    }
+    if (channels == 0u || channels > NTASI_SPKSAFE_SPEAKER_COUNT) {
+        return NTASI_MCA_RENDER_ERR_GEOMETRY;
+    }
+    if (frame_count > (size_t)-1 / channels) {
+        return NTASI_MCA_RENDER_ERR_GEOMETRY;
+    }
+
+    for (channel = 0; channel < channels; channel++) {
+        peak_out[channel] = 0u;
+        energy_out[channel] = 0u;
+    }
+
+    for (frame = 0; frame < frame_count; frame++) {
+        const int32_t *slot = &frames[frame * channels];
+
+        for (channel = 0; channel < channels; channel++) {
+            int32_t sample = slot[channel];
+            /* Negate in 64 bits: INT32_MIN has no positive counterpart, and a
+             * 32-bit negation of it wraps back to itself. */
+            uint64_t magnitude = (sample < 0) ? (uint64_t)(-(int64_t)sample)
+                                              : (uint64_t)sample;
+
+            if (magnitude > (uint64_t)peak_out[channel]) {
+                peak_out[channel] = (uint32_t)magnitude;
+            }
+            energy_out[channel] += magnitude;
+        }
+    }
+
+    return NTASI_MCA_RENDER_OK;
+}
+
 int ntasi_mca_render_map_stereo_to_amps(const int32_t *in, size_t frames,
                                         int32_t *out, size_t out_capacity)
 {

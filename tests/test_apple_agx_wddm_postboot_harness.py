@@ -53,9 +53,11 @@ AGXW_POSTBOOT_PROCESS_EXIT=0
 """
 
 PAGING = """\
-PAGING_DIAG magic=0x57584741 version=31 size=6696 failure=0/0x00000000/0 poison=0 aperture=1 shadows=1 uat=1 fence=7 legacy=0 timer=0 completion_poison=0 accepted=4 publishing=0 allocations=3 shadow_bound=16 shadow_dirty=0 shadow_failures=0 shadow_in=0 shadow_out=0 hw_poll=0/0/0/0
+PAGING_DIAG magic=0x57584741 version=52 size=7896 failure=0/0x00000000/0 poison=0 aperture=1 shadows=1 uat=1 fence=7 legacy=0 timer=0 completion_poison=0 accepted=4 publishing=0 allocations=3 shadow_bound=16 shadow_dirty=0 shadow_failures=0 shadow_in=0 shadow_out=0 hw_poll=0/0/0/0
 PAGING_UPDATE detail=167 flags=0x00000000 level=0 start=0 count=16 allocation=1 mode=1 pte_pagesize=2 pte_valid=1 pte_segment=0 first_va=0x0000000100000000 allocation_offset=0x0000000000000000 allocation_size=0x0000000000010000 pte_address=0x0000000000100000 driver_protection=0x0000000000000004 effective_protection=0x0000000000000000 canonicalized=1 canonical_reason=1 pte_flags=0x0000000000000000 nx=1 ro=0 zero=1 large=0
 PAGING_FALLBACK capacity=128 in_use=0 high_water=1 exhaustions=0 lookup=1 generation=0x0000000000000001
+BACKING_POOL leases=3 leased_pages=96 high_water=96 failures=0 cached=64/32704/32704 noncached=32/32736/32736
+CREATE_ALLOCATION_FAILURE count=0 stage=0 status=0x00000000 requested=0x0000000000000000 cache_class=0
 DISPLAY_SCANOUT mode=2 caps=3 completion_source=1 retirement_model=1 maps=2 presents=12/12 uncertain=0 completions=12 completed=12 abandoned=0 retirements=12
 AGXW_POSTBOOT_PROCESS_TIMED_OUT=0
 AGXW_POSTBOOT_PROCESS_EXIT=0
@@ -116,6 +118,7 @@ class PostbootHarnessTests(unittest.TestCase):
                     "--post-paging", str(root / "post.txt"),
                     "--d3d11", str(root / "d3d11.txt"),
                     "--vulkan", str(root / "vulkan.txt"),
+                    "--expected-version", "0.1.307.0",
                 ],
                 text=True, capture_output=True, check=False,
             )
@@ -127,6 +130,9 @@ class PostbootHarnessTests(unittest.TestCase):
         self.assertTrue(summary["passed"])
         self.assertEqual(summary["state"]["driver_version"], "0.1.307.0")
         self.assertEqual(summary["paging"]["canonicalized"], 1)
+        self.assertEqual(summary["paging"]["backing_pool_leased_pages"], 96)
+        self.assertEqual(
+            summary["paging"]["backing_pool_cached_largest_free_run"], 32704)
         self.assertEqual(summary["qdc"]["active_paths"], 1)
 
     def test_each_critical_regression_fails_closed(self) -> None:
@@ -138,6 +144,11 @@ class PostbootHarnessTests(unittest.TestCase):
                 "driver_protection=0x0000000000000000")},
             "direct_scanout_missing": {"paging.txt": PAGING.replace(
                 "DISPLAY_SCANOUT mode=2", "DISPLAY_SCANOUT mode=1")},
+            "backing_pool_exhausted": {"paging.txt": PAGING.replace(
+                "high_water=96 failures=0", "high_water=96 failures=1")},
+            "allocation_failed": {"paging.txt": PAGING.replace(
+                "CREATE_ALLOCATION_FAILURE count=0 stage=0 status=0x00000000",
+                "CREATE_ALLOCATION_FAILURE count=1 stage=6 status=0xc000009a")},
             "umd_not_loaded": {"d3d11.txt": D3D11.replace(
                 f"{DRIVER_STORE}dxvk_d3d11.dll", "NOT LOADED")},
             "software_vulkan": {"vulkan.txt": VULKAN.replace(

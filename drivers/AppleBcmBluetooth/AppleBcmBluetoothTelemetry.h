@@ -72,36 +72,35 @@
 enum APPLE_BCM_BT_TELEMETRY_START_PATH {
     AppleBcmBtTelemetryStartPathNotProbed = 0,
     AppleBcmBtTelemetryStartPathCold = 1,
-    AppleBcmBtTelemetryStartPathWarmQuiesced = 2,
+    AppleBcmBtTelemetryStartPathWarmRunning = 2,
     AppleBcmBtTelemetryStartPathWarmUnconfirmed = 3,
-    /* Firmware alive (bootstage 2) with RTI back at 0: the state an orderly
-     * 0.23.0.0 teardown leaves. The warm start attempts the RTI handshake
-     * against a fresh context instead of refusing outright. */
-    AppleBcmBtTelemetryStartPathWarmRtiIdle = 4,
 };
 
 /*
- * HOW FAR THE WARM RTI-RECOVERY ATTEMPT GOT. Values are ordered by progress
+ * HOW FAR WARM RESTART GOT. Values are ordered by progress
  * and each is written over the previous, so the record carries the furthest
  * point reached; Stage/LastStatus carry the failure if one ended it.
  *
- * The attempt itself is NOT reference behaviour -- hci_bcm4377.c re-boots a
- * warm controller only through the probe-time pci_reset_function_locked()
- * (:2316), which on this part removes BOTH radios from the bus until PERST
- * (measured; see AppleBcmBtResetFunction) -- so every transition here is a
- * hardware measurement of whether Broadcom's converged-IPC layer re-enters
- * its RTI handshake from idle. RtiReady means it does.
+ * The stop path retains the DART arena and running RTI context. The next
+ * start validates those exact addresses, reopens the host window, and
+ * recreates only the rings destroyed during stop.
  */
 enum APPLE_BCM_BT_TELEMETRY_WARM_RECOVERY {
     AppleBcmBtWarmRecoveryNone = 0,
-    /* The probe classified warm-rti-idle and the start proceeded. */
+    /* A warm path was classified and retained state is being checked. */
     AppleBcmBtWarmRecoveryAttempted = 1,
-    /* Phase 2 re-read bootstage/RTI and they no longer read 2/0. */
-    AppleBcmBtWarmRecoveryStateChanged = 2,
-    /* The host DMA window was reopened; the RTI handshake was entered. */
+    /* Firmware still names the retained context and RTI remains in state 2. */
+    AppleBcmBtWarmRecoveryContextValidated = 2,
+    /* The controller's host DMA window was reopened. */
     AppleBcmBtWarmRecoveryHostWindowProgrammed = 3,
-    /* The running firmware acknowledged RTI state 2 on the fresh context. */
-    AppleBcmBtWarmRecoveryRtiReady = 4,
+    /* HCI and extended rings were recreated on the retained control ring. */
+    AppleBcmBtWarmRecoveryRingsReady = 4,
+    /* A new device object stopped RTI after the previous owner revoked DMA. */
+    AppleBcmBtWarmRecoveryRtiStopped = 5,
+    /* RTI accepted a fresh DART arena and converged-IPC context. */
+    AppleBcmBtWarmRecoveryFreshContext = 6,
+    /* HCI and extended rings were recreated on that fresh context. */
+    AppleBcmBtWarmRecoveryFreshRingsReady = 7,
 };
 
 /*
@@ -129,17 +128,8 @@ enum APPLE_BCM_BT_TELEMETRY_PRECONDITION {
     AppleBcmBtPreconditionDecodeOff = 5,
     /* The decode repair was attempted and did not take. */
     AppleBcmBtPreconditionDecodeRepairFailed = 6,
-    /*
-     * A WARM device with no function-level reset permitted. This driver cannot
-     * make it cold and will not adopt a running controller, so it refuses the
-     * start WITHOUT TOUCHING IT -- the previous instance's radio is left
-     * working. Recover with a cold boot, or opt in to the reset.
-     *
-     * This is the value 0.14.0.0 needed and did not have: it quiesced such a
-     * device and then discovered the reset was default-denied, leaving a
-     * half-destroyed controller the firmware boot could not rebuild.
-     */
-    AppleBcmBtPreconditionWarmStartNeedsReset = 7,
+    /* Warm firmware exists but this device object has no retained DMA state. */
+    AppleBcmBtPreconditionWarmStateNotRetained = 7,
     /* The running controller could not be quiesced before its reset. */
     AppleBcmBtPreconditionQuiesceFailed = 8,
     /*
@@ -385,28 +375,11 @@ enum APPLE_BCM_BT_TELEMETRY_TRANSPORT {
     AppleBcmBtTelemetryTransportPhysical = 2,
 };
 
-/*
- * WHICH FUNCTION-RESET PATH RAN.
- *
- * MEASURED 2026-08-01: stage 5 (AppleBcmBtStageFunctionReset) is recorded with
- * whatever AppleBcmBtResetFunction returned, and that function returns
- * STATUS_SUCCESS for THREE different histories -- the default-deny gate
- * declined to ask for a reset at all, the bus driver's reset interface was
- * unavailable so none happened, and pci.sys actually performed one. All three
- * persist as "stage 5, status 0", so the record could not confirm that the
- * default-deny gate did what it was added to do. On a part where a
- * function-level reset has been measured to take the whole BCM4388 off the
- * PCIe bus until PERST, "was a reset attempted?" is not a question that should
- * need a serial log.
- */
+/* Historical values retained only to decode older persisted records. */
 enum APPLE_BCM_BT_TELEMETRY_RESET_PATH {
     /* AppleBcmBtResetFunction was never reached. */
     AppleBcmBtResetPathNotReached = 0,
-    /*
-     * DEFAULT AND EXPECTED. AllowFunctionLevelReset is absent or not 1, so no
-     * reset was requested and none was performed. Config space was still
-     * snapshotted for the later intactness checks.
-     */
+    /* Historical record: the retired function-reset path was skipped. */
     AppleBcmBtResetPathSkippedByPolicy = 1,
     /* A reset WAS requested but GUID_DEVICE_RESET_INTERFACE_STANDARD could not
      * deliver one, so none was performed. */
@@ -1046,29 +1019,9 @@ typedef struct _APPLE_BCM_BT_TELEMETRY_RECORD {
     uint32_t StartPathBootstage;
     uint32_t StartPathRtiStatus;
     /* ---- end of the frozen 288-byte v10 prefix; v11 appends only ---- */
-    /*
-     * WHICH CALLBACK FAILED, AND WHETHER A RESET WAS EVEN AVAILABLE.
-     *
-     * The 2026-08-02 warm restart produced StartPath=2, Quiesced=1,
-     * Precondition=0 and a devnode status of 0xC000009E. Every one of those was
-     * accurate and together they still did not name the fault, because two
-     * facts were missing:
-     *
-     *   - the failure had moved out of PrepareHardware and into the D0-entry
-     *     power callback (which is the whole meaning of 0xC000009E, a status
-     *     this driver never produces); and
-     *   - AppleBcmBtResetFunction is DEFAULT-DENY on this part, so the reset
-     *     the quiesce depends on had silently not happened. ResetPath said so,
-     *     at offset 122, and nobody looked because nothing tied it to the
-     *     warm path.
-     *
-     * FailPhase supplies the first. ResetAllowed supplies the second WITHOUT
-     * requiring the reader to cross-reference ResetPath: a warm start with
-     * ResetAllowed 0 is refused before anything is touched, and that is now
-     * the whole story of a warm restart on a default-configured devnode.
-     */
+    /* ResetAllowed is retired and remains zero; the field is ABI padding. */
     uint8_t FailPhase;    /* APPLE_BCM_BT_TELEMETRY_FAIL_PHASE */
-    uint8_t ResetAllowed; /* AllowFunctionLevelReset was set on this devnode */
+    uint8_t ResetAllowed;
     uint8_t Reserved7[2]; /* explicit; the record is pack(1) */
     /* ---- end of the frozen 292-byte v11 prefix; v12 appends only ---- */
     /*
@@ -1406,15 +1359,11 @@ typedef struct _APPLE_BCM_BT_TELEMETRY_RECORD {
     uint32_t EventOldestEvicted;
     /* ---- end of the frozen 624-byte v15 prefix; v16 appends only ---- */
     /*
-     * THE WARM-RESTART BLOCK (v16). Warm restarts have never once worked on
-     * this machine (0.14.0.0: 0xC00000A3) and since 0.15.0.0 they are refused
-     * outright, because a fresh bcm4377_boot requires bootstage==0 && RTI==0
-     * (hci_bcm4377.c:1838-1848), the reference reaches that state only via a
-     * probe-time function reset (:2316), and on this part that reset removes
-     * BOTH radios from the bus until PERST (measured). 0.23.0.0 adds the two
-     * halves that ARE function-scoped -- the reference's hci_close ring
-     * teardown on the stop path, and a measured RTI-recovery attempt on the
-     * start path -- and this block is their evidence.
+     * THE WARM-RESTART BLOCK (v16). A BCM4388 function reset also disrupts
+     * Wi-Fi, and fresh firmware cannot boot while BOOTSTAGE is 2. The safe
+     * same-devnode restart keeps the original DART arena and RTI context,
+     * destroys only negotiated rings, and recreates them on the retained
+     * control ring.
      *
      * TeardownRingsAttempted/Destroyed/DestroyStatus: the orderly stop's
      * DESTROY_XFER_RING/DESTROY_COMPLETION_RING control messages
@@ -1423,27 +1372,15 @@ typedef struct _APPLE_BCM_BT_TELEMETRY_RECORD {
      * failure and the sequence stops on a timeout rather than paying it up to
      * ten times against a dead controller.
      *
-     * TeardownRtiStatus: BAR2 RTI_STATUS read back AFTER the teardown wrote
-     * RTI_CONTROL = 0 and settled (0xffffffff = never read). THE decisive
-     * bit for the whole warm-restart question: 0 here means the firmware
-     * drops its transport to idle and the next start's warm-rti-idle path can
-     * exist; 2 means RTI never leaves state 2 without a reset this part does
-     * not survive, and the refusal is the permanent answer.
+     * TeardownRtiStatus: BAR2 RTI_STATUS after the host window was revoked.
+     * A retained stop must read 2 because firmware keeps the same converged-IPC
+     * context while every non-control ring is gone.
      *
-     * WarmRecoveryAttempted/Outcome: whether THIS start took the
-     * warm-rti-idle path and how far it got
+     * WarmRecoveryAttempted/Outcome: whether this start resumed a retained
+     * context and how far it got
      * (APPLE_BCM_BT_TELEMETRY_WARM_RECOVERY).
      *
-     * ResetCapFlrAdvertised: PCIe DevCap bit 28 from the config snapshot
-     * (0xff = not read). Records whether the FLR this part wedges on is even
-     * ARCHITECTURALLY advertised -- if 0, the measured wedge was a write to a
-     * reserved bit and Linux's pci_reset_function_locked() never used FLR
-     * here at all (pcie_reset_flr probes the bit, pci.c:4402-4415).
-     * ResetCapPmNoSoftReset: PM capability PMCSR NO_SOFT_RESET bit (0xff = no
-     * PM capability found). 0 is the device's own declaration that a
-     * D3hot->D0 cycle resets the function internally -- the next method in
-     * Linux's reset order (pci_pm_reset, pci.c:4487-4497) and the flagged,
-     * deliberately UNIMPLEMENTED candidate if RTI recovery measures dead.
+     * ResetCap* are retired historical fields and remain 0xff.
      */
     uint8_t TeardownRingsAttempted;
     uint8_t TeardownRingsDestroyed;
@@ -1517,16 +1454,7 @@ typedef struct _APPLE_BCM_BT_TELEMETRY_RECORD {
      */
     uint8_t PersistFastMode;
     uint16_t PersistIntervalMsEcho; /* interval in force, clamped to 0xffff */
-    /*
-     * THE LEGACY-SCAN-FORCE A/B LEVER (LeForceLegacyScan REG_DWORD, default
-     * 0). When armed, AppleBcmBtMaskLeExtendedScanClaims presents the
-     * controller as legacy-scan-only -- extended advertising/periodic
-     * advertising cleared from the 0x2003 features reply, the two extended-
-     * scan command bits cleared from 0x1002 octet 37 -- so BthPort falls back
-     * to the scan dialect quick-settings pairing already proves works.
-     * LeExtCapabilityStripped counts the replies actually edited; Mode echoes
-     * the knob so a capture from an armed boot can never be read as default.
-     */
+    /* Retired fields retained for telemetry ABI compatibility. */
     uint32_t LeExtCapabilityStripped;
     uint8_t LeForceLegacyScanMode;
     uint8_t ReservedV17[3];
@@ -1832,8 +1760,7 @@ void AppleBcmBtTelemetrySetResetCaps(APPLE_BCM_BT_TELEMETRY_RECORD *Record,
  * scan shape (last completed scan opcode + biased status, last 0x2041
  * Scanning_PHYs, biased last enable byte). SetPersistConfig echoes the
  * persist cadence actually in force and whether the explicit-knob fast mode
- * bypassed the dirty gate. SetLegacyScanForce echoes the A/B knob and how
- * many capability replies it edited.
+ * bypassed the dirty gate.
  */
 void AppleBcmBtTelemetrySetHostOpcodeRing(APPLE_BCM_BT_TELEMETRY_RECORD *Record,
                                           const uint16_t *Ring,
@@ -1850,8 +1777,6 @@ void AppleBcmBtTelemetrySetLeScanCommands(APPLE_BCM_BT_TELEMETRY_RECORD *Record,
 void AppleBcmBtTelemetrySetPersistConfig(APPLE_BCM_BT_TELEMETRY_RECORD *Record,
                                          int FastMode,
                                          uint32_t IntervalMs);
-void AppleBcmBtTelemetrySetLegacyScanForce(
-    APPLE_BCM_BT_TELEMETRY_RECORD *Record, int Armed, uint32_t Stripped);
 const char *AppleBcmBtTelemetryWarmRecoveryName(uint8_t Outcome);
 const char *AppleBcmBtTelemetryFailPhaseName(uint8_t Phase);
 /* Names for offline decoding; never returns NULL. */

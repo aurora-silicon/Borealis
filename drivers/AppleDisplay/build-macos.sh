@@ -85,6 +85,7 @@ sources=(
     "$driver/AppleDisplayDcpResourceCore.c"
     "$driver/AppleDisplayRtkitPlatform.c"
     "$driver/AppleDisplayBrightnessCore.c"
+    "$driver/AppleDisplayCursorCore.c"
     "$driver/AppleDisplayModeCore.c"
     "$driver/AppleDisplayEdidCore.c"
     "$driver/AppleDisplayPresentCore.c"

@@ -156,10 +156,12 @@ def parse_paging(path: Path, require_zero_anchor: bool) -> dict[str, int]:
     diag = fields_for(text, "PAGING_DIAG")
     update = fields_for(text, "PAGING_UPDATE")
     fallback = fields_for(text, "PAGING_FALLBACK")
+    backing = fields_for(text, "BACKING_POOL")
+    create_failure = fields_for(text, "CREATE_ALLOCATION_FAILURE")
     display = fields_for(text, "DISPLAY_SCANOUT")
 
-    require(number(diag["version"]) == 31 and number(diag["size"]) == 6696,
-            "paging: expected diagnostics v31/6696")
+    require(number(diag["version"]) == 52 and number(diag["size"]) == 7896,
+            "paging: expected diagnostics v52/7896")
     failure = diag["failure"].split("/")
     require(len(failure) == 3 and all(number(item) == 0 for item in failure),
             "paging: nonzero paging failure tuple")
@@ -167,6 +169,32 @@ def parse_paging(path: Path, require_zero_anchor: bool) -> dict[str, int]:
         require(number(diag[key]) == 0, f"paging: {key} is nonzero")
     require(number(fallback["exhaustions"]) == 0,
             "paging: fallback pool exhausted")
+
+    lease_count = number(backing["leases"])
+    leased_pages = number(backing["leased_pages"])
+    high_water = number(backing["high_water"])
+    lease_failures = number(backing["failures"])
+    cached_used, cached_free, cached_largest = map(
+        number, backing["cached"].split("/"))
+    noncached_used, noncached_free, noncached_largest = map(
+        number, backing["noncached"].split("/"))
+    require(cached_used + cached_free == 32768 and
+            noncached_used + noncached_free == 32768,
+            "paging: backing-pool cache-class census is incomplete")
+    require(cached_largest <= cached_free and
+            noncached_largest <= noncached_free,
+            "paging: backing-pool largest run exceeds free pages")
+    require(leased_pages == cached_used + noncached_used and
+            high_water >= leased_pages,
+            "paging: backing-pool aggregate counters disagree with bitmap")
+    require(lease_count <= leased_pages and lease_failures == 0,
+            "paging: backing-pool lease failure or impossible lease count")
+    require(number(create_failure["count"]) == 0 and
+            number(create_failure["stage"]) == 0 and
+            number(create_failure["status"]) == 0 and
+            number(create_failure["requested"]) == 0 and
+            number(create_failure["cache_class"]) == 0,
+            "paging: CreateAllocation failure latch is nonzero")
 
     canonicalized = number(update["canonicalized"])
     if require_zero_anchor:
@@ -212,6 +240,9 @@ def parse_paging(path: Path, require_zero_anchor: bool) -> dict[str, int]:
         "completions": completions,
         "completed": completed,
         "retirements": retirements,
+        "backing_pool_leased_pages": leased_pages,
+        "backing_pool_cached_largest_free_run": cached_largest,
+        "backing_pool_noncached_largest_free_run": noncached_largest,
     }
 
 

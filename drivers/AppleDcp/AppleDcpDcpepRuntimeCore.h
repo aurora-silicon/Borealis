@@ -225,6 +225,14 @@ struct asi_dcp_dcpep_runtime {
     uint32_t callbacks_seen;
     uint32_t callbacks_declined;
     char last_declined_tag[4];
+    /* Rolling record of the most recent inbound callback TAGS, written
+     * BEFORE the handler runs so a hang inside a handler still names the
+     * callback.  Slot = (callbacks_seen at arrival) % RING; with the total
+     * in callbacks_seen the arrival order is fully reconstructable.  This
+     * exists because a firmware-side stall (A000 on J414s 0.1.331: 178
+     * callbacks then silence) is only diagnosable by what DCP said LAST. */
+#define ASI_DCP_DCPEP_CB_RING 8u
+    char cb_tag_ring[ASI_DCP_DCPEP_CB_RING][4];
     /* Application messages from an endpoint this runtime does not model, and
      * the first such endpoint. Non-zero is not an error; it is the record
      * that the governing rule above was exercised. */
@@ -298,6 +306,13 @@ int asi_dcp_dcpep_runtime_initialize(
  * outer loop resumes, preserving the LIFO discipline both references use.
  * A second call at depth zero while one is outstanding (i.e. from a second
  * thread rather than from a callback handler) remains ERR_ARGUMENT.
+ *
+ * VOID-RETURN CALLS: output_len == 0 with output == NULL is a legal --
+ * and protocol-required -- shape.  Asahi's DCP_THUNK_VOID and m1n1's
+ * `Call(void, ...)` both put in_len 0 / out_len 0 on the wire, and the
+ * D120 boot chain OPENS with one (A373 set_create_DFB), so a runtime that
+ * demands a buffer here cannot boot the IOMFB client at all.  A NULL
+ * output with a NONZERO output_len is still ERR_ARGUMENT.
  */
 int asi_dcp_dcpep_runtime_call(
     struct asi_dcp_dcpep_runtime *runtime, const char tag[4],

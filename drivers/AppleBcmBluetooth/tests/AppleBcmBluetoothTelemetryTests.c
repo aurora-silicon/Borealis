@@ -767,19 +767,7 @@ TestVersionNineNamesTheUnansweredCommand(void)
                                          1u);
 }
 
-/*
- * v10: COLD OR WARM, AND WHAT REFUSED.
- *
- * MEASURED across three versions on one machine: 0.11.0.0 warm restart ->
- * 0xC000009E; 0.12.0.0 COLD BOOT -> stage 21, radio live, scan working;
- * 0.13.0.0 warm restart -> 0xC00000A3, stage 255, zero HCI commands written,
- * zero BAR refusals. Every success a cold boot and every warm restart a
- * failure -- a pattern that had to be reconstructed from the operator's memory
- * of how each boot began, because no field in the record said which shape had
- * run. That is what StartPath is for, and it is why StartPathNotProbed must be
- * distinguishable from Cold: a failure before the probe must not read as "the
- * device was cold".
- */
+/* v10 freezes the start-path evidence and first failed precondition. */
 static void
 TestVersionTenRecordsWhichStartRan(void)
 {
@@ -818,12 +806,12 @@ TestVersionTenRecordsWhichStartRan(void)
 
     /* A warm restart of a healthy radio: all five windows ours, firmware up. */
     AppleBcmBtTelemetrySetStartPath(
-        &record, (uint8_t)AppleBcmBtTelemetryStartPathWarmQuiesced,
+        &record, (uint8_t)AppleBcmBtTelemetryStartPathWarmRunning,
         (uint8_t)AppleBcmBtPreconditionNone, 0x1fu, 2u, 2u);
-    AppleBcmBtTelemetrySetStartPathQuiesced(&record, 1);
-    assert(record.StartPath == AppleBcmBtTelemetryStartPathWarmQuiesced);
+    assert(record.StartPath == AppleBcmBtTelemetryStartPathWarmRunning);
     assert(record.StartPathWindowMask == 0x1fu);
-    assert(record.StartPathQuiesced == 1);
+    /* Retained-context recovery never quiesces or resets the controller. */
+    assert(record.StartPathQuiesced == 0);
 
     /*
      * THE 0.13.0.0 FAILURE, AS IT WOULD NOW BE RECORDED: a warm device whose
@@ -845,7 +833,7 @@ TestVersionTenRecordsWhichStartRan(void)
 
     /* ..and the probe re-recording the path must not clear it. */
     AppleBcmBtTelemetrySetStartPath(
-        &record, (uint8_t)AppleBcmBtTelemetryStartPathWarmQuiesced,
+        &record, (uint8_t)AppleBcmBtTelemetryStartPathWarmRunning,
         (uint8_t)AppleBcmBtPreconditionNone, 0x1fu, 2u, 2u);
     assert(record.StartPathPrecondition == AppleBcmBtPreconditionResetNoReturn);
 
@@ -856,23 +844,7 @@ TestVersionTenRecordsWhichStartRan(void)
     AppleBcmBtTelemetrySetStartPathQuiesced(NULL, 1);
 }
 
-/*
- * v11: WHICH CALLBACK FAILED, AND WHETHER A RESET WAS EVEN AVAILABLE.
- *
- * MEASURED 2026-08-02, warm restart with 0.14.0.0: StartPath=2 (warm),
- * Quiesced=1, Precondition=0 (nothing refused), Stage=255,
- * LastStatus=0xC00000A3 -- while the DEVNODE reported 0xC000009E
- * STATUS_DEVICE_POWER_FAILURE. That read as a contradiction and was not one:
- * this driver never produces 0xC000009E anywhere; it is the PnP manager's
- * rendering of a failed POWER IRP, i.e. of the D0-entry callback. The outer
- * status had been naming the failing callback all along and nothing in the
- * record said so.
- *
- * The cause was that AppleBcmBtResetFunction is DEFAULT-DENY on this part, so
- * 0.14.0.0's quiesce ran and the reset it depends on silently did not --
- * leaving a half-destroyed controller the firmware boot could not rebuild.
- * ResetAllowed makes that readable without cross-referencing ResetPath.
- */
+/* v11 freezes the failing callback and historical reset-policy fields. */
 static void
 TestVersionElevenNamesTheFailingCallback(void)
 {
@@ -909,21 +881,21 @@ TestVersionElevenNamesTheFailingCallback(void)
      */
     AppleBcmBtTelemetryInit(&record, AppleBcmBtTelemetryTransportPhysical);
     AppleBcmBtTelemetrySetStartPath(
-        &record, (uint8_t)AppleBcmBtTelemetryStartPathWarmQuiesced,
+        &record, (uint8_t)AppleBcmBtTelemetryStartPathWarmRunning,
         (uint8_t)AppleBcmBtPreconditionNone, 0x1fu, 2u, 2u);
     AppleBcmBtTelemetrySetResetAllowed(&record, 0);
     AppleBcmBtTelemetrySetStartPathPrecondition(
-        &record, (uint8_t)AppleBcmBtPreconditionWarmStartNeedsReset);
+        &record, (uint8_t)AppleBcmBtPreconditionWarmStateNotRetained);
     AppleBcmBtTelemetrySetFailPhase(
         &record, (uint8_t)AppleBcmBtFailPhasePrepareHardware);
     assert(record.ResetAllowed == 0);
     assert(record.StartPathQuiesced == 0);
     assert(record.StartPathPrecondition ==
-           AppleBcmBtPreconditionWarmStartNeedsReset);
+           AppleBcmBtPreconditionWarmStateNotRetained);
     assert(record.FailPhase == AppleBcmBtFailPhasePrepareHardware);
     assert(strcmp(AppleBcmBtTelemetryPreconditionName(
                       record.StartPathPrecondition),
-                  "warm-start-needs-reset") == 0);
+                  "warm-state-not-retained") == 0);
 
     /* Every v11 precondition has a name, including the previously unstamped
      * short-config-access producer. */
@@ -1920,13 +1892,13 @@ TestVersionSixteenRecordsTheWarmRestart(void)
     assert(record.WarmRecoveryAttempted == 0);
     assert(record.WarmRecoveryOutcome == AppleBcmBtWarmRecoveryNone);
 
-    /* The orderly stop: ten destroys sent, one refused. */
+    /* The orderly stop records ring teardown and retained RTI state. */
     AppleBcmBtTelemetrySetTeardownRings(&record, 10u, 9u, 0xc0000185u);
     assert(record.TeardownRingsAttempted == 10u);
     assert(record.TeardownRingsDestroyed == 9u);
     assert(record.TeardownDestroyStatus == 0xc0000185u);
-    AppleBcmBtTelemetrySetTeardownRtiStatus(&record, 0u);
-    assert(record.TeardownRtiStatus == 0u);
+    AppleBcmBtTelemetrySetTeardownRtiStatus(&record, 2u);
+    assert(record.TeardownRtiStatus == 2u);
 
     /* Any outcome marks the attempt; the furthest outcome wins. */
     AppleBcmBtTelemetrySetWarmRecovery(
@@ -1935,9 +1907,9 @@ TestVersionSixteenRecordsTheWarmRestart(void)
     AppleBcmBtTelemetrySetWarmRecovery(
         &record, (uint8_t)AppleBcmBtWarmRecoveryHostWindowProgrammed);
     AppleBcmBtTelemetrySetWarmRecovery(
-        &record, (uint8_t)AppleBcmBtWarmRecoveryRtiReady);
+        &record, (uint8_t)AppleBcmBtWarmRecoveryRingsReady);
     assert(record.WarmRecoveryAttempted == 1u);
-    assert(record.WarmRecoveryOutcome == AppleBcmBtWarmRecoveryRtiReady);
+    assert(record.WarmRecoveryOutcome == AppleBcmBtWarmRecoveryRingsReady);
 
     AppleBcmBtTelemetrySetResetCaps(&record, 0u, 1u);
     assert(record.ResetCapFlrAdvertised == 0u);
@@ -1949,17 +1921,17 @@ TestVersionSixteenRecordsTheWarmRestart(void)
     assert(strcmp(AppleBcmBtTelemetryWarmRecoveryName(
                       AppleBcmBtWarmRecoveryAttempted), "attempted") == 0);
     assert(strcmp(AppleBcmBtTelemetryWarmRecoveryName(
-                      AppleBcmBtWarmRecoveryStateChanged),
-                  "state-changed") == 0);
+                      AppleBcmBtWarmRecoveryContextValidated),
+                  "context-validated") == 0);
     assert(strcmp(AppleBcmBtTelemetryWarmRecoveryName(
                       AppleBcmBtWarmRecoveryHostWindowProgrammed),
                   "host-window-programmed") == 0);
     assert(strcmp(AppleBcmBtTelemetryWarmRecoveryName(
-                      AppleBcmBtWarmRecoveryRtiReady), "rti-ready") == 0);
+                      AppleBcmBtWarmRecoveryRingsReady), "rings-ready") == 0);
     assert(strcmp(AppleBcmBtTelemetryWarmRecoveryName(200u), "unknown") == 0);
     assert(strcmp(AppleBcmBtTelemetryStartPathName(
-                      AppleBcmBtTelemetryStartPathWarmRtiIdle),
-                  "warm-rti-idle") == 0);
+                      AppleBcmBtTelemetryStartPathWarmRunning),
+                  "warm-running") == 0);
 
     /* Nothing in the block may fault on a NULL record. */
     AppleBcmBtTelemetrySetTeardownRings(NULL, 1u, 1u, 1u);
@@ -2060,18 +2032,12 @@ TestVersionSeventeenMakesTheModalClickVisible(void)
     assert(record.PersistFastMode == 0u);
     assert(record.PersistIntervalMsEcho == 0xffffu);
 
-    /* The A/B lever's provenance. */
-    AppleBcmBtTelemetrySetLegacyScanForce(&record, 1, 2u);
-    assert(record.LeForceLegacyScanMode == 1u);
-    assert(record.LeExtCapabilityStripped == 2u);
-
     /* Nothing in the block may fault on a NULL record (or NULL ring). */
     AppleBcmBtTelemetrySetHostOpcodeRing(NULL, ring, 1u);
     AppleBcmBtTelemetrySetHostOpcodeRing(&record, NULL, 1u);
     assert(record.HostOpcodeRingCounter == 27u); /* NULL ring changed nothing */
     AppleBcmBtTelemetrySetLeScanCommands(NULL, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u);
     AppleBcmBtTelemetrySetPersistConfig(NULL, 1, 1u);
-    AppleBcmBtTelemetrySetLegacyScanForce(NULL, 1, 1u);
 }
 
 int

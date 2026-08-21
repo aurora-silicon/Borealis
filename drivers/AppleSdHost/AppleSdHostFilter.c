@@ -53,16 +53,29 @@ AppleSdHostFilterForwardStart(PAPPLE_SDHOST_FILTER_EXTENSION Extension,
 }
 
 static NTSTATUS
+AppleSdHostFilterForwardCompletion(PDEVICE_OBJECT DeviceObject,
+                                   PIRP Irp,
+                                   PVOID Context)
+{
+    PAPPLE_SDHOST_FILTER_EXTENSION extension =
+        (PAPPLE_SDHOST_FILTER_EXTENSION)Context;
+
+    UNREFERENCED_PARAMETER(DeviceObject);
+    if (Irp->PendingReturned)
+        IoMarkIrpPending(Irp);
+    IoReleaseRemoveLock(&extension->RemoveLock, Irp);
+    return STATUS_CONTINUE_COMPLETION;
+}
+
+static NTSTATUS
 AppleSdHostFilterForwardLocked(PAPPLE_SDHOST_FILTER_EXTENSION Extension,
                                PIRP Irp, BOOLEAN Power)
 {
-    NTSTATUS status;
-
-    IoSkipCurrentIrpStackLocation(Irp);
-    status = Power ? PoCallDriver(Extension->LowerDevice, Irp)
-                   : IoCallDriver(Extension->LowerDevice, Irp);
-    IoReleaseRemoveLock(&Extension->RemoveLock, Irp);
-    return status;
+    IoCopyCurrentIrpStackLocationToNext(Irp);
+    IoSetCompletionRoutine(Irp, AppleSdHostFilterForwardCompletion,
+                           Extension, TRUE, TRUE, TRUE);
+    return Power ? PoCallDriver(Extension->LowerDevice, Irp)
+                 : IoCallDriver(Extension->LowerDevice, Irp);
 }
 
 static NTSTATUS
@@ -100,6 +113,10 @@ AppleSdHostFilterDispatchPnp(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 
     if (stack->MinorFunction == IRP_MN_REMOVE_DEVICE) {
         lower = extension->LowerDevice;
+        /* The remove IRP must reach the lower stack before we wait: the bus
+         * may need it to cancel an outstanding power IRP that owns one of our
+         * remove-lock references. Drain before detaching or deleting. */
+        Irp->IoStatus.Status = STATUS_SUCCESS;
         IoSkipCurrentIrpStackLocation(Irp);
         status = IoCallDriver(lower, Irp);
         IoReleaseRemoveLockAndWait(&extension->RemoveLock, Irp);

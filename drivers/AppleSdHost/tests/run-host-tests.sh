@@ -31,6 +31,8 @@ else
     echo "apple-sdhost: SKIP sanitizer pass (no clang)"
 fi
 
+"$here/run-dart-core-tests.sh"
+
 # PnP cleanup must wait only for this driver's poll DPC.  A global DPC flush
 # can block an SD restart behind an unrelated high-rate device indefinitely.
 if rg -q 'KeFlushQueuedDpcs[[:space:]]*\(' "$driver_dir/AppleSdHost.c"; then
@@ -44,11 +46,13 @@ for api in ExInitializeRundownProtection ExAcquireRundownProtection \
         exit 1
     fi
 done
-if [ "$(rg -c 'ExAcquireRundownProtection' "$driver_dir/AppleSdHost.c")" -ne 3 ] ||
-   [ "$(rg -c 'ExReleaseRundownProtection' "$driver_dir/AppleSdHost.c")" -ne 3 ]; then
-    echo "FAIL: AppleSdHost does not protect both DPCs and its telemetry worker" >&2
-    exit 1
-fi
+for path in AppleSdHostQueueTelemetry AppleSdHostPollRoutine AppleSdHostRequestDpc; do
+    if ! rg -Uq "(?s)static VOID $path.*ExAcquireRundownProtection.*ExReleaseRundownProtection" \
+        "$driver_dir/AppleSdHost.c"; then
+        echo "FAIL: $path is not protected by per-slot rundown" >&2
+        exit 1
+    fi
+done
 echo "AppleSdHost: DPC and telemetry paths use per-slot rundown"
 
 # Driver Type B is advertised and therefore must be accepted. It is the SD
@@ -99,6 +103,120 @@ if ! rg -Uq '(?s)AppleSdHostGetWriteProtectState.*writeProtected = FALSE;.*Curre
     exit 1
 fi
 echo "AppleSdHost: write-protect sampling waits for powered hardware"
+
+# SDPORT owns its intrusive request queues during its Cleanup callback. The
+# miniport must quiesce its private paths without completing the port-owned
+# request a second time; that double removal fast-fails in sdport.sys.
+if ! rg -Uq '(?s)static VOID AppleSdHostCleanup.*slot->Stopping = TRUE;.*slot->CurrentRequest = NULL;.*ExWaitForRundownProtectionRelease' \
+    "$driver_dir/AppleSdHost.c"; then
+    echo "FAIL: AppleSdHost cleanup does not quiesce its private request path" >&2
+    exit 1
+fi
+if rg -Uq '(?s)static VOID AppleSdHostCleanup.*SdPortCompleteRequest' \
+    "$driver_dir/AppleSdHost.c"; then
+    echo "FAIL: AppleSdHost cleanup completes an SDPORT-owned request" >&2
+    exit 1
+fi
+echo "AppleSdHost: cleanup leaves intrusive request teardown to SDPORT"
+
+if ! rg -Uq '(?s)IRP_MN_REMOVE_DEVICE.*IoCallDriver.*IoReleaseRemoveLockAndWait.*IoDetachDevice.*IoDeleteDevice' \
+    "$driver_dir/AppleSdHostFilter.c"; then
+    echo "FAIL: AppleSdHostFilter does not forward, drain, detach and delete in order" >&2
+    exit 1
+fi
+if ! rg -Uq '(?s)AppleSdHostFilterForwardLocked.*IoSetCompletionRoutine.*AppleSdHostFilterForwardCompletion' \
+    "$driver_dir/AppleSdHostFilter.c" ||
+   ! rg -Uq '(?s)AppleSdHostFilterForwardCompletion.*IoReleaseRemoveLock' \
+    "$driver_dir/AppleSdHostFilter.c"; then
+    echo "FAIL: AppleSdHostFilter releases asynchronous IRPs before completion" >&2
+    exit 1
+fi
+if ! rg -Uq 'AppleSdHostFilter_CopyFiles = 12' "$driver_dir/AppleSdHost.inx" ||
+   ! rg -Fq 'ServiceBinary = %12%\AppleSdHostFilter.sys' "$driver_dir/AppleSdHost.inx"; then
+    echo "FAIL: AppleSdHostFilter does not use a stable service image path" >&2
+    exit 1
+fi
+echo "AppleSdHost: resource filter drains asynchronous IRPs before unload"
+echo "AppleSdHost: resource filter unload and stable-image contracts hold"
+
+if ! rg -Uq '(?s)TelemetryStopping.*AppleSdHostQueueTelemetry.*TelemetryStopping.*ExAcquireRundownProtection' \
+    "$driver_dir/AppleSdHost.c" ||
+   ! rg -Uq '(?s)TelemetryStopping, 1.*ExWaitForRundownProtectionRelease.*IoFreeWorkItem' \
+    "$driver_dir/AppleSdHost.c"; then
+    echo "FAIL: telemetry work can outlive SD miniport cleanup" >&2
+    exit 1
+fi
+echo "AppleSdHost: telemetry work is closed and drained on cleanup"
+
+# DMA is only ever advertised behind DART bypass.  Before bypass existed this
+# was "never advertise DMA"; the invariant that actually mattered was always
+# the gate, so it is now stated as the gate.  If DmaEnabled could be set
+# without DartBypassEnabled, the controller would DMA through a stream with no
+# translation for those addresses and every data command would fault.
+if ! rg -Uq '(?s)slot->DmaEnabled = \(slot->DartBypassEnabled &&.*slot->Caps\.adma2 &&.*slot->Caps\.address_64bit\)' \
+    "$driver_dir/AppleSdHost.c"; then
+    echo "FAIL: AppleSdHost enables DMA without proving dart-apcie1 bypass" >&2
+    exit 1
+fi
+# And the capability block still has a fully PIO branch for when it is not.
+if ! rg -Uq '(?s)if \(slot->DmaEnabled\).*ScatterGatherDma = 1u;.*Address64Bit = 1u;.*\} else \{.*DmaDescriptorSize = 0u;.*PioTransferMaxThreshold = MAXULONG;.*ScatterGatherDma = 0u;.*Address64Bit = 0u' \
+    "$driver_dir/AppleSdHost.c"; then
+    echo "FAIL: AppleSdHost has no PIO-only path when dart-apcie1 is not in bypass" >&2
+    exit 1
+fi
+echo "AppleSdHost: DMA is advertised only behind proven dart-apcie1 bypass"
+
+if ! rg -Uq '(?s)AppleSdHostProbeDart.*MmMapIoSpaceEx.*PAGE_READONLY.*ntasi_sd_dart_probe.*MmUnmapIoSpace' \
+    "$driver_dir/AppleSdHost.c"; then
+    echo "FAIL: AppleSdHost DART capability probe is not transient and read-only" >&2
+    exit 1
+fi
+# The inventory probe must still come first, and the only writer must refuse to
+# touch a stream whose read-only probe did not succeed.
+if ! rg -Uq '(?s)AppleSdHostProbeDart\(slot\);.*AppleSdHostEnableDartBypass\(slot' \
+    "$driver_dir/AppleSdHost.c"; then
+    echo "FAIL: AppleSdHost writes DART state before its hardware probe" >&2
+    exit 1
+fi
+if ! rg -Uq '(?s)static VOID AppleSdHostEnableDartBypass.*Slot->DartProbeStatus != NTASI_SD_DART_OK.*return;.*PARAMS4_FULL_BYPASS.*return;.*AppleSdHostSetBusMaster\(Miniport, FALSE.*ntasi_sd_dart_enable_bypass' \
+    "$driver_dir/AppleSdHost.c"; then
+    echo "FAIL: AppleSdHost DART bypass is not fail-closed behind probe and bus master" >&2
+    exit 1
+fi
+# Bus mastering must come back on, and the stream must be taken out of bypass
+# before the device can be handed to anything else.
+if ! rg -Uq '(?s)ntasi_sd_dart_enable_bypass.*AppleSdHostSetBusMaster\(Miniport, TRUE' \
+    "$driver_dir/AppleSdHost.c"; then
+    echo "FAIL: AppleSdHost leaves PCI bus mastering disabled after the DART transition" >&2
+    exit 1
+fi
+if ! rg -Uq '(?s)ExWaitForRundownProtectionRelease.*AppleSdHostDisableDartBypass' \
+    "$driver_dir/AppleSdHost.c"; then
+    echo "FAIL: AppleSdHost leaves dart-apcie1 in bypass after cleanup" >&2
+    exit 1
+fi
+echo "AppleSdHost: DART bypass is probe-gated, bus-master-safe and undone on cleanup"
+
+# High Speed is a vendor PLL transition, not an SDHCI divider.  The SDHCI
+# enable bit must never be set unless that transition was performed and read
+# back, or the card is told to clock faster than the host does.
+if ! rg -Uq '(?s)Supported\.HighSpeed =.*slot->HighSpeedEnabled && slot->Caps\.high_speed' \
+    "$driver_dir/AppleSdHost.c"; then
+    echo "FAIL: AppleSdHost advertises High Speed without its PLL transition" >&2
+    exit 1
+fi
+if ! rg -Uq '(?s)case SdBusSpeedSDR25:.*!Slot->Caps\.high_speed \|\| !Slot->HighSpeedEnabled.*STATUS_NOT_SUPPORTED' \
+    "$driver_dir/AppleSdHost.c"; then
+    echo "FAIL: AppleSdHost sets High Speed Enable without its PLL transition" >&2
+    exit 1
+fi
+# The vendor write protect must be re-locked on every exit, including failures.
+if ! rg -Uq '(?s)static VOID AppleSdHostProgramHighSpeedPll.*GLI_WRITE_PROTECT,.*plan\.write_protect_unlocked.*readback == plan\.pll_final.*GLI_WRITE_PROTECT,.*plan\.write_protect_locked' \
+    "$driver_dir/AppleSdHost.c"; then
+    echo "FAIL: AppleSdHost can leave the GL9755 vendor write protect unlocked" >&2
+    exit 1
+fi
+echo "AppleSdHost: High Speed is gated on a read-back PLL transition"
 
 # SDPORT does not carry a built-in allowlist for client-issued commands. It
 # reads the two tables from the active host miniport's service Parameters key.

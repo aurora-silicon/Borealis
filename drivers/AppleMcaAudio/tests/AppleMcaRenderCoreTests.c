@@ -8,6 +8,7 @@
  * one.  Read AppleMcaRenderCore.h's banner first.
  */
 
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -133,9 +134,12 @@ static void test_no_token_no_plan(void)
           "a zeroed token must not build a SERDES plan");
     CHECK(count == 12345, "a refused builder must not write out_count");
 
-    CHECK(ntasi_mca_render_build_port_plan(zeroed, r, plan, 12u, &count) ==
+    CHECK(ntasi_mca_render_build_port_clocks_plan(zeroed, r, plan, 12u, &count) ==
               NTASI_MCA_RENDER_ERR_UNAUTHORISED,
-          "a zeroed token must not build a port plan");
+          "a zeroed token must not build a port clocks plan");
+    CHECK(ntasi_mca_render_build_port_connect(zeroed, r, plan) ==
+              NTASI_MCA_RENDER_ERR_UNAUTHORISED,
+          "a zeroed token must not connect the pin path");
     CHECK(ntasi_mca_render_build_admac_plan(zeroed, r, 0u, 0u, plan, 12u,
                                             &count) ==
               NTASI_MCA_RENDER_ERR_UNAUTHORISED,
@@ -287,16 +291,59 @@ static void test_authorised_plans(void)
         }
     }
 
-    /* --- port plan ----------------------------------------------------- */
-    CHECK(ntasi_mca_render_build_port_plan(auth, r, plan,
-                                           NTASI_MCA_RENDER_MAX_PLAN,
-                                           &count) == NTASI_MCA_RENDER_OK,
-          "authorised port plan must build");
-    CHECK(count == 3u, "port plan is DATA_SEL, CLOCK_SEL, ENABLES");
+    /* --- port clocks plan ----------------------------------------------- *
+     *
+     * The phase-1 half.  It must configure the port and start its clocks and
+     * it must NOT be able to connect the pin path -- not by setting TX_DATA
+     * and not by having that bit inside a mask, which would let a replay clear
+     * a bit set by the connect below.
+     */
+    CHECK(ntasi_mca_render_build_port_clocks_plan(auth, r, plan,
+                                                  NTASI_MCA_RENDER_MAX_PLAN,
+                                                  &count) == NTASI_MCA_RENDER_OK,
+          "authorised port clocks plan must build");
+    CHECK(count == 3u, "port clocks plan is DATA_SEL, CLOCK_SEL, ENABLES");
     CHECK(plan[2].offset == NTASI_MCA_REG_PORT_ENABLES,
           "the last port write is PORT_ENABLES");
-    CHECK((plan[2].value & NTASI_MCA_PORT_ENABLES_TX_DATA) != 0u,
-          "PORT_ENABLES must set TX_DATA -- this is the pin path");
+    CHECK((plan[2].value & NTASI_MCA_PORT_ENABLES_CLOCKS) != 0u,
+          "the clocks plan must enable the port clocks");
+    {
+        size_t i;
+        for (i = 0; i < count; i++) {
+            CHECK((plan[i].mask & NTASI_MCA_PORT_ENABLES_TX_DATA) == 0u ||
+                      plan[i].offset != NTASI_MCA_REG_PORT_ENABLES,
+                  "the clocks plan must not have TX_DATA in any mask");
+            CHECK((plan[i].value & NTASI_MCA_PORT_ENABLES_TX_DATA) == 0u ||
+                      plan[i].offset != NTASI_MCA_REG_PORT_ENABLES,
+                  "the clocks plan must not set TX_DATA");
+        }
+    }
+
+    /* --- port connect ---------------------------------------------------- *
+     *
+     * The phase-2 half: one register, one bit, and the exact inverse of the
+     * disable.  If these two ever stop being inverses, a stop would leave the
+     * pin path open.
+     */
+    memset(plan, 0xEE, sizeof(plan));
+    CHECK(ntasi_mca_render_build_port_connect(auth, r, plan) ==
+              NTASI_MCA_RENDER_OK,
+          "authorised port connect must build");
+    CHECK(plan[0].offset == NTASI_MCA_REG_PORT_ENABLES,
+          "the connect writes PORT_ENABLES");
+    CHECK(plan[0].mask == NTASI_MCA_PORT_ENABLES_TX_DATA,
+          "the connect touches TX_DATA and nothing else");
+    CHECK(plan[0].value == NTASI_MCA_PORT_ENABLES_TX_DATA,
+          "the connect sets TX_DATA -- this is the pin path");
+    {
+        ntasi_mca_render_write off;
+
+        memset(&off, 0xEE, sizeof(off));
+        ntasi_mca_render_build_port_disable(r, &off);
+        CHECK(off.offset == plan[0].offset && off.mask == plan[0].mask &&
+                  off.value == 0u,
+              "the port disable must be the exact inverse of the connect");
+    }
 
     /* --- ADMAC plan ---------------------------------------------------- */
     CHECK(ntasi_mca_render_build_admac_plan(auth, r, 0u, 0x1234u, plan,
@@ -477,6 +524,210 @@ static void test_output_authorisation_still_shipped_closed(void)
           "the shipped build must not authorise audible output");
 }
 
+/* ----------------------------------------------------- packet arbitration -- */
+
+#define VERDICT(cur, count, eos, pkt, flags) \
+    ntasi_mca_render_packet_verdict((cur), (count), (eos), (pkt), (flags))
+
+static void test_packet_preroll(void)
+{
+    /*
+     * The pre-roll.  The OS fills the whole buffer before the stream runs,
+     * while CurrentPacket is still 0, so every packet from 0 up to depth-1
+     * must be accepted -- including packet 0 itself, which is the case a naive
+     * "packet <= current is late" test reports as a glitch on every stream.
+     */
+    CHECK(VERDICT(0u, 8u, false, 0u, 0u) == NTASI_MCA_RENDER_PACKET_OK,
+          "packet 0 during pre-roll is not late");
+    CHECK(VERDICT(0u, 8u, false, 1u, 0u) == NTASI_MCA_RENDER_PACKET_OK,
+          "packet 1 during pre-roll is accepted");
+    CHECK(VERDICT(0u, 8u, false, 7u, 0u) == NTASI_MCA_RENDER_PACKET_OK,
+          "the last packet the buffer holds is accepted");
+    CHECK(VERDICT(0u, 8u, false, 8u, 0u) == NTASI_MCA_RENDER_PACKET_OVERRUN,
+          "one past the buffer depth would overwrite unplayed audio");
+}
+
+static void test_packet_steady_state(void)
+{
+    /* Rendering packet 3 of an 8-packet buffer. */
+    CHECK(VERDICT(3u, 8u, false, 4u, 0u) == NTASI_MCA_RENDER_PACKET_OK,
+          "the next packet is the no-glitch case");
+    CHECK(VERDICT(3u, 8u, false, 10u, 0u) == NTASI_MCA_RENDER_PACKET_OK,
+          "seven ahead still fits an eight-packet buffer");
+    CHECK(VERDICT(3u, 8u, false, 11u, 0u) == NTASI_MCA_RENDER_PACKET_OVERRUN,
+          "eight ahead does not");
+    CHECK(VERDICT(3u, 8u, false, 3u, 0u) == NTASI_MCA_RENDER_PACKET_LATE,
+          "the packet being rendered right now is late");
+    CHECK(VERDICT(3u, 8u, false, 2u, 0u) == NTASI_MCA_RENDER_PACKET_LATE,
+          "a packet already rendered is late");
+    CHECK(VERDICT(3u, 8u, false, 0u, 0u) == NTASI_MCA_RENDER_PACKET_LATE,
+          "and so is one long gone");
+}
+
+static void test_packet_counter_wrap(void)
+{
+    /*
+     * At 100 packets a second a 32-bit counter turns over after about 497
+     * days.  A comparison that stopped working then would be a fault nobody
+     * would ever diagnose, so the arithmetic is modulo 2^32 throughout.
+     */
+    const uint32_t near_max = 0xFFFFFFFEu;
+
+    CHECK(VERDICT(near_max, 8u, false, 0xFFFFFFFFu, 0u) ==
+              NTASI_MCA_RENDER_PACKET_OK,
+          "the packet after the last representable one is accepted");
+    CHECK(VERDICT(near_max, 8u, false, 0u, 0u) == NTASI_MCA_RENDER_PACKET_OK,
+          "and so is the one that wraps past it");
+    CHECK(VERDICT(near_max, 8u, false, 4u, 0u) == NTASI_MCA_RENDER_PACKET_OK,
+          "six past the wrap still fits");
+    CHECK(VERDICT(near_max, 8u, false, 6u, 0u) ==
+              NTASI_MCA_RENDER_PACKET_OVERRUN,
+          "eight past the wrap does not");
+    CHECK(VERDICT(0u, 8u, false, near_max, 0u) == NTASI_MCA_RENDER_PACKET_LATE,
+          "a packet from before the wrap is late, not an overrun");
+}
+
+static void test_packet_end_of_stream(void)
+{
+    CHECK(VERDICT(3u, 8u, false, 4u, NTASI_MCA_RENDER_PACKET_FLAG_EOS) ==
+              NTASI_MCA_RENDER_PACKET_OK,
+          "a packet may carry the end-of-stream flag");
+    CHECK(VERDICT(3u, 8u, true, 4u, 0u) ==
+              NTASI_MCA_RENDER_PACKET_AFTER_EOS,
+          "nothing may follow the end of the stream");
+    CHECK(VERDICT(3u, 8u, true, 4u, NTASI_MCA_RENDER_PACKET_FLAG_EOS) ==
+              NTASI_MCA_RENDER_PACKET_AFTER_EOS,
+          "not even a second end-of-stream");
+    /* The EOS check precedes the index checks: after the stream has ended, the
+     * reason a packet is refused is that the stream ended. */
+    CHECK(VERDICT(3u, 8u, true, 2u, 0u) ==
+              NTASI_MCA_RENDER_PACKET_AFTER_EOS,
+          "a late packet after EOS is refused as after-EOS");
+}
+
+static void test_packet_flags_and_arguments(void)
+{
+    CHECK(VERDICT(3u, 8u, false, 4u, 0x1u) ==
+              NTASI_MCA_RENDER_PACKET_BAD_FLAGS,
+          "an unimplemented flag is refused rather than ignored");
+    CHECK(VERDICT(3u, 8u, false, 4u,
+                  NTASI_MCA_RENDER_PACKET_FLAG_EOS | 0x1u) ==
+              NTASI_MCA_RENDER_PACKET_BAD_FLAGS,
+          "including alongside one that is implemented");
+    CHECK(VERDICT(3u, 0u, false, 4u, 0u) ==
+              NTASI_MCA_RENDER_PACKET_OVERRUN,
+          "a zero-depth buffer can hold nothing");
+
+    /* The flag check comes first: a caller passing a flag this driver does not
+     * implement gets told that, not something about indices. */
+    CHECK(VERDICT(3u, 8u, true, 2u, 0x4u) ==
+              NTASI_MCA_RENDER_PACKET_BAD_FLAGS,
+          "bad flags outrank every other refusal");
+}
+
+/* ---------------------------------------------------------- slot levels -- */
+
+static void test_slot_levels(void)
+{
+    int32_t frames[4 * 6];
+    uint32_t peak[6];
+    uint64_t energy[6];
+    size_t i;
+
+    memset(frames, 0, sizeof(frames));
+    /* Left-only: slots 0, 2 and 4 carry signal; 1, 3 and 5 are silent.  This
+     * is the exact reading bring-up phase 1 uses to settle the channel
+     * order. */
+    for (i = 0; i < 4u; i++) {
+        frames[i * 6u + 0u] = 1000;
+        frames[i * 6u + 2u] = -2000;
+        frames[i * 6u + 4u] = 3000;
+    }
+
+    CHECK(ntasi_mca_render_slot_levels(frames, 4u, 6u, peak, energy) ==
+              NTASI_MCA_RENDER_OK,
+          "slot levels must compute");
+    CHECK(peak[0] == 1000u && peak[2] == 2000u && peak[4] == 3000u,
+          "left slots report their magnitudes");
+    CHECK(peak[1] == 0u && peak[3] == 0u && peak[5] == 0u,
+          "right slots are exactly zero for a left-only signal");
+    CHECK(energy[0] == 4000u && energy[2] == 8000u && energy[4] == 12000u,
+          "energy is the sum of magnitudes");
+    CHECK(energy[1] == 0u && energy[3] == 0u && energy[5] == 0u,
+          "silent slots accumulate nothing");
+
+    /*
+     * THE case a signed peak gets wrong.  INT32_MIN has no positive
+     * counterpart in int32_t, so a 32-bit negation wraps it back to itself and
+     * the fullest-scale sample would be reported as the quietest -- in the one
+     * check whose whole job is to notice a scaling mistake.
+     */
+    memset(frames, 0, sizeof(frames));
+    frames[0] = INT32_MIN;
+    CHECK(ntasi_mca_render_slot_levels(frames, 4u, 6u, peak, energy) ==
+              NTASI_MCA_RENDER_OK,
+          "slot levels must handle INT32_MIN");
+    CHECK(peak[0] == 2147483648u, "INT32_MIN's magnitude is 2^31, not itself");
+    CHECK(energy[0] == 2147483648u, "and it accumulates as 2^31");
+
+    /*
+     * And it is LOUDER than full positive scale.  This is the assertion that
+     * fails if the peak is ever narrowed back into a signed type: 2^31 does
+     * not fit in an int32_t, so a signed accumulator reports the loudest
+     * possible sample as the quietest -- in the one check whose whole job is
+     * to notice a scaling mistake.
+     */
+    {
+        int32_t positive[6];
+        uint32_t peak_max[6];
+        uint64_t energy_max[6];
+
+        memset(positive, 0, sizeof(positive));
+        positive[0] = INT32_MAX;
+        CHECK(ntasi_mca_render_slot_levels(positive, 1u, 6u, peak_max,
+                                           energy_max) == NTASI_MCA_RENDER_OK,
+              "full positive scale must compute");
+        CHECK(peak_max[0] == 2147483647u, "INT32_MAX's magnitude is itself");
+        CHECK(peak[0] > peak_max[0],
+              "negative full scale is louder than positive full scale");
+    }
+}
+
+static void test_slot_levels_argument_checks(void)
+{
+    int32_t frames[6];
+    uint32_t peak[6];
+    uint64_t energy[6];
+
+    memset(frames, 0, sizeof(frames));
+    CHECK(ntasi_mca_render_slot_levels(NULL, 1u, 6u, peak, energy) ==
+              NTASI_MCA_RENDER_ERR_ARGUMENT,
+          "null frames is an argument error");
+    CHECK(ntasi_mca_render_slot_levels(frames, 1u, 6u, NULL, energy) ==
+              NTASI_MCA_RENDER_ERR_ARGUMENT,
+          "null peak is an argument error");
+    CHECK(ntasi_mca_render_slot_levels(frames, 1u, 6u, peak, NULL) ==
+              NTASI_MCA_RENDER_ERR_ARGUMENT,
+          "null energy is an argument error");
+    CHECK(ntasi_mca_render_slot_levels(frames, 1u, 0u, peak, energy) ==
+              NTASI_MCA_RENDER_ERR_GEOMETRY,
+          "zero channels is a geometry error");
+    CHECK(ntasi_mca_render_slot_levels(frames, 1u, 7u, peak, energy) ==
+              NTASI_MCA_RENDER_ERR_GEOMETRY,
+          "more channels than speakers is a geometry error");
+    CHECK(ntasi_mca_render_slot_levels(frames, (size_t)-1, 6u, peak, energy) ==
+              NTASI_MCA_RENDER_ERR_GEOMETRY,
+          "a frame count that would overflow the index is refused");
+
+    /* A zero-length period is legal and leaves every slot at zero. */
+    peak[0] = 0xFFFFFFFFu;
+    energy[0] = 1u;
+    CHECK(ntasi_mca_render_slot_levels(frames, 0u, 6u, peak, energy) ==
+              NTASI_MCA_RENDER_OK,
+          "an empty period is not an error");
+    CHECK(peak[0] == 0u && energy[0] == 0u, "and it clears the outputs");
+}
+
 int main(void)
 {
     test_descriptor_and_topology();
@@ -491,6 +742,13 @@ int main(void)
     test_format_is_one_format();
     test_stereo_to_amp_mapping();
     test_output_authorisation_still_shipped_closed();
+    test_packet_preroll();
+    test_packet_steady_state();
+    test_packet_counter_wrap();
+    test_packet_end_of_stream();
+    test_packet_flags_and_arguments();
+    test_slot_levels();
+    test_slot_levels_argument_checks();
 
     if (g_failures != 0) {
         printf("apple-mca-render: %d failure(s)\n", g_failures);

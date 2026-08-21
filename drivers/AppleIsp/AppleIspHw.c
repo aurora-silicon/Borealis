@@ -53,7 +53,7 @@ VOID AppleIspRecordFailure(_Inout_ PNTASI_ISP_DEVICE Device, _In_ NTSTATUS Statu
         Device->Telemetry.FailureStatus = Status;
 }
 
-static VOID AppleIspDelayMs(_In_ ULONG Milliseconds)
+VOID AppleIspDelayMs(_In_ ULONG Milliseconds)
 {
     LARGE_INTEGER interval;
 
@@ -414,8 +414,8 @@ NTSTATUS AppleIspStage2(_Inout_ PNTASI_ISP_DEVICE Device)
 
 /* ---------------------------------------------------------------- stage 3 */
 
-static PUCHAR AppleIspRing(_In_ PNTASI_ISP_DEVICE Device,
-                           _In_ const struct ntasi_isp_channel *Channel)
+PUCHAR AppleIspRing(_In_ PNTASI_ISP_DEVICE Device,
+                    _In_ const struct ntasi_isp_channel *Channel)
 {
     return (PUCHAR)Device->IpcSurface.Virtual + Channel->offset;
 }
@@ -521,8 +521,8 @@ VOID AppleIspShutdownFirmware(_Inout_ PNTASI_ISP_DEVICE Device)
 
 /* ------------------------------------------------------------ IPC runtime */
 
-static VOID AppleIspRingDoorbell(_In_ PNTASI_ISP_DEVICE Device,
-                                 _In_ const struct ntasi_isp_channel *Channel)
+VOID AppleIspRingDoorbell(_In_ PNTASI_ISP_DEVICE Device,
+                          _In_ const struct ntasi_isp_channel *Channel)
 {
     PVOID mbox2 = Device->Mapped[NTASI_ISP_RES_MBOX2];
 
@@ -530,20 +530,20 @@ static VOID AppleIspRingDoorbell(_In_ PNTASI_ISP_DEVICE Device,
     AppleIspWrite32(mbox2, NTASI_ISP_MBOX2_IRQ_DOORBELL, Channel->doorbell);
 }
 
-static VOID AppleIspReadMessage(_In_ PNTASI_ISP_DEVICE Device,
-                                _In_ const struct ntasi_isp_channel *Channel,
-                                _In_ ULONG Index,
-                                _Out_ struct ntasi_isp_message *Message)
+VOID AppleIspReadMessage(_In_ PNTASI_ISP_DEVICE Device,
+                         _In_ const struct ntasi_isp_channel *Channel,
+                         _In_ ULONG Index,
+                         _Out_ struct ntasi_isp_message *Message)
 {
     ntasi_isp_message_decode(AppleIspRing(Device, Channel) +
                                  ntasi_isp_channel_message_offset(Channel, Index),
                              Message);
 }
 
-static VOID AppleIspWriteMessage(_In_ PNTASI_ISP_DEVICE Device,
-                                 _In_ const struct ntasi_isp_channel *Channel,
-                                 _In_ ULONG Index,
-                                 _In_ const struct ntasi_isp_message *Message)
+VOID AppleIspWriteMessage(_In_ PNTASI_ISP_DEVICE Device,
+                          _In_ const struct ntasi_isp_channel *Channel,
+                          _In_ ULONG Index,
+                          _In_ const struct ntasi_isp_message *Message)
 {
     PUCHAR slot = AppleIspRing(Device, Channel) +
                   ntasi_isp_channel_message_offset(Channel, Index);
@@ -589,6 +589,19 @@ static VOID AppleIspHandleSharedMalloc(_Inout_ PNTASI_ISP_DEVICE Device,
         return;
     }
 
+    /*
+     * Refuse once the table is full rather than allocating a surface whose
+     * address we would then have to throw away.  An unremembered surface is
+     * both a leak until reboot and, if it happened to be the return surface,
+     * a frame loop that can never read its own buffer list.
+     */
+    if (Device->SharedSurfaceCount >= NTASI_ISP_SHARED_SURFACES_MAX) {
+        NTASI_ISP_ERR("firmware asked for a %u'th shared surface; refusing",
+                      NTASI_ISP_SHARED_SURFACES_MAX + 1u);
+        ntasi_isp_sm_reply_ack(Reply, Request->arg[0]);
+        return;
+    }
+
     status = AppleIspSurfaceCreate(Device, classified.size, &surface);
     if (!NT_SUCCESS(status)) {
         NTASI_ISP_ERR("SHAREDMALLOC of %I64u bytes failed (0x%08lx)",
@@ -598,14 +611,17 @@ static VOID AppleIspHandleSharedMalloc(_Inout_ PNTASI_ISP_DEVICE Device,
     }
 
     /*
-     * Deliberately leaked for the lifetime of the boot.  The firmware keeps
-     * using these surfaces and never tells us when it is done; they are
-     * reclaimed wholesale in AppleIspDartRelease / teardown, which is the only
-     * point at which the coprocessor is known to be stopped.
+     * Held for the lifetime of the boot, not freed on request: the reference
+     * ignores the firmware's free messages because "the fw continues to access
+     * the surface after", and so do we.  Teardown reclaims the whole table at
+     * the one point the coprocessor is known to be stopped.
      */
+    Device->SharedSurface[Device->SharedSurfaceCount++] = surface;
+
     ntasi_isp_sm_reply_allocated(Reply, surface.Iova);
-    NTASI_ISP_INFO("SHAREDMALLOC type=%08lx size=%I64u -> iova %I64x",
-                   classified.surface_type, classified.size, surface.Iova);
+    NTASI_ISP_INFO("SHAREDMALLOC type=%08lx size=%I64u -> iova %I64x%s",
+                   classified.surface_type, classified.size, surface.Iova,
+                   classified.is_buffer_return ? " (buffer-return surface)" : "");
 }
 
 VOID AppleIspServiceChannels(_Inout_ PNTASI_ISP_DEVICE Device)
@@ -613,6 +629,16 @@ VOID AppleIspServiceChannels(_Inout_ PNTASI_ISP_DEVICE Device)
     ULONG i;
 
     PAGED_CODE();
+
+    /*
+     * CommandLock, not a lock of this function's own.  The channel cursors and
+     * the shared command area are the same state AppleIspCommandSend mutates,
+     * and that function calls this one from inside its own acquisition -- a
+     * KMUTEX is recursive, so the nested acquire is free and a second lock
+     * would only be a second way to deadlock.
+     */
+    (VOID)KeWaitForSingleObject(&Device->CommandLock, Executive, KernelMode,
+                                FALSE, NULL);
 
     for (i = 0; i < Device->Channels.count; i++) {
         struct ntasi_isp_channel *chan = &Device->Channels.channels[i];
@@ -639,13 +665,18 @@ VOID AppleIspServiceChannels(_Inout_ PNTASI_ISP_DEVICE Device)
             case NTASI_ISP_CHAN_SHAREDMALLOC:
                 AppleIspHandleSharedMalloc(Device, &request, &reply);
                 break;
-            default:
+            case NTASI_ISP_CHAN_BUF_T2H:
                 /*
-                 * DEBUG, IO_T2H and BUF_T2H all get a bare ACK here.  Buffer
-                 * returns are additionally picked up by the streaming path in
-                 * AppleIsp.c before this runs; acknowledging twice is harmless,
-                 * not acknowledging at all stalls the ring.
+                 * The one channel whose acknowledgement carries a payload flag
+                 * (ISP_IPC_BUFEXC_FLAG_ACK).  A bare ACK here is accepted by
+                 * the ring and ignored by the firmware, which then stops
+                 * returning buffers -- so this case must not fall through to
+                 * the default below.
                  */
+                AppleIspStreamHandleReturn(Device, &request, &reply);
+                break;
+            default:
+                /* DEBUG and IO_T2H: a bare ACK is the whole protocol. */
                 ntasi_isp_sm_reply_ack(&reply, request.arg[0]);
                 break;
             }
@@ -655,6 +686,8 @@ VOID AppleIspServiceChannels(_Inout_ PNTASI_ISP_DEVICE Device)
             chan->cursor = ntasi_isp_channel_next_cursor(chan->cursor, chan->num);
         }
     }
+
+    (VOID)KeReleaseMutex(&Device->CommandLock, FALSE);
 }
 
 NTSTATUS AppleIspCommandSend(_Inout_ PNTASI_ISP_DEVICE Device, _In_ ULONG InSize,

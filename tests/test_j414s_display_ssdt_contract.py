@@ -183,13 +183,19 @@ class DisplaySsdtContract(unittest.TestCase):
         self.assertIn("Memory[ASI_DISP_DCP_MEMORY_RESOURCE_COUNT]", platform)
         self.assertIn("Role < ASI_DISP_DCP_RESOURCE_COUNT", platform)
 
-    def test_dxgkrnl_post_fallback_is_disabled_by_literal_abi_name(self) -> None:
+    def test_dxgkrnl_post_fallback_is_restored_by_literal_abi_name(self) -> None:
         inf = WDDM_INF.read_text()
-        self.assertIn("AppleAgxWddm_PostPolicy", inf)
+        self.assertIn("AppleAgxWddm_ObsoletePostPolicy", inf)
         self.assertIn("DisableAutoAcpiPostDeivce", inf)
         self.assertRegex(
             inf,
-            r'DisableAutoAcpiPostDeivce"\s*,\s*0x00010001\s*,\s*1',
+            r'(?m)^HKLM,"SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers",'
+            r'"DisableAutoAcpiPostDeivce"\s*$',
+        )
+        self.assertNotRegex(
+            inf,
+            r'(?m)^HKLM,"SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers",'
+            r'"DisableAutoAcpiPostDeivce"\s*,',
         )
 
 

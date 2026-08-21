@@ -17,8 +17,14 @@
  *   - the voice-coil thermal supervisor in AppleMcaSpeakerSafety.{c,h} is
  *     armed, untripped, and has been fed a live I/V sense block within the
  *     last NTASI_SPKSAFE_LEASE_MS.
- * The first two default to absent/0 and the third starts closed.  See
- * AppleSpeakerSafetyCore.h and README.md.
+ * The first two default to absent/0 and the third starts closed.
+ *
+ * A fourth gate decides whether any of that is AUDIBLE:
+ * NTASI_SPKSAFE_OUTPUT_AUTHORISED is compiled in as 0, and while it is, the
+ * supervisor pins every amplifier's attenuation at the locked value regardless
+ * of what any caller asks for.  So the three gates above decide whether the
+ * hardware runs, and that one decides whether anyone can hear it.  See
+ * AppleSpeakerSafetyCore.h, README.md and SPEAKER_SAFETY.md section 7.
  */
 
 #include <ntddk.h>
@@ -30,6 +36,8 @@
 #include "AppleMcaCaptureCore.h"
 #include "AppleMcaCore.h"
 #include "AppleMcaDmaCore.h"
+#include "AppleMcaIoctl.h"
+#include "AppleMcaRenderCore.h"
 #include "AppleNcoCore.h"
 #include "AppleSpeakerSafetyCore.h"
 #include "AppleTas2764Core.h"
@@ -155,6 +163,43 @@
  * README.md, "No interrupt by design". */
 #define NTASI_MCA_CAPTURE_TIMER_MS 10u
 
+/* ---- render geometry --------------------------------------------------- */
+
+/*
+ * The speaker render period, chosen to match the poll cadence rather than to
+ * minimise latency.  512 frames is 10.7 ms at 48 kHz, so one period completes
+ * per capture-timer tick and the refill never has to catch up by more than a
+ * period.  Making it smaller would not reduce latency -- the 10 ms tick would
+ * still dominate -- and would only mean the timer usually finds nothing to do.
+ *
+ * Eight periods is 85 ms of ring, which is the slack a polled path needs when
+ * the tick is late.  An underrun is not a glitch here: the amplifiers keep
+ * consuming whatever the ring holds, so the ring is pre-zeroed and a late
+ * refill plays silence rather than the previous period again.
+ */
+#define NTASI_MCA_RENDER_PERIOD_FRAMES 512u
+#define NTASI_MCA_RENDER_PERIODS       8u
+
+/*
+ * The snapshot holds exactly one DMA period, so a verifier never has to
+ * reason about a capture that started mid-period.  Stated in two headers
+ * because one is the driver's geometry and the other is a published ABI;
+ * these are what keep them equal.
+ */
+C_ASSERT(NTASI_MCA_RENDER_SNAPSHOT_FRAMES == NTASI_MCA_RENDER_PERIOD_FRAMES);
+C_ASSERT(NTASI_MCA_RENDER_SNAPSHOT_CHANNELS == NTASI_SPKSAFE_SPEAKER_COUNT);
+
+/*
+ * The _DSD reply buffer, and how long the render opt-in read may take.
+ *
+ * 2 KiB is far more than the handful of properties MCA.asl publishes; the
+ * point of the size is that a reply which does not fit is refused rather than
+ * truncated, and a truncated properties package would parse as malformed and
+ * fail the read closed anyway.
+ */
+#define NTASI_MCA_ACPI_REPLY_BYTES        2048u
+#define NTASI_MCA_ACPI_EVAL_TIMEOUT_SECONDS 5u
+
 /* Highest physical address a DART leaf PTE can express on T8110 (the offset
  * field is bits [39:10]), so the contiguous arena must live below it. */
 #define NTASI_MCA_DMA_MAX_PHYSICAL 0xFFFFFFFFFFull
@@ -180,6 +225,12 @@ typedef struct _NTASI_MCA_TELEMETRY {
     BOOLEAN ClkMuxWindowPresent;
     BOOLEAN RenderPermitted;
     BOOLEAN AmpsInitialised;
+    /* SHUTDOWN -> MUTE with I/V sense powered up.  This is what makes the
+     * twelve sense channels carry measurements instead of zeros; it makes no
+     * sound.  See SPEAKER_SAFETY.md section 3.4. */
+    BOOLEAN AmpsSenseArmed;
+    /* MUTE -> ACTIVE.  The one state in which the machine can be audible. */
+    BOOLEAN AmpsOutputActive;
     NTSTATUS LastError;
 
     /* ---- capture evidence ---------------------------------------------- */
@@ -204,6 +255,25 @@ typedef struct _NTASI_MCA_TELEMETRY {
     UCHAR   JackRevision;
     UCHAR   JackPlugStatus;
     UCHAR   JackHeadsetType;      /* enum ntasi_cs42l84_hs_type */
+    /* ---- render evidence ----------------------------------------------- */
+    ULONG64 RenderIova;
+    ULONG64 RenderPeriodsDone;
+    ULONG64 RenderFramesWritten;
+    ULONG   RenderUnderruns;      /* refills that found no client packet */
+    ULONG   RenderAuthDenied;     /* refills the supervisor refused */
+    /* Mapping calls that failed.  Structurally unreachable -- every argument
+     * is a compile-time constant the C_ASSERTs above already bound -- and
+     * counted anyway, so that if it ever does happen it is a number rather
+     * than a period of silence nobody can account for. */
+    ULONG   RenderMapFailures;
+    NTSTATUS RenderStatus;
+    BOOLEAN RenderRunning;        /* TX SERDES live and ADMAC started */
+    BOOLEAN RenderCircuitCreated;
+    /* PORT_ENABLES_TX_DATA.  Always FALSE in bring-up phase 1: the write that
+     * would set it is not in the binary. */
+    BOOLEAN RenderPortConnected;
+    UCHAR   RenderPhase;          /* NTASI_MCA_RENDER_PHASE, as compiled */
+
     BOOLEAN CaptureResourcesPresent;
     BOOLEAN DartInstalled;
     BOOLEAN SenseRunning;
@@ -225,6 +295,51 @@ typedef struct _NTASI_MCA_CAPTURE {
     BOOLEAN Running;
 } NTASI_MCA_CAPTURE, *PNTASI_MCA_CAPTURE;
 
+/*
+ * The transmit stream.  Shaped like NTASI_MCA_CAPTURE on purpose -- the ring
+ * accounting is direction-agnostic and reusing it keeps one implementation of
+ * the descriptor arithmetic -- with the fields that only a transmit stream can
+ * have added at the end.
+ */
+typedef struct _NTASI_MCA_RENDER {
+    const struct ntasi_mca_render_desc *Desc;
+    struct ntasi_mca_ring Ring;
+    PVOID   BufferVa;
+    ULONG64 BufferIova;
+    ULONG   BufferLength;
+    ULONG   Carveout;         /* ADMAC TX SRAM carveout register value */
+    ULONG   SampleRate;
+    BOOLEAN Configured;
+    BOOLEAN Running;
+
+    /*
+     * Scratch for one period of six-channel samples, filled by
+     * ntasi_mca_render_map_stereo_to_amps() before it is copied into the ring.
+     * Separate from the ring because the mapping reads two channels and writes
+     * six, so it cannot be done in place.
+     *
+     * int32_t, not LONG, because feeding the portable core is the only thing
+     * these buffers do.  The two are the same width here but they are distinct
+     * types, and typing them as the core's own means the refill has no casts
+     * in it at all.
+     */
+    int32_t *MixBuffer;
+    ULONG    MixBufferFrames;
+
+    /*
+     * One period of stereo host frames, staged out of the client's packets
+     * before the mapping runs.  On the heap rather than on the refill's stack:
+     * the refill runs from a timer DPC and a period of stereo int32 is 4 KiB,
+     * which is a third of the kernel stack for something that has the same
+     * lifetime as the stream.
+     */
+    int32_t *StereoBuffer;
+
+    /* How many periods have been handed to the controller.  Used to decide
+     * how far ahead of the hardware the refill is allowed to get. */
+    ULONG64 PeriodsQueued;
+} NTASI_MCA_RENDER, *PNTASI_MCA_RENDER;
+
 /* Adapter-wide context, allocated by AddDevice and shared with the miniports. */
 typedef struct _NTASI_MCA_ADAPTER {
     WDFDEVICE           Device;
@@ -242,6 +357,10 @@ typedef struct _NTASI_MCA_ADAPTER {
      * thermal supervisor below to be armed and current.
      */
     BOOLEAN             RenderPermitted;
+    /* The two halves of it, kept separately so the safety-posture IOCTL can
+     * say which one is closed rather than only that the AND is. */
+    BOOLEAN             AcpiRenderOptIn;
+    BOOLEAN             RegistryRenderOptIn;
     BOOLEAN             HardwareReady;
 
     /*
@@ -279,10 +398,37 @@ typedef struct _NTASI_MCA_ADAPTER {
     BOOLEAN             CaptureResourcesPresent;
 
     uint32_t            AdmacRxCarveoutBitmap;
+    uint32_t            AdmacTxCarveoutBitmap;
     ULONG               SensePeriods; /* how many the arena actually holds */
 
     NTASI_MCA_CAPTURE   Sense;
     NTASI_MCA_CAPTURE   Mic;
+
+    /*
+     * ---- render -------------------------------------------------------
+     *
+     * The transmit half of the same physical link the sense capture receives
+     * on: same cluster, same unit, same frame, same bit clock.  That is not a
+     * coincidence to be tidied away -- it is why the DMA adapter register has
+     * to carry two different pad values at once, and why the render descriptor
+     * is validated against the sense descriptor before either runs.
+     *
+     * Guarded by CaptureLock, like the capture streams, so the refill and the
+     * sense drain cannot interleave on the ring bookkeeping.
+     */
+    NTASI_MCA_RENDER    Render;
+
+    /*
+     * Bring-up phase 1's evidence: one period of the six-channel data the
+     * driver mapped onto the amplifier slots, captured on request.
+     *
+     * Allocated once, for the lifetime of the device, because the refill runs
+     * at DISPATCH_LEVEL and cannot allocate.  Armed by IOCTL and cleared by
+     * the capture, so an idle machine pays nothing for it.
+     */
+    PNTASI_MCA_RENDER_SNAPSHOT RenderSnapshot;
+    BOOLEAN             RenderSnapshotArmed;
+    ULONG64             RenderPeriodsMixed;
 
     /* Staging buffer the thermal model reads.  The model must see one
      * contiguous 4096-frame block; copying out of the ring means a wrap can
@@ -303,6 +449,12 @@ typedef struct _NTASI_MCA_ADAPTER {
     PVOID               AcxCircuit;      /* ACXCIRCUIT; opaque here */
     PVOID               AcxStreamContext;
     BOOLEAN             AcxStreamRunning;
+
+    /* ACX render endpoint, owned by AppleMcaAcxRender.c.  Only ever created
+     * when RenderPermitted; see the header comment in that file. */
+    PVOID               AcxRenderCircuit;
+    PVOID               AcxRenderStreamContext;
+    BOOLEAN             AcxRenderStreamRunning;
 
     WDFSPINLOCK         HwLock;
     NTASI_MCA_TELEMETRY Telemetry;
@@ -334,6 +486,14 @@ NTSTATUS AppleMcaI2cReadReg16(PVOID I2cBase, UCHAR Address, USHORT Reg, UCHAR *V
 
 NTSTATUS AppleMcaAmpProbeAll(PNTASI_MCA_ADAPTER Adapter);
 NTSTATUS AppleMcaAmpInitAll(PNTASI_MCA_ADAPTER Adapter);
+/* SHUTDOWN -> MUTE with I/V sense powered up.  Silent; takes no token. */
+NTSTATUS AppleMcaAmpSenseArmAll(PNTASI_MCA_ADAPTER Adapter);
+/* MUTE -> ACTIVE.  The only call here that can be heard, and the only one
+ * that takes a render authorisation token. */
+NTSTATUS AppleMcaAmpOutputEnableAll(PNTASI_MCA_ADAPTER Adapter,
+                                    struct ntasi_mca_render_auth Auth);
+/* ACTIVE -> MUTE.  Takes no token, deliberately. */
+VOID     AppleMcaAmpOutputDisableAll(PNTASI_MCA_ADAPTER Adapter);
 VOID     AppleMcaAmpShutdownAll(PNTASI_MCA_ADAPTER Adapter);
 
 /* ---- AppleMcaMca.c: NCO + MCA cluster bring-up ------------------------- */
@@ -387,6 +547,50 @@ ULONG AppleMcaDmaDrain(PNTASI_MCA_ADAPTER Adapter, PNTASI_MCA_CAPTURE Cap,
                        ULONG64 *OutFirstOffset);
 
 /* ---- AppleMcaSense.c: the I/V sense capture that arms the supervisor --- */
+
+/* ---- render (AppleMcaDma.c) --------------------------------------------- */
+
+NTSTATUS AppleMcaDmaSetupRender(PNTASI_MCA_ADAPTER Adapter,
+                                const struct ntasi_mca_render_desc *Desc,
+                                ULONG PeriodFrames, ULONG Periods, ULONG SampleRate);
+/* Both of these refuse without a live token: the plan builders they call do. */
+NTSTATUS AppleMcaDmaConfigureRender(PNTASI_MCA_ADAPTER Adapter,
+                                    struct ntasi_mca_render_auth Auth);
+NTSTATUS AppleMcaDmaStartRender(PNTASI_MCA_ADAPTER Adapter,
+                                struct ntasi_mca_render_auth Auth);
+/*
+ * Set PORT_ENABLES_TX_DATA: the one write that connects the transmit SERDES to
+ * the amplifier pins.  Compiled out in bring-up phase 1, where it returns
+ * STATUS_NOT_SUPPORTED and the binary contains no path to the pins at all.
+ */
+NTSTATUS AppleMcaDmaConnectRenderPort(PNTASI_MCA_ADAPTER Adapter,
+                                      struct ntasi_mca_render_auth Auth);
+/* Takes no token.  Silencing must never depend on being allowed to drive. */
+VOID     AppleMcaDmaStopRender(PNTASI_MCA_ADAPTER Adapter);
+/* Give the IOVA window and the TX SRAM carveout back.  PASSIVE_LEVEL. */
+VOID     AppleMcaDmaReleaseRender(PNTASI_MCA_ADAPTER Adapter);
+ULONG    AppleMcaDmaReclaimRender(PNTASI_MCA_ADAPTER Adapter,
+                                  ULONG64 *OutFirstOffset);
+NTSTATUS AppleMcaDmaQueueRenderPeriod(PNTASI_MCA_ADAPTER Adapter);
+
+/* ---- render (AppleMcaRender.c) ------------------------------------------ */
+
+NTSTATUS AppleMcaRenderStart(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRate);
+VOID     AppleMcaRenderStop(PNTASI_MCA_ADAPTER Adapter);
+/* Called from the capture timer with CaptureLock held, after the sense drain. */
+VOID     AppleMcaRenderRefillLocked(PNTASI_MCA_ADAPTER Adapter);
+
+/* ---- render (AppleMcaAcxRender.c) --------------------------------------- */
+
+NTSTATUS AppleMcaAcxCreateRenderCircuit(PNTASI_MCA_ADAPTER Adapter);
+/* Pull up to `Frames` stereo host frames out of the client's packets.  Called
+ * with CaptureLock held; returns how many were actually available. */
+/*
+ * `Out` must have room for `Frames` stereo frames, i.e. 2 * Frames int32.
+ * Never returns more than `Frames`.
+ */
+ULONG    AppleMcaAcxRenderFetchLocked(PNTASI_MCA_ADAPTER Adapter, int32_t *Out,
+                                      ULONG Frames);
 
 NTSTATUS AppleMcaSenseStart(PNTASI_MCA_ADAPTER Adapter);
 VOID     AppleMcaSenseStop(PNTASI_MCA_ADAPTER Adapter);

@@ -59,7 +59,10 @@ flags=(
     /DNTDDI_VERSION=0x0A000010 /D_WIN32_WINNT=0x0A00
 )
 sources=(
+    "$driver/AppleSdHostAdmaCore.c"
     "$driver/AppleSdHostCore.c"
+    "$driver/AppleSdHostDartCore.c"
+    "$driver/AppleSdHostGliCore.c"
     "$driver/AppleSdHost.c"
 )
 objects=()

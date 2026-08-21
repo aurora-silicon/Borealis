@@ -28,10 +28,7 @@ AppleBcmBtTelemetryInit(APPLE_BCM_BT_TELEMETRY_RECORD *Record,
     Record->Size = (uint16_t)sizeof(*Record);
     Record->TransportKind = TransportKind;
     Record->Stage = AppleBcmBtStageNotStarted;
-    /* "Never read" must not decode as a real value: RTI_STATUS 0 is the
-     * measurement the whole warm-restart question turns on, and FLR/PM bits
-     * of 0 are load-bearing capability facts. Same discipline as
-     * StartPathBootstage/RtiStatus, which use 0xffffffff for "not read". */
+    /* Keep historical unread sentinels stable for persisted-record ABI. */
     Record->TeardownRtiStatus = UINT32_MAX;
     Record->ResetCapFlrAdvertised = 0xffu;
     Record->ResetCapPmNoSoftReset = 0xffu;
@@ -522,16 +519,6 @@ AppleBcmBtTelemetrySetPersistConfig(APPLE_BCM_BT_TELEMETRY_RECORD *Record,
         IntervalMs > 0xffffu ? (uint16_t)0xffffu : (uint16_t)IntervalMs;
 }
 
-void
-AppleBcmBtTelemetrySetLegacyScanForce(APPLE_BCM_BT_TELEMETRY_RECORD *Record,
-                                      int Armed, uint32_t Stripped)
-{
-    if (Record == NULL)
-        return;
-    Record->LeForceLegacyScanMode = Armed ? 1u : 0u;
-    Record->LeExtCapabilityStripped = Stripped;
-}
-
 const char *
 AppleBcmBtTelemetryFrameKindName(uint8_t Kind)
 {
@@ -704,12 +691,18 @@ AppleBcmBtTelemetryWarmRecoveryName(uint8_t Outcome)
         return "none";
     case AppleBcmBtWarmRecoveryAttempted:
         return "attempted";
-    case AppleBcmBtWarmRecoveryStateChanged:
-        return "state-changed";
+    case AppleBcmBtWarmRecoveryContextValidated:
+        return "context-validated";
     case AppleBcmBtWarmRecoveryHostWindowProgrammed:
         return "host-window-programmed";
-    case AppleBcmBtWarmRecoveryRtiReady:
-        return "rti-ready";
+    case AppleBcmBtWarmRecoveryRingsReady:
+        return "rings-ready";
+    case AppleBcmBtWarmRecoveryRtiStopped:
+        return "rti-stopped";
+    case AppleBcmBtWarmRecoveryFreshContext:
+        return "fresh-context";
+    case AppleBcmBtWarmRecoveryFreshRingsReady:
+        return "fresh-rings-ready";
     default:
         return "unknown";
     }
@@ -738,12 +731,10 @@ AppleBcmBtTelemetryStartPathName(uint8_t Path)
         return "not-probed";
     case AppleBcmBtTelemetryStartPathCold:
         return "cold";
-    case AppleBcmBtTelemetryStartPathWarmQuiesced:
-        return "warm-quiesced";
+    case AppleBcmBtTelemetryStartPathWarmRunning:
+        return "warm-running";
     case AppleBcmBtTelemetryStartPathWarmUnconfirmed:
         return "warm-unconfirmed";
-    case AppleBcmBtTelemetryStartPathWarmRtiIdle:
-        return "warm-rti-idle";
     default:
         return "unknown";
     }
@@ -767,8 +758,8 @@ AppleBcmBtTelemetryPreconditionName(uint8_t Precondition)
         return "decode-off";
     case AppleBcmBtPreconditionDecodeRepairFailed:
         return "decode-repair-failed";
-    case AppleBcmBtPreconditionWarmStartNeedsReset:
-        return "warm-start-needs-reset";
+    case AppleBcmBtPreconditionWarmStateNotRetained:
+        return "warm-state-not-retained";
     case AppleBcmBtPreconditionQuiesceFailed:
         return "quiesce-failed";
     case AppleBcmBtPreconditionConfigAccessShort:
@@ -913,7 +904,7 @@ AppleBcmBtTelemetryResetPathName(uint8_t Path)
     case AppleBcmBtResetPathNotReached:
         return "not-reached";
     case AppleBcmBtResetPathSkippedByPolicy:
-        return "skipped: AllowFunctionLevelReset is not set (the default)";
+        return "historical: function reset skipped";
     case AppleBcmBtResetPathBusDriverUnavailable:
         return "requested, but the bus driver's reset interface refused";
     case AppleBcmBtResetPathBusDriver:

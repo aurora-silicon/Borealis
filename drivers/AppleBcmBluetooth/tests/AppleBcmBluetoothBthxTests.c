@@ -919,17 +919,6 @@ TestBarRefusalMirrorMatches(void)
                "window-not-programmed") == 0);
     assert(AppleBcmBtBarRefusalName(200u) != NULL);
 
-    /*
-     * THE ACCESS THAT WAS BLAMED ON THIS DRIVER, AND CANNOT BE ITS.
-     *
-     * FAR 0x5c20f0408 is BAR0 + 0x408. This driver issues no 32-bit BAR0 read
-     * at all -- there is deliberately no AppleBcmBtBar0Read32 -- and its only
-     * BAR0 reads are the byte-wise OTP window. 0x408 is not in the OTP range
-     * and is not any BAR0 register this driver writes either, so an abort at
-     * that offset is structurally impossible here. Asserting the range keeps
-     * that true if the OTP window is ever moved.
-     */
-    assert(0x408u < 0x415cu);
 }
 
 /*
@@ -1016,83 +1005,6 @@ TestLeScanOpcodeClassificationAndStatus(void)
                                                    NULL, &status));
         assert(!AppleBcmBtHciCommandCompleteStatus(tooShort, sizeof(tooShort),
                                                    &opcode, NULL));
-    }
-}
-
-/*
- * The legacy-scan-force mask must edit exactly the reference-pinned bits --
- * features byte 1 bits 0x10/0x20 in the 0x2003 reply, octet 37 bits 0x20/0x40
- * in the 0x1002 reply -- and NOTHING else: not the Coded PHY bit (that is the
- * always-on 0.22.0.0 strip's job), not 2M PHY, not the neighbouring command
- * octets, not a failed reply, not any other opcode's Command Complete.
- */
-static void
-TestLegacyScanForceMaskEditsOnlyThePinnedBits(void)
-{
-    /* 0x2003 reply: LE_Features[1] = 0x3f -- 2M(0x01), Coded(0x08),
-     * ExtAdv(0x10), Periodic(0x20) plus two neighbours. */
-    {
-        uint8_t features[] = { 0x0e, 0x0c, 0x01, 0x03, 0x20, 0x00,
-                               0xffu, 0x3fu, 0x00, 0x00,
-                               0x00, 0x00, 0x00, 0x00 };
-        assert(AppleBcmBtMaskLeExtendedScanClaims(features,
-                                                  sizeof(features)) == 1);
-        /* ExtAdv and Periodic gone; 2M, Coded and the low bits untouched. */
-        assert(features[7] == 0x0fu);
-        assert(features[6] == 0xffu);
-        /* Idempotent: with the claims gone there is nothing left to edit. */
-        assert(AppleBcmBtMaskLeExtendedScanClaims(features,
-                                                  sizeof(features)) == 0);
-    }
-
-    /* A FAILED 0x2003 reply must pass through untouched. */
-    {
-        uint8_t failed[] = { 0x0e, 0x0c, 0x01, 0x03, 0x20, 0x0c,
-                             0xffu, 0x3fu, 0x00, 0x00,
-                             0x00, 0x00, 0x00, 0x00 };
-        assert(AppleBcmBtMaskLeExtendedScanClaims(failed,
-                                                  sizeof(failed)) == 0);
-        assert(failed[7] == 0x3fu);
-    }
-
-    /* 0x1002 reply: 64 command octets after the status; octet 37 carries the
-     * two ext-scan bits among six neighbours that must survive. */
-    {
-        uint8_t commands[6 + 64];
-        memset(commands, 0, sizeof(commands));
-        commands[0] = 0x0e;
-        commands[1] = (uint8_t)(sizeof(commands) - 2u); /* plen = 68 */
-        commands[2] = 0x01;
-        commands[3] = 0x02; /* opcode 0x1002 LE16 */
-        commands[4] = 0x10;
-        commands[5] = 0x00; /* status: success */
-        commands[6 + 37] = 0xffu;
-        commands[6 + 36] = 0xffu; /* neighbour octets must not be edited */
-        commands[6 + 38] = 0xffu;
-        assert(AppleBcmBtMaskLeExtendedScanClaims(commands,
-                                                  sizeof(commands)) == 1);
-        assert(commands[6 + 37] == 0x9fu); /* 0xff & ~0x60 */
-        assert(commands[6 + 36] == 0xffu);
-        assert(commands[6 + 38] == 0xffu);
-        assert(AppleBcmBtMaskLeExtendedScanClaims(commands,
-                                                  sizeof(commands)) == 0);
-    }
-
-    /* Any other opcode's Command Complete is not this mask's business. */
-    {
-        uint8_t other[] = { 0x0e, 0x0c, 0x01, 0x02, 0x20, 0x00,
-                            0xffu, 0x3fu, 0x00, 0x00,
-                            0x00, 0x00, 0x00, 0x00 };
-        assert(AppleBcmBtMaskLeExtendedScanClaims(other, sizeof(other)) == 0);
-        assert(other[7] == 0x3fu);
-    }
-
-    /* NULL and truncation: no parse, no edit, no fault. */
-    assert(AppleBcmBtMaskLeExtendedScanClaims(NULL, 64u) == 0);
-    {
-        uint8_t tooShort[] = { 0x0e, 0x0c, 0x01, 0x03, 0x20, 0x00 };
-        assert(AppleBcmBtMaskLeExtendedScanClaims(tooShort,
-                                                  sizeof(tooShort)) == 0);
     }
 }
 
@@ -1200,17 +1112,7 @@ TestHciOpcodeExtraction(void)
  * controller like any other; and if one ever is not, the v9 record now names
  * its opcode.
  */
-/*
- * COLD OR WARM, AND WHY UNANIMITY IS REQUIRED.
- *
- * Every warm restart on this machine has failed and every cold boot has
- * succeeded, because the start path reset a controller that was still running
- * the previous instance's firmware and still mastering the bus. The classifier
- * is what finally tells the two apart, and its conservative direction matters:
- * a device wrongly called WARM gets BAR writes issued into windows that may
- * point anywhere, which on this platform is a dead machine; a device wrongly
- * called COLD merely gets the reset it would have got anyway.
- */
+/* Classify from configuration space before any BAR access. */
 static void
 TestStartPathClassification(void)
 {
@@ -1228,8 +1130,8 @@ TestStartPathClassification(void)
      * four values or a previous instance that died mid-programming -- and the
      * second is a device whose windows point somewhere this driver never
      * chose, which is exactly the state in which a BAR read aborts. Treating
-     * it as cold means the reset runs and every window is reprogrammed before
-     * anything is touched.
+     * it as cold means every window is reprogrammed before anything is
+     * touched.
      */
     assert(AppleBcmBtClassifyStartPath(all & ~1u, 2u, 2u) ==
            AppleBcmBtStartPathCold);
@@ -1239,13 +1141,13 @@ TestStartPathClassification(void)
     /* All five ours and the firmware confirmed up -> a healthy warm restart. */
     assert(AppleBcmBtClassifyStartPath(all, APPLE_BCM_BT_CORE_BOOTSTAGE_BOOTED,
                                        APPLE_BCM_BT_CORE_RTI_STATE_TWO) ==
-           AppleBcmBtStartPathWarmQuiesced);
+           AppleBcmBtStartPathWarmRunning);
 
     /*
      * All five ours but the firmware NOT confirmed: a previous start that was
      * interrupted partway. Still not cold -- the windows are live and the core
-     * may be out of reset -- so it is quiesced the same way, but it is kept as
-     * a distinct value because it is a different history.
+     * may be active. It stays distinct because retained transport state cannot
+     * be assumed from incomplete firmware state.
      */
     assert(AppleBcmBtClassifyStartPath(all, 0u, 0u) ==
            AppleBcmBtStartPathWarmUnconfirmed);
@@ -1254,16 +1156,9 @@ TestStartPathClassification(void)
     assert(AppleBcmBtClassifyStartPath(all, 0xffffffffu, 0xffffffffu) ==
            AppleBcmBtStartPathWarmUnconfirmed);
 
-    /*
-     * All five ours, firmware ALIVE, RTI at 0: warm-rti-idle, the state only
-     * an orderly teardown (rings destroyed, RTI_CONTROL = 0) produces and
-     * the only warm state the RTI-recovery attempt may address. EXACTLY
-     * bootstage 2 with RTI 0 -- bootstage 0 with RTI 0 is an interrupted
-     * start (above), RTI 1 is a handshake caught mid-transition, and both
-     * stay warm-unconfirmed.
-     */
+    /* RTI state 0 is not resumable. The retained path keeps RTI in state 2. */
     assert(AppleBcmBtClassifyStartPath(all, 2u, 0u) ==
-           AppleBcmBtStartPathWarmRtiIdle);
+           AppleBcmBtStartPathWarmUnconfirmed);
     assert(AppleBcmBtClassifyStartPath(all, 2u, 0xffffffffu) ==
            AppleBcmBtStartPathWarmUnconfirmed);
     assert(AppleBcmBtClassifyStartPath(all & ~1u, 2u, 0u) ==
@@ -1276,11 +1171,10 @@ TestStartPathClassification(void)
 
     assert(strcmp(AppleBcmBtStartPathName(AppleBcmBtStartPathCold), "cold") ==
            0);
-    assert(strcmp(AppleBcmBtStartPathName(AppleBcmBtStartPathWarmQuiesced),
-                  "warm-quiesced") == 0);
-    assert(strcmp(AppleBcmBtStartPathName(AppleBcmBtStartPathWarmRtiIdle),
-                  "warm-rti-idle") == 0);
+    assert(strcmp(AppleBcmBtStartPathName(AppleBcmBtStartPathWarmRunning),
+                  "warm-running") == 0);
     assert(AppleBcmBtStartPathName(200u) != NULL);
+
 }
 
 static void
@@ -1421,7 +1315,6 @@ main(void)
     TestBarRefusalMirrorMatches();
     TestHciOpcodeExtraction();
     TestLeScanOpcodeClassificationAndStatus();
-    TestLegacyScanForceMaskEditsOnlyThePinnedBits();
     TestScoDeclarationAddsNoPacketType();
     TestStartPathClassification();
     TestCommandReplyMustMatchThePendingOpcode();

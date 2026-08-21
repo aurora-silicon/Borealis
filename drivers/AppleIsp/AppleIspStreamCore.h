@@ -109,12 +109,15 @@ bool ntasi_isp_bufexc_stat_decode(const uint8_t *raw, size_t raw_len,
 /* -- slot bookkeeping ----------------------------------------------------- */
 
 /*
- * Frame buffers.  Four, not sixteen: each 1920x1440 NV12 frame is 4 MiB of
- * physically contiguous memory (see AppleIsp.h on why contiguous), and the
- * firmware only needs enough to keep a pipeline full.  The reference caps
- * userspace at ISP_MAX_BUFFERS = 16 (isp-v4l2.c:234-240) because more buffers
- * than the pool config declared makes the firmware TIME OUT rather than error;
- * fewer is always safe, more is not.
+ * The most frame buffers a submission may describe.  This is the codec's
+ * ceiling, not the driver's choice -- AppleIsp.h picks NTASI_ISP_FRAME_BUFFERS
+ * (four) and a C_ASSERT there keeps it under this.  Each 1920x1440 NV12 frame
+ * is 4 MiB of physically contiguous memory (see AppleIsp.h on why contiguous),
+ * and the firmware only needs enough to keep a pipeline full.
+ *
+ * The reference caps userspace at ISP_MAX_BUFFERS = 16 (isp-v4l2.c:234-240)
+ * because submitting more buffers than the pool config declared makes the
+ * firmware TIME OUT rather than error; fewer is always safe, more is not.
  */
 #define NTASI_ISP_STREAM_MAX_FRAMES 8u
 

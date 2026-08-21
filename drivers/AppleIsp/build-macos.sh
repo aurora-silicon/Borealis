@@ -75,7 +75,9 @@ sources=(
     "$driver/AppleIspIovaCore.c"
     "$driver/../AppleDart/AppleDartCore.c"
     "$driver/AppleIspDart.c"
+    "$driver/AppleIspStreamCore.c"
     "$driver/AppleIspHw.c"
+    "$driver/AppleIspStream.c"
     "$driver/AppleIsp.c"
 )
 objects=()

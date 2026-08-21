@@ -26,6 +26,9 @@ python3 "$root/tests/check-vidpn-cofunc-contract.py"
 build_and_run "$compiler" brightness \
     "$root/AppleDisplayBrightnessCore.c" \
     "$root/tests/AppleDisplayBrightnessCoreTests.c"
+build_and_run "$compiler" cursor \
+    "$root/AppleDisplayCursorCore.c" \
+    "$root/tests/AppleDisplayCursorCoreTests.c"
 build_and_run "$compiler" gpu-interface \
     "$root/tests/AppleDisplayGpuInterfaceTests.c"
 build_and_run "$compiler" start-telemetry \
@@ -64,6 +67,10 @@ if command -v clang >/dev/null 2>&1; then
     build_and_run clang brightness-sanitize \
         "$root/AppleDisplayBrightnessCore.c" \
         "$root/tests/AppleDisplayBrightnessCoreTests.c" \
+        -fsanitize=address,undefined
+    build_and_run clang cursor-sanitize \
+        "$root/AppleDisplayCursorCore.c" \
+        "$root/tests/AppleDisplayCursorCoreTests.c" \
         -fsanitize=address,undefined
     build_and_run clang gpu-interface-sanitize \
         "$root/tests/AppleDisplayGpuInterfaceTests.c" \

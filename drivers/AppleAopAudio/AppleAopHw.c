@@ -12,6 +12,10 @@
 
 #include "AppleAopAudio.h"
 
+/* After AppleAopAudio.h: acpiioct.h is written against ntddk.h's typedefs and
+ * does not include it itself. */
+#include <acpiioct.h>
+
 /* --------------------------------------------------------------- MMIO ---- */
 
 ULONG AppleAopRead32(PVOID Base, ULONG Offset)
@@ -963,6 +967,96 @@ C_ASSERT(NTASI_AOP_PDM_MESSAGE_LEN >= NTASI_AOP_POWER_MESSAGE_LEN);
 
 
 /*
+ * Try to read the PDM parameter set out of the ACPI APDM buffer method.
+ *
+ * AOPA.asl does not emit APDM today -- filling it in means transcribing the
+ * dc-2400000 `coefficients` property out of a private ADT capture -- so on
+ * every machine this driver has ever seen, this function returns FALSE and the
+ * caller uses the compiled-in J414s table.
+ *
+ * It is implemented anyway, and not as a gesture: the moment a generator for
+ * APDM exists, a machine whose coefficients differ from J414s picks them up
+ * without a driver rebuild.  The alternative -- leaving the read unwritten and
+ * the fallback silent -- is a driver that would configure the wrong front end
+ * on the first machine that is not this one.
+ *
+ * Every failure means "no blob", which the caller reads as "use the fallback":
+ * a missing method, an ACPI implementation that does not answer, a reply that
+ * is not a single Buffer argument, or a blob the host-tested parser rejects.
+ * There is no path here that half-applies a blob.
+ */
+static BOOLEAN AppleAopReadAcpiPdmBlob(PNTASI_AOP_ADAPTER Adapter,
+                                       struct ntasi_aop_pdm_params *Params)
+{
+    union {
+        ULONG64 Alignment;
+        UCHAR Bytes[sizeof(ACPI_EVAL_OUTPUT_BUFFER) + NTASI_AOP_APDM_MAX_LEN];
+    } reply;
+    ACPI_EVAL_INPUT_BUFFER input;
+    WDF_MEMORY_DESCRIPTOR inputDescriptor;
+    WDF_MEMORY_DESCRIPTOR outputDescriptor;
+    WDF_REQUEST_SEND_OPTIONS options;
+    const ACPI_EVAL_OUTPUT_BUFFER *output;
+    const ACPI_METHOD_ARGUMENT *argument;
+    ULONG_PTR returned = 0;
+    ULONG headerBytes;
+    NTSTATUS status;
+
+    if (Adapter->Device == NULL)
+        return FALSE;
+
+    RtlZeroMemory(&reply, sizeof(reply));
+    RtlZeroMemory(&input, sizeof(input));
+    input.Signature = ACPI_EVAL_INPUT_BUFFER_SIGNATURE;
+    RtlCopyMemory(input.MethodName, "APDM", sizeof(input.MethodName));
+
+    WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&inputDescriptor, &input, (ULONG)sizeof(input));
+    WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&outputDescriptor, reply.Bytes,
+                                      (ULONG)sizeof(reply.Bytes));
+    WDF_REQUEST_SEND_OPTIONS_INIT(&options, WDF_REQUEST_SEND_OPTION_TIMEOUT);
+    WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(
+        &options, WDF_REL_TIMEOUT_IN_SEC(NTASI_AOP_ACPI_EVAL_TIMEOUT_SECONDS));
+
+    /* Internal, not public: IOCTL_ACPI_EVAL_METHOD is an internal device
+     * control, and the local I/O target is the ACPI-enumerated PDO below this
+     * device -- nothing has to be opened or looked up by name. */
+    status = WdfIoTargetSendInternalIoctlSynchronously(
+        WdfDeviceGetIoTarget(Adapter->Device), NULL, IOCTL_ACPI_EVAL_METHOD,
+        &inputDescriptor, &outputDescriptor, &options, &returned);
+    if (!NT_SUCCESS(status))
+        return FALSE;
+
+    headerBytes = (ULONG)FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER, Argument);
+    if (returned < headerBytes)
+        return FALSE;
+
+    output = (const ACPI_EVAL_OUTPUT_BUFFER *)reply.Bytes;
+    if (output->Signature != ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE)
+        return FALSE;
+    if (output->Count != 1u)
+        return FALSE;
+    if (output->Length > returned || output->Length > sizeof(reply.Bytes))
+        return FALSE;
+    if (output->Length < headerBytes + FIELD_OFFSET(ACPI_METHOD_ARGUMENT, Data))
+        return FALSE;
+
+    argument = &output->Argument[0];
+    if (argument->Type != ACPI_METHOD_ARGUMENT_BUFFER)
+        return FALSE;
+    /* The declared payload has to fit inside what acpi.sys actually returned;
+     * this is the one length in the reply that firmware controls. */
+    if ((ULONG)argument->DataLength >
+        output->Length - headerBytes - FIELD_OFFSET(ACPI_METHOD_ARGUMENT, Data))
+        return FALSE;
+
+    if (ntasi_aop_apdm_parse(argument->Data, (size_t)argument->DataLength, Params) !=
+        NTASI_AOP_OK)
+        return FALSE;
+
+    return TRUE;
+}
+
+/*
  * The PDM parameter set.  Preference order:
  *   1. the ACPI APDM buffer, which is the machine's own ADT data passed
  *      through by Mu;
@@ -977,13 +1071,16 @@ NTSTATUS AppleAopReadPdmParams(PNTASI_AOP_ADAPTER Adapter)
     uint32_t implied;
 
     /*
-     * NOT IMPLEMENTED: the IOCTL_ACPI_EVAL_METHOD round trip that would fetch
-     * the APDM buffer.  It needs an ACPI interface query against the parent
-     * PDO, and the shipped AOPA.asl publishes APDM only as an optional method.
-     * Falling back is correct and is recorded, rather than pretending.
+     * ACPI first, the compiled-in J414s table second.  Both go through the
+     * same validation below, so a blob that disagrees with filterLengths is
+     * refused rather than trusted for having come from firmware.
      */
-    ntasi_aop_pdm_params_default(&Adapter->Pdm);
-    Adapter->PdmFromAcpi = FALSE;
+    if (AppleAopReadAcpiPdmBlob(Adapter, &Adapter->Pdm)) {
+        Adapter->PdmFromAcpi = TRUE;
+    } else {
+        ntasi_aop_pdm_params_default(&Adapter->Pdm);
+        Adapter->PdmFromAcpi = FALSE;
+    }
 
     implied = ntasi_aop_pdm_tap_count(Adapter->Pdm.filter_lengths);
     if (ntasi_aop_pdm_params_validate(&Adapter->Pdm) != NTASI_AOP_OK ||

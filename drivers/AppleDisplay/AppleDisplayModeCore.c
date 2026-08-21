@@ -236,9 +236,11 @@ int asi_disp_j414s_select_fixed_refresh(bool takeover_active,
     expected_fps = dcpep_ready && fixed_120_enabled
                        ? ASI_DISP_J414S_NATIVE_FPS_16_16
                        : ASI_DISP_J414S_FALLBACK_FPS_16_16;
-    if (selected_fps_16_16 != expected_fps)
+    /* Tolerance, not equality: the firmware's own rate carries a fractional
+     * part (see ASI_DISP_FPS_TOLERANCE_16_16). */
+    if (!asi_disp_fps_matches_hz(selected_fps_16_16, expected_fps >> 16))
         return ASI_DISP_ERR_RANGE;
-    return asi_disp_j414s_refresh_from_selected_fps(expected_fps,
+    return asi_disp_j414s_refresh_from_selected_fps(selected_fps_16_16,
                                                      refresh_hz);
 }
 
@@ -247,11 +249,13 @@ int asi_disp_j414s_refresh_from_selected_fps(
 {
     if (refresh_hz == NULL)
         return ASI_DISP_ERR_ARGUMENT;
-    if (selected_fps_16_16 == ASI_DISP_J414S_FALLBACK_FPS_16_16) {
+    if (asi_disp_fps_matches_hz(selected_fps_16_16,
+                                ASI_DISP_J414S_FALLBACK_REFRESH_HZ)) {
         *refresh_hz = ASI_DISP_J414S_FALLBACK_REFRESH_HZ;
         return ASI_DISP_OK;
     }
-    if (selected_fps_16_16 == ASI_DISP_J414S_NATIVE_FPS_16_16) {
+    if (asi_disp_fps_matches_hz(selected_fps_16_16,
+                                ASI_DISP_J414S_REFRESH_HZ)) {
         *refresh_hz = ASI_DISP_J414S_REFRESH_HZ;
         return ASI_DISP_OK;
     }

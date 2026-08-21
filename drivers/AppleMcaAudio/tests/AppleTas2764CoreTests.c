@@ -504,6 +504,85 @@ static void test_fault_and_temp_decode(void)
     check(ntasi_tas2764_temp_celsius(100, NULL));
 }
 
+/* ------------------------------------------------- power-up transitions */
+
+static void test_sense_arm_script(void)
+{
+    struct ntasi_tas2764_write w[8];
+    size_t count = 0;
+
+    check(ntasi_tas2764_build_sense_arm_script(NTASI_TAS2764_DVC_LOCKED, w,
+                                               sizeof(w) / sizeof(w[0]), &count) ==
+          NTASI_TAS2764_OK);
+    check(count == 3);
+
+    check(w[0].page == 0x00 && w[0].reg == NTASI_TAS2764_REG_PAGE);
+    /* Clamp before power state, in that order and no other. */
+    check(w[1].page == 0x00 && w[1].reg == NTASI_TAS2764_REG_DVC);
+    check(w[1].value == NTASI_TAS2764_DVC_LOCKED);
+    check(w[2].page == 0x00 && w[2].reg == NTASI_TAS2764_REG_PWR_CTRL);
+
+    /* MUTE, both sense power-down bits CLEAR (this is the whole point: the
+     * thermal model gets an input), BOP_SRC preserved. */
+    check((w[2].value & NTASI_TAS2764_PWR_CTRL_MASK) ==
+          NTASI_TAS2764_PWR_CTRL_MUTE);
+    check((w[2].value & NTASI_TAS2764_PWR_CTRL_VSENSE_PD) == 0);
+    check((w[2].value & NTASI_TAS2764_PWR_CTRL_ISENSE_PD) == 0);
+    check((w[2].value & NTASI_TAS2764_PWR_CTRL_BOP_SRC) != 0);
+
+    check(ntasi_tas2764_audit_script(w, count) == NTASI_TAS2764_OK);
+}
+
+static void test_output_enable_script(void)
+{
+    struct ntasi_tas2764_write w[8];
+    size_t count = 0;
+
+    check(ntasi_tas2764_build_output_enable_script(NTASI_TAS2764_DVC_LOCKED, w,
+                                                   sizeof(w) / sizeof(w[0]), &count) ==
+          NTASI_TAS2764_OK);
+    check(count == 3);
+    check((w[2].value & NTASI_TAS2764_PWR_CTRL_MASK) ==
+          NTASI_TAS2764_PWR_CTRL_ACTIVE);
+    check((w[2].value & NTASI_TAS2764_PWR_CTRL_VSENSE_PD) == 0);
+    check((w[2].value & NTASI_TAS2764_PWR_CTRL_ISENSE_PD) == 0);
+    check((w[2].value & NTASI_TAS2764_PWR_CTRL_BOP_SRC) != 0);
+}
+
+static void test_power_scripts_clamp_a_hostile_request(void)
+{
+    struct ntasi_tas2764_write w[8];
+    size_t count = 0;
+
+    /* 0 is the reset DVC and the loudest setting the chip has.  Asking for it
+     * on the way to ACTIVE is the single most dangerous call in this API, and
+     * it must come back at the floor. */
+    check(ntasi_tas2764_build_output_enable_script(0, w, sizeof(w) / sizeof(w[0]), &count) ==
+          NTASI_TAS2764_OK);
+    check(w[1].reg == NTASI_TAS2764_REG_DVC);
+    check(w[1].value == NTASI_TAS2764_DVC_FLOOR);
+    check(ntasi_tas2764_audit_script(w, count) == NTASI_TAS2764_OK);
+
+    check(ntasi_tas2764_build_sense_arm_script(0, w, sizeof(w) / sizeof(w[0]), &count) ==
+          NTASI_TAS2764_OK);
+    check(w[1].value == NTASI_TAS2764_DVC_FLOOR);
+}
+
+static void test_power_scripts_capacity_and_args(void)
+{
+    struct ntasi_tas2764_write w[8];
+    size_t count = 0;
+
+    check(ntasi_tas2764_build_sense_arm_script(60, NULL, 8, &count) ==
+          NTASI_TAS2764_ERR_ARGUMENT);
+    check(ntasi_tas2764_build_sense_arm_script(60, w, 8, NULL) ==
+          NTASI_TAS2764_ERR_ARGUMENT);
+    check(ntasi_tas2764_build_sense_arm_script(60, w, 2, &count) ==
+          NTASI_TAS2764_ERR_CAPACITY);
+    check(ntasi_tas2764_build_output_enable_script(60, w, 2, &count) ==
+          NTASI_TAS2764_ERR_CAPACITY);
+}
+
 int main(void)
 {
     test_dvc_clamp();
@@ -519,6 +598,10 @@ int main(void)
     test_init_script_hpf_by_speaker_kind();
     test_init_script_capacity_and_args();
     test_shutdown_script();
+    test_sense_arm_script();
+    test_output_enable_script();
+    test_power_scripts_clamp_a_hostile_request();
+    test_power_scripts_capacity_and_args();
     test_j414s_inventory();
     test_quirks_exclude_the_disabled_two();
     test_bop_presets();

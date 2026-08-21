@@ -78,9 +78,17 @@ int ntasi_mca_ring_init(struct ntasi_mca_ring *ring,
     /*
      * Direction first, and before anything else can be believed: an even
      * channel is MEM_TO_DEV, and on MCA cluster 0 that is the six amplifiers.
+     * The caller states which direction it is building and the channel has to
+     * agree, so a capture ring can never come out of a mistyped channel index
+     * pointed at the transmit side.
      */
-    if (ntasi_admac_chan_direction(cfg->channel) != NTASI_ADMAC_DEV_TO_MEM) {
-        return NTASI_MCA_DMA_ERR_DIRECTION;
+    {
+        enum ntasi_admac_direction want = cfg->playback ? NTASI_ADMAC_MEM_TO_DEV
+                                                        : NTASI_ADMAC_DEV_TO_MEM;
+
+        if (ntasi_admac_chan_direction(cfg->channel) != want) {
+            return NTASI_MCA_DMA_ERR_DIRECTION;
+        }
     }
     if (cfg->channel >= NTASI_ADMAC_T6020_CHANNELS) {
         return NTASI_MCA_DMA_ERR_ARGUMENT;

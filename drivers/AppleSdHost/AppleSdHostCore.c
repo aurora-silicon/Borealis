@@ -123,6 +123,30 @@ void ntasi_sdhost_set_preset_value(const struct ntasi_sdhost_bus *bus,
     ntasi_sdhost_write16(bus, NTASI_SDHOST_REG_HOST_CONTROL2, control);
 }
 
+void ntasi_sdhost_set_adma2_select(const struct ntasi_sdhost_bus *bus,
+                                   bool enabled)
+{
+    uint8_t control = ntasi_sdhost_read8(bus, NTASI_SDHOST_REG_HOST_CONTROL);
+
+    control &= (uint8_t)~NTASI_SDHOST_CTRL_DMA_MASK;
+    if (enabled) {
+        control |= NTASI_SDHOST_CTRL_DMA_ADMA2;
+    }
+    ntasi_sdhost_write8(bus, NTASI_SDHOST_REG_HOST_CONTROL, control);
+}
+
+void ntasi_sdhost_set_high_speed(const struct ntasi_sdhost_bus *bus,
+                                 bool enabled)
+{
+    uint8_t control = ntasi_sdhost_read8(bus, NTASI_SDHOST_REG_HOST_CONTROL);
+
+    control &= (uint8_t)~NTASI_SDHOST_CTRL_HIGH_SPEED;
+    if (enabled) {
+        control |= NTASI_SDHOST_CTRL_HIGH_SPEED;
+    }
+    ntasi_sdhost_write8(bus, NTASI_SDHOST_REG_HOST_CONTROL, control);
+}
+
 void ntasi_sdhost_set_block_gap_interrupt(const struct ntasi_sdhost_bus *bus,
                                           bool enabled)
 {
@@ -305,8 +329,13 @@ uint16_t ntasi_sdhost_encode_transfer_mode(const struct ntasi_sdhost_command *co
         }
     }
 
-    /* No DMA_ENABLE.  This driver transfers by PIO only -- see AppleSdHost.c
-     * for why the DMA path is deliberately not taken on this platform yet. */
+    /* Set only when the WDK-facing driver has put the GL9755's dart-apcie1
+     * stream into full bypass, so the controller's scatter/gather addresses
+     * reach memory untranslated. */
+    if (command->use_dma) {
+        mode |= NTASI_SDHOST_XFER_DMA_ENABLE;
+    }
+
     return mode;
 }
 
@@ -397,9 +426,14 @@ uint32_t ntasi_sdhost_required_events(const struct ntasi_sdhost_command *command
     }
 
     if (command->has_data) {
-        events |= command->direction == NtasiSdhostDirectionRead
-                      ? NTASI_SDHOST_INT_BUFFER_READ_READY
-                      : NTASI_SDHOST_INT_BUFFER_WRITE_READY;
+        /* Under ADMA2 the controller moves every block itself, so there is no
+         * per-block buffer-ready event to wait for and no StartTransfer
+         * continuation: the whole request finishes on TRANSFER_COMPLETE. */
+        events |= command->use_dma
+                      ? NTASI_SDHOST_INT_TRANSFER_COMPLETE
+                      : (command->direction == NtasiSdhostDirectionRead
+                             ? NTASI_SDHOST_INT_BUFFER_READ_READY
+                             : NTASI_SDHOST_INT_BUFFER_WRITE_READY);
     } else if (command->response == NtasiSdhostResponseR1B ||
                command->response == NtasiSdhostResponseR5B) {
         /* A busy response completes with TRANSFER_COMPLETE even though no
@@ -803,4 +837,54 @@ bool ntasi_sdhost_telemetry_was_sampled(const struct ntasi_sdhost_telemetry *rec
         return false;
     }
     return (record->sampled & sampled_bit) == sampled_bit && sampled_bit != 0u;
+}
+
+/* ------------------------------------------------------------------------ */
+/* SDPORT request deadlines                                                  */
+/* ------------------------------------------------------------------------ */
+
+uint32_t ntasi_sdhost_sdport_timeout_ms(uint32_t transfer_type,
+                                        uint32_t command_index,
+                                        uint32_t argument)
+{
+    switch (transfer_type) {
+    case NTASI_SDHOST_TRANSFER_SINGLE_BLOCK:
+    case NTASI_SDHOST_TRANSFER_MULTI_BLOCK:
+    case NTASI_SDHOST_TRANSFER_MULTI_BLOCK_NO_STOP:
+        return NTASI_SDHOST_SDPORT_TIMEOUT_TRANSFER_MS;
+    default:
+        break;
+    }
+
+    /* Undefined and None.  SDPORT special-cases the two commands that
+     * legitimately outlast a bus transaction; everything else gets one
+     * second, which is why a plain CMD0 is the tightest budget in the
+     * driver and the one a slow miniport misses first. */
+    if (command_index == NTASI_SDHOST_COMMAND_SWITCH &&
+        argument == NTASI_SDHOST_LONG_SWITCH_ARGUMENT) {
+        return NTASI_SDHOST_SDPORT_TIMEOUT_LONG_MS;
+    }
+    if (command_index == NTASI_SDHOST_COMMAND_ERASE) {
+        return NTASI_SDHOST_SDPORT_TIMEOUT_LONG_MS;
+    }
+
+    return NTASI_SDHOST_SDPORT_TIMEOUT_COMMAND_MS;
+}
+
+uint64_t ntasi_sdhost_request_deadline(uint64_t now,
+                                       uint32_t transfer_type,
+                                       uint32_t command_index,
+                                       uint32_t argument)
+{
+    uint32_t budget = ntasi_sdhost_sdport_timeout_ms(transfer_type,
+                                                     command_index, argument);
+    uint64_t margin = (uint64_t)budget * NTASI_SDHOST_DEADLINE_NUMERATOR /
+                      NTASI_SDHOST_DEADLINE_DENOMINATOR;
+
+    /* Never zero: a zero margin would fail the request on its first poll. */
+    if (margin == 0ull) {
+        margin = 1ull;
+    }
+
+    return now + margin * NTASI_SDHOST_MS_TO_100NS;
 }

@@ -229,3 +229,30 @@ ntasi_agx_dsd_parse_preboot_handoff_present(const void *arguments,
     *present = value;
     return NTASI_AGX_DSD_OK;
 }
+
+int
+ntasi_agx_dsd_parse_named_u32(const void *arguments, size_t arguments_size,
+                              uint32_t argument_count, const char *name,
+                              uint32_t *value)
+{
+    struct argument_view properties;
+    uint32_t found_value = 0u;
+    bool found = false;
+    int rc;
+
+    if (name == NULL || value == NULL)
+        return NTASI_AGX_DSD_INVALID;
+    *value = 0u;
+
+    rc = open_device_properties(arguments, arguments_size, argument_count,
+                                &properties);
+    if (rc != NTASI_AGX_DSD_OK)
+        return rc;
+    rc = find_property_u32(&properties, name, &found_value, &found);
+    if (rc != NTASI_AGX_DSD_OK)
+        return rc;
+    if (!found)
+        return NTASI_AGX_DSD_MISSING;
+    *value = found_value;
+    return NTASI_AGX_DSD_OK;
+}

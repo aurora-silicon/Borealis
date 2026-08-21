@@ -11,14 +11,25 @@
 #include <ntddk.h>
 #include <sdport.h>
 
+#include "AppleSdHostAdmaCore.h"
 #include "AppleSdHostCore.h"
+#include "AppleSdHostDartCore.h"
+#include "AppleSdHostGliCore.h"
 
 #define APPLE_SDHOST_POOL_TAG 'HDSA' /* "ASDH" */
 
 /* Bump on every change that alters behaviour or the telemetry layout, and
  * change AppleSdHost.inx's DriverVer in the same commit.  This repo has twice
  * paid for a changed package under an unchanged stamp. */
-#define APPLE_SDHOST_DRIVER_REVISION 0x00260000u /* 0.38.0.0 */
+#define APPLE_SDHOST_DRIVER_REVISION 0x002E0000u /* 0.46.0.0 */
+
+/* J414s/T8110 dart-apcie1. This package is board-specific, and its verified
+ * ADT describes this exact register aperture and SID for PCI requester 0200.
+ * Revision 0.44 maps it read-only for one bounded capability snapshot only;
+ * DMA and every DART write remain disabled. */
+#define APPLE_SDHOST_DART_PHYSICAL_BASE UINT64_C(0x0000000595000000)
+#define APPLE_SDHOST_DART_REGISTER_LENGTH 0x4000u
+#define APPLE_SDHOST_DART_SID 1u
 
 /* The service key this driver publishes telemetry under.  A miniport has no
  * PDO handle of its own, so unlike the AppleSdhc filter there is no
@@ -36,10 +47,22 @@
 #define APPLE_SDHOST_POLL_MS_MIN 1u
 #define APPLE_SDHOST_POLL_MS_MAX 50u
 
-/* How many consecutive poll ticks a request may make no progress at all
- * before it is failed.  Bounded, because nothing on this platform is allowed
- * to wait forever on a device. */
-#define APPLE_SDHOST_STALL_TICKS 4000u
+/* How long a request may make no progress at all before it is failed.
+ * Bounded, because nothing on this platform is allowed to wait forever on a
+ * device -- but the bound is a deadline in real time, not a count of poll
+ * ticks.  A tick count is not a time: the periodic KTIMER is quantized to the
+ * ~15.6 ms clock tick, so the old 4000-tick budget was about a minute of wall
+ * clock, while the same 4000 ticks under the immediate-DPC path was a few
+ * milliseconds.
+ *
+ * The bound has to be a deadline because SDPORT runs its own per-request
+ * timeout and does not tell the miniport when it expires.  Completing a
+ * request after SDPORT has reaped it corrupts SDPORT's outstanding-request
+ * list and trips its InsertTailList integrity check, surfacing as
+ * KERNEL_SECURITY_CHECK_FAILURE inside SdhostIssueRequest.  The classification
+ * and the margin live in AppleSdHostCore.h, where the host tests exercise
+ * them; see ntasi_sdhost_request_deadline.
+ */
 
 /* A periodic KTIMER is quantized to the Windows clock tick on this target
  * (~15.6 ms), which caps 512-byte PIO at roughly 32 KiB/s.  Every request gets
@@ -51,6 +74,43 @@
 
 /* SDPORT submits one PIO block per StartTransfer request. */
 #define APPLE_SDHOST_PIO_MAX_BLOCK 2048u
+
+/* PCI command register, and the Bus Master Enable that must be clear while the
+ * DART stream underneath this device is transitioned. */
+#define APPLE_SDHOST_PCI_COMMAND 0x04u
+#define APPLE_SDHOST_PCI_COMMAND_BUS_MASTER 0x0004u
+
+/* GL9755 vendor registers in PCI config space.  Writing them requires the
+ * vendor write-protect at 0x80 to be unlocked first and re-locked after. */
+#define APPLE_SDHOST_GLI_WRITE_PROTECT 0x80u
+#define APPLE_SDHOST_GLI_PLL 0x64u
+#define APPLE_SDHOST_GLI_PLLSSC 0x68u
+#define APPLE_SDHOST_GLI_MISC 0x78u
+
+/* The PLL needs a settle interval after it is re-enabled. */
+#define APPLE_SDHOST_GLI_PLL_SETTLE_US 1000u
+
+/* High Speed on this part is 50 MHz. */
+#define APPLE_SDHOST_HIGH_SPEED_KHZ 50000u
+
+/* Bounded poll budget for the DART transition. */
+#define APPLE_SDHOST_DART_POLL_ATTEMPTS 1024u
+
+/* ADMA2 descriptor table.  SDPORT allocates DmaDescriptorSize bytes per
+ * request and hands the miniport both its virtual and physical address; this
+ * is sized for the worst case its MaximumBlockCount can produce. */
+#define APPLE_SDHOST_ADMA_MAX_DESCRIPTORS 512u
+#define APPLE_SDHOST_ADMA_TABLE_BYTES \
+    (APPLE_SDHOST_ADMA_MAX_DESCRIPTORS * NTASI_SDHOST_ADMA2_V4_DESCRIPTOR_SIZE)
+
+/* The largest transfer whose worst-case scatter/gather list still fits the
+ * descriptor budget above.  Windows can hand back one element per page, so the
+ * bound is pages, not bytes: a request that produced more elements than there
+ * are descriptors would be rejected at issue time, and SDPORT would see a
+ * hard failure on a perfectly legal transfer.  Half the budget is kept as
+ * headroom for a misaligned head and tail. */
+#define APPLE_SDHOST_ADMA_MAX_TRANSFER_BYTES \
+    ((APPLE_SDHOST_ADMA_MAX_DESCRIPTORS / 2u) * PAGE_SIZE)
 
 #define APPLE_SDHOST_COMMAND_TRACE_COUNT 64u
 
@@ -80,6 +140,40 @@ typedef struct _APPLE_SDHOST_SLOT {
     ULONG RegisterLength;
     BOOLEAN CrashdumpMode;
 
+    /* Back pointer to the containing miniport, captured at slot init.  PCI
+     * config space is the only way to reach the GL9755's vendor PLL and its
+     * bus-master bit, and both are needed after initialisation. */
+    struct _SD_MINIPORT *Miniport;
+
+    LONG DartProbeStatus;
+    struct ntasi_sd_dart_snapshot DartSnapshot;
+
+    /* Full bypass for the GL9755's own dart-apcie1 stream.  Until this
+     * succeeds the controller's scatter/gather addresses are translated by a
+     * DART with no table for them, so every DMA would fault; DMA is advertised
+     * only once bypass is proved by read-back. */
+    LONG DartBypassStatus;
+    struct ntasi_sd_dart_domain DartDomain;
+    BOOLEAN DartBypassEnabled;
+
+    /* ADMA2 is advertised to SDPORT.  Requires DartBypassEnabled plus the
+     * controller's own ADMA2 and 64-bit address capability bits. */
+    BOOLEAN DmaEnabled;
+    /* Scratch for translating SDPORT's scatter/gather list.  Per-slot rather
+     * than on the stack: this is built at DISPATCH_LEVEL under the slot lock,
+     * and an array this size is a large fraction of a kernel stack. */
+    struct ntasi_sdhost_sg_element AdmaElements[APPLE_SDHOST_ADMA_MAX_DESCRIPTORS];
+
+    ULONG LastAdmaBuildStatus;
+    ULONG LastAdmaDescriptorCount;
+    volatile LONG AdmaRequestSequence;
+
+    /* The GL9755's protected PLL transition to 50 MHz.  High Speed is
+     * advertised only once this has been performed and read back. */
+    LONG HighSpeedPllStatus;
+    ULONG HighSpeedPllActualKhz;
+    BOOLEAN HighSpeedEnabled;
+
     struct ntasi_sdhost_bus Bus;
     struct ntasi_sdhost_caps Caps;
 
@@ -88,6 +182,22 @@ typedef struct _APPLE_SDHOST_SLOT {
 
     PSDPORT_REQUEST CurrentRequest;
     ULONG StallTicks;
+
+    /* Deadline for CurrentRequest, in KeQueryInterruptTime units.  Zero means
+     * no request is outstanding.  See the timeout notes above: this is what
+     * keeps the miniport's completion ahead of SDPORT's own. */
+    ULONGLONG RequestDeadline;
+
+    /* The status this driver will complete CurrentRequest with once its
+     * required events arrive.  This is deliberately not Request->Status:
+     * SDPORT owns that field.  It writes it in SdPortCompleteRequest and in
+     * SdhostRequestTimeoutDpc, and reads it back in SdhostIssueRequest, where
+     * a value of STATUS_IO_DEVICE_ERROR is the gate on inserting the request
+     * into the slot's outstanding-request list.  A miniport that stores its
+     * own in-flight state there is writing through SDPORT's bookkeeping. */
+    NTSTATUS PendingStatus;
+
+    BOOLEAN Stopping;
 
     /* The completion drain.  MSI never delivers on this platform, so this
      * timer -- not the ISR -- is what finishes every request. */
@@ -127,6 +237,7 @@ typedef struct _APPLE_SDHOST_SLOT {
      * enough to diagnose card-start data without doing registry I/O at DPC. */
     PIO_WORKITEM TelemetryWorkItem;
     volatile LONG TelemetryWorkScheduled;
+    volatile LONG TelemetryStopping;
     volatile LONG TelemetrySequence;
     volatile LONG FailureSequence;
     volatile LONG RequestSequence;

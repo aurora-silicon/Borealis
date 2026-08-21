@@ -345,6 +345,7 @@ class BootManager:
         mu_artifacts: Path | None,
         winpe_image: Path | None,
         winpe_image_sha256: str | None,
+        skip_first_reboot: bool = False,
     ) -> BootStartSpec:
         """Resolve one exact launch identity without performing slow I/O."""
         mu_artifacts = self._pin_left_usb3_artifact(
@@ -360,6 +361,7 @@ class BootManager:
             mu_artifacts=mu_artifacts,
             winpe_image=winpe_image,
             winpe_image_sha256=winpe_image_sha256,
+            skip_first_reboot=skip_first_reboot,
         ))
         environment = tuple(sorted(self._environment(
             profile,
@@ -394,6 +396,7 @@ class BootManager:
         mu_artifacts: Path | None = None,
         winpe_image: Path | None = None,
         winpe_image_sha256: str | None = None,
+        skip_first_reboot: bool = False,
     ) -> dict | None:
         """Return immediately when this exact start is already in flight."""
         spec = self._resolve_start_spec(
@@ -406,6 +409,7 @@ class BootManager:
             mu_artifacts=mu_artifacts,
             winpe_image=winpe_image,
             winpe_image_sha256=winpe_image_sha256,
+            skip_first_reboot=skip_first_reboot,
         )
         with self._lock:
             if self._pending_spec == spec:
@@ -428,6 +432,7 @@ class BootManager:
         mu_artifacts: Path | None = None,
         winpe_image: Path | None = None,
         winpe_image_sha256: str | None = None,
+        skip_first_reboot: bool = False,
         validate=False,
     ) -> list[str]:
         m1n1_artifacts, mu_artifacts = self._artifact_paths(
@@ -448,6 +453,14 @@ class BootManager:
                 "--winpe-image", str(winpe_image),
                 "--winpe-image-sha256", str(winpe_image_sha256),
             ]
+        # The launcher's [1/3] reboot resurrects the disk m1n1 so the chainload
+        # starts from a known base. That is redundant when the target is
+        # already parked at a fresh proxy prompt -- which is exactly the state
+        # `p.reboot()` leaves behind after a clean guest shutdown -- so allow
+        # callers to skip it. It stays opt-in: after a guest has run on this
+        # m1n1 instance the reboot is the only thing that clears its state.
+        if skip_first_reboot:
+            command.append("--no-reboot")
         if validate:
             command.append("--validate-only")
         return command
@@ -904,6 +917,7 @@ class BootManager:
         mu_artifacts: Path | None = None,
         winpe_image: Path | None = None,
         winpe_image_sha256: str | None = None,
+        skip_first_reboot: bool = False,
     ) -> dict:
         spec = self._resolve_start_spec(
             profile,
@@ -915,6 +929,7 @@ class BootManager:
             mu_artifacts=mu_artifacts,
             winpe_image=winpe_image,
             winpe_image_sha256=winpe_image_sha256,
+            skip_first_reboot=skip_first_reboot,
         )
         with self._lock:
             if self._pending_spec is not None:

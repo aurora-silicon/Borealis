@@ -54,7 +54,7 @@ static PVOID AppleMcaSafetyBusFor(PNTASI_MCA_ADAPTER Adapter, UCHAR BusIndex)
  * conversion without a reason; a timebase that needs arithmetic to be correct
  * is a worse foundation for a safety latch than one that does not.
  */
-static ULONG64 AppleMcaSafetyNow(VOID)
+ULONG64 AppleMcaSafetyNow(VOID)
 {
     return (ULONG64)KeQueryInterruptTime();
 }

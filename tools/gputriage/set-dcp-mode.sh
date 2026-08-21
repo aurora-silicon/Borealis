@@ -25,6 +25,17 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 VALUE_NAME="AppleDisplayDcpClientMode"
 mode="${1:-}"
 
+if [ "${1:-}" = "--verify" ]; then
+  "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/guest-ps.sh" '
+$dp="HKLM:\SYSTEM\CurrentControlSet\Enum\ACPI\NTAS0024\0\Device Parameters"
+if(-not (Test-Path $dp)){ "ERROR: AGX Device Parameters absent (did the GPU start?)"; exit 1 }
+$o=Get-ItemProperty -LiteralPath $dp
+"driver saw AgxDiagDcpClientMode = {0}  ({1})" -f $o.AgxDiagDcpClientMode, $(if($o.AgxDiagDcpClientMode -eq 1){"IOMFB"}else{"iboot"})
+foreach($n in "AgxDiagIomfbOpenStep","AgxDiagIomfbBoot1Step","AgxDiagIomfbClientOpen","AgxDiagIomfbBringUpFailed","AgxDiagIomfbOpenStatus","AgxDiagIomfbOpenElapsedMs","AgxDiagIomfbDeadlineHits"){
+  "{0,-30} = {1}" -f $n,$o.$n }'
+  exit $?
+fi
+
 case "$mode" in
   iboot) want=0 ;;
   iomfb) want=1 ;;
@@ -35,6 +46,25 @@ esac
 # The driver key is the PLUGPLAY_REGKEY_DRIVER key, i.e. the Class\{GUID}\NNNN
 # node the devnode's Driver value points at -- NOT the Enum key. Resolve it
 # rather than hardcoding an index, because the index changes across reinstalls.
+#
+# RESOLVE FROM ACPI\NTAS0024 (AppleAgxWddm), NOT ACPI\NTAS0070 (AppleDisplay).
+# There are two devnodes sharing the Display class GUID, and it is NOT obvious
+# which one owns the knob:
+#   NTAS0070 -> Class\{GUID}\0000, service AppleDisplay  -- display-ONLY driver,
+#               service Stopped in the GPU profile.
+#   NTAS0024 -> Class\{GUID}\0002, service AppleAgxWddm  -- the running one.
+# In the GPU profile AppleDisplay is not a separate driver at all: AppleAgxWddm
+# links it as a library and calls AppleDisplayLibraryInitializeEmbedded
+# (km/AppleAgxWddm.c:235) against the AGX PDO, so both the knob read
+# (PLUGPLAY_REGKEY_DRIVER) and the diagnostics write (PLUGPLAY_REGKEY_DEVICE)
+# land on NTAS0024. Writing the knob to NTAS0070's key selects nothing.
+#
+# NEVER confirm the knob by reading back the value you just wrote -- that only
+# proves the registry accepted it. The driver's OWN readback is
+#   Enum\ACPI\NTAS0024\0\Device Parameters : AgxDiagDcpClientMode
+# alongside AgxDiagIomfbOpenStep / AgxDiagIomfbBringUpFailed. Two boots were
+# burned on 2026-08-14 reading the class key (which holds no breadcrumbs) and
+# the wrong devnode.
 read -r -d '' PS <<'PSEOF' || true
 $enum = "HKLM:\SYSTEM\CurrentControlSet\Enum\ACPI\NTAS0024\0"
 $drv  = (Get-ItemProperty -LiteralPath $enum -EA SilentlyContinue).Driver
@@ -66,6 +96,7 @@ if [ -n "$want" ]; then
   echo "  tools/gputriage/reboot-into.sh internal-storage --gpu-initdata"
   echo
   echo "Then confirm which path actually ran (do not assume the knob took):"
+  echo "  tools/gputriage/set-dcp-mode.sh --verify   # reads the driver's own AgxDiagDcpClientMode"
   echo "  tools/gputriage/agx-probe.sh | grep -i DISPLAY_SCANOUT"
   echo "  completion_source=3 is IBOOT_SYNC; a D589-backed source means IOMFB is live."
 fi

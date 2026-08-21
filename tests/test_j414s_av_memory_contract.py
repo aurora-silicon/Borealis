@@ -233,22 +233,24 @@ class SpeakerSafetyContractTests(unittest.TestCase):
         self.assertIn("AllowSpeakerRender, %REG_DWORD%, 0", inf)
         self.assertNotIn("AllowSpeakerRender, %REG_DWORD%, 1", inf)
 
-    def test_no_driver_source_drives_the_amplifiers(self) -> None:
-        """No file in the driver may unmute an amp or start a playback channel.
+    def test_only_one_function_writes_pwr_ctrl_active(self) -> None:
+        """Taking an amplifier out of mute must have exactly one origin.
 
-        This is the invariant that keeps audio output write-only-in-code while
-        the capture paths are being built out.  It is checked over the whole
-        driver directory rather than a fixed file list, so it also covers files
-        that do not exist yet.
+        This check used to be "no file may name PWR_CTRL_ACTIVE at all", which
+        was the right invariant while there was no render path.  There is one
+        now, so the invariant it is replaced by is narrower and stronger: the
+        value may appear in exactly one place, inside the token-gated builder,
+        and every other file must reach it through
+        ntasi_tas2764_build_output_enable_script().
 
-        A hit is not necessarily a bug -- it is a line that a human must look
-        at before it ships.  Narrow the exemption, do not widen the check.
+        A hit outside that one place is not necessarily a bug -- it is a line
+        somebody must look at before it ships.  Narrow the exemption, do not
+        widen the check.
         """
         # AppleAdmacCore.c is the pure ADMAC *register model*: it names both TX
         # and RX start registers because its job is to say which one applies to
         # a channel.  It contains no MMIO at all -- asserted below -- so naming
         # a register there cannot start anything.
-        pure_models = {"AppleAdmacCore.c"}
         model = (self.MCA / "AppleAdmacCore.c").read_text(encoding="utf-8")
         self.assertNotRegex(
             model,
@@ -259,7 +261,7 @@ class SpeakerSafetyContractTests(unittest.TestCase):
 
         offenders = []
         for path in sorted(self.MCA.glob("*.c")):
-            if path.name in pure_models:
+            if path.name in {"AppleAdmacCore.c", "AppleTas2764Core.c"}:
                 continue
             for lineno, line in enumerate(
                 path.read_text(encoding="utf-8").splitlines(), 1
@@ -267,17 +269,230 @@ class SpeakerSafetyContractTests(unittest.TestCase):
                 stripped = line.strip()
                 if stripped.startswith(("*", "/*", "//")):
                     continue
-                # Writing PWR_CTRL_ACTIVE takes an amplifier out of mute.
                 if "NTASI_TAS2764_PWR_CTRL_ACTIVE" in line:
-                    offenders.append(f"{path.name}:{lineno}: {stripped}")
-                # Starting a MEM_TO_DEV (playback) ADMAC channel.
-                if "NTASI_ADMAC_REG_TX_START" in line:
                     offenders.append(f"{path.name}:{lineno}: {stripped}")
         self.assertEqual(
             offenders,
             [],
-            "driver source would drive the speakers:\n  " + "\n  ".join(offenders),
+            "PWR_CTRL_ACTIVE is written outside the token-gated builder:\n  "
+            + "\n  ".join(offenders),
         )
+
+        # And inside AppleTas2764Core.c it may appear exactly once, in the
+        # builder whose only caller is the output-enable entry point.
+        core = (self.MCA / "AppleTas2764Core.c").read_text(encoding="utf-8")
+        hits = [
+            line.strip()
+            for line in core.splitlines()
+            if "NTASI_TAS2764_PWR_CTRL_ACTIVE" in line
+            and not line.strip().startswith(("*", "/*", "//"))
+        ]
+        self.assertEqual(
+            len(hits), 1,
+            "PWR_CTRL_ACTIVE must have exactly one origin, found: " + repr(hits),
+        )
+        self.assertIn("ntasi_tas2764_build_output_enable_script", core)
+
+    def test_output_enable_requires_a_token(self) -> None:
+        """The one call that can be heard takes a render authorisation token.
+
+        Checked by signature, not by inspection: a future edit that drops the
+        parameter to "simplify" the call fails here.
+        """
+        header = (self.MCA / "AppleMcaAudio.h").read_text(encoding="utf-8")
+        self.assertRegex(
+            header,
+            r"AppleMcaAmpOutputEnableAll\(PNTASI_MCA_ADAPTER Adapter,\s*"
+            r"struct ntasi_mca_render_auth Auth\)",
+            "AppleMcaAmpOutputEnableAll must take a render authorisation token",
+        )
+        amp = (self.MCA / "AppleMcaAmp.c").read_text(encoding="utf-8")
+        self.assertIn("ntasi_mca_render_auth_valid(&Auth,", amp)
+
+        # ...and the two ways to silence the amplifiers take no token, because
+        # a trip could not be enforced if they did.
+        self.assertRegex(
+            header, r"AppleMcaAmpOutputDisableAll\(PNTASI_MCA_ADAPTER Adapter\)"
+        )
+        self.assertRegex(
+            header, r"AppleMcaDmaStopRender\(PNTASI_MCA_ADAPTER Adapter\)"
+        )
+
+    def test_a_token_can_only_come_from_the_authoriser(self) -> None:
+        """No file may construct a render token by any other means.
+
+        The token is not a secret; it is an unforgeable-by-accident marker
+        whose whole purpose is to make "I checked the supervisor" a value that
+        has to be passed down the call chain.  That only holds while
+        ntasi_mca_render_authorise() is the sole writer -- a memset, a brace
+        initialiser or a field assignment anywhere else would produce one
+        without asking anybody.
+        """
+        offenders = []
+        for path in sorted(self.MCA.glob("*.c")):
+            if path.name == "AppleMcaRenderCore.c":
+                continue
+            for lineno, line in enumerate(
+                path.read_text(encoding="utf-8").splitlines(), 1
+            ):
+                stripped = line.strip()
+                if stripped.startswith(("*", "/*", "//")):
+                    continue
+                # A declaration is fine; initialising or clearing one is not.
+                if re.search(r"ntasi_mca_render_auth\s+\w+\s*=", line):
+                    offenders.append(f"{path.name}:{lineno}: {stripped}")
+                if re.search(
+                    r"(RtlZeroMemory|memset)\s*\(\s*&?\w*[Aa]uth", line
+                ):
+                    offenders.append(f"{path.name}:{lineno}: {stripped}")
+                if re.search(r"Auth(->|\.)(magic|minted_100ns)\s*=", line):
+                    offenders.append(f"{path.name}:{lineno}: {stripped}")
+        self.assertEqual(
+            offenders,
+            [],
+            "a render token is constructed outside the authoriser:\n  "
+            + "\n  ".join(offenders),
+        )
+
+        # And the authoriser itself is called from exactly one place, so the
+        # gates in front of it cannot be checked in one file and acted on in
+        # another.
+        callers = []
+        for path in sorted(self.MCA.glob("*.c")):
+            if path.name == "AppleMcaRenderCore.c":
+                continue
+            for lineno, line in enumerate(
+                path.read_text(encoding="utf-8").splitlines(), 1
+            ):
+                if "ntasi_mca_render_authorise(" in line and not line.strip().startswith(
+                    ("*", "/*", "//")
+                ):
+                    callers.append(f"{path.name}:{lineno}")
+        self.assertEqual(
+            len(callers), 1,
+            "ntasi_mca_render_authorise must have exactly one caller, found: "
+            + repr(callers),
+        )
+        self.assertTrue(
+            callers[0].startswith("AppleMcaRender.c:"),
+            f"the authoriser's one caller moved to {callers[0]}",
+        )
+
+    def test_render_endpoint_is_not_published_without_the_opt_ins(self) -> None:
+        """A speaker endpoint that cannot play is worse than none at all.
+
+        Without the opt-ins the speakers would become the default playback
+        device and everything on the machine would silently play into a
+        supervisor that refuses to let it out -- which looks exactly like
+        broken audio.
+        """
+        acx = (self.MCA / "AppleMcaAcxRender.c").read_text(encoding="utf-8")
+        create = acx.index("AppleMcaAcxCreateRenderCircuit")
+        allocate = acx.index("AcxCircuitInitAllocate", create)
+        gate = acx.index("if (!Adapter->RenderPermitted)", create)
+        self.assertLess(
+            gate, allocate,
+            "the render circuit is allocated before the opt-in is checked",
+        )
+
+    def test_bringup_phase_is_dry_run(self) -> None:
+        """Phase 1: the pin path is not merely unused, it is not compiled in.
+
+        NTASI_MCA_RENDER_PHASE decides whether the binary contains the write
+        that sets PORT_ENABLES_TX_DATA and the call that takes the amplifiers
+        to ACTIVE.  At DRY_RUN both are behind #if and neither exists in the
+        image, so no runtime state can reach them.
+
+        This is independent of NTASI_SPKSAFE_OUTPUT_AUTHORISED: that one pins
+        the attenuation, this one decides whether the pins are connected at
+        all.  Both default closed and each is its own reviewable change.
+        """
+        header = (self.MCA / "AppleMcaRenderCore.h").read_text(encoding="utf-8")
+        self.assertRegex(
+            header,
+            r"#define\s+NTASI_MCA_RENDER_PHASE\s+NTASI_MCA_RENDER_PHASE_DRY_RUN\b",
+            "NTASI_MCA_RENDER_PHASE must default to DRY_RUN",
+        )
+        for name in ("build-macos.sh", "AppleMcaAudio.inx", "AppleMcaRender.c",
+                     "AppleMcaDma.c", "AppleMcaAudio.c", "AppleMcaAudio.h"):
+            path = self.MCA / name
+            if not path.is_file():
+                continue
+            text = path.read_text(encoding="utf-8")
+            self.assertNotIn(
+                "NTASI_MCA_RENDER_PHASE=", text,
+                f"{name} overrides the bring-up phase",
+            )
+            self.assertNotIn(
+                "DNTASI_MCA_RENDER_PHASE", text,
+                f"{name} overrides the bring-up phase",
+            )
+
+    def test_the_pin_path_has_exactly_one_origin(self) -> None:
+        """PORT_ENABLES_TX_DATA is set from one function with one caller.
+
+        ntasi_mca_render_build_port_connect() is the only builder that can
+        produce that write, and AppleMcaDmaConnectRenderPort() is its only
+        caller.  The phase-1 port plan must not be able to reach it even by
+        accident, which means TX_DATA cannot appear in the clocks plan at all.
+        """
+        core = (self.MCA / "AppleMcaRenderCore.c").read_text(encoding="utf-8")
+
+        # The bit may be named in exactly two functions: the one that sets it
+        # and the one that clears it.  Counting lines would be brittle; this
+        # asserts where the name may appear, which is the property that
+        # matters.
+        connect = core.index("int ntasi_mca_render_build_port_connect")
+        disable = core.index("void ntasi_mca_render_build_port_disable")
+        allowed = [
+            (connect, core.index("\n}\n", connect)),
+            (disable, core.index("\n}\n", disable)),
+        ]
+        offenders = []
+        for match in re.finditer(r"NTASI_MCA_PORT_ENABLES_TX_DATA", core):
+            if not any(lo <= match.start() <= hi for lo, hi in allowed):
+                line = core.count("\n", 0, match.start()) + 1
+                offenders.append(f"AppleMcaRenderCore.c:{line}")
+        self.assertEqual(
+            offenders,
+            [],
+            "PORT_ENABLES_TX_DATA is named outside the connect/disable pair:\n  "
+            + "\n  ".join(offenders),
+        )
+
+        # And no other source file may name it at all.
+        for path in sorted(self.MCA.glob("*.c")) + sorted(self.MCA.glob("*.h")):
+            if path.name.startswith("AppleMcaRenderCore.") or \
+                    path.name == "AppleMcaCore.h":
+                continue
+            self.assertNotIn(
+                "NTASI_MCA_PORT_ENABLES_TX_DATA",
+                path.read_text(encoding="utf-8"),
+                f"{path.name} names the pin-path bit directly",
+            )
+
+        callers = []
+        for path in sorted(self.MCA.glob("*.c")):
+            if path.name == "AppleMcaRenderCore.c":
+                continue
+            for lineno, line in enumerate(
+                path.read_text(encoding="utf-8").splitlines(), 1
+            ):
+                if "ntasi_mca_render_build_port_connect(" in line and \
+                        not line.strip().startswith(("*", "/*", "//")):
+                    callers.append(f"{path.name}:{lineno}")
+        self.assertEqual(
+            len(callers), 1,
+            "the pin-path connect must have exactly one caller, found: "
+            + repr(callers),
+        )
+        self.assertTrue(callers[0].startswith("AppleMcaDma.c:"))
+
+    def test_render_sources_are_in_the_cross_build(self) -> None:
+        build = (self.MCA / "build-macos.sh").read_text(encoding="utf-8")
+        for name in ("AppleMcaRenderCore.c", "AppleMcaRender.c",
+                     "AppleMcaAcxRender.c"):
+            self.assertIn(name, build, f"{name} is not in the cross-build")
 
     def test_safety_is_started_before_the_amps_are_touched(self) -> None:
         source = (self.MCA / "AppleMcaAudio.c").read_text(encoding="utf-8")

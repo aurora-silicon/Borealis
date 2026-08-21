@@ -17,12 +17,13 @@ Signature = "$WINDOWS NT$"
 Class = SDHost
 ClassGuid = {a0a588a4-c46f-4b37-b7ea-c82fe89870c6}
 Provider = %ProviderName%
-DriverVer = 08/21/2026,0.38.0.0
+DriverVer = 08/21/2026,0.46.0.0
 CatalogFile = AppleSdHost.cat
 PnpLockdown = 1
 
 [DestinationDirs]
-DefaultDestDir = 13
+AppleSdHost_CopyFiles = 13
+AppleSdHostFilter_CopyFiles = 12
 
 [SourceDisksNames]
 1 = %DiskName%,,,""
@@ -38,11 +39,13 @@ AppleSdHostFilter.sys = 1,,
 %AppleSdHost.DeviceDesc% = AppleSdHost_Install, PCI\VEN_17A0&DEV_9755
 
 [AppleSdHost_Install.NT]
-CopyFiles = AppleSdHost_CopyFiles
+CopyFiles = AppleSdHost_CopyFiles, AppleSdHostFilter_CopyFiles
 AddReg = AppleSdHost_Breadcrumb_Driver
 
 [AppleSdHost_CopyFiles]
 AppleSdHost.sys
+
+[AppleSdHostFilter_CopyFiles]
 AppleSdHostFilter.sys
 
 [AppleSdHost_Install.NT.HW]
@@ -101,7 +104,10 @@ DisplayName = %AppleSdHostFilter.ServiceDesc%
 ServiceType = 1
 StartType = 3
 ErrorControl = 1
-ServiceBinary = %13%\AppleSdHostFilter.sys
+; The filter is shared infrastructure, not revisioned miniport payload. Keep a
+; stable image identity so updating AppleSdHost does not make PnP reload the
+; same filter service from a different DriverStore path (status 0xC000038E).
+ServiceBinary = %12%\AppleSdHostFilter.sys
 LoadOrderGroup = System Bus Extender
 
 [AppleSdHost_Breadcrumb_Driver]

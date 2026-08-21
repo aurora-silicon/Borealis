@@ -425,6 +425,16 @@ static void put_rect(uint8_t *record, uint32_t offset, uint32_t width,
     put_u32le(record + offset + 12u, height);
 }
 
+static void put_positioned_rect(uint8_t *record, uint32_t offset,
+                                uint32_t x, uint32_t y, uint32_t width,
+                                uint32_t height)
+{
+    put_u32le(record + offset, x);
+    put_u32le(record + offset + 4u, y);
+    put_u32le(record + offset + 8u, width);
+    put_u32le(record + offset + 12u, height);
+}
+
 static void pack_linear_surface(uint8_t *surface, uint32_t surface_id,
                                 uint32_t width, uint32_t height,
                                 uint32_t stride, uint32_t buffer_size)
@@ -526,6 +536,30 @@ int asi_dcpep_swap_submit_v13_5_validate(
         config->backlight_power != ASI_DCPEP_BACKLIGHT_POWER_ON) {
         return ASI_DCPEP_ERR_ARGUMENT;
     }
+    if (config->cursor_visible) {
+        if (config->cursor_surface_id == 0u ||
+            config->cursor_surface_id == config->surface_id ||
+            config->cursor_iova == 0u ||
+            config->cursor_width == 0u || config->cursor_height == 0u ||
+            config->cursor_width > 64u || config->cursor_height > 64u ||
+            config->cursor_stride != config->cursor_width * 4u ||
+            config->cursor_rect_width == 0u ||
+            config->cursor_rect_height == 0u ||
+            config->cursor_src_x >= config->cursor_width ||
+            config->cursor_src_y >= config->cursor_height ||
+            config->cursor_rect_width >
+                config->cursor_width - config->cursor_src_x ||
+            config->cursor_rect_height >
+                config->cursor_height - config->cursor_src_y ||
+            config->cursor_dst_x >= config->width ||
+            config->cursor_dst_y >= config->height ||
+            config->cursor_rect_width >
+                config->width - config->cursor_dst_x ||
+            config->cursor_rect_height >
+                config->height - config->cursor_dst_y) {
+            return ASI_DCPEP_ERR_RANGE;
+        }
+    }
     buffer_size64 = (uint64_t)config->stride * config->height;
     if (buffer_size64 > UINT32_MAX ||
         (config->use_timestamps && config->timestamp == 0)) {
@@ -545,6 +579,7 @@ int asi_dcpep_swap_submit_v13_5_pack(
     uint32_t index;
     uint32_t slot;
     uint32_t swap_enabled;
+    const uint32_t cursor_slot = ASI_DCPEP_SWAP_PRIMARY_SLOT - 1u;
     size_t offset;
     int validate_status;
 
@@ -572,6 +607,24 @@ int asi_dcpep_swap_submit_v13_5_pack(
     put_rect(swap_record, SWAP_REC_DST_RECTS_OFFSET + slot * SWAP_REC_RECT_SIZE,
              config->width, config->height);
     swap_enabled = UINT32_C(1) << slot;
+    if (config->cursor_visible) {
+        put_u32le(swap_record + SWAP_REC_SURF_IDS_OFFSET + cursor_slot * 4u,
+                  config->cursor_surface_id);
+        put_positioned_rect(
+            swap_record,
+            SWAP_REC_SRC_RECTS_OFFSET + cursor_slot * SWAP_REC_RECT_SIZE,
+            config->cursor_src_x, config->cursor_src_y,
+            config->cursor_rect_width, config->cursor_rect_height);
+        put_u32le(swap_record + SWAP_REC_SURF_FLAGS_OFFSET +
+                      cursor_slot * 4u,
+                  1u);
+        put_positioned_rect(
+            swap_record,
+            SWAP_REC_DST_RECTS_OFFSET + cursor_slot * SWAP_REC_RECT_SIZE,
+            config->cursor_dst_x, config->cursor_dst_y,
+            config->cursor_rect_width, config->cursor_rect_height);
+        swap_enabled |= UINT32_C(1) << cursor_slot;
+    }
     if (config->clear_surfaces)
         swap_enabled |= ASI_DCPEP_SWAP_SET_BACKGROUND |
                         ASI_DCPEP_SWAP_STARTUP_CLEAR_MASK;
@@ -601,13 +654,23 @@ int asi_dcpep_swap_submit_v13_5_pack(
             pack_linear_surface(surface, config->surface_id, config->width,
                                 config->height, config->stride,
                                 (uint32_t)buffer_size64);
+        } else if (config->cursor_visible && index == cursor_slot) {
+            pack_linear_surface(
+                surface, config->cursor_surface_id, config->cursor_width,
+                config->cursor_height, config->cursor_stride,
+                config->cursor_stride * config->cursor_height);
         } else {
             memset(surface, 0, ASI_DCPEP_IOSURFACE_V13_5_SIZE);
         }
         offset += ASI_DCPEP_IOSURFACE_V13_5_SIZE;
     }
     for (index = 0; index < ASI_DCPEP_SWAP_SURFACE_COUNT; index++) {
-        put_u64le(out + offset, index == slot ? config->surface_iova : 0);
+        put_u64le(out + offset,
+                  index == slot
+                      ? config->surface_iova
+                      : (config->cursor_visible && index == cursor_slot
+                             ? config->cursor_iova
+                             : 0));
         offset += sizeof(uint64_t);
     }
     /* V13.5's four opaque surface-address companions are zero for linear
@@ -640,9 +703,11 @@ int asi_dcpep_swap_submit_v13_5_pack(
 
     /* Pointer null markers are appended in method-argument order. */
     out[offset++] = 0; /* swap_rec */
-    /* surf_null[]: false for the live slot, true for the rest. */
+    /* surf_null[]: false for each live slot, true for the rest. */
     for (index = 0; index < ASI_DCPEP_SWAP_SURFACE_COUNT; index++)
-        out[offset++] = index == slot ? 0 : 1;
+        out[offset++] =
+            (index == slot ||
+             (config->cursor_visible && index == cursor_slot)) ? 0 : 1;
     for (index = 0; index < ASI_DCPEP_SWAP_SURFACE2_COUNT; index++)
         out[offset++] = 1;
     out[offset++] = 0; /* unkOutBool is an output reference */

@@ -12,6 +12,36 @@ typedef struct _APPLE_DISPLAY_RTKIT_ALLOCATION {
     uint64_t PhysicalPages[ANYSIZE_ARRAY];
 } APPLE_DISPLAY_RTKIT_ALLOCATION, *PAPPLE_DISPLAY_RTKIT_ALLOCATION;
 
+typedef struct _APPLE_DISPLAY_PLATFORM_CURSOR_CONTEXT {
+    PAPPLE_DISPLAY_RTKIT_PLATFORM Owner;
+    BOOLEAN Visible;
+    uint64_t Dva;
+    uint32_t Width;
+    uint32_t Height;
+    uint32_t Stride;
+    uint32_t SrcX;
+    uint32_t SrcY;
+    uint32_t DstX;
+    uint32_t DstY;
+    uint32_t RectWidth;
+    uint32_t RectHeight;
+} APPLE_DISPLAY_PLATFORM_CURSOR_CONTEXT,
+  *PAPPLE_DISPLAY_PLATFORM_CURSOR_CONTEXT;
+
+/* There is exactly one integrated DCP/panel.  Keep optional cursor state out
+ * of APPLE_DISPLAY_RTKIT_PLATFORM because that platform is embedded in the
+ * adapter's pinned crash-dump ABI.  Publish/primary transactions are already
+ * serialized by the owning display runtime lock. */
+static APPLE_DISPLAY_PLATFORM_CURSOR_CONTEXT AppleDisplayPlatformCursor;
+
+static PAPPLE_DISPLAY_PLATFORM_CURSOR_CONTEXT
+AppleDisplayPlatformCursorFor(_In_ PAPPLE_DISPLAY_RTKIT_PLATFORM Platform)
+{
+    return AppleDisplayPlatformCursor.Owner == Platform
+               ? &AppleDisplayPlatformCursor
+               : NULL;
+}
+
 static BOOLEAN AppleDisplayRangeValid(SIZE_T Length, uint32_t Offset,
                                       SIZE_T Width)
 {
@@ -387,6 +417,39 @@ static void AppleDisplayIbootReleasePages(
     RtlZeroMemory(Allocation, sizeof(*Allocation));
 }
 
+/*
+ * Consume everything pending on the system endpoint's EPIC receive ring.
+ * The AP never commands this endpoint; announcements ("system",
+ * "powerlog-service") and reports only need to be READ so the firmware
+ * sees ring progress -- the exact contract m1n1's announce loop implements
+ * with rx + rx_ack (afk.c:707-800, no wire reply beyond the ring ack).
+ */
+static VOID AppleDisplaySystemAfkDrain(PAPPLE_DISPLAY_RTKIT_PLATFORM Platform)
+{
+    struct ntasi_afk_runtime_entry Entry;
+
+    while (asi_dcp_afk_transport_rx_peek(&Platform->SystemAfk, &Entry) ==
+           NTASI_AFK_RUNTIME_DATA_READY) {
+        if (asi_dcp_afk_transport_rx_ack(&Platform->SystemAfk) !=
+            NTASI_AFK_RUNTIME_OK) {
+            break;
+        }
+        Platform->SystemRxDrained++;
+    }
+}
+
+/* Route one system-endpoint doorbell word: advance the AFK state machine
+ * (handshake replies, GETBUF allocation) and drain whatever became
+ * readable.  Failures are the OPTIONAL endpoint's problem, never the
+ * caller's: the word is counted handled either way so a system-ep hiccup
+ * cannot poison the display paths that share the mailbox. */
+static VOID AppleDisplaySystemAfkHandle(PAPPLE_DISPLAY_RTKIT_PLATFORM Platform,
+                                        uint64_t Payload)
+{
+    (void)asi_dcp_afk_transport_handle(&Platform->SystemAfk, Payload);
+    AppleDisplaySystemAfkDrain(Platform);
+}
+
 static int AppleDisplayPumpOne(void *Opaque)
 {
     PAPPLE_DISPLAY_RTKIT_PLATFORM Platform = Opaque;
@@ -401,6 +464,11 @@ static int AppleDisplayPumpOne(void *Opaque)
     }
     if (Status != NTASI_RTKIT_RUNTIME_APP_MESSAGE) {
         return -1;
+    }
+    if (Message.endpoint == ASI_DCP_SYSTEM_ENDPOINT &&
+        Platform->SystemAfkInitialized) {
+        AppleDisplaySystemAfkHandle(Platform, Message.payload);
+        return 0;
     }
     /*
      * IOMFB mode shares the one mailbox FIFO between two live endpoints, so
@@ -440,11 +508,34 @@ static const struct asi_dcp_iboot_runtime_ops AppleDisplayIbootOps = {
     AppleDisplayAfkWriteBarrier,
 };
 
+/*
+ * Per-iteration busy-wait for the bring-up pump, in microseconds.
+ *
+ * The dcpep transport is polled (no DCP mailbox interrupt has ever fired on
+ * this machine), and the steady-state pump's "100 us" KeDelayExecutionThread
+ * really lasts one clock tick -- 1 to 15.625 ms.  During the boot storm that
+ * tick tax dominated the wall time: the 0.1.334 success cost 4600 ms for
+ * ~260 messages, i.e. mostly quantised sleeping, not DCP work.  The
+ * bring-up therefore runs the pump in SPIN mode (KeStallExecutionProcessor,
+ * PASSIVE level, PnP thread, bounded by the wall-clock deadline), which
+ * polls the mailbox at microsecond granularity.  Present-path pumping is
+ * untouched: DcpepPumpSpin is set only around the open chain, so the
+ * steady-state swap wait keeps its tick-sleep behaviour byte for byte.
+ */
+#define APPLE_DISPLAY_IOMFB_SPIN_STALL_US 10u
+
 static int AppleDisplayDcpepPump(void *Opaque)
 {
+    PAPPLE_DISPLAY_RTKIT_PLATFORM Platform = Opaque;
     LARGE_INTEGER Delay;
 
-    UNREFERENCED_PARAMETER(Opaque);
+    /* Bring-up only (see APPLE_DISPLAY_IOMFB_SPIN_STALL_US): microsecond
+     * polling on the PnP thread, bounded by the open deadline.  Every other
+     * caller keeps the historical tick sleep. */
+    if (Platform != NULL && Platform->DcpepPumpSpin) {
+        KeStallExecutionProcessor(APPLE_DISPLAY_IOMFB_SPIN_STALL_US);
+        return 0;
+    }
     Delay.QuadPart = -(LONGLONG)ASI_DCP_DCPEP_WAIT_INTERVAL_US * 10;
     return NT_SUCCESS(KeDelayExecutionThread(KernelMode, FALSE, &Delay))
                ? 0
@@ -464,8 +555,19 @@ static int AppleDisplayDcpepOtherApplication(
 {
     PAPPLE_DISPLAY_RTKIT_PLATFORM Platform = Opaque;
 
-    if (Platform == NULL || Message == NULL ||
-        Message->endpoint != ASI_DCP_IB_ENDPOINT ||
+    if (Platform == NULL || Message == NULL) {
+        return -1;
+    }
+    /* System-endpoint traffic surfacing while a dcpep call is pumped: the
+     * boot storm and the endpoint's own handshake/announcements share one
+     * mailbox FIFO.  Dropping these words would stall the endpoint the
+     * firmware's late-init service announcements ride on. */
+    if (Message->endpoint == ASI_DCP_SYSTEM_ENDPOINT &&
+        Platform->SystemAfkInitialized) {
+        AppleDisplaySystemAfkHandle(Platform, Message->payload);
+        return 0;
+    }
+    if (Message->endpoint != ASI_DCP_IB_ENDPOINT ||
         !Platform->IbootAfkInitialized) {
         return -1;
     }
@@ -570,6 +672,10 @@ static NTSTATUS AppleDisplayAwaitPollingSwap(
 typedef struct _APPLE_DISPLAY_IOMFB_MAPPING {
     BOOLEAN Used;
     BOOLEAN IsAllocation; /* TRUE: alloc_map (owns physical); FALSE: map_physical */
+    /* TRUE while the same pages are ALSO mapped -- at the same IOVA -- into
+     * the disp0 piodma stream (D201).  Cleared by D202/unmap_piodma or by
+     * release, both of which unmap the piodma side first. */
+    BOOLEAN PiodmaMapped;
     struct asi_dcp_rtkit_page_allocation Allocation;
     uint64_t Iova;
     uint64_t MappedLength;
@@ -599,19 +705,16 @@ typedef struct _APPLE_DISPLAY_IOMFB_MAPPING {
 /*
  * Silence tolerance during the A401 boot storm, in CONSECUTIVE quiet polls.
  *
- * This is a progress watchdog, NOT a time bound.  Each quiet poll's "100 us"
- * KeDelayExecutionThread sleep cannot expire before the next system clock
- * interrupt, so its real length is one clock tick -- 1 to 15.625 ms
- * depending on the active timer resolution.  20000 quiet polls is therefore
- * anywhere from ~20 s to ~5 minutes of tolerated silence, and the runtime's
- * 50x absolute ceiling on top of that reaches HOURS per call.  That
- * miscounting is exactly what hung boot on the first IOMFB hardware attempt
- * (all 10 CPUs idle in KiIdleLoop, StartDevice never returning).  The
- * wall-clock authority over the whole chain is
- * APPLE_DISPLAY_IOMFB_OPEN_DEADLINE_US below; the quiet budget only exists
- * to fail a silent call FASTER than the chain deadline would.
+ * A progress watchdog, NOT a time bound.  With the spin pump above, one
+ * quiet poll is ~10 us of real time, so 200000 consecutive quiet polls is
+ * roughly 2 s of TRUE mailbox silence -- long enough for any legitimate
+ * firmware work gap the storm has shown (the measured storm never goes
+ * quiet for more than tens of milliseconds), and still 5x faster than the
+ * wall-clock deadline at declaring a dead call.  The wall-clock authority
+ * over the whole chain is APPLE_DISPLAY_IOMFB_OPEN_DEADLINE_US below; this
+ * budget only exists to fail a SILENT call faster than the deadline would.
  */
-#define APPLE_DISPLAY_IOMFB_OPEN_QUIET_POLLS 20000u
+#define APPLE_DISPLAY_IOMFB_OPEN_QUIET_POLLS 200000u
 
 /*
  * HARD WALL-CLOCK DEADLINE for the entire A401..A411 bring-up chain,
@@ -620,14 +723,36 @@ typedef struct _APPLE_DISPLAY_IOMFB_MAPPING {
  * armed in the dcpep runtime, which tests it on every wait iteration of
  * every (nested) call, so per-call and per-nesting budgets cannot compound.
  *
- * 4 seconds: Asahi's full iomfb_start with the boot storm completes in
- * hundreds of milliseconds on this hardware class, and 4 s is 8x the dcpep
- * InitComplete ceiling (500 ms) -- a chain that has not finished by then is
- * not going to.  Together with the 500 ms settle drain below, a failed
- * IOMFB bring-up can add at most ~4.5 s to boot, whatever DCP does or does
- * not send, and the default IBOOT mode never arms any of this.
+ * 10 seconds: 2.2x the measured full-chain cost, and the measured cost is
+ * itself an overestimate of DCP's real work (see the spin-pump note above --
+ * most of the 4600 ms was our own tick-quantised sleeping, which the spin
+ * pump reclaims).  The margin covers a cold panel, firmware variance, and
+ * the possibility that spin polling shifts where time is spent; the bound
+ * exists so a genuinely wedged DCP costs at most 10 s of boot latency
+ * before the iBoot fallback carries the panel.
+ *
+ * History, all measured on J414s:
+ *   4 s  -> elapsed  4010 ms, Boot1Step=1, DeadlineHits=1  (A373 never SENT --
+ *           a void-output call rejected by our own argument validation)
+ *   30 s -> elapsed 30012 ms, Boot1Step=1, DeadlineHits=1  (same bug; 7.5x the
+ *           budget bought nothing, proving it was not a time problem)
+ *   4 s  -> Boot1Step=7 Boot1Status=0, CallbacksSeen=250, PiodmaRequests=17
+ *           rejects=0, HandlerFailures=0, DeadlineHits=1  (the nested D120 boot
+ *           chain now COMPLETES; only the outer A401 start_signal is abandoned)
+ *
+ * That last run is the one this constant answers: DCP is demonstrably still
+ * working when we cut it off -- 72 more callbacks than the stalled build, 17
+ * live piodma mappings, zero handler failures, and a ring tail that keeps
+ * changing (D121 boot_2, D593, D401, D208...).  A hang looks like a frozen ring
+ * and a frozen callback count; this looks like a coprocessor mid-flight.
+ *
+ *   20 s -> OpenStep=6 ClientOpen=1, elapsed 4600 ms (0.1.334, first full
+ *           open; the 4 s budget above had been cutting off a SUCCEEDING
+ *           bring-up 600 ms short of the finish)
+ *
+ * IBOOT mode (knob=0, the default) never arms any of this.
  */
-#define APPLE_DISPLAY_IOMFB_OPEN_DEADLINE_US (4u * 1000u * 1000u)
+#define APPLE_DISPLAY_IOMFB_OPEN_DEADLINE_US (10u * 1000u * 1000u)
 
 /* After a failed open, keep answering whatever DCP is still sending for at
  * most this long (or until it goes quiet), so the firmware is not left
@@ -753,6 +878,71 @@ static int AppleDisplayIomfbOpsMapPhysical(void *Opaque, uint64_t Physical,
     return 0;
 }
 
+/* Invalidate the piodma stream's TLB when the mapping write went through a
+ * runtime whose own invalidate op names a different SID (the shared-root
+ * routing -- see the PiodmaMapDart note in the header). */
+static void AppleDisplayIomfbPiodmaExtraInvalidate(
+    PAPPLE_DISPLAY_RTKIT_PLATFORM Platform)
+{
+    uint32_t PollReads;
+
+    if (Platform->PiodmaSidDart != NULL &&
+        Platform->PiodmaSidDart != Platform->PiodmaMapDart) {
+        (void)ntasi_dart_t8110_handoff_invalidate(
+            &Platform->PiodmaSidDart->Io, Platform->PiodmaSidDart->Sid,
+            NTASI_DART_T8110_HANDOFF_MAX_POLLS, &PollReads);
+    }
+}
+
+/* D201 map_piodma: make an allocate_buffer memdesc visible through the
+ * disp0 piodma stream at the SAME IOVA it already has in the DCP DART,
+ * exactly as Asahi does (iomfb_template.c:263-301 maps memdesc->dva into
+ * the piodma iommu domain and replies with that same dva).  map_physical
+ * memdescs are refused like Asahi's non-sgl case. */
+static int AppleDisplayIomfbOpsMapPiodma(void *Opaque, void *Cookie,
+                                         uint64_t Dva, uint64_t *PiodmaDva)
+{
+    PAPPLE_DISPLAY_RTKIT_PLATFORM Platform = Opaque;
+    PAPPLE_DISPLAY_IOMFB_MAPPING Slot = Cookie;
+    int CoreStatus;
+
+    if (Platform == NULL || Slot == NULL || !Slot->Used ||
+        PiodmaDva == NULL || Platform->PiodmaMapDart == NULL ||
+        !Platform->PiodmaMapDart->Attached || !Slot->IsAllocation ||
+        Slot->Iova != Dva) {
+        return -1;
+    }
+    if (Slot->PiodmaMapped) {
+        /* Idempotent re-map: the pages are already visible. */
+        *PiodmaDva = Slot->Iova;
+        return 0;
+    }
+    CoreStatus = ntasi_dart_handoff_map_pages_at(
+        &Platform->PiodmaMapDart->Runtime, Slot->Iova,
+        Slot->Allocation.physical_pages, Slot->Allocation.page_count);
+    if (CoreStatus != NTASI_DART_HANDOFF_OK)
+        return -1;
+    AppleDisplayIomfbPiodmaExtraInvalidate(Platform);
+    Slot->PiodmaMapped = TRUE;
+    *PiodmaDva = Slot->Iova;
+    return 0;
+}
+
+static void AppleDisplayIomfbOpsUnmapPiodma(void *Opaque, void *Cookie)
+{
+    PAPPLE_DISPLAY_RTKIT_PLATFORM Platform = Opaque;
+    PAPPLE_DISPLAY_IOMFB_MAPPING Slot = Cookie;
+
+    if (Platform == NULL || Slot == NULL || !Slot->Used ||
+        !Slot->PiodmaMapped || Platform->PiodmaMapDart == NULL) {
+        return;
+    }
+    (void)ntasi_dart_handoff_unmap(&Platform->PiodmaMapDart->Runtime,
+                                    Slot->Iova, Slot->MappedLength);
+    AppleDisplayIomfbPiodmaExtraInvalidate(Platform);
+    Slot->PiodmaMapped = FALSE;
+}
+
 static void AppleDisplayIomfbOpsReleaseMapping(void *Opaque, void *Cookie)
 {
     PAPPLE_DISPLAY_RTKIT_PLATFORM Platform = Opaque;
@@ -760,6 +950,11 @@ static void AppleDisplayIomfbOpsReleaseMapping(void *Opaque, void *Cookie)
 
     if (Slot == NULL || !Slot->Used)
         return;
+    /* A release with the piodma side still mapped (D454 without a prior
+     * D202) must tear that mapping down FIRST: freeing the physical pages
+     * while the piodma stream still translates to them would leave a live
+     * window onto recycled memory. */
+    AppleDisplayIomfbOpsUnmapPiodma(Opaque, Cookie);
     (void)ntasi_dart_handoff_unmap(&Platform->Dart->Runtime, Slot->Iova,
                                     Slot->MappedLength);
     if (Slot->IsAllocation) {
@@ -829,9 +1024,13 @@ static const struct asi_dcp_iomfb_ops AppleDisplayIomfbOps = {
     AppleDisplayIomfbOpsAllocMap,
     AppleDisplayIomfbOpsMapPhysical,
     AppleDisplayIomfbOpsReleaseMapping,
-    NULL, /* map_piodma: disp0 stream 4 is not owned; D201 is rejected.
-           * See summary -- flagged as a known gap, safe (open fails closed). */
-    NULL, /* unmap_piodma */
+    /* D201/D202: real piodma (disp0 stream 4) mappings when the stream was
+     * adoptable at prepare; the ops themselves fall back to the safe reject
+     * when PiodmaMapDart is NULL.  0.1.330 measured the reject as the
+     * boot-chain wall: 178 callbacks, exactly one declined, stuck at
+     * Boot1Step=5 (A000 late_init_signal). */
+    AppleDisplayIomfbOpsMapPiodma,
+    AppleDisplayIomfbOpsUnmapPiodma,
     AppleDisplayIomfbOpsWallClockMs,
     AppleDisplayIomfbOpsChunkAlloc,
     AppleDisplayIomfbOpsChunkFree,
@@ -873,6 +1072,56 @@ static VOID AppleDisplayIomfbSettleAfterFailedOpen(
     }
 }
 #endif /* AGXW_ENABLE_IOMFB_CLIENT */
+
+/*
+ * Bring up the SYSTEM endpoint (0x20) for an IOMFB-mode boot.  Every
+ * reference client that runs the IOMFB chain starts this endpoint before
+ * start_signal (Linux dcp_start -> systemep_init, dcp.c:519-522, always;
+ * m1n1 experiments/dcp.py start_ep(0x20) + wait for the "system" service);
+ * DCP announces its "system" and "powerlog-service" EPIC services on it.
+ * The AP side here is deliberately minimal: complete the AFK handshake,
+ * then consume whatever the endpoint sends (the pumps and dcpep waits
+ * route endpoint-0x20 words here for the rest of the epoch).  Bounded by
+ * the RTKit poll budget; failure is recorded and NEVER fails the boot --
+ * the IOMFB chain proceeds either way and IBOOT mode never calls this.
+ */
+static VOID AppleDisplaySystemEndpointStart(
+    PAPPLE_DISPLAY_RTKIT_PLATFORM Platform)
+{
+    ULONG Attempt;
+    int CoreStatus;
+
+    Platform->SystemEpStatus = STATUS_NOT_SUPPORTED;
+    if (!Platform->SystemAfkInitialized || Platform->SystemAfkStarted) {
+        return;
+    }
+    CoreStatus = ntasi_rtkit_runtime_start_endpoint(
+        &Platform->Transport.rtkit, ASI_DCP_SYSTEM_ENDPOINT);
+    if (CoreStatus != NTASI_RTKIT_RUNTIME_OK) {
+        Platform->SystemEpStatus = STATUS_NOT_FOUND;
+        return;
+    }
+    if (asi_dcp_afk_transport_start(&Platform->SystemAfk) !=
+        NTASI_AFK_RUNTIME_OK) {
+        Platform->SystemEpStatus = STATUS_DEVICE_PROTOCOL_ERROR;
+        return;
+    }
+    for (Attempt = 0; Attempt < APPLE_DISPLAY_RTKIT_POLL_LIMIT; Attempt++) {
+        if (Platform->SystemAfk.afk.state == NTASI_AFK_STATE_STARTED) {
+            break;
+        }
+        if (AppleDisplayPumpOne(Platform) != 0) {
+            Platform->SystemEpStatus = STATUS_DEVICE_PROTOCOL_ERROR;
+            return;
+        }
+    }
+    if (Platform->SystemAfk.afk.state != NTASI_AFK_STATE_STARTED) {
+        Platform->SystemEpStatus = STATUS_IO_TIMEOUT;
+        return;
+    }
+    Platform->SystemAfkStarted = TRUE;
+    Platform->SystemEpStatus = STATUS_SUCCESS;
+}
 
 /*
  * Bring up the IOMFB AP client: allocate the mapping table, init the client
@@ -955,7 +1204,12 @@ static NTSTATUS AppleDisplayIomfbClientBringUp(
         StartUs + APPLE_DISPLAY_IOMFB_OPEN_DEADLINE_US;
 #endif
     Platform->IomfbClientActive = TRUE;
+    Platform->DcpepPumpSpin = TRUE;
     CoreStatus = asi_dcp_iomfb_client_open(&Platform->Iomfb);
+    /* Settle and steady state go back to tick sleeps: the settle drain's
+     * quiet detection counts empty polls and must keep tolerating
+     * millisecond-scale gaps in DCP's late traffic. */
+    Platform->DcpepPumpSpin = FALSE;
 #if AGXW_ENABLE_IOMFB_CLIENT
     Platform->Dcpep.call_deadline_us = 0;
 #endif
@@ -1209,6 +1463,13 @@ NTSTATUS AppleDisplayRtkitPlatformPrepare(
             RegisterLength) {
         return STATUS_INVALID_PARAMETER;
     }
+    if (AppleDisplayPlatformCursor.Owner != NULL &&
+        AppleDisplayPlatformCursor.Owner != Platform) {
+        return STATUS_DEVICE_BUSY;
+    }
+    if (AppleDisplayPlatformCursor.Owner == Platform)
+        RtlZeroMemory(&AppleDisplayPlatformCursor,
+                      sizeof(AppleDisplayPlatformCursor));
     RtlZeroMemory(Platform, sizeof(*Platform));
     if (asi_disp_swap_tracker_init(&Platform->Swap,
                                      ASI_DISP_SWAP_FRAME_NS_60HZ) !=
@@ -1245,6 +1506,16 @@ NTSTATUS AppleDisplayRtkitPlatformPrepare(
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
     Platform->IbootAfkInitialized = TRUE;
+    /* The optional SYSTEM endpoint (0x20) transport.  Init is state-only
+     * (no allocation, no traffic); the endpoint is started only by an
+     * IOMFB-mode boot.  Failure leaves the feature off, never fails
+     * Prepare, and the default path never touches it. */
+    Platform->SystemEpStatus = STATUS_NOT_SUPPORTED;
+    CoreStatus = asi_dcp_afk_transport_init(
+        &Platform->SystemAfk, &Dart->Runtime, ASI_DCP_SYSTEM_ENDPOINT,
+        &AppleDisplayAfkOps, Platform);
+    Platform->SystemAfkInitialized =
+        CoreStatus == ASI_DCP_AFK_TRANSPORT_OK ? TRUE : FALSE;
     CoreStatus = asi_dcp_iboot_runtime_init(
         &Platform->Iboot, &Platform->IbootAfk, &Dart->Runtime,
         &AppleDisplayIbootOps, Platform, APPLE_DISPLAY_RTKIT_POLL_LIMIT);
@@ -1491,6 +1762,21 @@ static NTSTATUS AppleDisplayRtkitPlatformPublishSurfaceTransaction(
         Config.use_backlight = true;
         Config.backlight_dac = Platform->BrightnessDac;
         Config.backlight_power = ASI_DCPEP_BACKLIGHT_POWER_ON;
+        PAPPLE_DISPLAY_PLATFORM_CURSOR_CONTEXT Cursor =
+            AppleDisplayPlatformCursorFor(Platform);
+
+        Config.cursor_visible = Cursor != NULL && Cursor->Visible != FALSE;
+        Config.cursor_surface_id = 4u;
+        Config.cursor_iova = Cursor != NULL ? Cursor->Dva : 0u;
+        Config.cursor_width = Cursor != NULL ? Cursor->Width : 0u;
+        Config.cursor_height = Cursor != NULL ? Cursor->Height : 0u;
+        Config.cursor_stride = Cursor != NULL ? Cursor->Stride : 0u;
+        Config.cursor_src_x = Cursor != NULL ? Cursor->SrcX : 0u;
+        Config.cursor_src_y = Cursor != NULL ? Cursor->SrcY : 0u;
+        Config.cursor_dst_x = Cursor != NULL ? Cursor->DstX : 0u;
+        Config.cursor_dst_y = Cursor != NULL ? Cursor->DstY : 0u;
+        Config.cursor_rect_width = Cursor != NULL ? Cursor->RectWidth : 0u;
+        Config.cursor_rect_height = Cursor != NULL ? Cursor->RectHeight : 0u;
         if (asi_dcpep_swap_submit_v13_5_validate(&Config) !=
             ASI_DCPEP_OK) {
             return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
@@ -1657,6 +1943,95 @@ NTSTATUS AppleDisplayRtkitPlatformPublishSurfaceV3(
         TRUE, OutSwapId);
 }
 
+NTSTATUS AppleDisplayRtkitPlatformPublishCursor(
+    _Inout_ PAPPLE_DISPLAY_RTKIT_PLATFORM Platform,
+    _In_ BOOLEAN Visible, _In_ uint64_t DeviceAddress,
+    _In_ uint32_t Width, _In_ uint32_t Height, _In_ uint32_t Stride,
+    _In_ uint32_t SrcX, _In_ uint32_t SrcY,
+    _In_ uint32_t DstX, _In_ uint32_t DstY,
+    _In_ uint32_t RectWidth, _In_ uint32_t RectHeight)
+{
+    PAPPLE_DISPLAY_PLATFORM_CURSOR_CONTEXT Cursor;
+    BOOLEAN old_visible;
+    uint64_t old_dva;
+    uint32_t old_width;
+    uint32_t old_height;
+    uint32_t old_stride;
+    uint32_t old_src_x;
+    uint32_t old_src_y;
+    uint32_t old_dst_x;
+    uint32_t old_dst_y;
+    uint32_t old_rect_width;
+    uint32_t old_rect_height;
+    uint32_t swap_id;
+    NTSTATUS status;
+
+    if (Platform == NULL || !Platform->DcpepReady ||
+        !Platform->IomfbClientOpen ||
+        Platform->CurrentSurfaceDva == 0u) {
+        return STATUS_NOT_SUPPORTED;
+    }
+    if (Visible &&
+        (DeviceAddress == 0u || Width == 0u || Height == 0u ||
+         Width > 64u || Height > 64u || Stride != Width * 4u ||
+         RectWidth == 0u || RectHeight == 0u)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    Cursor = AppleDisplayPlatformCursorFor(Platform);
+    if (Cursor == NULL) {
+        if (AppleDisplayPlatformCursor.Owner != NULL)
+            return STATUS_DEVICE_BUSY;
+        RtlZeroMemory(&AppleDisplayPlatformCursor,
+                      sizeof(AppleDisplayPlatformCursor));
+        AppleDisplayPlatformCursor.Owner = Platform;
+        Cursor = &AppleDisplayPlatformCursor;
+    }
+
+    old_visible = Cursor->Visible;
+    old_dva = Cursor->Dva;
+    old_width = Cursor->Width;
+    old_height = Cursor->Height;
+    old_stride = Cursor->Stride;
+    old_src_x = Cursor->SrcX;
+    old_src_y = Cursor->SrcY;
+    old_dst_x = Cursor->DstX;
+    old_dst_y = Cursor->DstY;
+    old_rect_width = Cursor->RectWidth;
+    old_rect_height = Cursor->RectHeight;
+
+    Cursor->Visible = Visible;
+    Cursor->Dva = DeviceAddress;
+    Cursor->Width = Width;
+    Cursor->Height = Height;
+    Cursor->Stride = Stride;
+    Cursor->SrcX = SrcX;
+    Cursor->SrcY = SrcY;
+    Cursor->DstX = DstX;
+    Cursor->DstY = DstY;
+    Cursor->RectWidth = RectWidth;
+    Cursor->RectHeight = RectHeight;
+    status = AppleDisplayRtkitPlatformPublishSurfaceTransaction(
+        Platform, Platform->CurrentSurfaceDva,
+        Platform->CurrentSurfaceStride, Platform->CurrentSurfaceWidth,
+        Platform->CurrentSurfaceHeight, Platform->CurrentSurfaceToken, TRUE,
+        &swap_id);
+    if (!NT_SUCCESS(status)) {
+        Cursor->Visible = old_visible;
+        Cursor->Dva = old_dva;
+        Cursor->Width = old_width;
+        Cursor->Height = old_height;
+        Cursor->Stride = old_stride;
+        Cursor->SrcX = old_src_x;
+        Cursor->SrcY = old_src_y;
+        Cursor->DstX = old_dst_x;
+        Cursor->DstY = old_dst_y;
+        Cursor->RectWidth = old_rect_width;
+        Cursor->RectHeight = old_rect_height;
+    }
+    return status;
+}
+
 NTSTATUS AppleDisplayRtkitPlatformApplyBrightness(
     _Inout_ PAPPLE_DISPLAY_RTKIT_PLATFORM Platform,
     _In_ uint32_t BrightnessDac)
@@ -1686,6 +2061,41 @@ VOID AppleDisplayRtkitPlatformSetSwapEventCallback(
         return;
     Platform->SwapEventContext = Context;
     Platform->SwapEventCallback = Callback;
+}
+
+/* See AppleDisplayRtkitTimingProbeRead: diagnostic-only, kept out of the
+ * platform structure so the pinned AGXW_ADAPTER layout does not move. */
+static uint32_t g_TimingProbeHighestFps;
+static uint32_t g_TimingProbeHighestWidth;
+static uint32_t g_TimingProbeHighestHeight;
+static uint32_t g_TimingProbeNativeFps;
+
+/* Last takeover step STARTED. Kept out of the platform structure for the same
+ * reason as the timing probe: AGXW_ADAPTER embeds it and has pinned
+ * crash-forensics offsets. Enabling fixed-120 makes takeover return
+ * STATUS_IO_TIMEOUT and the driver degrade to POST-only scanout; this says
+ * which command DCP stopped answering. */
+static uint32_t g_takeover_step;
+
+uint32_t
+AppleDisplayRtkitTakeoverStepRead(void)
+{
+   return g_takeover_step;
+}
+
+void AppleDisplayRtkitTimingProbeRead(uint32_t *HighestFps16_16,
+                                      uint32_t *HighestWidth,
+                                      uint32_t *HighestHeight,
+                                      uint32_t *NativeMatchFps16_16)
+{
+    if (HighestFps16_16 != NULL)
+        *HighestFps16_16 = g_TimingProbeHighestFps;
+    if (HighestWidth != NULL)
+        *HighestWidth = g_TimingProbeHighestWidth;
+    if (HighestHeight != NULL)
+        *HighestHeight = g_TimingProbeHighestHeight;
+    if (NativeMatchFps16_16 != NULL)
+        *NativeMatchFps16_16 = g_TimingProbeNativeFps;
 }
 
 static NTSTATUS AppleDisplayIbootGetSelectedMode(
@@ -1757,14 +2167,62 @@ static NTSTATUS AppleDisplayIbootGetSelectedMode(
             Payload, PayloadSize, Platform->SurfaceWidth,
             Platform->SurfaceHeight, TargetFps, Selected, &SelectedFps);
         if (PolicyStatus == ASI_DCP_IBOOT_POLICY_OK &&
-            SelectedFps != TargetFps) {
+            !asi_disp_fps_matches_hz(SelectedFps, TargetFps >> 16)) {
             /* Nearest is useful selection policy, but it is not sufficient for
              * a fixed-rate WDDM contract.  Fail closed before SET_MODE rather
-             * than letting the advertised target drift from the panel. */
+             * than letting the advertised target drift from the panel.
+             *
+             * The comparison is a TOLERANCE, not equality: DCP advertises the
+             * J414s ProMotion timing as 0x0078001F (120.000473 fps), so exact
+             * equality with 120<<16 rejected the panel's own native mode by
+             * 31/65536 fps and failed the device post-start. */
             PolicyStatus = ASI_DCP_IBOOT_POLICY_ERR_RANGE;
         }
         if (PolicyStatus == ASI_DCP_IBOOT_POLICY_OK)
             Platform->SelectedTimingFps16_16 = SelectedFps;
+
+        /* Probe the raw list: highest advertised rate overall, and the exact
+         * rate of the highest entry matching the active resolution.  Costs one
+         * pass over a list the firmware already sent and changes nothing. */
+        {
+            const uint8_t *Modes = Payload + ASI_DCP_MODES_RESP_HDR_SIZE;
+            size_t ModesBytes = PayloadSize > ASI_DCP_MODES_RESP_HDR_SIZE
+                                    ? PayloadSize - ASI_DCP_MODES_RESP_HDR_SIZE
+                                    : 0u;
+            uint32_t Index;
+
+            uint32_t HighestFps = 0u;
+            uint32_t HighestWidth = 0u;
+            uint32_t HighestHeight = 0u;
+            uint32_t NativeFps = 0u;
+
+            for (Index = 0u; Index < Count; Index++) {
+                struct asi_dcp_timing_mode Mode;
+
+                if ((size_t)(Index + 1u) * ASI_DCP_TIMING_MODE_SIZE >
+                    ModesBytes)
+                    break;
+                RtlCopyMemory(&Mode,
+                              Modes + (size_t)Index * ASI_DCP_TIMING_MODE_SIZE,
+                              sizeof(Mode));
+                if (Mode.valid == 0u)
+                    continue;
+                if (Mode.fps > HighestFps) {
+                    HighestFps = Mode.fps;
+                    HighestWidth = Mode.width;
+                    HighestHeight = Mode.height;
+                }
+                if (Mode.width == Platform->SurfaceWidth &&
+                    Mode.height == Platform->SurfaceHeight &&
+                    Mode.fps > NativeFps) {
+                    NativeFps = Mode.fps;
+                }
+            }
+            g_TimingProbeHighestFps = HighestFps;
+            g_TimingProbeHighestWidth = HighestWidth;
+            g_TimingProbeHighestHeight = HighestHeight;
+            g_TimingProbeNativeFps = NativeFps;
+        }
     } else {
         PolicyStatus = asi_dcp_iboot_select_color(
             Payload, PayloadSize, Selected);
@@ -1841,6 +2299,9 @@ NTSTATUS AppleDisplayRtkitPlatformSetPanelPower(
      * every panel power change.  Preserve the desired DAC, but require a new
      * A408 before declaring it applied. */
     Platform->BrightnessUpdatePending = TRUE;
+    if (AppleDisplayPlatformCursor.Owner == Platform)
+        RtlZeroMemory(&AppleDisplayPlatformCursor,
+                      sizeof(AppleDisplayPlatformCursor));
     return STATUS_SUCCESS;
 }
 
@@ -1874,6 +2335,9 @@ NTSTATUS AppleDisplayRtkitPlatformBoot(
      * dcpep present path keys on IomfbClientOpen. */
     Platform->IomfbClientActive = FALSE;
     Platform->IomfbClientOpen = FALSE;
+    Platform->SystemEpStatus = STATUS_NOT_SUPPORTED;
+    Platform->SystemRxDrained = 0;
+    Platform->DcpepPumpSpin = FALSE;
 #if AGXW_ENABLE_IOMFB_CLIENT
     Platform->IomfbBringUpFailed = FALSE;
     Platform->IomfbOpenElapsedMs = 0;
@@ -1945,7 +2409,12 @@ NTSTATUS AppleDisplayRtkitPlatformBoot(
      */
     if (Platform->DcpepReady &&
         Platform->DcpClientMode == APPLE_DISPLAY_DCP_CLIENT_IOMFB) {
-        NTSTATUS IomfbStatus = AppleDisplayIomfbClientBringUp(Platform);
+        NTSTATUS IomfbStatus;
+
+        /* System endpoint first, like every working reference client; the
+         * A401 chain follows regardless of its outcome. */
+        AppleDisplaySystemEndpointStart(Platform);
+        IomfbStatus = AppleDisplayIomfbClientBringUp(Platform);
 
         if (NT_SUCCESS(IomfbStatus)) {
             DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_INFO_LEVEL,
@@ -2041,6 +2510,7 @@ NTSTATUS AppleDisplayRtkitPlatformBoot(
     }
 
     Platform->BootStage = APPLE_DISPLAY_DCP_BOOT_TIMING;
+    g_takeover_step = 1u;
     Status = AppleDisplayIbootGetSelectedMode(
         Platform, TRUE, Platform->TimingCount, Timing, sizeof(Timing));
     if (!NT_SUCCESS(Status)) {
@@ -2051,6 +2521,7 @@ NTSTATUS AppleDisplayRtkitPlatformBoot(
             &EffectiveRefreshHz) != ASI_DISP_OK) {
         return STATUS_GRAPHICS_INVALID_FREQUENCY;
     }
+    g_takeover_step = 3u;
     CoreStatus = asi_disp_swap_begin_epoch(
         &Platform->Swap,
         EffectiveRefreshHz == ASI_DISP_J414S_REFRESH_HZ
@@ -2067,12 +2538,14 @@ NTSTATUS AppleDisplayRtkitPlatformBoot(
      * Which one is advertised is decided in QueryScanoutCapsV3. */
     asi_disp_swap_set_completion_source(&Platform->Swap, true);
     Platform->BootStage = APPLE_DISPLAY_DCP_BOOT_COLOR;
+    g_takeover_step = 4u;
     Status = AppleDisplayIbootGetSelectedMode(
         Platform, FALSE, Platform->ColorCount, Color, sizeof(Color));
     if (!NT_SUCCESS(Status)) {
         return Status;
     }
     Platform->BootStage = APPLE_DISPLAY_DCP_BOOT_SET_MODE;
+    g_takeover_step = 5u;
     Status = AppleDisplayIbootSetMode(Platform, Timing, Color);
     if (!NT_SUCCESS(Status)) {
         return Status;
@@ -2086,6 +2559,7 @@ NTSTATUS AppleDisplayRtkitPlatformBoot(
 #else
     if (Platform->DcpepReady) {
 #endif
+        g_takeover_step = 6u;
         Status = AppleDisplayDcpepSwapStart(Platform, &Platform->SwapId);
         if (!NT_SUCCESS(Status)) {
             return Status;
@@ -2098,6 +2572,7 @@ NTSTATUS AppleDisplayRtkitPlatformBoot(
         (void)KeDelayExecutionThread(KernelMode, FALSE, &Delay);
     }
     Platform->BootStage = APPLE_DISPLAY_DCP_BOOT_SET_SURFACE;
+    g_takeover_step = 7u;
     Status = AppleDisplayIbootSetSurface(
         Platform, Platform->SurfaceDva, Platform->SurfaceStride,
         Platform->SurfaceWidth, Platform->SurfaceHeight);
@@ -2144,6 +2619,24 @@ NTSTATUS AppleDisplayRtkitPlatformQuiesce(
             return STATUS_DEVICE_BUSY;
         }
     }
+    /* Best-effort graceful shutdown of the OPTIONAL system endpoint.  A
+     * refusal is NOT a quiesce failure: the firmware stop below is what
+     * makes its buffer reclaimable either way, so an unhealthy system ep
+     * must never be able to wedge the display teardown. */
+    if (Platform->SystemAfkStarted &&
+        Platform->SystemAfk.afk.state == NTASI_AFK_STATE_STARTED &&
+        asi_dcp_afk_transport_shutdown(&Platform->SystemAfk) ==
+            NTASI_AFK_RUNTIME_OK) {
+        ULONG Attempt;
+
+        for (Attempt = 0; Attempt < APPLE_DISPLAY_RTKIT_POLL_LIMIT;
+             Attempt++) {
+            if (Platform->SystemAfk.afk.state != NTASI_AFK_STATE_SHUTDOWN_SENT ||
+                AppleDisplayPumpOne(Platform) != 0) {
+                break;
+            }
+        }
+    }
     if (Platform->DcpepReady) {
         asi_dcp_dcpep_runtime_stop(&Platform->Dcpep);
         Platform->DcpepReady = FALSE;
@@ -2183,6 +2676,15 @@ NTSTATUS AppleDisplayRtkitPlatformQuiesce(
             return STATUS_DEVICE_BUSY;
         }
     }
+    if (Platform->SystemAfkInitialized) {
+        /* Firmware is stopped; the system buffer cannot be referenced. */
+        (void)asi_dcp_afk_transport_mark_firmware_quiesced(
+            &Platform->SystemAfk);
+        if (asi_dcp_afk_transport_release(&Platform->SystemAfk) !=
+            ASI_DCP_AFK_TRANSPORT_OK) {
+            return STATUS_DEVICE_BUSY;
+        }
+    }
     /* Only the successful firmware-stop + RTKit barrier makes an uncertain
      * transaction's pages physically releasable. */
     EventCount = 0;
@@ -2196,6 +2698,7 @@ NTSTATUS AppleDisplayRtkitPlatformQuiesce(
     for (EventIndex = 0; EventIndex < EventCount; EventIndex++)
         AppleDisplayRtkitPlatformNotifySwap(Platform, &Events[EventIndex]);
     Platform->IbootAfkStarted = FALSE;
+    Platform->SystemAfkStarted = FALSE;
     Platform->Booted = FALSE;
     Platform->IbootReady = FALSE;
     Platform->DcpepAllocated = FALSE;
@@ -2219,6 +2722,9 @@ NTSTATUS AppleDisplayRtkitPlatformRelease(
         return STATUS_INVALID_PARAMETER;
     }
     if (!Platform->Initialized) {
+        if (AppleDisplayPlatformCursor.Owner == Platform)
+            RtlZeroMemory(&AppleDisplayPlatformCursor,
+                          sizeof(AppleDisplayPlatformCursor));
         RtlZeroMemory(Platform, sizeof(*Platform));
         return STATUS_SUCCESS;
     }

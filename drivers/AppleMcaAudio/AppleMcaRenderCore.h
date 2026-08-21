@@ -109,6 +109,44 @@ enum ntasi_mca_render_status {
 };
 
 /* ------------------------------------------------------------------------ */
+/*  Bring-up phase                                                          */
+/* ------------------------------------------------------------------------ */
+
+/*
+ * The speaker bring-up happens in two phases and they are compiled in, not
+ * configured.
+ *
+ *   PHASE_DRY_RUN   Everything runs: the client's audio is mixed onto the six
+ *                   amplifier slots, written into the DMA ring, and consumed
+ *                   by the transmit SERDES.  PORT_ENABLES_TX_DATA is never
+ *                   set and the amplifiers are never taken out of MUTE, so no
+ *                   current reaches a voice coil.  What the driver would have
+ *                   sent is readable through the render snapshot, which is how
+ *                   the data gets verified before anything is played.
+ *
+ *   PHASE_AUDIBLE   The same, plus the port connect and the amplifier
+ *                   ACTIVE transition.
+ *
+ * Compiled in rather than made a registry value because the difference between
+ * the two is "can this machine damage its own speakers", and that is not a
+ * decision a running system should be able to make about itself.  Moving to
+ * PHASE_AUDIBLE is a deliberate, separately reviewable edit; see
+ * SPEAKER_SAFETY.md section 7.
+ *
+ * Note that PHASE_AUDIBLE alone still produces nothing audible while
+ * NTASI_SPKSAFE_OUTPUT_AUTHORISED is 0: that gate pins the attenuation and
+ * this one decides whether the pins are connected at all.  They are
+ * independent on purpose, so neither can be flipped by accident while
+ * reviewing the other.
+ */
+#define NTASI_MCA_RENDER_PHASE_DRY_RUN 1
+#define NTASI_MCA_RENDER_PHASE_AUDIBLE 2
+
+#ifndef NTASI_MCA_RENDER_PHASE
+#define NTASI_MCA_RENDER_PHASE NTASI_MCA_RENDER_PHASE_DRY_RUN
+#endif
+
+/* ------------------------------------------------------------------------ */
 /*  The authorisation token                                                 */
 /* ------------------------------------------------------------------------ */
 
@@ -184,9 +222,15 @@ uint32_t ntasi_mca_render_serdes_offset(const struct ntasi_mca_render_desc *d);
 /* Number of TDM slots in the frame: bclk_ratio / slot_width. */
 uint32_t ntasi_mca_render_slots(const struct ntasi_mca_render_desc *d);
 
-/* Bytes per rendered frame: channels * (sample_bits / 8).  Note 24-bit samples
- * occupy three bytes on the bus but ADMAC moves whole words; see
- * ntasi_mca_render_admac_word_bytes(). */
+/*
+ * Bytes one rendered frame occupies IN MEMORY: channels * slot_width / 8.
+ *
+ * Not channels * sample_bits / 8.  A 24-bit sample is three bytes on the bus
+ * and four in memory, because the SERDES reads whole slot-width words and the
+ * DMA adapter's TX_LSB_PAD absorbs the difference.  Sizing a ring or a mix
+ * buffer from the bus figure would under-allocate by a quarter and misalign
+ * every frame after the first.
+ */
 uint32_t ntasi_mca_render_frame_bytes(const struct ntasi_mca_render_desc *d);
 
 /*
@@ -251,29 +295,52 @@ int ntasi_mca_render_build_serdes_plan(struct ntasi_mca_render_auth auth,
                                        ntasi_mca_render_write *out,
                                        size_t capacity, size_t *out_count);
 
+/* ------------------------------------------------------------------------ */
+/*  The port, split in two because the two halves are different decisions   */
+/* ------------------------------------------------------------------------ */
+
 /*
- * The switch-window port plumbing that makes the cluster's transmit data
- * actually leave the SoC.  Offsets are relative to the SWITCH window base for
- * PORT_* -- no: relative to the CLUSTER base, because PORT_ENABLES,
- * PORT_CLOCK_SEL and PORT_DATA_SEL live in the cluster page (0x600/0x604/0x608).
+ * The switch-window port plumbing, minus the one bit that connects the SERDES
+ * to the pins.  Offsets are relative to the CLUSTER base: PORT_ENABLES,
+ * PORT_CLOCK_SEL and PORT_DATA_SEL live in the cluster page at 0x600, 0x604
+ * and 0x608.
  *
  * Emits:
- *   PORT_DATA_SEL   write ntasi_mca_port_data_sel_txa(cluster)
+ *   PORT_DATA_SEL   write  ntasi_mca_port_data_sel_txa(cluster)
  *   PORT_CLOCK_SEL  modify ntasi_mca_port_clock_sel(cluster)
- *   PORT_ENABLES    modify CLOCKS|TX_DATA set
+ *   PORT_ENABLES    modify CLOCKS set, TX_DATA left alone
  *
- * PORT_ENABLES_TX_DATA is the bit that connects the SERDES to the pins.  It is
- * the last thing enabled and the first thing cleared, and it is emitted only
- * here, so there is exactly one place in the driver that can open the pin path.
+ * After this the transmit SERDES can run, the ADMAC can cycle, and periods can
+ * complete -- with nothing reaching an amplifier pin.  That is the whole of
+ * bring-up phase 1: the transport proves itself and the data the driver would
+ * have sent is readable through IOCTL_NTASI_MCA_GET_RENDER_SNAPSHOT.
  */
-int ntasi_mca_render_build_port_plan(struct ntasi_mca_render_auth auth,
-                                     const struct ntasi_mca_render_desc *d,
-                                     ntasi_mca_render_write *out,
-                                     size_t capacity, size_t *out_count);
+int ntasi_mca_render_build_port_clocks_plan(struct ntasi_mca_render_auth auth,
+                                            const struct ntasi_mca_render_desc *d,
+                                            ntasi_mca_render_write *out,
+                                            size_t capacity, size_t *out_count);
+
+/*
+ * PORT_ENABLES_TX_DATA, on its own, in a function that emits nothing else.
+ *
+ * This is the bit that connects the SERDES to the pins, and it is the single
+ * write that separates a machine which is provably rendering from a machine
+ * which is audible.  It is the last thing enabled and the first thing cleared.
+ *
+ * One write, one function, one caller -- asserted by
+ * tests/test_j414s_av_memory_contract.py.  Splitting it out of the port plan
+ * is what makes bring-up phase 1 a state the driver can actually be in rather
+ * than a comment asking somebody to be careful.
+ */
+int ntasi_mca_render_build_port_connect(struct ntasi_mca_render_auth auth,
+                                        const struct ntasi_mca_render_desc *d,
+                                        ntasi_mca_render_write *out);
 
 /* Clear PORT_ENABLES_TX_DATA.  Takes NO token: turning the amplifiers OFF must
  * never be gated on being allowed to turn them on, or a trip could not be
- * enforced.  This asymmetry is deliberate and is asserted by a test. */
+ * enforced.  This asymmetry is deliberate and is asserted by a test.  Safe to
+ * emit when the bit was never set, which is what makes the stop path identical
+ * in both bring-up phases. */
 void ntasi_mca_render_build_port_disable(const struct ntasi_mca_render_desc *d,
                                          ntasi_mca_render_write *out);
 
@@ -320,6 +387,62 @@ int ntasi_mca_render_serdes_enable(struct ntasi_mca_render_auth auth,
                                    ntasi_mca_render_write *out);
 void ntasi_mca_render_serdes_disable(const struct ntasi_mca_render_desc *d,
                                      ntasi_mca_render_write *out);
+
+/* ------------------------------------------------------------------------ */
+/*  Packet arbitration                                                      */
+/* ------------------------------------------------------------------------ */
+
+/*
+ * The verdict on one EvtAcxStreamSetRenderPacket call.
+ *
+ * ACX packet indices are monotonic and 0-based.  The OS releases the packet it
+ * has just finished writing, and "if there are no glitches, this packet should
+ * be (CurrentRenderPacket + 1)".  The driver's reply is how the OS learns it
+ * glitched, so the rules are worth stating once, here, where they can be
+ * tested -- rather than in the middle of a WDF callback where they cannot.
+ *
+ * Index arithmetic is unsigned and deliberately allowed to wrap: at 100
+ * packets a second a 32-bit counter turns over after about 497 days, and a
+ * comparison that stopped working then would be a fault nobody would ever
+ * diagnose.  Differences are taken modulo 2^32 and compared against the
+ * buffer depth, which is correct across the wrap.
+ */
+enum ntasi_mca_render_packet_verdict {
+    /* Accept it; this is the packet after the one being rendered, or one of
+     * the pre-rolled packets ahead of it. */
+    NTASI_MCA_RENDER_PACKET_OK = 0,
+    /* Already rendered, or being rendered right now.  STATUS_DATA_LATE_ERROR. */
+    NTASI_MCA_RENDER_PACKET_LATE,
+    /* Further ahead than the buffer can hold, so accepting it would mean
+     * overwriting audio that has not played.  STATUS_DATA_OVERRUN. */
+    NTASI_MCA_RENDER_PACKET_OVERRUN,
+    /* The stream already ended.  STATUS_INVALID_DEVICE_STATE. */
+    NTASI_MCA_RENDER_PACKET_AFTER_EOS,
+    /* A flag this driver does not implement.  STATUS_INVALID_PARAMETER. */
+    NTASI_MCA_RENDER_PACKET_BAD_FLAGS
+};
+
+/*
+ * KSSTREAM_HEADER_OPTIONSF_ENDOFSTREAM, restated because this file has no WDK.
+ * The driver C_ASSERTs the two against each other in the one translation unit
+ * that has both.
+ */
+#define NTASI_MCA_RENDER_PACKET_FLAG_EOS 0x00000200u
+
+/*
+ * `current_packet` is the packet being rendered now; `packet_count` is how
+ * many packets the WaveRT buffer holds.
+ *
+ * The "currently transferring" half of the late test is suppressed while
+ * current_packet is 0, and that is not an off-by-one: the OS pre-rolls packet
+ * 0 before the stream runs, so treating equality as late unconditionally would
+ * report a glitch on the first packet of every stream.  The case given up is a
+ * client that rewrites packet 0 while packet 0 is playing.
+ */
+int ntasi_mca_render_packet_verdict(uint32_t current_packet,
+                                    uint32_t packet_count,
+                                    bool eos_already_seen, uint32_t packet,
+                                    uint32_t flags);
 
 /* ------------------------------------------------------------------------ */
 /*  Format                                                                  */
@@ -370,5 +493,28 @@ int ntasi_mca_render_format_supported(uint32_t channels, uint32_t rate,
  */
 int ntasi_mca_render_map_stereo_to_amps(const int32_t *in, size_t frames,
                                         int32_t *out, size_t out_capacity);
+
+/*
+ * Per-slot peak and summed magnitude over one mapped period.
+ *
+ * This is the arithmetic behind bring-up phase 1's evidence: with a left-only
+ * test signal, slots 0, 2 and 4 must show a peak and slots 1, 3 and 5 must
+ * show exactly zero, which settles the channel order, the mapping and the
+ * container packing in one reading.
+ *
+ * Magnitudes are UNSIGNED, and that is not tidiness.  INT32_MIN has no
+ * positive counterpart in int32_t, so a peak computed into a signed type wraps
+ * to a negative number for the loudest possible sample -- reporting the
+ * fullest-scale input as the quietest, in exactly the check meant to catch a
+ * scaling mistake.  The negation is done in 64 bits for the same reason.
+ *
+ * `frames * channels` int32 samples are read.  Returns
+ * NTASI_MCA_RENDER_ERR_ARGUMENT on a null pointer or zero channel count, and
+ * NTASI_MCA_RENDER_ERR_GEOMETRY when channels exceeds
+ * NTASI_SPKSAFE_SPEAKER_COUNT or the sample count would overflow.
+ */
+int ntasi_mca_render_slot_levels(const int32_t *frames, size_t frame_count,
+                                 uint32_t channels, uint32_t *peak_out,
+                                 uint64_t *energy_out);
 
 #endif /* NTASI_APPLE_MCA_RENDER_CORE_H */

@@ -379,6 +379,20 @@ AppleBcmDartClientAcquire(PAPPLE_BCM_DART_CLIENT Client, uint32_t Rid,
     }
 
     /*
+     * The provider has committed the lease at this point. Record its token
+     * before doing any client-side geometry checks so every later failure is
+     * visible to AppleBcmDartClientClose and therefore sends RELEASE. Keeping
+     * Acquired false until the very end leaked RID 0x101 when a validation
+     * failed: the provider retained the lease, Close believed there was
+     * nothing to release, and every subsequent Bluetooth start received
+     * ERR_DUPLICATE.
+     */
+    Client->Token = reply.token;
+    Client->Acquired = TRUE;
+    Client->ReleaseConfirmed = FALSE;
+    Client->Rid = Rid;
+
+    /*
      * Cross-check the provider's self-described geometry against this build's
      * own constants. A provider that disagrees about the granule or the PA
      * width is not a provider this client knows how to talk to, and trusting
@@ -403,10 +417,6 @@ AppleBcmDartClientAcquire(PAPPLE_BCM_DART_CLIENT Client, uint32_t Rid,
     }
 
     Client->LastStep = (uint8_t)NTASI_DART_CLIENT_STEP_ACQUIRED;
-    Client->Token = reply.token;
-    Client->Acquired = TRUE;
-    Client->ReleaseConfirmed = FALSE;
-    Client->Rid = Rid;
     Client->PartitionBase = reply.partition_base;
     Client->PartitionLength = reply.partition_length;
     Client->MsiDoorbellIova = reply.msi_doorbell_iova;

@@ -13,10 +13,12 @@ Device Tree.
 
 | Question | Answer |
 |---|---|
-| Is there thermal protection on Windows today? | **Yes, as of this work.** In-kernel, in `drivers/AppleMcaAudio`. |
-| Is it fed real data yet? | **No.** The I/V sense capture path is not running. |
-| Can the driver make a sound today? | **No**, and no configuration change can make it. `NTASI_SPKSAFE_OUTPUT_AUTHORISED` is 0 in every shipped build, which pins the resting attenuation at ≈ −100 dB regardless of what any caller asks for. |
-| What is the single blocker? | The 12-channel I/V sense capture on MCA cluster 0. |
+| Is there thermal protection on Windows today? | **Yes.** In-kernel, in `drivers/AppleMcaAudio`. |
+| Is it fed real data yet? | **In code, yes.** The 12-channel I/V sense capture runs, and the amplifiers can now leave `SHUTDOWN` for `MUTE` with I/V sense powered up, which is what makes the samples measurements rather than zeros. Whether the sensors report what the channel map says is a hardware question and is still open. |
+| Can the driver make a sound today? | **No**, and no configuration change can make it. The build is compiled at bring-up phase 1 (`NTASI_MCA_RENDER_PHASE_DRY_RUN`), so the write that connects the transmit SERDES to the amplifier pins is not in the binary; and `NTASI_SPKSAFE_OUTPUT_AUTHORISED` is 0, which pins the resting attenuation at ≈ −100 dB regardless of what any caller asks for. |
+| Is there a render path at all? | **Yes**, implemented and built: ACX render circuit, TX SERDES, transmit ADMAC, stereo-to-six-amplifier mapping. Every step that could open the pin path requires a live authorisation token; every step that closes it requires none. |
+| So what does phase 1 actually do? | Mixes the client's audio onto the six amplifier slots, fills the DMA ring, and runs the transmit SERDES — into disconnected pins and muted amplifiers. What it would have sent is read back with `IOCTL_NTASI_MCA_GET_RENDER_SNAPSHOT` and checked by `tools/decode-apple-mca-render-snapshot.py`. |
+| What is the single blocker to audible output? | Phase 1 passing, then a human deciding. See §7. |
 | Has any of it run on hardware? | **No.** Everything here is host-tested only. |
 
 ---
@@ -387,8 +389,19 @@ wrong.
 | `drivers/AppleMcaAudio/AppleSpeakerSafetyCore.c` | fixed-point model, J414 constants, supervisor | 20 host test groups |
 | `drivers/AppleMcaAudio/AppleMcaSpeakerSafety.h` | driver-side contract | — |
 | `drivers/AppleMcaAudio/AppleMcaSpeakerSafety.c` | watchdog timer, I2C polling, DVC programming, panic | cross-compiles |
+| `drivers/AppleMcaAudio/AppleMcaSense.c` | the 12-channel I/V sense capture that feeds the model | cross-compiles |
+| `drivers/AppleMcaAudio/AppleMcaRenderCore.{c,h}` | the authorisation token, the TX register plans, the amplifier mapping | host tests |
+| `drivers/AppleMcaAudio/AppleMcaRender.c` | render orchestration and the per-period re-authorisation | cross-compiles |
+| `drivers/AppleMcaAudio/AppleMcaAcxRender.c` | the ACX render circuit | cross-compiles |
 | `drivers/AppleMcaAudio/tests/AppleSpeakerSafetyCoreTests.c` | incl. a double-precision reference model | passes |
-| `tests/test_j414s_av_memory_contract.py` | static fail-closed checks | 12 tests, pass |
+| `tests/test_j414s_av_memory_contract.py` | static fail-closed checks | 18 tests, pass |
+
+The static checks were strengthened rather than relaxed when the render path
+landed. Where they used to assert that no source anywhere could write
+`PWR_CTRL_ACTIVE`, they now assert that exactly one function can, that the call
+which reaches it takes a token, that the two calls which silence the amplifiers
+take none, that a token cannot be constructed anywhere outside its single
+authoriser, and that the authoriser has exactly one caller.
 
 The host tests check the fixed-point model against a `double` reimplementation
 of `types.rs` over 200 blocks (17 s of modelled audio) and require agreement
@@ -417,81 +430,134 @@ The thermal supervisor only ever makes the amplifiers *quieter* than these.
 
 ## 6. What is still missing
 
-**1. The I/V sense capture path is not running.** This is the whole blocker.
-`AppleMcaSafetySubmitSenseBlock()` exists and is waiting; nothing calls it.
-Until MCA cluster 0's receive side and ADMAC channel 1 are brought up and
-delivering 4096-frame blocks of 12-channel int16, the supervisor cannot arm,
-and because it cannot arm, no output is possible. **The protection is
-fail-closed, so "not finished" and "safe" are the same state here.**
-
-**2. Nothing has run on hardware.** Every claim above is host-tested or
+**1. Nothing has run on hardware.** Every claim above is host-tested or
 derived. The model's constants, the register map and the ADT decode are as good
-as evidence gets without a boot; the *behaviour* is unproven.
+as evidence gets without a boot; the *behaviour* is unproven. This is now the
+only thing between here and §7's first four items.
+
+**2. The channel map is inference, not a datasheet.** The 12-channel decode in
+§4 is a self-consistent pattern across four ADT instances. §3.4's
+sense-plausibility check is the runtime mitigation, and it is a floor rather
+than a proof.
 
 **3. No per-unit calibration.** The ADT's `speaker-thiele-small` per-unit
 resistances are unused. The model uses per-model constants, like Asahi.
 
-**4. No excursion model.** `speakersafetyd` models temperature only. Apple's
-own `spp3` Audio Unit also carries displacement parameters (`x_lim`), and
-neither Asahi nor this port implements excursion limiting. Mechanical
-protection is provided only indirectly, by the high-pass corners (800 Hz on
-tweeters, 2 Hz on woofers) and by the gain ceiling.
+**4. No excursion model, and therefore a hard floor.** `speakersafetyd` models
+temperature only. Apple's own `spp3` Audio Unit also carries displacement
+parameters (`x_lim`), and neither Asahi nor this port implements excursion
+limiting.
 
-**5. The interrupt path is not wired.** All the audio AIC lines are above 1019
+This matters more here than it does on Linux, because
+`ntasi_mca_render_map_stereo_to_amps()` sends the same wideband signal to the
+tweeters as to the woofers. Apple applies a crossover (800 Hz high-pass on
+tweeters, 2 Hz on woofers, §2.3); this driver does not, because the ADT does
+not describe it. Wideband content into a tweeter is an excursion risk that the
+thermal model cannot see.
+
+**Do not raise `NTASI_TAS2764_DVC_FLOOR` while the crossover is missing.** The
+mapping is only safe underneath it. The two are one decision, and the comment
+in `AppleMcaRender.c` says so at the point where somebody would be tempted.
+
+**5. `internal-bclk-loopback` does not mean what its name suggests, and the
+difference matters.** Both directions of MCA cluster 0 are programmed with
+`SERDES_CONF.SYNC_SEL = cluster + 1`, the cluster's own syncgen -- `mca.c` does
+that unconditionally for receive and transmit alike. The receive side is
+therefore clocked by the syncgen, not by the transmit SERDES, and the I/V sense
+capture runs with the transmit unit disabled.
+
+That is what makes bring-up phase 1 possible at all. Sense has to arm the
+supervisor before any render stream may start; if receive genuinely depended on
+transmit, the two would deadlock on each other.
+
+**6. The interrupt path is not wired.** All the audio AIC lines are above 1019
 and illegal as GSIVs under the GIC carrier; they need CSRT `ALI2` translation,
 which is another agent's work. Everything is designed to run by polling so this
-does not gate anything, but it means the amplifier fault line is currently
-sampled every 50 ms rather than delivered.
+does not gate anything, but it means the amplifier fault line is sampled every
+50 ms rather than delivered.
 
----
+## 7. The two-phase bring-up
 
-## 7. What would have to be true before any sound is played
+Speaker bring-up happens in two phases, and the phase is compiled in
+(`NTASI_MCA_RENDER_PHASE` in `AppleMcaRenderCore.h`), not configured. The
+difference between them is whether the binary contains the write that sets
+`PORT_ENABLES_TX_DATA` and the call that takes the amplifiers to `ACTIVE`. At
+`DRY_RUN` neither exists in the image, so no runtime state can reach them.
 
-All of the following, and this list is the answer to "can we test the
-speakers?" — the answer today is **no**.
+### Phase 1 — power up and render, play nothing
 
-1. **The I/V sense capture runs**, delivering 12-channel int16 blocks from MCA
-   cluster 0 RX, and the supervisor arms on real data.
-2. **The sense stream is proven correct**, not merely present:
-   `ntasi_spksafe_sense_proven()` returns true — i.e. all six current sensors
-   have measured real current — **and** somebody has looked at the numbers and
-   confirmed the channel map. An armed supervisor is *not* evidence of this;
-   see the boxed warning in §3.4. §3.4's plausibility check is a floor, not a
-   proof.
+Everything runs. The client's audio is mixed onto the six amplifier slots,
+written into the DMA ring, and consumed by the transmit SERDES. Periods
+complete. The thermal supervisor models real power from real I/V sense. The
+amplifiers are powered, clocked and **muted**, and the pin path is **not
+connected**.
 
-   Note the bootstrap: proving the sensors requires driving the speakers, and
-   driving them is what the protection is for. The only honest way out is that
-   the **first** output must be at a level that would be survivable with no
-   thermal model at all — the −20 dB floor, briefly — with somebody watching
-   the telemetry. That first step is a hardware decision, not a code change,
-   and it is item 7's to authorise.
-3. **The model has been observed on hardware to track a known stimulus**, at a
-   level far below anything audible, with the telemetry read back through
-   `IOCTL_NTASI_MCA_GET_TELEMETRY`. A driven-but-inaudible signal is enough to
-   validate the sense path and the model; it does not require playing music.
-4. **The watchdog has been observed to trip on hardware** — deliberately starve
-   the sense path and confirm the amplifiers go to `0xc9` and SDZ drops.
-5. **A human who has read this document and section 8 of
-   `drivers/AppleMcaAudio/README.md` decides what maximum output is acceptable**,
-   and sets the ACPI `_DSD` and registry opt-ins accordingly. Both currently
-   default closed and the ACPI half is not implemented at all.
-6. **`NTASI_SPKSAFE_OUTPUT_AUTHORISED` is changed from 0 to 1**, in
-   `AppleSpeakerSafetyCore.h`, deliberately and in its own reviewable change.
-   Until then the resting attenuation is pinned at the locked value and items
-   1–5 cannot produce an audible result no matter how they are configured.
-7. **The user explicitly authorises a listening test.** They have not.
+The data the driver would have sent is read back with
+`IOCTL_NTASI_MCA_GET_RENDER_SNAPSHOT` and checked by
+`tools/decode-apple-mca-render-snapshot.py`:
 
-Note the ordering: items 1–4 are engineering, and none of them require the
-speakers to produce an audible sound. The first genuinely audible event is
-gated behind items 6 and 7, and nothing in this tree should move it.
+```sh
+# arm, play a left-only test tone, read, verify
+decode-apple-mca-render-snapshot.py snapshot.bin --expect left
+```
+
+A left-only stimulus must produce signal in slots 0, 2 and 4 (left woofer 1,
+left tweeter, left woofer 2) and **exactly zero** in 1, 3 and 5. That single
+reading settles the channel order, the stereo mapping and the container packing
+together. The decoder refuses a snapshot whose `Phase` says the pin path was
+connected, because the point of the check is that it happens first.
+
+Phase 1 is complete when all of the following are true, and none of them
+requires the machine to make a sound:
+
+1. **The I/V sense capture runs on hardware**, delivering 12-channel int16
+   blocks from MCA cluster 0 RX, and the supervisor arms on real data. The
+   amplifiers are taken to `MUTE` with I/V sense powered up during device
+   start, which is what makes those samples measurements rather than zeros.
+2. **The sense stream is proven, not merely present.**
+   `ntasi_spksafe_sense_proven()` returns true and somebody has looked at the
+   numbers and confirmed the channel map. An armed supervisor is *not* evidence
+   of this; see the boxed warning in §3.4.
+
+   Note the bootstrap: proving the current sensors requires current, and
+   current requires driving. Phase 1 cannot close this item on its own. What it
+   *can* close is everything else, so that the first time a coil is driven, it
+   is the only unknown left.
+3. **The render data verifies** for left-only, right-only and silence.
+4. **The model has been observed to track a known stimulus** with the telemetry
+   read back through `IOCTL_NTASI_MCA_GET_TELEMETRY`.
+5. **The watchdog has been observed to trip** — deliberately starve the sense
+   path and confirm the amplifiers go to `0xc9` and SDZ drops.
+
+### Phase 2 — play on the speakers
+
+Only after phase 1. Moving to it means, in order:
+
+6. **A human who has read this document decides what maximum output is
+   acceptable**, and sets the ACPI `_DSD` and registry opt-ins accordingly.
+   Both default closed.
+7. **`NTASI_MCA_RENDER_PHASE` is changed to `NTASI_MCA_RENDER_PHASE_AUDIBLE`**,
+   deliberately and in its own reviewable change. This is what puts the pin
+   connect and the amplifier `ACTIVE` transition into the binary.
+8. **`NTASI_SPKSAFE_OUTPUT_AUTHORISED` is changed from 0 to 1**, in
+   `AppleSpeakerSafetyCore.h`, in a separate change again. Until then the
+   resting attenuation is pinned at the locked value, so even phase 2 is
+   inaudible.
+9. **The user explicitly authorises a listening test.**
+
+Items 7 and 8 are deliberately two changes rather than one. Item 7 connects the
+pins; item 8 unpins the volume. Reviewing either one should not silently
+approve the other.
+
+The first genuinely audible event is gated behind all of 6-9, and the first one
+should be at a level that would be survivable with no thermal model at all —
+the -20 dB floor, briefly — with somebody watching the telemetry.
 
 ### Explicitly not proposed
 
-A test plan that plays audio. Do not write one. The bring-up is observable end
-to end through telemetry, and "make a noise and see if it survives" is not a
-test, it is the failure mode.
-
----
+A phase-1 test plan that plays audio. There is no reason for one: phase 1 is
+observable end to end through the snapshot and the telemetry, and "make a noise
+and see if it survives" is not a test, it is the failure mode.
 
 ## 8. Licensing note
 

@@ -39,7 +39,7 @@ sum=$(shasum -a 256 "$PROBE" | cut -d' ' -f1)
 echo "probe   : v${want_ver} sha256=${sum:0:16}..." >&2
 
 "$HERE/guest-ps.sh" 'New-Item -ItemType Directory -Force -Path "C:\aurora\tools" | Out-Null' >/dev/null
-scp -q -o ConnectTimeout=10 "$PROBE" "${AURORA_GUEST:-j414s}:/C:/aurora/tools/agxw-memory-probe-v${want_ver}.exe"
+scp -q -o ConnectTimeout=10 "$PROBE" "${AURORA_GUEST:-j414s}:C:/aurora/tools/agxw-memory-probe-v${want_ver}.exe"
 
 out=$("$HERE/guest-ps.sh" "& '$remote' $* 2>&1 | Out-String -Width 4000")
 

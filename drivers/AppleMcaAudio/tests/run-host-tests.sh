@@ -85,7 +85,11 @@ build_and_run_multi "$compiler" mcarender \
     tests/AppleMcaRenderCoreTests.c -- -lm
 
 if command -v clang >/dev/null 2>&1; then
-    san="-fsanitize=address,undefined"
+    # -fno-sanitize-recover=undefined, and it is not decoration: without it
+    # UBSan PRINTS a diagnostic and carries on, the binary exits 0, and the
+    # suite reports a pass.  Every undefined-behaviour finding these builds
+    # have ever made was discarded that way.
+    san="-fsanitize=address,undefined -fno-sanitize-recover=undefined"
     build_and_run clang mca-sanitize     AppleMcaCore.c     AppleMcaCoreTests.c     $san
     build_and_run clang admac-sanitize   AppleAdmacCore.c   AppleAdmacCoreTests.c   $san
     build_and_run clang nco-sanitize     AppleNcoCore.c     AppleNcoCoreTests.c     $san
@@ -117,5 +121,15 @@ if [ -d "$m1n1_proxyclient" ] && [ -n "$adt" ] && [ -r "$adt" ]; then
 else
     printf 'apple-mca-audio: SKIP live-ADT contract (set AURORA_ADT_PATH)\n'
 fi
+
+# --- static fail-closed contracts and the phase-1 decoder ------------------
+# Both are pure Python over this checkout's own sources and need no hardware.
+# They run here, rather than only by hand, because build-apple-mca-audio-
+# package.sh gates the signed package on this script: a build whose safety
+# invariants no longer hold must not reach a machine with speakers attached to
+# it, and neither must a bring-up decoder that would mis-read the evidence
+# those speakers are judged by.
+python3 "$root/../../tests/test_j414s_av_memory_contract.py"
+python3 "$root/../../tests/test_apple_mca_render_snapshot_decoder.py"
 
 printf 'apple-mca-audio: all host tests passed\n'

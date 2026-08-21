@@ -21,81 +21,24 @@
  * == 1 for the same reason: the headset ring carries one electret, not two.
  * Publishing a stereo endpoint here would mean inventing a second channel.
  *
- * NOTHING HERE CAN RENDER.  The circuit type is AcxCircuitTypeCapture, there is
- * no render pin anywhere in this file, and EvtAcxStreamSetRenderPacket is left
- * NULL so a mistaken render request fails instead of being serviced.  The
- * headphone side of this same codec is reachable in hardware and is
- * deliberately absent from the software.
+ * NOTHING IN THIS FILE CAN RENDER.  The circuit type is AcxCircuitTypeCapture,
+ * there is no render pin anywhere in it, and EvtAcxStreamSetRenderPacket is
+ * left NULL so a mistaken render request fails instead of being serviced.
+ *
+ * The driver as a whole does have a render path -- the internal speakers, in
+ * AppleMcaAcxRender.c -- and keeping it in a different translation unit is
+ * what keeps the paragraph above true rather than aspirational.
+ *
+ * The headphone side of this same codec is reachable in hardware and is still
+ * deliberately absent from the software: the speaker render path drives the
+ * TAS2764 array on MCA cluster 0, not the CS42L84's line output.
  */
 
 #include <initguid.h>
 
 #include "AppleMcaAudio.h"
 
-/*
- * ks.h's DEFINE_GUIDSTRUCT expands through wdm.h's DEFINE_GUIDEX, which spells
- * the storage class `EXTERN_C const CDECL GUID name`.  CDECL is a windef.h
- * artefact of the x86 calling conventions and is defined nowhere in the ARM64
- * kernel headers, so every GUID declaration in ks.h fails to parse.  On ARM64
- * there is exactly one calling convention, so the correct expansion is empty.
- */
-#ifndef CDECL
-#define CDECL
-#endif
-
-/*
- * The pinned WDK ships no Include/km/ks.h, so the SDK's Include/shared copy is
- * what gets used, and that copy leans on Win32 spellings the kernel headers
- * never define.  They are supplied here rather than by pulling in windef.h,
- * which would drag the whole user-mode type system into a kernel translation
- * unit.  Identical to the shims AppleAopAudio needed; both are load-bearing.
- */
-#ifndef BOOL
-typedef int BOOL;
-#endif
-#ifndef FLOAT
-typedef float FLOAT;
-#endif
-typedef unsigned long DWORD;
-typedef unsigned short WORD;
-typedef unsigned char BYTE;
-#ifndef WINAPI
-#define WINAPI __stdcall
-#endif
-#ifndef CALLBACK
-#define CALLBACK __stdcall
-#endif
-#ifndef APIENTRY
-#define APIENTRY WINAPI
-#endif
-#ifndef MAX_PATH
-#define MAX_PATH 260
-#endif
-typedef struct tagRECT { LONG left; LONG top; LONG right; LONG bottom; } RECT;
-typedef struct tagSIZE { LONG cx; LONG cy; } SIZE;
-typedef struct tagPOINT { LONG x; LONG y; } POINT;
-typedef DWORD COLORREF;
-typedef unsigned int UINT;
-typedef int INT;
-#ifndef NEAR
-#define NEAR
-#endif
-#ifndef FAR
-#define FAR
-#endif
-typedef struct tagBITMAPINFOHEADER {
-    DWORD biSize;
-    LONG  biWidth;
-    LONG  biHeight;
-    WORD  biPlanes;
-    WORD  biBitCount;
-    DWORD biCompression;
-    DWORD biSizeImage;
-    LONG  biXPelsPerMeter;
-    LONG  biYPelsPerMeter;
-    DWORD biClrUsed;
-    DWORD biClrImportant;
-} BITMAPINFOHEADER;
+#include "AppleMcaKsCompat.h"
 
 #include <ks.h>
 /*
@@ -531,16 +474,29 @@ static NTSTATUS AppleMcaEvtStreamGetCapturePacket(ACXSTREAM Stream,
     if (ctx == NULL || ctx->Adapter == NULL || ctx->PacketCount == 0u)
         return STATUS_INVALID_DEVICE_STATE;
 
+    /*
+     * MONOTONIC, not modulo the packet count.  "The number advances with each
+     * captured buffer.  From the packet number the OS can derive the packet
+     * location within the audio buffer and can also derive the stream position
+     * of the packet relative to start of stream" -- so a wrapped index tells
+     * the OS the stream restarts every PacketCount packets, which is a
+     * position that walks backwards several times a second.
+     *
+     * The last captured packet is the one before the current one, exactly as
+     * Microsoft's own sample computes it.  Before anything has completed that
+     * underflows to 0xFFFFFFFF, and it is left that way deliberately: the OS
+     * is documented to call this after a packet-complete notification, and
+     * answering 0 would claim packet 0 holds captured audio when nothing has
+     * been captured at all.
+     */
     WdfSpinLockAcquire(ctx->Adapter->CaptureLock);
-    if (ctx->PacketsCompleted == 0ull) {
-        *LastCapturePacket = 0;
-    } else {
-        *LastCapturePacket =
-            (ULONG)((ctx->PacketsCompleted - 1ull) % ctx->PacketCount);
-    }
+    *LastCapturePacket = (ULONG)ctx->PacketsCompleted - 1u;
     *QPCPacketStart = ctx->LastPacketQpc;
     WdfSpinLockRelease(ctx->Adapter->CaptureLock);
 
+    /* FALSE: one period is delivered per poll tick, so there is never a second
+     * packet already waiting when this returns.  "If the driver returns FALSE,
+     * then capture is operating at real time." */
     *MoreData = FALSE;
     return STATUS_SUCCESS;
 }
@@ -552,8 +508,10 @@ static NTSTATUS AppleMcaEvtStreamGetCurrentPacket(ACXSTREAM Stream, PULONG Curre
     if (ctx == NULL || ctx->Adapter == NULL || ctx->PacketCount == 0u)
         return STATUS_INVALID_DEVICE_STATE;
 
+    /* The monotonic index of the packet being filled now; see the note in
+     * AppleMcaEvtStreamGetCapturePacket on why this is not reduced. */
     WdfSpinLockAcquire(ctx->Adapter->CaptureLock);
-    *CurrentPacket = (ULONG)(ctx->PacketsCompleted % ctx->PacketCount);
+    *CurrentPacket = (ULONG)ctx->PacketsCompleted;
     WdfSpinLockRelease(ctx->Adapter->CaptureLock);
     return STATUS_SUCCESS;
 }

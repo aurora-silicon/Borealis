@@ -833,6 +833,48 @@ static void test_j414s_swap_payload(void)
           "startup-clear A408 carries opaque black");
     config.clear_surfaces = false;
 
+    config.cursor_visible = true;
+    config.cursor_surface_id = 4u;
+    config.cursor_iova = UINT64_C(0x22344000);
+    config.cursor_width = 32u;
+    config.cursor_height = 24u;
+    config.cursor_stride = 128u;
+    config.cursor_src_x = 3u;
+    config.cursor_src_y = 4u;
+    config.cursor_dst_x = 0u;
+    config.cursor_dst_y = 0u;
+    config.cursor_rect_width = 29u;
+    config.cursor_rect_height = 20u;
+    check(asi_dcpep_swap_submit_v13_5_pack(&config, payload) == ASI_DCPEP_OK,
+          "A408 primary plus cursor packs");
+    check(test_get_u32le(payload + 0x104u) ==
+              ((UINT32_C(1) << ASI_DCPEP_SWAP_PRIMARY_SLOT) |
+               (UINT32_C(1) << (ASI_DCPEP_SWAP_PRIMARY_SLOT - 1u))),
+          "cursor enables only the second usable blend slot");
+    check(test_get_u32le(payload + 0x54u +
+                         4u * (ASI_DCPEP_SWAP_PRIMARY_SLOT - 1u)) == 4u,
+          "cursor surface id lands in zpos-1 slot");
+    check(test_get_u32le(payload + 0x64u +
+                         0x10u * (ASI_DCPEP_SWAP_PRIMARY_SLOT - 1u)) == 3u &&
+              test_get_u32le(payload + 0x64u +
+                             0x10u * (ASI_DCPEP_SWAP_PRIMARY_SLOT - 1u) +
+                             4u) == 4u &&
+              test_get_u32le(payload + 0xC4u +
+                             0x10u * (ASI_DCPEP_SWAP_PRIMARY_SLOT - 1u)) ==
+                  0u,
+          "cursor source crop and destination position are encoded");
+    check(test_get_u64le(payload + 0x468u +
+                         4u * ASI_DCPEP_IOSURFACE_V13_5_SIZE +
+                         8u * (ASI_DCPEP_SWAP_PRIMARY_SLOT - 1u)) ==
+              UINT64_C(0x22344000),
+          "cursor IOVA lands in zpos-1 slot");
+    config.cursor_dst_x = 3024u;
+    check(asi_dcpep_swap_submit_v13_5_validate(&config) ==
+              ASI_DCPEP_ERR_RANGE,
+          "cursor rectangle outside primary is rejected");
+    config.cursor_dst_x = 0u;
+    config.cursor_visible = false;
+
     /*
      * Regression pin over the whole payload.
      *

@@ -52,4 +52,23 @@ int ntasi_agx_dsd_parse_preboot_handoff_present(const void *arguments,
                                                 uint32_t argument_count,
                                                 uint32_t *present);
 
+/*
+ * The generic form of the two parsers above: unwrap _DSD, verify the standard
+ * device-properties UUID, and return the integer value of `name`.
+ *
+ * Named `agx` only because this file is where the ACPI package walker was
+ * first written; there is nothing GPU-specific in it, and
+ * drivers/AppleMcaAudio links this same translation unit rather than growing a
+ * second copy of a parser whose whole job is to fail closed on malformed
+ * firmware input.  The precedent is AppleIsp reusing AppleDartCore.c.
+ *
+ * Returns NTASI_AGX_DSD_MISSING when the property is absent, which callers
+ * must treat as "unknown" rather than as zero -- except where absence is
+ * itself the safe answer, which is a decision for the caller and not for this
+ * function.
+ */
+int ntasi_agx_dsd_parse_named_u32(const void *arguments, size_t arguments_size,
+                                  uint32_t argument_count, const char *name,
+                                  uint32_t *value);
+
 #endif

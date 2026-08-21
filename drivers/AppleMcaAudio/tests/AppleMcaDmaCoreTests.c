@@ -122,8 +122,12 @@ static void test_init_rejects_playback_channels(void)
 
     /*
      * THE test.  Channel 0 is cluster 0's MEM_TO_DEV channel: the six
-     * amplifiers.  Nothing in this driver may start it, and the ring is the
-     * only thing that builds descriptors, so refusing here is a real gate.
+     * amplifiers.  A ring configured for capture may never end up on it, and
+     * the ring is the only thing that builds descriptors, so refusing here is
+     * a real gate.  Since the render path exists, the gate is `playback`
+     * disagreeing with the channel's parity rather than the parity alone --
+     * which is the stronger check of the two, because it also catches a render
+     * config pointed at a capture channel.
      */
     cfg.channel = 0u;
     check(ntasi_mca_ring_init(&ring, &cfg) == NTASI_MCA_DMA_ERR_DIRECTION);
@@ -143,6 +147,36 @@ static void test_init_rejects_playback_channels(void)
     /* A channel the controller does not have. */
     cfg.channel = 17u;
     check(ntasi_mca_ring_init(&ring, &cfg) == NTASI_MCA_DMA_ERR_ARGUMENT);
+}
+
+static void test_init_direction_is_symmetric(void)
+{
+    struct ntasi_mca_ring ring;
+    struct ntasi_mca_ring_cfg cfg;
+
+    init_sense_cfg(&cfg);
+    cfg.playback = true;
+    cfg.frame_bytes = 6u * 4u; /* six amplifier slots of int32 */
+    cfg.period_bytes = 512u * cfg.frame_bytes;
+
+    /* Channel 0 is cluster 0's transmit channel and is now legal -- but only
+     * because the caller said so. */
+    cfg.channel = 0u;
+    check(ntasi_mca_ring_init(&ring, &cfg) == NTASI_MCA_DMA_OK);
+
+    /* And the mirror image: a render config on a capture channel is refused
+     * just as firmly.  This half did not exist before there was a render path
+     * and is the reason the direction is a field rather than a derivation. */
+    cfg.channel = 1u;
+    check(ntasi_mca_ring_init(&ring, &cfg) == NTASI_MCA_DMA_ERR_DIRECTION);
+    cfg.channel = 11u;
+    check(ntasi_mca_ring_init(&ring, &cfg) == NTASI_MCA_DMA_ERR_DIRECTION);
+
+    /* A zeroed cfg means capture, so a struct that arrived by memset can never
+     * accidentally describe the amplifiers. */
+    cfg.playback = false;
+    cfg.channel = 0u;
+    check(ntasi_mca_ring_init(&ring, &cfg) == NTASI_MCA_DMA_ERR_DIRECTION);
 }
 
 static void test_init_geometry_checks(void)
@@ -381,6 +415,7 @@ int main(void)
     test_ttbr_encoding();
     test_iova_window_fits_one_l2_table();
     test_init_rejects_playback_channels();
+    test_init_direction_is_symmetric();
     test_init_geometry_checks();
     test_submit_walks_the_buffer_and_stays_inside_it();
     test_reclaim_accounting();

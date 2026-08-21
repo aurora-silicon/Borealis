@@ -6,9 +6,15 @@
  * AppleMcaAudio private IOCTL surface.
  *
  * The whole point of this surface is evidence: it lets the hardware test order
- * in drivers/AppleMcaAudio/README.md section 12 be executed and recorded without
- * making a sound.  There is deliberately no IOCTL that unmutes an amplifier or
- * starts DMA.
+ * in drivers/AppleMcaAudio/README.md be executed and recorded without making a
+ * sound.  There is deliberately no IOCTL that unmutes an amplifier, connects
+ * the pin path, or starts DMA.
+ *
+ * The render snapshot below is the one that closes bring-up phase 1.  It
+ * returns the six-channel amplifier-slot data the driver would have sent, so
+ * the mapping, the scaling and the channel order can be verified byte for byte
+ * against a known input -- on a machine whose pin path is not connected and
+ * whose amplifiers are muted.
  */
 
 #ifndef CTL_CODE
@@ -43,6 +49,18 @@
  */
 #define IOCTL_NTASI_MCA_GET_CAPTURE_STATE                                                \
     CTL_CODE(NTASI_MCA_DEVICE_TYPE, 0x803, METHOD_BUFFERED, FILE_READ_ACCESS)
+
+/*
+ * Arm a one-shot capture of the next mixed render period.  No input; the reply
+ * is a NTASI_MCA_RENDER_SNAPSHOT whose Valid field is 0 until the refill has
+ * filled it.  Arming does not start, stop or change anything on the hardware.
+ */
+#define IOCTL_NTASI_MCA_ARM_RENDER_SNAPSHOT                                              \
+    CTL_CODE(NTASI_MCA_DEVICE_TYPE, 0x804, METHOD_BUFFERED, FILE_READ_ACCESS)
+
+/* Read the most recently captured render period. */
+#define IOCTL_NTASI_MCA_GET_RENDER_SNAPSHOT                                              \
+    CTL_CODE(NTASI_MCA_DEVICE_TYPE, 0x805, METHOD_BUFFERED, FILE_READ_ACCESS)
 
 #define NTASI_MCA_TELEMETRY_VERSION 1u
 #define NTASI_MCA_AMP_COUNT 6u
@@ -142,5 +160,73 @@ typedef struct _NTASI_MCA_CAPTURE_REPORT {
     UCHAR   SafetyArmed;
     UCHAR   AcxCircuitCreated;
 } NTASI_MCA_CAPTURE_REPORT, *PNTASI_MCA_CAPTURE_REPORT;
+
+/* ---------------------------------------------------------- render evidence */
+
+/*
+ * One period of the six-channel data the driver mapped onto the amplifier
+ * slots, exactly as it was written into the DMA ring.
+ *
+ * 512 frames is one DMA period, which is 10.67 ms at 48 kHz.  The whole
+ * structure is a little over 12 KiB, which is small enough for METHOD_BUFFERED
+ * and large enough to hold a complete period -- a partial one would leave the
+ * verifier unable to tell a mapping bug from a capture that started mid-frame.
+ *
+ * Slot order is the amplifier order the live ADT pins:
+ *
+ *   0 left woofer 1   1 right woofer 1
+ *   2 left tweeter    3 right tweeter
+ *   4 left woofer 2   5 right woofer 2
+ *
+ * so a left-only stereo input must produce non-zero samples in slots 0, 2 and 4
+ * and exact zeros in 1, 3 and 5.  That single check settles the channel order,
+ * the mapping and the container packing at once.
+ */
+#define NTASI_MCA_RENDER_SNAPSHOT_VERSION 1u
+#define NTASI_MCA_RENDER_SNAPSHOT_CHANNELS 6u
+#define NTASI_MCA_RENDER_SNAPSHOT_FRAMES 512u
+
+typedef struct _NTASI_MCA_RENDER_SNAPSHOT {
+    ULONG Version;              /* NTASI_MCA_RENDER_SNAPSHOT_VERSION */
+    ULONG Size;                 /* sizeof(NTASI_MCA_RENDER_SNAPSHOT) */
+
+    /*
+     * The compiled bring-up phase: 1 dry run, 2 audible.  A verifier that sees
+     * anything other than 1 here is looking at a machine whose transmit SERDES
+     * is connected to its amplifier pins.
+     */
+    ULONG Phase;
+    ULONG PortConnected;        /* PORT_ENABLES_TX_DATA; 0 in phase 1 */
+    ULONG AmpsOutputActive;     /* PWR_CTRL ACTIVE; 0 in phase 1 */
+
+    ULONG Valid;                /* 0 until a period has been captured */
+    ULONG FrameCount;           /* frames in Samples[]; 0 when !Valid */
+    ULONG Channels;             /* always NTASI_MCA_RENDER_SNAPSHOT_CHANNELS */
+    ULONG SampleRate;
+    ULONG ValidBitsPerSample;   /* 24, left-justified in a 32-bit container */
+
+    ULONG64 SequenceNumber;     /* which mixed period this was, from stream start */
+
+    /* Running totals for the whole stream, so "nothing is arriving" and "the
+     * mapping is wrong" are distinguishable without reading Samples[]. */
+    ULONG64 FramesWritten;
+    ULONG   Underruns;          /* refills that found no client data */
+    ULONG   AuthDenied;         /* refills the thermal supervisor refused */
+
+    /*
+     * Per-slot peak and summed magnitude over the captured period.  Enough on
+     * their own to see the left/right split without reading Samples[].
+     *
+     * Unsigned: these are magnitudes, and INT32_MIN's magnitude is 2^31, which
+     * does not fit in a LONG.  A signed peak would report the loudest possible
+     * sample as the quietest.
+     */
+    ULONG   ChannelPeak[NTASI_MCA_RENDER_SNAPSHOT_CHANNELS];
+    ULONG64 ChannelEnergy[NTASI_MCA_RENDER_SNAPSHOT_CHANNELS];
+
+    /* Interleaved, FrameCount frames of Channels samples. */
+    LONG Samples[NTASI_MCA_RENDER_SNAPSHOT_FRAMES *
+                 NTASI_MCA_RENDER_SNAPSHOT_CHANNELS];
+} NTASI_MCA_RENDER_SNAPSHOT, *PNTASI_MCA_RENDER_SNAPSHOT;
 
 #endif /* NTASI_APPLE_MCA_IOCTL_H */

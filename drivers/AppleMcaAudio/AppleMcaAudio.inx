@@ -2,27 +2,42 @@
 ;
 ; AppleMcaAudio -- J414s (M2 Pro / T6020) MCA audio complex.
 ;
-; This driver now publishes an audio endpoint, so its Class is MEDIA rather than
-; System.  The endpoint is CAPTURE ONLY, and it is the headset microphone on the
-; 3.5 mm jack: the ACX circuit is created with AcxCircuitTypeCapture, there is no
-; render pin anywhere in the binary, and no MEM_TO_DEV DMA channel is ever
-; started.  Installing this package cannot make a sound.
+; This driver publishes audio endpoints, so its Class is MEDIA rather than
+; System.  There are two, and they are not equivalent:
 ;
-; The circuit is only created once the CS42L84 has answered on i2c2 AND the SIO
-; DART's SID-2 domain has been installed.  A boot on which either fails leaves
-; the device started with telemetry available and NO microphone published, which
-; is deliberate: a capture endpoint that returns silence would be selected as the
-; default microphone and would fail with no error anywhere.
+;   * the headset microphone on the 3.5 mm jack, always published once the
+;     CS42L84 has answered on i2c2 and the SIO DART's SID-2 domain is up;
+;   * the internal speakers, published ONLY when both render opt-ins are
+;     present.  With this package as shipped they are not, so no speaker
+;     endpoint appears at all.
 ;
-; The internal speakers are a separate matter entirely; see the render gate
-; below and drivers/AppleMcaAudio/README.md.
+; INSTALLING THIS PACKAGE CANNOT MAKE A SOUND, and not because the render path
+; is missing -- it is implemented and it runs.  This binary is compiled at
+; speaker bring-up phase 1, which means the write that sets
+; PORT_ENABLES_TX_DATA -- the bit connecting the transmit SERDES to the
+; amplifier pins -- is not in it at all.  The audio is still mixed onto the six
+; amplifier slots and pushed through the DMA and the SERDES, into pins that go
+; nowhere and amplifiers that stay muted, so that the data can be read back and
+; verified before anything is ever driven.
+;
+; A second, independent gate stands behind that one:
+; NTASI_SPKSAFE_OUTPUT_AUTHORISED is compiled in as 0, and while it is, the
+; thermal supervisor pins every amplifier near -100 dB regardless of what any
+; caller asks for.  No value in this file, no ACPI property and no IOCTL can
+; change either.
+;
+; A boot on which the jack codec or the DART fails leaves the device started
+; with telemetry available and NO microphone published, which is deliberate: a
+; capture endpoint that returns silence would be selected as the default
+; microphone and would fail with no error anywhere.  The speaker endpoint is
+; withheld for the same reason.
 
 [Version]
 Signature = "$WINDOWS NT$"
 Class = MEDIA
 ClassGuid = {4D36E96C-E325-11CE-BFC1-08002BE10318}
 Provider = %ProviderName%
-DriverVer = 07/30/2026,0.2.0.0
+DriverVer = 07/30/2026,0.3.0.0
 CatalogFile = AppleMcaAudio.cat
 PnpLockdown = 1
 
@@ -59,18 +74,27 @@ StartType = 3
 ErrorControl = 1
 ServiceBinary = %13%\AppleMcaAudio.sys
 
-; The render gate.  AllowSpeakerRender must be 1 *and* the ACPI _DSD opt-in must
-; be present *and* the in-driver voice-coil thermal supervisor must be armed and
-; current before this driver would ever unmute an amplifier or start a transmit
-; DMA channel.  None of the three is satisfied by this package: the value is
-; written as 0 on purpose, the ACPI half is not implemented in this build at
-; all, and the supervisor is fed by a sense stream captured while the amplifiers
-; are in shutdown, which proves the transport and not the sensors.
+; The registry half of the render gate.  Written as 0 on purpose.
 ;
-; DO NOT set this to 1 without reading drivers/AppleMcaAudio/README.md section 8 and
-; drivers/AppleMcaAudio/README.md, "What arming does and does not prove".  The
-; amplifiers power on at maximum analog gain with zero digital attenuation and
-; sustained output can permanently destroy the voice coils.
+; In bring-up phase 1 -- which is what this binary is -- setting it to 1 does
+; not make the machine audible; it enables the DRY RUN.  The speaker endpoint
+; appears, Windows makes it the default playback device, and everything on the
+; machine plays into a transmit path whose pins are not connected.  That is
+; deliberate: audio has to be flowing for there to be anything to verify.  It
+; also means a machine left this way looks exactly like one whose audio is
+; broken, so do not set it and walk away.
+;
+; Setting it to 1 does not by itself publish a speaker endpoint: the ACPI _DSD
+; property ntasp,mca-allow-render must also be present, and AOPA's sibling
+; MCA.asl does not set it.  Even with both, the thermal supervisor must be
+; armed and holding a current lease before a single period can be handed to the
+; amplifiers, and NTASI_SPKSAFE_OUTPUT_AUTHORISED must have been changed from 0
+; in a separate, reviewed edit before any of it is audible.
+;
+; DO NOT set this to 1 without reading drivers/AppleMcaAudio/SPEAKER_SAFETY.md
+; section 7 and the "What arming does and does not prove" box in section 3.4.
+; The amplifiers power on at maximum analog gain with zero digital attenuation,
+; and sustained output can permanently destroy the voice coils.
 [AppleMcaAudio_Install.NT.AddReg]
 HKR,, AllowSpeakerRender, %REG_DWORD%, 0
 
@@ -86,5 +110,5 @@ REG_DWORD = 0x00010001
 ProviderName = "Aurora Silicon"
 ManufacturerName = "Aurora Silicon"
 DiskName = "Aurora Silicon Apple MCA audio driver"
-AppleMcaAudio.DeviceDesc = "Apple MCA Audio Complex (headset microphone)"
-AppleMcaAudio.ServiceDesc = "Apple MCA audio capture driver"
+AppleMcaAudio.DeviceDesc = "Apple MCA Audio Complex"
+AppleMcaAudio.ServiceDesc = "Apple MCA audio driver"

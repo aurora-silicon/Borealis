@@ -33,5 +33,29 @@ $script"
 # UTF-16LE + base64, the encoding powershell -EncodedCommand expects.
 encoded=$(printf '%s' "$script" | iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\n')
 
-timeout "$TIMEOUT" ssh "${SSH_OPTS[@]}" "$HOST" \
-  "powershell -NoProfile -NonInteractive -EncodedCommand $encoded" 2>/dev/null
+# -EncodedCommand rides the Windows command line, which caps out around 8191
+# characters. UTF-16LE+base64 inflates a script ~2.7x, so anything over ~3KB of
+# PowerShell silently dies with "The command line is too long." -- and because
+# this helper discards stderr, the caller sees EMPTY OUTPUT and reads it as
+# "nothing to do". That is exactly how a deploy reported success while leaving
+# the driver unloadable. Above the limit, ship the script as a FILE instead.
+if [ "${#encoded}" -lt 7000 ]; then
+  timeout "$TIMEOUT" ssh "${SSH_OPTS[@]}" "$HOST" \
+    "powershell -NoProfile -NonInteractive -EncodedCommand $encoded" 2>/dev/null
+else
+  local_tmp=$(mktemp -t aurora-ps)
+  remote="C:/Windows/Temp/aurora-ps-$$.ps1"
+  # BOM so PowerShell reads it as UTF-8 regardless of the guest's code page.
+  printf '\xef\xbb\xbf%s' "$script" > "$local_tmp"
+  if ! timeout "$TIMEOUT" scp "${SSH_OPTS[@]}" -q "$local_tmp" "$HOST:$remote" >/dev/null 2>&1; then
+    rm -f "$local_tmp"
+    echo "guest-ps.sh: failed to stage script on the guest" >&2
+    exit 3
+  fi
+  rm -f "$local_tmp"
+  timeout "$TIMEOUT" ssh "${SSH_OPTS[@]}" "$HOST" \
+    "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $remote" 2>/dev/null
+  rc=$?
+  timeout 30 ssh "${SSH_OPTS[@]}" "$HOST" "del /q \"${remote//\//\\}\"" >/dev/null 2>&1 || true
+  exit $rc
+fi

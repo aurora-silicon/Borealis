@@ -34,7 +34,10 @@ run_suite() {
 
     if command -v clang >/dev/null 2>&1; then
         # shellcheck disable=SC2086
-        clang $CFLAGS -fsanitize=address,undefined "$root/$core" $extra \
+        # -fno-sanitize-recover=undefined: UBSan otherwise prints its
+        # diagnostic, returns 0, and the suite calls that a pass.
+        clang $CFLAGS -fsanitize=address,undefined \
+            -fno-sanitize-recover=undefined "$root/$core" $extra \
             "$root/tests/${core%.c}Tests.c" -o "$out/$name-sanitize"
         "$out/$name-sanitize"
     fi

@@ -246,23 +246,7 @@ TestSharedSidIsNotIsolation(void)
 }
 
 
-/* ------------------------------------------------------------------ *
- * Configuration save/restore around the driver's own function-level reset.
- *
- * These cover the regression that took an unhandled synchronous external
- * abort on a live J414s: the driver issued an FLR, which returns PCI
- * configuration space to its defaults, and then read BAR0 + 0x415c through a
- * function whose COMMAND register the reset had just cleared to 0x0000.
- *
- * The measured evidence the numbers below are pinned to:
- *   Wi-Fi (fn0) and the SD reader, both started normally: COMMAND == 1030
- *     decimal == 0x0406 == MEMORY_SPACE | BUS_MASTER | INTX_DISABLE.
- *   Both root ports: 1031 decimal == 0x0407, the same plus IO_SPACE, which is
- *     what a bridge looks like -- an independent check that these really are
- *     decimal COMMAND values and not something else.
- *   Bluetooth (fn1) at the moment of the abort: COMMAND == 0, MSI disabled,
- *     MSI address 0x0 -- i.e. exactly PCIe's post-FLR defaults.
- * ------------------------------------------------------------------ */
+/* PCI COMMAND values measured on the physical endpoints and root ports. */
 
 #define TEST_CMD_MEASURED_HEALTHY   0x0406u  /* 1030 decimal, fn0 and SD */
 #define TEST_CMD_MEASURED_BRIDGE    0x0407u  /* 1031 decimal, root ports */
@@ -319,129 +303,6 @@ TestCommandRepairRestoresEverythingTheFunctionNeeds(void)
      * the write, or it silently clears errors the platform may still need.
      */
     assert((AppleBcmBtCommandWithMemoryDecode(0xffff0000u) >> 16) == 0u);
-}
-
-static void
-TestRestoreOrderCoversEveryDwordExactlyOnce(void)
-{
-    uint32_t order[APPLE_BCM_BT_CONFIG_SNAPSHOT_DWORDS];
-    int seen[APPLE_BCM_BT_CONFIG_SNAPSHOT_DWORDS] = { 0 };
-    size_t count;
-    size_t i;
-
-    count = AppleBcmBtBuildConfigRestoreOrder(order, sizeof(order) /
-                                                     sizeof(order[0]));
-    assert(count == APPLE_BCM_BT_CONFIG_SNAPSHOT_DWORDS);
-
-    for (i = 0; i < count; i++) {
-        assert(order[i] % 4u == 0u);
-        assert(order[i] < APPLE_BCM_BT_CONFIG_SNAPSHOT_BYTES);
-        assert(seen[order[i] / 4u] == 0);
-        seen[order[i] / 4u] = 1;
-    }
-    for (i = 0; i < APPLE_BCM_BT_CONFIG_SNAPSHOT_DWORDS; i++)
-        assert(seen[i] == 1);
-}
-
-static size_t
-TestFindRestoreStep(const uint32_t *Order, size_t Count, uint32_t Offset)
-{
-    size_t i;
-
-    for (i = 0; i < Count; i++)
-        if (Order[i] == Offset)
-            return i;
-    assert(0);
-    return 0;
-}
-
-static void
-TestRestoreOrderPutsBarsBeforeCommand(void)
-{
-    uint32_t order[APPLE_BCM_BT_CONFIG_SNAPSHOT_DWORDS];
-    size_t count = AppleBcmBtBuildConfigRestoreOrder(
-        order, sizeof(order) / sizeof(order[0]));
-    size_t command = TestFindRestoreStep(order, count,
-                                         APPLE_BCM_BT_CFG_COMMAND);
-    size_t bar;
-
-    /*
-     * pci_restore_config_space() (pci.c:1804-1805): "Restore BARs before the
-     * command register." Enabling the decode first would leave a window in
-     * which the function claims addresses it has not been told about yet.
-     */
-    for (bar = 0x10u; bar <= 0x24u; bar += 4u)
-        assert(TestFindRestoreStep(order, count, (uint32_t)bar) < command);
-}
-
-static void
-TestRestoreOrderPutsCapabilitiesBeforeDecodesComeBack(void)
-{
-    uint32_t order[APPLE_BCM_BT_CONFIG_SNAPSHOT_DWORDS];
-    size_t count = AppleBcmBtBuildConfigRestoreOrder(
-        order, sizeof(order) / sizeof(order[0]));
-    size_t command = TestFindRestoreStep(order, count,
-                                         APPLE_BCM_BT_CFG_COMMAND);
-    uint32_t offset;
-
-    /*
-     * The MSI capability lives in 0x40..0xfc and the FLR blanks it, which is
-     * the other half of the measured damage (fn1 came back with MSI disabled
-     * and a zero message address). Restoring it before COMMAND.BUS_MASTER
-     * returns means the function cannot emit a message with a half-restored
-     * capability.
-     */
-    for (offset = APPLE_BCM_BT_CFG_FIRST_CAP_OFFSET;
-         offset < APPLE_BCM_BT_CONFIG_SNAPSHOT_BYTES; offset += 4u)
-        assert(TestFindRestoreStep(order, count, offset) < command);
-}
-
-static void
-TestRestoreOrderEndsOnTheReadOnlyIdentityDword(void)
-{
-    uint32_t order[APPLE_BCM_BT_CONFIG_SNAPSHOT_DWORDS];
-    size_t count = AppleBcmBtBuildConfigRestoreOrder(
-        order, sizeof(order) / sizeof(order[0]));
-
-    assert(order[count - 1u] == APPLE_BCM_BT_CFG_VENDOR_DEVICE);
-}
-
-static void
-TestRestoreOrderRefusesAShortBuffer(void)
-{
-    uint32_t order[APPLE_BCM_BT_CONFIG_SNAPSHOT_DWORDS];
-
-    assert(AppleBcmBtBuildConfigRestoreOrder(order, 0u) == 0u);
-    assert(AppleBcmBtBuildConfigRestoreOrder(
-               order, APPLE_BCM_BT_CONFIG_SNAPSHOT_DWORDS - 1u) == 0u);
-    assert(AppleBcmBtBuildConfigRestoreOrder(NULL, sizeof(order) /
-                                                   sizeof(order[0])) == 0u);
-}
-
-static void
-TestRestoreNeverReplaysInitiateFlr(void)
-{
-    /* A plausible capability offset for this part; the value is arbitrary,
-     * the arithmetic is what matters. */
-    const uint32_t pcieCap = 0x70u;
-    const uint32_t devControl = pcieCap + APPLE_BCM_BT_PCIE_DEVICE_CONTROL;
-
-    /* Initiate FLR is masked out of the Device Control dword... */
-    assert(AppleBcmBtSanitizeConfigRestoreValue(devControl, 0xffffffffu,
-                                                pcieCap) ==
-           (0xffffffffu & ~(uint32_t)APPLE_BCM_BT_PCIE_INITIATE_FLR));
-    /* ...and only out of that dword. The neighbouring ones, and the same bit
-     * position in any other register, are untouched. */
-    assert(AppleBcmBtSanitizeConfigRestoreValue(devControl - 4u, 0xffffffffu,
-                                                pcieCap) == 0xffffffffu);
-    assert(AppleBcmBtSanitizeConfigRestoreValue(devControl + 4u, 0xffffffffu,
-                                                pcieCap) == 0xffffffffu);
-    /* With no PCI Express capability found, nothing is filtered at all. */
-    assert(AppleBcmBtSanitizeConfigRestoreValue(devControl, 0xffffffffu, 0u) ==
-           0xffffffffu);
-    /* A value that never had the bit set is returned bit-identical. */
-    assert(AppleBcmBtSanitizeConfigRestoreValue(devControl, 0x0000102fu,
-                                                pcieCap) == 0x0000102fu);
 }
 
 static void
@@ -585,12 +446,6 @@ main(void)
     TestMeasuredCommandValuesDecodeAsClaimed();
     TestMemoryDecodeCheckReadsCommandNotStatus();
     TestCommandRepairRestoresEverythingTheFunctionNeeds();
-    TestRestoreOrderCoversEveryDwordExactlyOnce();
-    TestRestoreOrderPutsBarsBeforeCommand();
-    TestRestoreOrderPutsCapabilitiesBeforeDecodesComeBack();
-    TestRestoreOrderEndsOnTheReadOnlyIdentityDword();
-    TestRestoreOrderRefusesAShortBuffer();
-    TestRestoreNeverReplaysInitiateFlr();
     TestAllOnesIsTreatedAsAbsentNotAsData();
     TestCreateTransferCarriesVirtualAndSync();
     TestDestroyRingMessagesMatchTheReference();

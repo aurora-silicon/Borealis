@@ -6,8 +6,13 @@
 # the .sys is Authenticode-signed on the host first, then WinPE's makecat
 # hashes the signed binary into the catalog.
 #
-# NOTE: this package cannot make sound.  See drivers/AppleMcaAudio/README.md
-# and drivers/AppleMcaAudio/README.md section 8 before changing that.
+# NOTE: this package cannot make sound, and that is not an accident of
+# configuration.  The render path exists and runs, but four independent gates
+# stand in front of it and the last one -- NTASI_SPKSAFE_OUTPUT_AUTHORISED --
+# is compiled in as 0, which pins every amplifier near -100 dB inside the
+# thermal supervisor.  No ACPI property, registry value or IOCTL can change
+# that.  Read drivers/AppleMcaAudio/SPEAKER_SAFETY.md section 7 before
+# changing it.
 set -euo pipefail
 
 script_dir=${0:A:h}

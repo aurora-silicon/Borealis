@@ -48,16 +48,28 @@
  * on which both can be fixed at once.  sdport keeps the SD protocol, the child
  * PDO enumeration that inbox sdstor.sys binds, power management and crashdump.
  *
- * WHAT THIS DRIVER DELIBERATELY DOES NOT DO, IN ITS FIRST REVISION
- * ===============================================================
+ * HOW IT MOVES DATA
+ * =================
  *
- *   - No DMA.  Every transfer is PIO through the 32-bit Buffer Data Port.
- *     dart-apcie1's reset state has never been read back (see the AppleSdhc
- *     README, section 7 item 3): if it resets fail-closed, every DMA from this
- *     device faults silently and the first hardware run would be debugging two
- *     unknowns at once.  PIO removes the IOMMU from the critical path entirely,
- *     so the first run tests the access-width fix and nothing else.  It is
- *     slow, and it is meant to be replaced once the DART is characterised.
+ * The GL9755 is requester ID 0x200 behind dart-apcie1, a separate IOMMU from
+ * Wi-Fi/BT, and SDPORT's scatter/gather addresses are not mapped into it.  So
+ * the driver puts that one stream into full bypass at slot init, after a
+ * read-only probe proves the stream is one it may take over and with PCI bus
+ * mastering held clear across the transition.  With bypass in place the
+ * physical addresses in SDPORT's scatter/gather list are exactly what the
+ * controller must emit, and ADMA2 moves the payload with no CPU copy.
+ *
+ * If any part of that fails the driver stays on PIO through the data port,
+ * which is correct but is the thing that caps throughput: every 512-byte block
+ * is a CPU loop over one FIFO register plus a DPC round trip.
+ *
+ * High Speed is likewise not an SDHCI clock divider on this part -- 50 MHz is
+ * a vendor PLL behind a write-protect bit in PCI config space.  It is
+ * programmed once at slot init and advertised only if it reads back.
+ *
+ * WHAT THIS DRIVER DELIBERATELY DOES NOT DO YET
+ * ==============================================
+ *
  *   - No UHS-I, no tuning, no 1.8V signalling switch.  The card runs at 3.3V;
  *     the GL9755's separate internal 1.8V rail follows its required staged
  *     power-up sequence.
@@ -89,6 +101,362 @@ typedef struct _APPLE_SDHOST_PCI_PM_RESULT {
 } APPLE_SDHOST_PCI_PM_RESULT;
 
 static APPLE_SDHOST_PCI_PM_RESULT AppleSdHostPciPmResult;
+
+typedef struct _APPLE_SDHOST_DART_PROBE_CONTEXT {
+    PUCHAR Base;
+    ULONG Length;
+} APPLE_SDHOST_DART_PROBE_CONTEXT, *PAPPLE_SDHOST_DART_PROBE_CONTEXT;
+
+static int AppleSdHostDartRead32(void *Context, uint32_t Offset,
+                                 uint32_t *Value)
+{
+    PAPPLE_SDHOST_DART_PROBE_CONTEXT context =
+        (PAPPLE_SDHOST_DART_PROBE_CONTEXT)Context;
+
+    if (context == NULL || Value == NULL || context->Base == NULL ||
+        context->Length < sizeof(ULONG) || (Offset & 3u) != 0u ||
+        Offset > context->Length - sizeof(ULONG)) {
+        return -1;
+    }
+    *Value = READ_REGISTER_ULONG((volatile ULONG *)(context->Base + Offset));
+    return 0;
+}
+
+static int AppleSdHostDartWrite32(void *Context, uint32_t Offset,
+                                  uint32_t Value)
+{
+    PAPPLE_SDHOST_DART_PROBE_CONTEXT context =
+        (PAPPLE_SDHOST_DART_PROBE_CONTEXT)Context;
+
+    if (context == NULL || context->Base == NULL ||
+        context->Length < sizeof(ULONG) || (Offset & 3u) != 0u ||
+        Offset > context->Length - sizeof(ULONG)) {
+        return -1;
+    }
+    WRITE_REGISTER_ULONG((volatile ULONG *)(context->Base + Offset), Value);
+    return 0;
+}
+
+static int AppleSdHostDartBarrier(void *Context)
+{
+    UNREFERENCED_PARAMETER(Context);
+
+    /* READ/WRITE_REGISTER_* already carry the device-memory ordering this
+     * needs on ARM64; the explicit barrier is what makes the core's ordering
+     * requirement visible rather than assumed. */
+    KeMemoryBarrier();
+    return 0;
+}
+
+/* Clear or restore PCI Bus Master.  The DART stream underneath this device
+ * must not be transitioned while the endpoint can still issue DMA, and the
+ * core refuses to write anything unless the caller proves it is clear. */
+static NTSTATUS AppleSdHostSetBusMaster(PSD_MINIPORT Miniport, BOOLEAN Enable,
+                                        PUSHORT Previous)
+{
+    USHORT command = 0;
+    USHORT updated;
+    NTSTATUS status;
+
+    status = SdPortGetPciConfigSpace(Miniport, APPLE_SDHOST_PCI_COMMAND,
+                                     (PUCHAR)&command, sizeof(command));
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    if (Previous != NULL) {
+        *Previous = command;
+    }
+
+    updated = Enable
+                  ? (USHORT)(command | APPLE_SDHOST_PCI_COMMAND_BUS_MASTER)
+                  : (USHORT)(command & ~APPLE_SDHOST_PCI_COMMAND_BUS_MASTER);
+    if (updated == command) {
+        return STATUS_SUCCESS;
+    }
+
+    status = SdPortSetPciConfigSpace(Miniport, APPLE_SDHOST_PCI_COMMAND,
+                                     (PUCHAR)&updated, sizeof(updated));
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    /* Prove it, rather than assuming the write landed.  A bus master that is
+     * still enabled here would let the endpoint DMA through a stream that is
+     * about to be reprogrammed. */
+    status = SdPortGetPciConfigSpace(Miniport, APPLE_SDHOST_PCI_COMMAND,
+                                     (PUCHAR)&command, sizeof(command));
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    if (((command & APPLE_SDHOST_PCI_COMMAND_BUS_MASTER) != 0u) != (Enable != FALSE)) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    return STATUS_SUCCESS;
+}
+
+/*
+ * Put this device's dart-apcie1 stream into full bypass so the controller's
+ * ADMA2 addresses reach memory untranslated, which is what makes SDPORT's
+ * scatter/gather physical addresses usable without any IOVA mapping of our
+ * own.  Fail-closed at every step: the core leaves the stream disabled with
+ * TCR and TTBR cleared if it cannot prove the transition, and DMA stays
+ * unadvertised unless this returns success.
+ */
+static VOID AppleSdHostEnableDartBypass(PAPPLE_SDHOST_SLOT Slot,
+                                        PSD_MINIPORT Miniport)
+{
+    APPLE_SDHOST_DART_PROBE_CONTEXT context;
+    struct ntasi_sd_dart_io io;
+    PHYSICAL_ADDRESS physical;
+    USHORT previousCommand = 0;
+    NTSTATUS status;
+
+    Slot->DartBypassStatus = NTASI_SD_DART_ERR_IO;
+    Slot->DartBypassEnabled = FALSE;
+    RtlZeroMemory(&Slot->DartDomain, sizeof(Slot->DartDomain));
+
+    if (Slot->CrashdumpMode || Miniport == NULL) {
+        Slot->DartBypassStatus = NTASI_SD_DART_ERR_UNSUPPORTED;
+        return;
+    }
+
+    /* The read-only probe has to have succeeded and reported a stream this
+     * driver is allowed to take over.  An inherited live translation is not
+     * ours to overwrite. */
+    if (Slot->DartProbeStatus != NTASI_SD_DART_OK) {
+        Slot->DartBypassStatus = Slot->DartProbeStatus;
+        return;
+    }
+    if ((Slot->DartSnapshot.params4 & NTASI_SD_DART_PARAMS4_FULL_BYPASS) == 0u) {
+        Slot->DartBypassStatus = NTASI_SD_DART_ERR_UNSUPPORTED;
+        return;
+    }
+
+    status = AppleSdHostSetBusMaster(Miniport, FALSE, &previousCommand);
+    if (!NT_SUCCESS(status)) {
+        Slot->DartBypassStatus = NTASI_SD_DART_ERR_BUS_MASTER_ACTIVE;
+        return;
+    }
+
+    physical.QuadPart = (LONGLONG)APPLE_SDHOST_DART_PHYSICAL_BASE;
+    context.Base = (PUCHAR)MmMapIoSpaceEx(
+        physical, APPLE_SDHOST_DART_REGISTER_LENGTH,
+        PAGE_READWRITE | PAGE_NOCACHE);
+    context.Length = context.Base != NULL
+                         ? APPLE_SDHOST_DART_REGISTER_LENGTH
+                         : 0u;
+    if (context.Base == NULL) {
+        (VOID)AppleSdHostSetBusMaster(Miniport, TRUE, NULL);
+        Slot->DartBypassStatus = NTASI_SD_DART_ERR_IO;
+        return;
+    }
+
+    RtlZeroMemory(&io, sizeof(io));
+    io.context = &context;
+    io.read32 = AppleSdHostDartRead32;
+    io.write32 = AppleSdHostDartWrite32;
+    io.barrier = AppleSdHostDartBarrier;
+
+    Slot->DartBypassStatus = (LONG)ntasi_sd_dart_enable_bypass(
+        &Slot->DartDomain, &io, 1, APPLE_SDHOST_DART_SID,
+        APPLE_SDHOST_DART_POLL_ATTEMPTS);
+
+    MmUnmapIoSpace(context.Base, context.Length);
+    context.Base = NULL;
+    context.Length = 0u;
+
+    if (Slot->DartBypassStatus == NTASI_SD_DART_OK &&
+        Slot->DartDomain.bypass_enabled != 0) {
+        Slot->DartBypassEnabled = TRUE;
+    }
+
+    /* Bus mastering comes back on only after the stream is settled -- and it
+     * comes back on even when the transition failed, because leaving the
+     * endpoint half-configured is worse than leaving it as we found it. */
+    if ((previousCommand & APPLE_SDHOST_PCI_COMMAND_BUS_MASTER) != 0u) {
+        (VOID)AppleSdHostSetBusMaster(Miniport, TRUE, NULL);
+    }
+}
+
+/* Undo the bypass before the endpoint goes away, proving TCR and TTBR are
+ * clear.  A stream left in bypass after this driver unloads would let any
+ * later owner of the device DMA anywhere in memory. */
+static VOID AppleSdHostDisableDartBypass(PAPPLE_SDHOST_SLOT Slot,
+                                         PSD_MINIPORT Miniport)
+{
+    APPLE_SDHOST_DART_PROBE_CONTEXT context;
+    struct ntasi_sd_dart_io io;
+    PHYSICAL_ADDRESS physical;
+    USHORT previousCommand = 0;
+
+    if (!Slot->DartBypassEnabled || Slot->CrashdumpMode || Miniport == NULL) {
+        return;
+    }
+    if (!NT_SUCCESS(AppleSdHostSetBusMaster(Miniport, FALSE, &previousCommand))) {
+        return;
+    }
+
+    physical.QuadPart = (LONGLONG)APPLE_SDHOST_DART_PHYSICAL_BASE;
+    context.Base = (PUCHAR)MmMapIoSpaceEx(
+        physical, APPLE_SDHOST_DART_REGISTER_LENGTH,
+        PAGE_READWRITE | PAGE_NOCACHE);
+    context.Length = context.Base != NULL
+                         ? APPLE_SDHOST_DART_REGISTER_LENGTH
+                         : 0u;
+    if (context.Base == NULL) {
+        return;
+    }
+
+    RtlZeroMemory(&io, sizeof(io));
+    io.context = &context;
+    io.read32 = AppleSdHostDartRead32;
+    io.write32 = AppleSdHostDartWrite32;
+    io.barrier = AppleSdHostDartBarrier;
+
+    Slot->DartBypassStatus = (LONG)ntasi_sd_dart_disable(
+        &Slot->DartDomain, &io, 1, APPLE_SDHOST_DART_SID,
+        APPLE_SDHOST_DART_POLL_ATTEMPTS);
+    Slot->DartBypassEnabled = FALSE;
+    Slot->DmaEnabled = FALSE;
+
+    MmUnmapIoSpace(context.Base, context.Length);
+
+    /* Leave the endpoint as it was found.  Cleanup is also the path a PnP
+     * stop/start cycle takes, and a device restarted with bus mastering still
+     * disabled would never DMA again. */
+    if ((previousCommand & APPLE_SDHOST_PCI_COMMAND_BUS_MASTER) != 0u) {
+        (VOID)AppleSdHostSetBusMaster(Miniport, TRUE, NULL);
+    }
+}
+
+static NTSTATUS AppleSdHostGliReadDword(PSD_MINIPORT Miniport, UCHAR Offset,
+                                        uint32_t *Value)
+{
+    return SdPortGetPciConfigSpace(Miniport, Offset, (PUCHAR)Value,
+                                   sizeof(*Value));
+}
+
+static NTSTATUS AppleSdHostGliWriteDword(PSD_MINIPORT Miniport, UCHAR Offset,
+                                         uint32_t Value)
+{
+    return SdPortSetPciConfigSpace(Miniport, Offset, (PUCHAR)&Value,
+                                   sizeof(Value));
+}
+
+/*
+ * The GL9755's 50 MHz High Speed mode is not the SDHCI clock divider: it is a
+ * vendor PLL behind a write-protect bit in PCI config space.  The exact
+ * LDIV/PDIV/SSC transition is derived by the portable core from the same
+ * constants Linux's sdhci-pci-gli uses; this performs it and proves it.
+ *
+ * Fail-closed: the write protect is re-locked on every path, and High Speed is
+ * not advertised unless the final PLL word reads back as programmed.
+ */
+static VOID AppleSdHostProgramHighSpeedPll(PAPPLE_SDHOST_SLOT Slot,
+                                           PSD_MINIPORT Miniport)
+{
+    struct ntasi_gli9755_pll_snapshot snapshot;
+    struct ntasi_gli9755_pll_plan plan;
+    uint32_t readback = 0;
+    int planned;
+
+    Slot->HighSpeedPllStatus = NTASI_GLI9755_PLL_ERR_ARGUMENT;
+    Slot->HighSpeedPllActualKhz = 0u;
+    Slot->HighSpeedEnabled = FALSE;
+
+    if (Slot->CrashdumpMode || Miniport == NULL) {
+        return;
+    }
+
+    RtlZeroMemory(&snapshot, sizeof(snapshot));
+    if (!NT_SUCCESS(AppleSdHostGliReadDword(Miniport,
+                                            APPLE_SDHOST_GLI_WRITE_PROTECT,
+                                            &snapshot.write_protect)) ||
+        !NT_SUCCESS(AppleSdHostGliReadDword(Miniport, APPLE_SDHOST_GLI_PLL,
+                                            &snapshot.pll)) ||
+        !NT_SUCCESS(AppleSdHostGliReadDword(Miniport, APPLE_SDHOST_GLI_PLLSSC,
+                                            &snapshot.pllssc)) ||
+        !NT_SUCCESS(AppleSdHostGliReadDword(Miniport, APPLE_SDHOST_GLI_MISC,
+                                            &snapshot.misc))) {
+        Slot->HighSpeedPllStatus = NTASI_GLI9755_PLL_ERR_ARGUMENT;
+        return;
+    }
+
+    planned = ntasi_gli9755_plan_clock(&plan, &snapshot,
+                                       APPLE_SDHOST_HIGH_SPEED_KHZ);
+    if (planned != NTASI_GLI9755_PLL_OK || plan.program_frequency == 0u) {
+        Slot->HighSpeedPllStatus = planned != NTASI_GLI9755_PLL_OK
+                                       ? planned
+                                       : NTASI_GLI9755_PLL_ERR_FREQUENCY;
+        return;
+    }
+
+    if (!NT_SUCCESS(AppleSdHostGliWriteDword(Miniport,
+                                             APPLE_SDHOST_GLI_WRITE_PROTECT,
+                                             plan.write_protect_unlocked))) {
+        Slot->HighSpeedPllStatus = NTASI_GLI9755_PLL_ERR_ARGUMENT;
+        return;
+    }
+
+    /* From here every exit re-locks the write protect. */
+    if (NT_SUCCESS(AppleSdHostGliWriteDword(Miniport, APPLE_SDHOST_GLI_PLL,
+                                            plan.pll_disabled)) &&
+        NT_SUCCESS(AppleSdHostGliWriteDword(Miniport, APPLE_SDHOST_GLI_PLLSSC,
+                                            plan.pllssc_programmed)) &&
+        NT_SUCCESS(AppleSdHostGliWriteDword(Miniport, APPLE_SDHOST_GLI_PLL,
+                                            plan.pll_ssc_programmed)) &&
+        NT_SUCCESS(AppleSdHostGliWriteDword(Miniport, APPLE_SDHOST_GLI_PLL,
+                                            plan.pll_final))) {
+        /* The PLL needs its settle interval before anything reads it back. */
+        SdPortWait(APPLE_SDHOST_GLI_PLL_SETTLE_US);
+        if (NT_SUCCESS(AppleSdHostGliReadDword(Miniport, APPLE_SDHOST_GLI_PLL,
+                                               &readback)) &&
+            readback == plan.pll_final) {
+            Slot->HighSpeedPllStatus = NTASI_GLI9755_PLL_OK;
+            Slot->HighSpeedPllActualKhz = plan.actual_khz;
+            Slot->HighSpeedEnabled = TRUE;
+        } else {
+            Slot->HighSpeedPllStatus = NTASI_GLI9755_PLL_ERR_FREQUENCY;
+        }
+    }
+
+    (VOID)AppleSdHostGliWriteDword(Miniport, APPLE_SDHOST_GLI_WRITE_PROTECT,
+                                   plan.write_protect_locked);
+}
+
+static VOID AppleSdHostProbeDart(PAPPLE_SDHOST_SLOT Slot)
+{
+    APPLE_SDHOST_DART_PROBE_CONTEXT context;
+    struct ntasi_sd_dart_io io;
+    PHYSICAL_ADDRESS physical;
+
+    RtlZeroMemory(&Slot->DartSnapshot, sizeof(Slot->DartSnapshot));
+    Slot->DartProbeStatus = NTASI_SD_DART_ERR_IO;
+    if (Slot->CrashdumpMode) {
+        return;
+    }
+
+    physical.QuadPart = (LONGLONG)APPLE_SDHOST_DART_PHYSICAL_BASE;
+    context.Base = (PUCHAR)MmMapIoSpaceEx(
+        physical, APPLE_SDHOST_DART_REGISTER_LENGTH,
+        PAGE_READONLY | PAGE_NOCACHE);
+    context.Length = context.Base != NULL
+                         ? APPLE_SDHOST_DART_REGISTER_LENGTH
+                         : 0u;
+    if (context.Base == NULL) {
+        return;
+    }
+
+    RtlZeroMemory(&io, sizeof(io));
+    io.context = &context;
+    io.read32 = AppleSdHostDartRead32;
+    Slot->DartProbeStatus = (LONG)ntasi_sd_dart_probe(
+        &Slot->DartSnapshot, &io, APPLE_SDHOST_DART_SID);
+
+    MmUnmapIoSpace(context.Base, context.Length);
+    context.Base = NULL;
+    context.Length = 0u;
+}
 
 static USHORT AppleSdHostLoadUshort(const UCHAR *Bytes)
 {
@@ -427,6 +795,51 @@ static VOID AppleSdHostPublishTelemetry(PAPPLE_SDHOST_SLOT Slot)
                                    AppleSdHostPciPmResult.ControlAfter);
     AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostPciPmResetStatus",
                                    AppleSdHostPciPmResult.Status);
+    AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostDartProbeStatus",
+                                   (ULONG)Slot->DartProbeStatus);
+    AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostDartBaseLow",
+                                   (ULONG)APPLE_SDHOST_DART_PHYSICAL_BASE);
+    AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostDartBaseHigh",
+                                   (ULONG)(APPLE_SDHOST_DART_PHYSICAL_BASE >> 32));
+    AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostDartParams0",
+                                   Slot->DartSnapshot.params0);
+    AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostDartParams4",
+                                   Slot->DartSnapshot.params4);
+    AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostDartParams8",
+                                   Slot->DartSnapshot.params8);
+    AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostDartParamsC",
+                                   Slot->DartSnapshot.paramsc);
+    AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostDartProtect",
+                                   Slot->DartSnapshot.protect);
+    AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostDartTcr",
+                                   Slot->DartSnapshot.tcr);
+    AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostDartTtbr",
+                                   Slot->DartSnapshot.ttbr);
+    AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostDartTlbCommand",
+                                   Slot->DartSnapshot.tlb_command);
+    AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostDartBypassStatus",
+                                   (ULONG)Slot->DartBypassStatus);
+    AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostDartBypassEnabled",
+                                   Slot->DartBypassEnabled ? 1u : 0u);
+    AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostDartRollbackStatus",
+                                   (ULONG)Slot->DartDomain.rollback_status);
+    AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostDmaEnabled",
+                                   Slot->DmaEnabled ? 1u : 0u);
+    AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostAdmaRequestSequence",
+                                   (ULONG)Slot->AdmaRequestSequence);
+    AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostAdmaBuildStatus",
+                                   Slot->LastAdmaBuildStatus);
+    AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostAdmaDescriptorCount",
+                                   Slot->LastAdmaDescriptorCount);
+    AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostAdmaError",
+                                   ntasi_sdhost_read32(&Slot->Bus,
+                                                       NTASI_SDHOST_REG_ADMA_ERROR));
+    AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostHighSpeedPllStatus",
+                                   (ULONG)Slot->HighSpeedPllStatus);
+    AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostHighSpeedActualKhz",
+                                   Slot->HighSpeedPllActualKhz);
+    AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostHighSpeedEnabled",
+                                   Slot->HighSpeedEnabled ? 1u : 0u);
     AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostFirstPioCaptured",
                                    Slot->FirstPioCaptured ? 1u : 0u);
     AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostFirstPioCommandIndex",
@@ -542,7 +955,8 @@ static VOID AppleSdHostTelemetryWorker(PDEVICE_OBJECT DeviceObject, PVOID Contex
     ULONG attempts;
 
     UNREFERENCED_PARAMETER(DeviceObject);
-    if (slot != NULL) {
+    if (slot != NULL &&
+        InterlockedCompareExchange(&slot->TelemetryStopping, 0, 0) == 0) {
         /* Card discovery can report several expected probe failures before the
          * decisive failure. Debounce briefly, but bound the worker so cleanup
          * can never wait indefinitely on a continuously failing device. */
@@ -556,23 +970,27 @@ static VOID AppleSdHostTelemetryWorker(PDEVICE_OBJECT DeviceObject, PVOID Contex
             }
         }
         AppleSdHostPublishTelemetry(slot);
+    }
+    if (slot != NULL) {
         InterlockedExchange(&slot->TelemetryWorkScheduled, 0);
         ExReleaseRundownProtection(&slot->DpcRundown);
-        if (sequence !=
-            InterlockedCompareExchange(&slot->TelemetrySequence, 0, 0)) {
-            AppleSdHostQueueTelemetry(slot);
-        }
     }
 }
 
 static VOID AppleSdHostQueueTelemetry(PAPPLE_SDHOST_SLOT Slot)
 {
     if (Slot->TelemetryWorkItem == NULL ||
+        InterlockedCompareExchange(&Slot->TelemetryStopping, 0, 0) != 0 ||
         InterlockedCompareExchange(&Slot->TelemetryWorkScheduled, 1, 0) != 0) {
         return;
     }
     if (!ExAcquireRundownProtection(&Slot->DpcRundown)) {
         InterlockedExchange(&Slot->TelemetryWorkScheduled, 0);
+        return;
+    }
+    if (InterlockedCompareExchange(&Slot->TelemetryStopping, 0, 0) != 0) {
+        InterlockedExchange(&Slot->TelemetryWorkScheduled, 0);
+        ExReleaseRundownProtection(&Slot->DpcRundown);
         return;
     }
 
@@ -746,8 +1164,98 @@ static VOID AppleSdHostBuildCommand(const SDPORT_COMMAND *Source,
         Target->auto_cmd23 = Source->UseAutoCmd23 ? true : false;
     }
 
+    /* ADMA2 rather than the data port.  Only meaningful for a data command;
+     * required_events and the transfer-mode word both change with it. */
+    Target->use_dma = (Target->has_data &&
+                       Source->TransferMethod == SdTransferMethodSgDma)
+                          ? true
+                          : false;
+
     Target->block_size = Source->BlockSize;
     Target->block_count = Source->BlockCount;
+}
+
+/*
+ * Convert SDPORT's scatter/gather list into the controller's ADMA2 descriptor
+ * table, in the buffer SDPORT allocated for exactly this, and point the
+ * controller at it.  Payload bytes are never copied: that is the entire
+ * performance argument for this path over PIO.
+ *
+ * The addresses in the list are physical, and they are correct as written only
+ * because this device's dart-apcie1 stream is in full bypass.
+ */
+static NTSTATUS AppleSdHostProgramAdma(PAPPLE_SDHOST_SLOT Slot,
+                                       PSDPORT_REQUEST Request)
+{
+    struct ntasi_sdhost_adma2_v4_descriptor *table;
+    struct ntasi_sdhost_sg_element *elements = Slot->AdmaElements;
+    PSCATTER_GATHER_LIST list = Request->Command.ScatterGatherList;
+    size_t descriptorCount = 0u;
+    ULONG index;
+    ULONG64 expected;
+    int built;
+
+    if (!Slot->DmaEnabled || list == NULL || list->NumberOfElements == 0u ||
+        Request->Command.DmaVirtualAddress == NULL ||
+        Request->Command.DmaPhysicalAddress.QuadPart == 0) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (list->NumberOfElements > APPLE_SDHOST_ADMA_MAX_DESCRIPTORS) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    for (index = 0u; index < list->NumberOfElements; ++index) {
+        elements[index].address =
+            (uint64_t)list->Elements[index].Address.QuadPart;
+        elements[index].length = list->Elements[index].Length;
+    }
+
+    /* Command.Length is what SDPORT built the scatter/gather list from, so it
+     * is what the descriptors must add up to.  Cross-check it against the
+     * block geometry rather than trusting either alone: a mismatch would
+     * otherwise become a transfer that ends in the wrong place. */
+    expected = (ULONG64)Request->Command.Length;
+    if (expected == 0ull) {
+        expected = (ULONG64)Request->Command.BlockSize *
+                   (ULONG64)Request->Command.BlockCount;
+    } else if (expected != (ULONG64)Request->Command.BlockSize *
+                               (ULONG64)Request->Command.BlockCount) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (expected == 0ull) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    table = (struct ntasi_sdhost_adma2_v4_descriptor *)
+        Request->Command.DmaVirtualAddress;
+    built = ntasi_sdhost_build_adma2_v4(table,
+                                        APPLE_SDHOST_ADMA_MAX_DESCRIPTORS,
+                                        elements,
+                                        (size_t)list->NumberOfElements,
+                                        expected, &descriptorCount);
+    if (built != NTASI_SDHOST_ADMA_OK || descriptorCount == 0u) {
+        Slot->LastAdmaBuildStatus = (ULONG)built;
+        return STATUS_INVALID_PARAMETER;
+    }
+    Slot->LastAdmaBuildStatus = (ULONG)NTASI_SDHOST_ADMA_OK;
+    Slot->LastAdmaDescriptorCount = (ULONG)descriptorCount;
+
+    /* Re-select ADMA2 on every request rather than once at init: a RESET_ALL
+     * on the error-recovery path clears HOST_CONTROL, and a transfer issued
+     * afterwards would run with DMA Enable set but no DMA mode selected. */
+    ntasi_sdhost_set_adma2_select(&Slot->Bus, true);
+
+    /* The table must be visible to the controller before its address is
+     * published, and the address must be complete before the command word
+     * starts the transfer. */
+    KeMemoryBarrier();
+    ntasi_sdhost_write32(
+        &Slot->Bus, NTASI_SDHOST_REG_ADMA_ADDRESS_LOW,
+        (uint32_t)Request->Command.DmaPhysicalAddress.QuadPart);
+    ntasi_sdhost_write32(
+        &Slot->Bus, NTASI_SDHOST_REG_ADMA_ADDRESS_HIGH,
+        (uint32_t)((ULONG64)Request->Command.DmaPhysicalAddress.QuadPart >> 32));
+    return STATUS_SUCCESS;
 }
 
 /* Moves the block SDPORT supplied for a StartTransfer request. */
@@ -907,6 +1415,8 @@ static VOID AppleSdHostCompleteLocked(PAPPLE_SDHOST_SLOT Slot,
 
     Slot->CurrentRequest = NULL;
     Slot->StallTicks = 0;
+    Slot->RequestDeadline = 0ull;
+    Slot->PendingStatus = STATUS_SUCCESS;
 
     AppleSdHostDisarmPollLocked(Slot);
 }
@@ -968,8 +1478,11 @@ static VOID AppleSdHostServiceLocked(PAPPLE_SDHOST_SLOT Slot,
     if (Events != 0u) {
         Slot->StallTicks = 0;
     } else {
+        /* StallTicks is telemetry only.  The verdict is the deadline, because
+         * a tick is not a fixed amount of time on this poll path. */
         Slot->StallTicks += 1u;
-        if (Slot->StallTicks > APPLE_SDHOST_STALL_TICKS) {
+        if (Slot->RequestDeadline != 0ull &&
+            KeQueryInterruptTime() >= Slot->RequestDeadline) {
             AppleSdHostCompleteLocked(Slot, Completed, Status, STATUS_IO_TIMEOUT,
                                       Events, Errors);
             return;
@@ -991,7 +1504,7 @@ static VOID AppleSdHostServiceLocked(PAPPLE_SDHOST_SLOT Slot,
     }
 
     if (request->RequiredEvents == 0u)
-        AppleSdHostCompleteLocked(Slot, Completed, Status, request->Status,
+        AppleSdHostCompleteLocked(Slot, Completed, Status, Slot->PendingStatus,
                                   Events, Errors);
 }
 
@@ -1215,6 +1728,23 @@ static NTSTATUS AppleSdHostSlotInitialize(PVOID PrivateExtension,
                                    &slot->Telemetry.poll_interval_us,
                                    slot->PollIntervalMs * 1000u);
 
+    if (!CrashdumpMode) {
+        PSDPORT_SLOT_EXTENSION extension = CONTAINING_RECORD(
+            PrivateExtension, SDPORT_SLOT_EXTENSION, PrivateExtension);
+        slot->Miniport = extension->Miniport;
+    }
+
+    /* Inventory dart-apcie1 before SDPORT can request any transfer.  This map
+     * is read-only and transient, and it is the gate on everything below: no
+     * DART write happens unless this probe reports a stream this driver is
+     * allowed to take over. */
+    AppleSdHostProbeDart(slot);
+
+    /* Then take that stream into full bypass, which is what makes the
+     * controller's own scatter/gather addresses reach memory.  PIO remains the
+     * fallback for every path that this does not enable. */
+    AppleSdHostEnableDartBypass(slot, slot->Miniport);
+
     /* Measure the access width before doing anything that depends on it. */
     AppleSdHostProbeWidth(slot);
 
@@ -1269,6 +1799,23 @@ static NTSTATUS AppleSdHostSlotInitialize(PVOID PrivateExtension,
                                        slot->Caps.base_clock_khz);
     }
 
+    /* ADMA2 needs three independent things to be true: the controller must
+     * implement it, it must address 64 bits (the descriptor table and the
+     * payload both live above 4 GiB on this machine), and the DART underneath
+     * must be in bypass so the addresses in those descriptors mean what they
+     * say.  Any one of them missing leaves the driver on PIO. */
+    slot->DmaEnabled = (slot->DartBypassEnabled && slot->Caps.adma2 &&
+                        slot->Caps.address_64bit)
+                           ? TRUE
+                           : FALSE;
+    if (slot->DmaEnabled) {
+        ntasi_sdhost_set_adma2_select(&slot->Bus, true);
+    }
+
+    /* High Speed is the GL9755's vendor PLL, not an SDHCI divider.  Program it
+     * once here; the SDHCI-side enable bit follows SDPORT's SdSetBusSpeed. */
+    AppleSdHostProgramHighSpeedPll(slot, slot->Miniport);
+
     /* Mask every interrupt at the signal level.  MSI never delivers here, so
      * nothing should be signalled; the STATUS enables stay on because the poll
      * timer reads the status register. */
@@ -1318,22 +1865,55 @@ static VOID AppleSdHostGetSlotCapabilities(PVOID PrivateExtension,
     Capabilities->MaximumBlockCount = 0xFFFFu;
     Capabilities->BaseClockFrequencyKhz = slot->Caps.base_clock_khz;
     Capabilities->TuningTimerCountInSeconds = 0;
-    Capabilities->DmaDescriptorSize = 0;
     Capabilities->AlignmentRequirement = sizeof(ULONG) - 1u;
 
-    /* PIO for everything.  See the header comment for why DMA is not taken on
-     * this platform yet.  The threshold is the largest transfer sdport may
-     * hand us, so nothing is ever routed to a DMA path that does not exist. */
-    Capabilities->PioTransferMaxThreshold = 0xFFFFFFFFu;
-    Capabilities->Flags.UsePioForRead = 1;
-    Capabilities->Flags.UsePioForWrite = 1;
-    Capabilities->Supported.ScatterGatherDma = 0;
-    Capabilities->Supported.Address64Bit = 0;
+    if (slot->DmaEnabled) {
+        /* Bound the request so its worst-case scatter/gather list always fits
+         * the descriptor table.  Rejecting a legal transfer at issue time
+         * because it produced too many elements would be a hard I/O failure,
+         * so the limit is expressed here, where SDPORT can honour it. */
+        ULONG maximumBlocks = APPLE_SDHOST_ADMA_MAX_TRANSFER_BYTES /
+                              (slot->Caps.max_block_size != 0u
+                                   ? slot->Caps.max_block_size
+                                   : 512u);
 
-    /* GL9755 high speed needs protected vendor PLL programming on every
-     * 50 MHz transition. SDPORT cannot reach the 0x800 unlock register, so
-     * advertise only the ordinary 25 MHz mode until that path exists. */
-    Capabilities->Supported.HighSpeed = 0;
+        if (maximumBlocks == 0u) {
+            maximumBlocks = 1u;
+        }
+        if (maximumBlocks < Capabilities->MaximumBlockCount) {
+            Capabilities->MaximumBlockCount = (USHORT)maximumBlocks;
+        }
+
+        /* SDPORT allocates this much per request and hands the miniport both
+         * its virtual and physical address; the descriptor table is built into
+         * it in place and the payload is never copied. */
+        Capabilities->DmaDescriptorSize = APPLE_SDHOST_ADMA_TABLE_BYTES;
+
+        /* PIO stays the path for transfers small enough that a descriptor
+         * table costs more than the copy it saves.  Above that, ADMA2 moves
+         * the payload without the CPU touching it, which is the whole point:
+         * the data port loop is what caps this driver, not the bus. */
+        Capabilities->PioTransferMaxThreshold = slot->Caps.max_block_size;
+        Capabilities->Flags.UsePioForRead = 1;
+        Capabilities->Flags.UsePioForWrite = 1;
+        Capabilities->Supported.ScatterGatherDma = 1u;
+        Capabilities->Supported.Address64Bit = 1u;
+    } else {
+        /* Every transfer stays on the data port: without DART bypass the
+         * controller's scatter/gather addresses do not reach memory. */
+        Capabilities->DmaDescriptorSize = 0u;
+        Capabilities->PioTransferMaxThreshold = MAXULONG;
+        Capabilities->Flags.UsePioForRead = 1;
+        Capabilities->Flags.UsePioForWrite = 1;
+        Capabilities->Supported.ScatterGatherDma = 0u;
+        Capabilities->Supported.Address64Bit = 0u;
+    }
+
+    /* GL9755 high speed is a protected vendor PLL transition, not an SDHCI
+     * divider.  It is programmed once at slot init; advertise 50 MHz only if
+     * that transition was performed and read back. */
+    Capabilities->Supported.HighSpeed =
+        (slot->HighSpeedEnabled && slot->Caps.high_speed) ? 1u : 0u;
     Capabilities->Supported.BusWidth8Bit = 0;
     /* Type B is the mandatory/default SD drive strength. It has no selector
      * bit to program, but SDPORT still requires the capability to be stated. */
@@ -1548,7 +2128,11 @@ static NTSTATUS AppleSdHostSetBusSpeed(PAPPLE_SDHOST_SLOT Slot, SDPORT_BUS_SPEED
         break;
     case SdBusSpeedHigh:
     case SdBusSpeedSDR25:
-        if (!Slot->Caps.high_speed) {
+        /* The SDHCI bit alone does not make this part run at 50 MHz -- the
+         * GL9755's vendor PLL does, and it is programmed once at slot init.
+         * Setting High Speed Enable without that transition would tell the
+         * card to clock faster than the host actually clocks it. */
+        if (!Slot->Caps.high_speed || !Slot->HighSpeedEnabled) {
             return STATUS_NOT_SUPPORTED;
         }
         control |= NTASI_SDHOST_CTRL_HIGH_SPEED;
@@ -1833,6 +2417,17 @@ static BOOLEAN AppleSdHostInterrupt(PVOID PrivateExtension,
                : FALSE;
 }
 
+/* Absolute deadline for a request this driver is about to take ownership of,
+ * strictly inside SDPORT's own.  The classification lives in the portable
+ * core so it is exercised by the host tests rather than only asserted here. */
+static ULONGLONG AppleSdHostRequestDeadline(const SDPORT_COMMAND *Command)
+{
+    return ntasi_sdhost_request_deadline((uint64_t)KeQueryInterruptTime(),
+                                         (uint32_t)Command->TransferType,
+                                         (uint32_t)Command->Index,
+                                         (uint32_t)Command->Argument);
+}
+
 static NTSTATUS AppleSdHostFinishIssuedRequest(PAPPLE_SDHOST_SLOT Slot,
                                                 PSDPORT_REQUEST Request,
                                                 NTSTATUS Status)
@@ -1880,7 +2475,8 @@ static NTSTATUS AppleSdHostIssueRequest(PVOID PrivateExtension, PSDPORT_REQUEST 
     case SdRequestTypeCommandWithTransfer:
         AppleSdHostBuildCommand(&Request->Command, &command);
         if (command.has_data &&
-            Request->Command.TransferMethod != SdTransferMethodPio)
+            Request->Command.TransferMethod != SdTransferMethodPio &&
+            !(command.use_dma && slot->DmaEnabled))
             return AppleSdHostFinishIssuedRequest(
                 slot, Request, STATUS_NOT_SUPPORTED);
 
@@ -1910,11 +2506,16 @@ static NTSTATUS AppleSdHostIssueRequest(PVOID PrivateExtension, PSDPORT_REQUEST 
 
     KeAcquireSpinLock(&slot->Lock, &irql);
 
+    if (slot->Stopping) {
+        KeReleaseSpinLock(&slot->Lock, irql);
+        return STATUS_DELETE_PENDING;
+    }
+
     if (slot->CurrentRequest != NULL) {
         slot->BusyCurrentRequestType = slot->CurrentRequest->Type;
         slot->BusyCurrentCommandIndex = slot->CurrentRequest->Command.Index;
         slot->BusyCurrentRequiredEvents = slot->CurrentRequest->RequiredEvents;
-        slot->BusyCurrentStatus = (ULONG)slot->CurrentRequest->Status;
+        slot->BusyCurrentStatus = (ULONG)slot->PendingStatus;
         slot->BusyCurrentStallTicks = slot->StallTicks;
         slot->BusySameRequest = slot->CurrentRequest == Request ? 1u : 0u;
         KeReleaseSpinLock(&slot->Lock, irql);
@@ -1960,13 +2561,13 @@ static NTSTATUS AppleSdHostIssueRequest(PVOID PrivateExtension, PSDPORT_REQUEST 
                                SdTransferDirectionRead
                            ? NTASI_SDHOST_INT_BUFFER_READ_READY
                            : NTASI_SDHOST_INT_BUFFER_WRITE_READY;
-            Request->Status = STATUS_MORE_PROCESSING_REQUIRED;
+            slot->PendingStatus = STATUS_MORE_PROCESSING_REQUIRED;
         } else {
             required = NTASI_SDHOST_INT_TRANSFER_COMPLETE;
-            Request->Status = STATUS_SUCCESS;
+            slot->PendingStatus = STATUS_SUCCESS;
         }
     } else {
-        Request->Status = STATUS_SUCCESS;
+        slot->PendingStatus = STATUS_SUCCESS;
 
         /* A command starts with a clean status register. StartTransfer must
          * preserve the buffer-ready event that caused SDPORT to submit it. */
@@ -1982,6 +2583,17 @@ static NTSTATUS AppleSdHostIssueRequest(PVOID PrivateExtension, PSDPORT_REQUEST 
                                 NTASI_SDHOST_REG_TIMEOUT_CONTROL, 0x0Eu);
         }
 
+        /* The descriptor table and its address must both be in place before
+         * the command word below starts the controller reading them. */
+        if (command.use_dma) {
+            status = AppleSdHostProgramAdma(slot, Request);
+            if (!NT_SUCCESS(status)) {
+                KeReleaseSpinLock(&slot->Lock, irql);
+                return AppleSdHostFinishIssuedRequest(slot, Request, status);
+            }
+            InterlockedIncrement(&slot->AdmaRequestSequence);
+        }
+
         ntasi_sdhost_write32(&slot->Bus, NTASI_SDHOST_REG_ARGUMENT,
                              Request->Command.Argument);
         ntasi_sdhost_write32(&slot->Bus,
@@ -1990,6 +2602,7 @@ static NTSTATUS AppleSdHostIssueRequest(PVOID PrivateExtension, PSDPORT_REQUEST 
     }
 
     slot->CurrentRequest = Request;
+    slot->RequestDeadline = AppleSdHostRequestDeadline(&Request->Command);
     if (Request->Type == SdRequestTypeStartTransfer)
         Request->RequiredEvents |= required;
     else
@@ -2176,11 +2789,19 @@ static VOID AppleSdHostCleanup(PSD_MINIPORT Miniport)
             continue;
         }
 
-        /* Stop this slot's timer and wait only for this slot's DPC.  A global
+        /* Stop new passive work before draining the slot. Stop its timer and
+         * wait only for this slot's DPC/work item. A global
          * KeFlushQueuedDpcs can block behind unrelated high-rate devices and
          * turn an SD-only PnP restart into a system-wide hang. */
+        InterlockedExchange(&slot->TelemetryStopping, 1);
         KeAcquireSpinLock(&slot->Lock, &irql);
+        slot->Stopping = TRUE;
         AppleSdHostDisarmPollLocked(slot);
+        /* Cleanup is entered by SDPORT after it has begun owning teardown of
+         * its intrusive request queues.  The miniport may make its private
+         * pointer unreachable, but must not complete that request here: doing
+         * so can remove the same SDPORT list entry twice and fast-fail in
+         * sdport.sys. */
         slot->CurrentRequest = NULL;
         KeReleaseSpinLock(&slot->Lock, irql);
 
@@ -2192,6 +2813,11 @@ static VOID AppleSdHostCleanup(PSD_MINIPORT Miniport)
             IoFreeWorkItem(slot->TelemetryWorkItem);
             slot->TelemetryWorkItem = NULL;
         }
+
+        /* Take the DART stream back out of bypass only once this slot can no
+         * longer issue anything.  A stream left in bypass after unload would
+         * let whatever owns this device next DMA anywhere in memory. */
+        AppleSdHostDisableDartBypass(slot, Miniport);
     }
 }
 

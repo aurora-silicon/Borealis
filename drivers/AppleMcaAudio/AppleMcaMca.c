@@ -297,18 +297,62 @@ NTSTATUS AppleMcaConfigureSpeakerLink(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRa
             return STATUS_NOT_SUPPORTED;
         AppleMcaWrite32(sw, ntasi_mca_dma_adapter_a_offset(cl), adapter_value);
 
-        /* Port routing: this cluster's port takes its data and clocks from
-         * this cluster's frontend (mca_be_startup). */
+        /*
+         * Port routing: this cluster's port takes its data and clocks from
+         * this cluster's frontend (mca_be_startup).
+         *
+         * PORT_ENABLES_TX_DATA IS NOT SET HERE, and that is a correction, not
+         * a simplification.  This function runs during PrepareHardware, before
+         * any opt-in has been read and before the thermal supervisor can
+         * possibly be armed -- so setting the bit that connects the transmit
+         * SERDES to the amplifier pins here left the pin path open from device
+         * start, with nothing but "the SERDES is not enabled yet" between the
+         * amplifiers and whatever the transmit unit would later carry.
+         *
+         * The reference sets it in mca_be_startup(), which ALSA only calls
+         * when a stream is actually starting; hoisting it into device init was
+         * this driver's own change and it undid the property the render path
+         * is built around.  It now belongs to
+         * ntasi_mca_render_build_port_connect(), which requires an
+         * authorisation token and is compiled out entirely in bring-up phase 1.
+         *
+         * PORT_ENABLES_CLOCKS stays: the I/V sense capture runs on this link's
+         * bit clock (mca0a carries internal-bclk-loopback) and needs it from
+         * device start, and clocks alone carry no audio.
+         */
         if (ntasi_mca_port_data_sel_txa(cl, &data_sel) != NTASI_MCA_OK ||
             ntasi_mca_port_clock_sel(cl, &clock_sel) != NTASI_MCA_OK)
             return STATUS_INVALID_PARAMETER;
 
         AppleMcaWrite32(clusters, cl_off + NTASI_MCA_REG_PORT_DATA_SEL, data_sel);
-        AppleMcaModify32(clusters, cl_off + NTASI_MCA_REG_PORT_ENABLES,
-                         NTASI_MCA_PORT_ENABLES_TX_DATA, NTASI_MCA_PORT_ENABLES_TX_DATA);
         AppleMcaWrite32(clusters, cl_off + NTASI_MCA_REG_PORT_CLOCK_SEL, clock_sel);
         AppleMcaModify32(clusters, cl_off + NTASI_MCA_REG_PORT_ENABLES,
                          NTASI_MCA_PORT_ENABLES_CLOCKS, NTASI_MCA_PORT_ENABLES_CLOCKS);
+
+        /*
+         * Clear the pin path explicitly rather than leaving it as found.
+         *
+         * This driver never sets that bit outside the render start, but it is
+         * not the first thing to touch these registers: iBoot and whatever
+         * macOS session preceded this boot both ran, and a bit left set by
+         * either would leave the transmit data line connected to six
+         * amplifiers from the moment the clocks start -- with the amplifiers'
+         * own mute as the only remaining barrier instead of two.
+         *
+         * Through ntasi_mca_render_build_port_disable() rather than by naming
+         * the bit here, because that function is the only one in the tree
+         * permitted to know which bit it is, and it deliberately takes no
+         * authorisation token: turning the path off must never depend on being
+         * allowed to turn it on.
+         */
+        {
+            ntasi_mca_render_write disconnect;
+
+            ntasi_mca_render_build_port_disable(&ntasi_mca_j414s_render,
+                                                &disconnect);
+            AppleMcaModify32(clusters, cl_off + disconnect.offset,
+                             disconnect.mask, disconnect.value);
+        }
 
         /* Mask every cluster interrupt: this driver runs without an AIC line.
          * See README.md "No interrupt by design". */

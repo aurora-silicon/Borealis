@@ -38,6 +38,14 @@
  */
 #define NTASI_MCA_SAFETY_TIMER_MS 50u
 
+/*
+ * The supervisor's timebase, in 100 ns units.  Exported because the render
+ * authorisation token's expiry is compared against it: a token minted from one
+ * clock and checked against another would be a TTL that means nothing, so
+ * every caller in the driver reads the time from here and nowhere else.
+ */
+ULONG64 AppleMcaSafetyNow(VOID);
+
 /* Prepare the supervisor and start the watchdog timer.  Safe to call before
  * any hardware is powered; the supervisor starts closed. */
 NTSTATUS AppleMcaSafetyStart(PNTASI_MCA_ADAPTER Adapter);

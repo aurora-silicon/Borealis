@@ -9,6 +9,7 @@
  */
 
 #include "AppleMcaAudio.h"
+#include "AppleMcaSpeakerSafety.h"
 
 static PVOID AppleMcaBusFor(PNTASI_MCA_ADAPTER Adapter, UCHAR BusIndex)
 {
@@ -216,6 +217,168 @@ NTSTATUS AppleMcaAmpInitAll(PNTASI_MCA_ADAPTER Adapter)
     return first_error;
 }
 
+/*
+ * SHUTDOWN -> MUTE, with I/V sense powered UP, on every probed amplifier.
+ *
+ * This makes no sound and it is the step that turns the thermal supervisor
+ * from a model running on zeros into a model running on measurements.  While
+ * the amplifiers sit in SHUTDOWN their sense ADCs are off and MCA cluster 0's
+ * twelve receive channels carry nothing but zeros -- which the supervisor will
+ * happily arm on, because arming only requires that blocks are arriving.  See
+ * the boxed warning in SPEAKER_SAFETY.md section 3.4: armed is not protected.
+ *
+ * Takes no render authorisation token, deliberately.  MUTE is silent, and
+ * requiring permission to start measuring would make the measurement depend on
+ * the thing it exists to justify.
+ *
+ * The DVC written here is whatever the supervisor currently wants, not a
+ * constant: if the model has already decided on maximum attenuation, the part
+ * must not come out of shutdown any louder than that.
+ */
+NTSTATUS AppleMcaAmpSenseArmAll(PNTASI_MCA_ADAPTER Adapter)
+{
+    struct ntasi_tas2764_write script[8];
+    unsigned int i;
+    NTSTATUS first_error = STATUS_SUCCESS;
+    BOOLEAN any = FALSE;
+
+    if (!Adapter->Telemetry.AmpsInitialised)
+        return STATUS_INVALID_DEVICE_STATE;
+
+    for (i = 0; i < NTASI_TAS2764_J414S_AMP_COUNT; i++) {
+        const struct ntasi_tas2764_amp_desc *amp = &ntasi_tas2764_j414s_amps[i];
+        PVOID bus = AppleMcaBusFor(Adapter, amp->bus_index);
+        size_t count = 0;
+        NTSTATUS status;
+
+        if (bus == NULL || (Adapter->Telemetry.AmpProbeMask & (1u << i)) == 0)
+            continue;
+
+        if (ntasi_tas2764_build_sense_arm_script(
+                ntasi_spksafe_supervisor_dvc(&Adapter->Safety, i), script,
+                RTL_NUMBER_OF(script), &count) != NTASI_TAS2764_OK) {
+            first_error = STATUS_INVALID_DEVICE_STATE;
+            continue;
+        }
+
+        status = AppleMcaAmpRunScript(bus, amp->i2c_addr, script, count);
+        if (!NT_SUCCESS(status)) {
+            if (NT_SUCCESS(first_error))
+                first_error = status;
+            continue;
+        }
+        any = TRUE;
+    }
+
+    if (any) {
+        /* 2-3 ms for the sense ADCs to settle, mirroring the shutdown script's
+         * own MUTE settle time. */
+        KeStallExecutionProcessor(3000);
+        Adapter->Telemetry.AmpsSenseArmed = TRUE;
+    }
+
+    return first_error;
+}
+
+/*
+ * MUTE -> ACTIVE.
+ *
+ * ==========================================================================
+ * THIS IS THE ONLY FUNCTION IN THE DRIVER THAT CAN MAKE A SOUND
+ * ==========================================================================
+ * It takes a render authorisation token by value and refuses without a live
+ * one.  The token has a single constructor, ntasi_mca_render_authorise(),
+ * whose only input is the supervisor's own answer, and it expires after
+ * NTASI_MCA_RENDER_AUTH_TTL_100NS -- so "we were permitted a moment ago" is
+ * not permission here either.
+ *
+ * The token is re-validated inside this function rather than only at the call
+ * site, because the call site is where a future edit would be tempted to hoist
+ * the check out of a loop.
+ */
+NTSTATUS AppleMcaAmpOutputEnableAll(PNTASI_MCA_ADAPTER Adapter,
+                                    struct ntasi_mca_render_auth Auth)
+{
+    struct ntasi_tas2764_write script[8];
+    unsigned int i;
+    NTSTATUS first_error = STATUS_SUCCESS;
+    BOOLEAN any = FALSE;
+
+    if (!ntasi_mca_render_auth_valid(&Auth, AppleMcaSafetyNow()))
+        return STATUS_ACCESS_DENIED;
+    if (!Adapter->Telemetry.AmpsSenseArmed)
+        return STATUS_INVALID_DEVICE_STATE;
+
+    for (i = 0; i < NTASI_TAS2764_J414S_AMP_COUNT; i++) {
+        const struct ntasi_tas2764_amp_desc *amp = &ntasi_tas2764_j414s_amps[i];
+        PVOID bus = AppleMcaBusFor(Adapter, amp->bus_index);
+        size_t count = 0;
+        NTSTATUS status;
+
+        if (bus == NULL || (Adapter->Telemetry.AmpProbeMask & (1u << i)) == 0)
+            continue;
+
+        if (ntasi_tas2764_build_output_enable_script(
+                ntasi_spksafe_supervisor_dvc(&Adapter->Safety, i), script,
+                RTL_NUMBER_OF(script), &count) != NTASI_TAS2764_OK) {
+            first_error = STATUS_INVALID_DEVICE_STATE;
+            continue;
+        }
+
+        status = AppleMcaAmpRunScript(bus, amp->i2c_addr, script, count);
+        if (!NT_SUCCESS(status)) {
+            if (NT_SUCCESS(first_error))
+                first_error = status;
+            continue;
+        }
+        any = TRUE;
+    }
+
+    if (any) {
+        KeStallExecutionProcessor(7000); /* 6-7 ms output ramp */
+        Adapter->Telemetry.AmpsOutputActive = TRUE;
+    }
+
+    return first_error;
+}
+
+/*
+ * ACTIVE -> MUTE.  Takes no token, for the same reason the port disable does
+ * not: silencing the amplifiers must never be gated on being allowed to drive
+ * them, or a trip could not be enforced.  Best effort on every part; a failure
+ * on one must not stop the other five being silenced.
+ */
+VOID AppleMcaAmpOutputDisableAll(PNTASI_MCA_ADAPTER Adapter)
+{
+    struct ntasi_tas2764_write script[8];
+    unsigned int i;
+
+    if (!Adapter->Telemetry.AmpsOutputActive)
+        return;
+
+    for (i = 0; i < NTASI_TAS2764_J414S_AMP_COUNT; i++) {
+        const struct ntasi_tas2764_amp_desc *amp = &ntasi_tas2764_j414s_amps[i];
+        PVOID bus = AppleMcaBusFor(Adapter, amp->bus_index);
+        size_t count = 0;
+
+        if (bus == NULL || (Adapter->Telemetry.AmpProbeMask & (1u << i)) == 0)
+            continue;
+
+        /* Back to MUTE at the locked attenuation, not at whatever the model
+         * last allowed: the stream is over, so the quietest setting is the
+         * correct one. */
+        if (ntasi_tas2764_build_sense_arm_script(NTASI_TAS2764_DVC_LOCKED, script,
+                                                 RTL_NUMBER_OF(script),
+                                                 &count) != NTASI_TAS2764_OK)
+            continue;
+
+        (VOID)AppleMcaAmpRunScript(bus, amp->i2c_addr, script, count);
+    }
+
+    KeStallExecutionProcessor(7000);
+    Adapter->Telemetry.AmpsOutputActive = FALSE;
+}
+
 VOID AppleMcaAmpShutdownAll(PNTASI_MCA_ADAPTER Adapter)
 {
     struct ntasi_tas2764_write script[8];
@@ -244,7 +407,11 @@ VOID AppleMcaAmpShutdownAll(PNTASI_MCA_ADAPTER Adapter)
         KeStallExecutionProcessor(3000); /* 2-3 ms settle */
     }
 
-    /* Finally remove the shared supply. */
+    /* Finally remove the shared supply.  Everything the parts knew -- clamps
+     * included -- is gone with it, which is why the resume path re-runs the
+     * whole init rather than replaying a cache. */
     (VOID)AppleMcaGpioSetOutput(Adapter, NTASI_MCA_GPIO_SPEAKER_SDZ, FALSE);
     Adapter->Telemetry.AmpsInitialised = FALSE;
+    Adapter->Telemetry.AmpsSenseArmed = FALSE;
+    Adapter->Telemetry.AmpsOutputActive = FALSE;
 }

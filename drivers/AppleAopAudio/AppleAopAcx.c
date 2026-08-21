@@ -366,6 +366,23 @@ static NTSTATUS AppleAopEvtStreamAllocateRtPackets(ACXSTREAM Stream, ULONG Packe
     if (!NT_SUCCESS(status))
         return status;
 
+    /*
+     * The capture plan is allowed to round a requested period DOWN to a whole
+     * frame or to clamp it to the hardware maximum, and every packet below is
+     * sliced at the plan's period rather than the requested one.  When the two
+     * differ the driver would be handing ACX packets that are not the size ACX
+     * asked for -- which is not something to paper over, because the audio
+     * engine sizes its own timing from the number it requested.
+     *
+     * Refuse instead, so the engine renegotiates.  In practice this never
+     * fires: the engine derives its request from nBlockAlign, which is the
+     * frame size the plan rounds to.
+     */
+    if (adapter->Plan.period_bytes != PacketSize) {
+        AppleAopCaptureRelease(adapter);
+        return STATUS_INVALID_PARAMETER;
+    }
+
     packets = (PACX_RTPACKET)ExAllocatePool2(POOL_FLAG_NON_PAGED,
                                              sizeof(ACX_RTPACKET) * PacketCount,
                                              NTASI_AOP_POOL_TAG);
@@ -453,13 +470,18 @@ static NTSTATUS AppleAopEvtStreamGetCapturePacket(ACXSTREAM Stream,
 
     qpc = KeQueryPerformanceCounter(NULL);
 
+    /*
+     * MONOTONIC, not modulo the packet count.  The OS derives both the buffer
+     * offset and the stream position from this index, so wrapping it reports a
+     * stream whose position walks backwards every PacketCount packets.
+     *
+     * The last captured packet is the one before the current one, as
+     * Microsoft's own sample computes it.  Before anything has completed that
+     * underflows to 0xFFFFFFFF, left that way deliberately: answering 0 would
+     * claim packet 0 holds captured audio when nothing has been captured.
+     */
     WdfSpinLockAcquire(ctx->Adapter->HwLock);
-    if (ctx->Adapter->PacketsCompleted == 0) {
-        *LastCapturePacket = 0;
-    } else {
-        *LastCapturePacket = (ULONG)((ctx->Adapter->PacketsCompleted - 1ull) %
-                                     ctx->PacketCount);
-    }
+    *LastCapturePacket = (ULONG)ctx->Adapter->PacketsCompleted - 1u;
     WdfSpinLockRelease(ctx->Adapter->HwLock);
 
     *QPCPacketStart = (ULONGLONG)qpc.QuadPart;
@@ -474,8 +496,13 @@ static NTSTATUS AppleAopEvtStreamGetCurrentPacket(ACXSTREAM Stream, PULONG Curre
     if (ctx == NULL || ctx->Adapter == NULL || ctx->PacketCount == 0)
         return STATUS_INVALID_DEVICE_STATE;
 
+    /*
+     * The monotonic count of completed packets, which is the index of the one
+     * being filled now.  NOT LastPeriodIndex: that is a slot within the DMA
+     * ring, so it wraps at the ring depth and is not a packet index at all.
+     */
     WdfSpinLockAcquire(ctx->Adapter->HwLock);
-    *CurrentPacket = ctx->Adapter->LastPeriodIndex % ctx->PacketCount;
+    *CurrentPacket = (ULONG)ctx->Adapter->PacketsCompleted;
     WdfSpinLockRelease(ctx->Adapter->HwLock);
     return STATUS_SUCCESS;
 }

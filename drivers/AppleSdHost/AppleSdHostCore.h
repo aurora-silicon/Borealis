@@ -281,6 +281,19 @@ void ntasi_sdhost_set_preset_value(const struct ntasi_sdhost_bus *bus,
 void ntasi_sdhost_set_block_gap_interrupt(const struct ntasi_sdhost_bus *bus,
                                           bool enabled);
 
+/* HOST_CONTROL's DMA Select field.  ADMA2 is the only mode this driver ever
+ * selects; SDMA cannot express a scatter/gather list and the GL9755's 64-bit
+ * addressing needs the 128-bit descriptor format anyway. */
+#define NTASI_SDHOST_CTRL_DMA_ADMA2           0x10u
+
+void ntasi_sdhost_set_adma2_select(const struct ntasi_sdhost_bus *bus,
+                                   bool enabled);
+
+/* HOST_CONTROL's High Speed Enable.  The GL9755's own PLL transition is a
+ * separate, PCI-config-space operation; this is only the SDHCI-side bit. */
+void ntasi_sdhost_set_high_speed(const struct ntasi_sdhost_bus *bus,
+                                 bool enabled);
+
 /* ------------------------------------------------------------------------ */
 /* Capability decode                                                         */
 /* ------------------------------------------------------------------------ */
@@ -364,6 +377,10 @@ struct ntasi_sdhost_command {
     enum ntasi_sdhost_response response;
     enum ntasi_sdhost_direction direction;
     bool has_data;
+    /* ADMA2 scatter/gather rather than the PIO data port.  The controller
+     * moves the payload itself, so the request finishes on TRANSFER_COMPLETE
+     * instead of a per-block buffer-ready event. */
+    bool use_dma;
     bool multi_block;
     bool auto_cmd12;
     bool auto_cmd23;
@@ -558,5 +575,58 @@ void ntasi_sdhost_telemetry_set_u32(struct ntasi_sdhost_telemetry *record,
 
 bool ntasi_sdhost_telemetry_was_sampled(const struct ntasi_sdhost_telemetry *record,
                                         uint32_t sampled_bit);
+
+/* ------------------------------------------------------------------------ */
+/* SDPORT request deadlines                                                  */
+/* ------------------------------------------------------------------------ */
+
+/*
+ * SDPORT runs its own per-request timeout and never tells the miniport when it
+ * expires.  SdhostIssueRequest calls SdhostSetRequestTimeout, which arms a
+ * KTIMER on the request; SdhostRequestTimeoutDpc then sets the request status
+ * to STATUS_IO_TIMEOUT and calls SdhostCompleteRequest, which unlinks the
+ * request from the slot's outstanding-request list and completes it upward.
+ *
+ * A miniport that completes a request after that point is completing an object
+ * SDPORT has already reaped, which corrupts that list and trips its
+ * InsertTailList integrity check.  So the miniport's own deadline must always
+ * be strictly shorter than SDPORT's, per request, using SDPORT's own
+ * classification.  These values are the ones SdhostSetRequestTimeout uses.
+ */
+#define NTASI_SDHOST_SDPORT_TIMEOUT_COMMAND_MS   1000u
+#define NTASI_SDHOST_SDPORT_TIMEOUT_TRANSFER_MS  10000u
+#define NTASI_SDHOST_SDPORT_TIMEOUT_LONG_MS      60000u
+
+/* SDPORT_TRANSFER_TYPE, mirrored so the core stays free of Windows headers. */
+#define NTASI_SDHOST_TRANSFER_UNDEFINED          0u
+#define NTASI_SDHOST_TRANSFER_NONE               1u
+#define NTASI_SDHOST_TRANSFER_SINGLE_BLOCK       2u
+#define NTASI_SDHOST_TRANSFER_MULTI_BLOCK        3u
+#define NTASI_SDHOST_TRANSFER_MULTI_BLOCK_NO_STOP 4u
+
+/* The two commands SDPORT grants its long budget to. */
+#define NTASI_SDHOST_COMMAND_SWITCH              6u
+#define NTASI_SDHOST_COMMAND_ERASE               38u
+#define NTASI_SDHOST_LONG_SWITCH_ARGUMENT        0x03200100u
+
+/* Three quarters, so the margin scales with the budget instead of being a
+ * fixed slack that is large at 1 s and negligible at 60 s. */
+#define NTASI_SDHOST_DEADLINE_NUMERATOR          3u
+#define NTASI_SDHOST_DEADLINE_DENOMINATOR        4u
+
+/* 100 ns units per millisecond. */
+#define NTASI_SDHOST_MS_TO_100NS                 10000ull
+
+/* The budget SDPORT itself allows this command, in milliseconds. */
+uint32_t ntasi_sdhost_sdport_timeout_ms(uint32_t transfer_type,
+                                        uint32_t command_index,
+                                        uint32_t argument);
+
+/* The miniport's own deadline for that command: an absolute time in the same
+ * 100 ns units as `now`, always strictly earlier than SDPORT's. */
+uint64_t ntasi_sdhost_request_deadline(uint64_t now,
+                                       uint32_t transfer_type,
+                                       uint32_t command_index,
+                                       uint32_t argument);
 
 #endif /* AURORA_APPLE_SDHOST_CORE_H */

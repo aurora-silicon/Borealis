@@ -1,8 +1,9 @@
 # Apple ISP camera driver
 
 ARM64 AVStream capture minidriver for the Apple ISP coprocessor
-(`ACPI\NTAS0090`). It implements measured bring-up and publishes NV12 capture
-formats, but it does not yet deliver frames to applications.
+(`ACPI\NTAS0090`). It brings the coprocessor up, configures a capture channel,
+runs the buffer-exchange loop, and delivers NV12 frames to Media Foundation and
+DirectShow clients.
 
 ## Status
 
@@ -10,13 +11,61 @@ formats, but it does not yet deliver frames to applications.
 | --- | --- |
 | ARM64 AVStream binary | Built and linked against `ks.sys`. |
 | DART adoption, power, firmware handshake, IPC, sensor and capture configuration | Implemented and host-tested where portable. |
+| Frame pool, `BUF_H2T`/`BUF_T2H` exchange, KS `Process` handler | Implemented. |
 | Target topology | Checked against the J414s ADT fixture when available. |
-| Hardware execution | Not yet verified. |
-| Frame-buffer exchange and KS `Process` handler | Not implemented. |
+| Hardware execution | Not yet verified. No frame has been produced by this code. |
 
 The driver stays loaded after a staged bring-up failure so its telemetry can be
-read. Reaching the `streaming` phase means `CH_START` was accepted; it does not
-mean an application received frames.
+read, and the pin refuses to leave ACQUIRE with the phase number it stopped at
+rather than hanging.
+
+## What the first hardware boot measures
+
+Telemetry version 2 reports seventeen ordered phases and six frame-loop
+counters. The counters are separate rather than one "frames" number because
+each gap between them names a different bug:
+
+| Reading | Meaning |
+| --- | --- |
+| `BuffersSubmitted` > 0, `BuffersReturned` == 0 | The firmware never finished a frame: wrong pool type, dead sensor, or `CH_START` did nothing. |
+| `BuffersReturned` > 0, `FramesRendered` == 0 | Buffers come back flagged something other than `RENDER`. Their contents are not an image. |
+| `FramesRendered` > 0, `FramesDelivered` == 0 | Frames are arriving and nothing is reading them: no KS client, or `Process` is not being called. |
+| `ReturnsUnmatched` > 0 | A returned IOVA matched no slot. The low-32-bit match rule went wrong and nothing downstream can be believed. |
+| `LumaMean` == 0 with `LumaMax` == 0 | Frames arrive full of zeroes: the firmware returned buffers it never wrote. |
+| `BesWidth`/`BesHeight` != the mode's output size | The crop/output configuration did not take. |
+
+## The frame loop
+
+There is no capture command that returns a frame. The host gives the firmware a
+list of buffers on `BUF_H2T` and the firmware hands them back on `BUF_T2H`. Two
+pools travel on it and they are not interchangeable: pool type 0 carries the
+statistics blocks the firmware fills for its own 3A loops, and pool type 9
+(T6020 sets `.scl1`) carries the NV12 frames.
+
+Three facts in that loop are easy to get wrong and each fails silently:
+
+- A returned buffer matches on the **low 32 bits** of its IOVA only. A 64-bit
+  comparison matches nothing and streaming stops after one pool's worth of
+  frames with no error anywhere.
+- The `BUF_T2H` acknowledgement carries `ISP_IPC_BUFEXC_FLAG_ACK`. This is the
+  one channel in the IPC layer whose acknowledgement has a payload flag; a bare
+  ACK is accepted by the ring and then ignored.
+- Submitting more buffers than the pool config declared makes the firmware
+  **time out** rather than error. The meta pool and the render pool have
+  different depths, so they are two numbers, not one. `C_ASSERT`s in
+  `AppleIsp.h` keep the declarations, the slot tables and the builder's
+  ceilings in agreement.
+
+Frames are copied into client buffers rather than rendered into them directly:
+a DART page is 16 KiB and a Windows ARM64 page is 4 KiB, so a client allocation
+cannot be DART-mapped without four physically adjacent host pages per PTE,
+which nothing promises. That copy is ~3 MiB per frame at 30 fps.
+
+Exactly one thread touches a firmware ring outside `AppleIspCommandSend`. The
+interrupt, the poll timer and the `Process` handler all only set an event.
+Interrupt 569 is connected but has never been observed to fire on this machine,
+so a 4 ms poll is what actually drains `BUF_T2H`; `PollTimerActive` in telemetry
+says which one is doing the work.
 
 ## Required safety contract
 
@@ -39,6 +88,10 @@ instances. It does not replace a live inherited domain.
 - `AppleIspCore.c`, `AppleIspBootCore.c`: topology and boot planning.
 - `AppleIspCmdCore.c`, `AppleIspIpcCore.c`: command and ring codecs.
 - `AppleIspIovaCore.c`: T8110 table/leaf descriptor handling.
+- `AppleIspStreamCore.c`: buffer-list codec, the low-32-bit return match, and
+  the luma instrument.
+- `AppleIspStream.c`: frame surfaces, the service thread, and the KS `Process`
+  handler.
 - `tests/`: portable suites and optional target-ADT verification.
 
 The telemetry property reports fourteen ordered phases from resource mapping
@@ -48,9 +101,17 @@ have bounded polling fallbacks.
 
 ## Remaining work
 
-First run one hardware boot and read the last completed phase. Only after phase
-14 should the frame pool, `BUF_H2T`/`BUF_T2H` exchange, KS stream-pointer copy,
-and interrupt-driven completion be implemented.
+Everything below is a hardware measurement, not code:
+
+1. Boot once and read the last completed phase. If
+   `NtasiIspPhaseFirmwareMappingVerified` was not reached, the fix is in Mu's
+   memory map, not here.
+2. Open the camera and read the six frame-loop counters against the table
+   above.
+3. `CalibrationLoaded` is 0 in this revision: the IMX558 setfile is
+   Apple-proprietary and is not shipped. Frames still arrive, without
+   lens-shading or colour calibration, so a washed-out picture is expected and
+   is not a bug in the frame loop.
 
 ## Build and test
 

@@ -102,6 +102,14 @@ def _add_feature_flags(parser, *, boot=False):
             help="keep XHC2 visible but leave its USB3 PHY off (USB2 isolation)",
         )
         parser.add_argument(
+            "--no-first-reboot", dest="skip_first_reboot", action="store_true",
+            help="skip the launcher's [1/3] target reboot and chainload straight "
+                 "onto the resident m1n1. Valid only when the target is already "
+                 "sitting at a fresh proxy prompt (e.g. right after "
+                 "`abg m1n1 eval 'p.reboot()'`); after a guest has run on this "
+                 "m1n1 the reboot is what gives the chainload a clean base",
+        )
+        parser.add_argument(
             "--gpu-initdata", dest="gpu_initdata", action="store_true", default=True,
             help="publish the exact measured AGX preboot initdata handoff (default: on)",
         )
@@ -1139,6 +1147,7 @@ def execute(args, client: Client):
             "usb3_left": args.usb3_left,
             "usb4_left": getattr(args, "usb4_left", False),
             "gpu_initdata": args.gpu_initdata,
+            "skip_first_reboot": getattr(args, "skip_first_reboot", False),
             "m1n1_artifacts": (
                 str(args.m1n1_artifacts) if args.m1n1_artifacts else None
             ),

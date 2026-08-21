@@ -33,27 +33,6 @@ static const GUID AppleBcmBtGuidBusInterfaceStandard = {
     { 0xbe, 0xaf, 0x08, 0x00, 0x2b, 0xe2, 0x09, 0x2f }
 };
 
-/*
- * GUID_DEVICE_RESET_INTERFACE_STANDARD, transcribed from the SDK header this
- * build actually compiles against:
- *   windows-sdk-cpp-26100.6584/Include/10.0.26100.0/shared/wdmguid.h:168
- *     DEFINE_GUID(GUID_DEVICE_RESET_INTERFACE_STANDARD,
- *                 0x649fdf26, 0x3bc0, 0x4813,
- *                 0xad, 0x24, 0x7e, 0xc, 0x1e, 0xda, 0x3f, 0xa3);
- * It is declared locally rather than pulled in via wdmguid.h because that
- * header has no include guard and is already force-included, with INITGUID,
- * by AppleBcmCommon/AppleBcmDartClient.c -- including it again here would
- * double-define every GUID in it.
- *
- * Same fail-closed property as the bus interface above: a wrong value makes
- * WdfFdoQueryForInterface return failure, and the driver falls back to doing
- * the reset and the configuration restore itself.
- */
-static const GUID AppleBcmBtGuidDeviceResetInterfaceStandard = {
-    0x649fdf26, 0x3bc0, 0x4813,
-    { 0xad, 0x24, 0x7e, 0x0c, 0x1e, 0xda, 0x3f, 0xa3 }
-};
-
 static NTSTATUS AppleBcmBtPrepareHardwareSynthetic(
     PAPPLE_BCM_BT_DEVICE_CONTEXT Context, WDFCMRESLIST ResourcesRaw,
     WDFCMRESLIST ResourcesTranslated);
@@ -278,14 +257,11 @@ _Static_assert((int)AppleBcmBtStartPathNotProbed ==
 _Static_assert((int)AppleBcmBtStartPathCold ==
                    (int)AppleBcmBtTelemetryStartPathCold,
                "start-path mirror drifted");
-_Static_assert((int)AppleBcmBtStartPathWarmQuiesced ==
-                   (int)AppleBcmBtTelemetryStartPathWarmQuiesced,
+_Static_assert((int)AppleBcmBtStartPathWarmRunning ==
+                   (int)AppleBcmBtTelemetryStartPathWarmRunning,
                "start-path mirror drifted");
 _Static_assert((int)AppleBcmBtStartPathWarmUnconfirmed ==
                    (int)AppleBcmBtTelemetryStartPathWarmUnconfirmed,
-               "start-path mirror drifted");
-_Static_assert((int)AppleBcmBtStartPathWarmRtiIdle ==
-                   (int)AppleBcmBtTelemetryStartPathWarmRtiIdle,
                "start-path mirror drifted");
 _Static_assert(APPLE_BCM_BT_CORE_BOOTSTAGE_BOOTED ==
                    APPLE_BCM_BT_BOOTSTAGE_BOOTED,
@@ -691,10 +667,6 @@ AppleBcmBtPersistTelemetry(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
     AppleBcmBtTelemetrySetPersistConfig(&Context->Telemetry,
                                         Context->TelemetryPersistExplicit,
                                         Context->TelemetryPersistIntervalMs);
-    AppleBcmBtTelemetrySetLegacyScanForce(
-        &Context->Telemetry, Context->LeForceLegacyScan,
-        (uint32_t)InterlockedCompareExchange(&Context->LeExtCapabilityStripped,
-                                             0, 0));
     {
         /*
          * The event trace, copied under InterruptLock because the drain writes
@@ -765,61 +737,6 @@ static BOOLEAN
 AppleBcmBtIsSyntheticTransport(WDFDEVICE Device)
 {
     DECLARE_CONST_UNICODE_STRING(valueName, L"SyntheticTransport");
-    WDFKEY key;
-    ULONG value = 0;
-    NTSTATUS status;
-
-    status = WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE, KEY_READ,
-                                      WDF_NO_OBJECT_ATTRIBUTES, &key);
-    if (!NT_SUCCESS(status))
-        return FALSE;
-    status = WdfRegistryQueryULong(key, &valueName, &value);
-    WdfRegistryClose(key);
-    return NT_SUCCESS(status) && value == 1;
-}
-
-/*
- * Is this driver allowed to ask for a function-level reset at all?
- *
- * DEFAULT: NO. Absent value means no reset, and the INF deliberately does not
- * write one.
- *
- * AppleBcmBtResetFunction already deleted the hand-rolled Initiate FLR because
- * it was MEASURED, from EL2 through physical ECAM, to take the whole BCM4388
- * off the PCIe bus -- both 14e4:4434 and 14e4:5f72 reading ident=0xffffffff
- * with the root port still healthy, recoverable only by PERST. What it kept
- * was a request for the SAME PHYSICAL RESET, issued through pci.sys via
- * GUID_DEVICE_RESET_INTERFACE_STANDARD. Delegating who writes the bit fixes
- * the configuration-space save/restore, which was the FIRST bug; it cannot fix
- * the second one, because the silicon does not care which driver wrote it.
- *
- * The consequence is worse than a failed start. A function that stops
- * answering configuration cycles cannot be re-enumerated: pci.sys builds the
- * fn1 devnode by reading fn1's config space, so once it reads all-ones the
- * devnode does not come back from a rescan, an uninstall/reinstall, or a
- * driver update -- only from a link reset this driver has no way to issue.
- * That is exactly the state observed on 2026-08-01, where the Bluetooth
- * devnode survived one uninstall/rescan cycle and then disappeared from the
- * device tree entirely.
- *
- * Nothing here needs the reset. The file's own analysis (see
- * AppleBcmBtResetFunction) establishes that the chip arrives from iBoot and
- * m1n1 in a defined state, that everything between here and firmware download
- * is configuration-space writes plus an OTP fuse read, and that
- * hci_bcm4377.c:2316-2320 only warns and continues when its own reset fails.
- * So the safe default is the one that keeps the device enumerable, and the
- * risky one is opt-in per devnode:
- *
- *   HKLM\SYSTEM\CurrentControlSet\Enum\PCI\<id>\<instance>\Device Parameters
- *       AllowFunctionLevelReset = 1   (REG_DWORD)
- *
- * Set it only when a boot is deliberately being spent on the question, and
- * expect to need a power cycle afterwards.
- */
-static BOOLEAN
-AppleBcmBtFunctionResetAllowed(WDFDEVICE Device)
-{
-    DECLARE_CONST_UNICODE_STRING(valueName, L"AllowFunctionLevelReset");
     WDFKEY key;
     ULONG value = 0;
     NTSTATUS status;
@@ -957,14 +874,6 @@ AppleBcmBtBar0Plan(PAPPLE_BCM_BT_DEVICE_CONTEXT Context, ULONG Offset,
     return TRUE;
 }
 
-/*
- * There is deliberately no AppleBcmBtBar0Read32. The audit that produced this
- * choke point enumerated every MMIO access in the driver, and BAR0 is
- * WRITE-ONLY here: the doorbell, sleep control, the firmware doorbell, RTI
- * control and the three host-window registers are all writes, and the only
- * BAR0 read is the byte-wise OTP window below. Adding an unused reader would
- * be one more path nobody has reasoned about.
- */
 static BOOLEAN
 AppleBcmBtBar0Write32(PAPPLE_BCM_BT_DEVICE_CONTEXT Context, ULONG Offset,
                       ULONG Value)
@@ -1540,39 +1449,15 @@ AppleBcmBtDestroyOneRing(PAPPLE_BCM_BT_DEVICE_CONTEXT Context, uint16_t RingId,
 }
 
 /*
- * THE bcm4377_hci_close TEARDOWN, ON THE ORDERLY STOP PATH ONLY.
+ * hci_bcm4377.c:1377-1396 destroys every negotiated ring on close but keeps
+ * the two control rings that belong to the RTI context. Use the same order.
+ * A same-device restart retains that context and its DART arena, then creates
+ * fresh HCI, SCO, and ACL rings through the retained control ring.
  *
- * hci_bcm4377.c:1377-1396 destroys every transfer ring and then every
- * non-control completion ring by control message on close; this driver never
- * did, so an orderly ReleaseHardware left the controller holding up to ten
- * negotiated rings the next instance could neither reuse (its IOVAs are
- * fresh) nor tear down (the message ids and generations were the previous
- * instance's). The host-window revoke in AppleBcmBtCleanupPhysicalFailure
- * made those rings HARMLESS; this makes the firmware agree they are GONE --
- * which is the half of "return the controller to a re-bootable state" that
- * is unambiguously in the reference, and the precondition for RTI_STATUS
- * ever leaving state 2 without a reset this part does not survive.
- *
- * Same order as the reference: ACL, SCO, HCI transfer rings (each the
- * reverse of its creation), then completion rings descending. The control
- * transfer/completion rings (0/0) are deliberately NOT destroyed, exactly as
- * in the reference -- they were established by the RTI context, not by a
- * create message, and they are the channel these messages travel on.
- *
- * Failure policy: the reference warns and continues per ring (:1027-1029,
- * :1116-1118). This does the same for a REFUSED destroy, but STOPS on a
- * TIMEOUT: a controller that has stopped answering the control ring will not
- * answer the remaining messages either, and an orderly stop must not stall
- * for ten timeouts to prove it ten times. Every count and the first failure
- * are recorded; the CleanupPhysicalFailure revoke that follows still makes
- * whatever survives harmless.
- *
- * Runs from EvtDeviceReleaseHardware BEFORE TransportReady drops and before
- * any teardown, so the arena, the vendor windows and the BAR mappings are
- * all still live; AppleBcmBtSendControl drains its own ack by bounded
- * polling, so no interrupt and no timer are needed.
+ * Continue after a refused destroy, as upstream does, but stop after a timeout
+ * because the remaining requests use the same unresponsive control ring.
  */
-static VOID
+static BOOLEAN
 AppleBcmBtDestroyRingsOrderly(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
 {
     /* hci_bcm4377.c:1383-1388 -- acl_d2h, acl_h2d, sco_d2h, sco_h2d,
@@ -1657,6 +1542,7 @@ AppleBcmBtDestroyRingsOrderly(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
           "remains\n",
           (ULONG)destroyed, (ULONG)attempted, firstFailure, (ULONG)timedOut,
           destroyed == attempted ? "is complete" : "was cut short");
+    return !timedOut && destroyed == attempted;
 }
 
 /*
@@ -1674,6 +1560,37 @@ AppleBcmBtStartPollTimer(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
           "periodic completion-ring drain armed at %lu ms; an unsolicited "
           "event no longer waits for the next host command\n",
           Context->PollIntervalMs);
+}
+
+/* BTHX queues cannot be power managed: BthMini queries the transport before
+ * the child reaches D0. Stop dispatch while BARs and rings are unavailable,
+ * then cancel the old stack instance's reads from the two manual queues. */
+static VOID
+AppleBcmBtStopBthxIo(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
+{
+    if (Context->BthxQueue != NULL && !Context->BthxQueueStopped) {
+        WdfIoQueueStopSynchronously(Context->BthxQueue);
+        Context->BthxQueueStopped = TRUE;
+    }
+    if (!Context->PendingReadsPurged) {
+        WdfIoQueuePurgeSynchronously(Context->PendingEventReads);
+        WdfIoQueuePurgeSynchronously(Context->PendingAclReads);
+        Context->PendingReadsPurged = TRUE;
+    }
+}
+
+static VOID
+AppleBcmBtStartBthxIo(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
+{
+    if (Context->PendingReadsPurged) {
+        WdfIoQueueStart(Context->PendingEventReads);
+        WdfIoQueueStart(Context->PendingAclReads);
+        Context->PendingReadsPurged = FALSE;
+    }
+    if (Context->BthxQueue != NULL && Context->BthxQueueStopped) {
+        WdfIoQueueStart(Context->BthxQueue);
+        Context->BthxQueueStopped = FALSE;
+    }
 }
 
 static NTSTATUS
@@ -1830,6 +1747,7 @@ AppleBcmBtEnqueueAclFrame(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
         (UINT16)Length, TRUE);
     AppleBcmDartArenaWriteBarrier();
     state->TransferHead[AppleBcmBtAclH2D] = next;
+    AppleBcmDartArenaWriteBarrier();
     if (!AppleBcmBtBar0Write32(Context, APPLE_BCM_BT_BAR0_SLEEP_CONTROL,
                                APPLE_BCM_BT_BAR0_SLEEP_CONTROL_AWAKE) ||
         !AppleBcmBtBar0Write32(Context, APPLE_BCM_BT_BAR0_DOORBELL,
@@ -2219,21 +2137,6 @@ AppleBcmBtEnqueueInboundFrame(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
                 (VOID)InterlockedIncrement(&Context->MwsSupportStripped);
             if (repliesSeen != 0)
                 (VOID)InterlockedIncrement(&Context->LocalCommandsReplies);
-            /*
-             * THE OPT-IN LEGACY-SCAN-FORCE LEVER (0.24.0.0, LeForceLegacyScan
-             * REG_DWORD, default 0). Applied AFTER the always-on strips, on
-             * the same caller-owned copy, and only when the operator armed
-             * it: masks extended/periodic advertising out of the 0x2003
-             * features reply and the two extended-scan command bits out of
-             * 0x1002 octet 37 (every bit reference-pinned; see
-             * AppleBcmBtMaskLeExtendedScanClaims), so BthPort falls back to
-             * the legacy scan dialect quick-settings pairing already proves
-             * works on this chip. Counted so a capture from an armed boot
-             * carries its own provenance.
-             */
-            if (Context->LeForceLegacyScan &&
-                AppleBcmBtMaskLeExtendedScanClaims(slot->Data, Length))
-                (VOID)InterlockedIncrement(&Context->LeExtCapabilityStripped);
         }
         /*
          * HOW CLOSE THE RING EVER CAME. A zero drop count only says the ring
@@ -2505,16 +2408,7 @@ AppleBcmBtProbeStartPath(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
 
     Context->StartPath =
         AppleBcmBtClassifyStartPath(mask, bootstage, rtiStatus);
-    /*
-     * WHETHER A RESET IS EVEN AVAILABLE, recorded next to the verdict that
-     * depends on it. AppleBcmBtResetFunction is default-deny on this part, so
-     * "warm" and "no reset permitted" together are the whole story of a warm
-     * restart on a default-configured devnode -- and 0.14.0.0 could not tell
-     * that story because the two facts lived in different fields, one of which
-     * nobody had reason to read.
-     */
-    AppleBcmBtTelemetrySetResetAllowed(
-        &Context->Telemetry, AppleBcmBtFunctionResetAllowed(Context->Device));
+    /* Function-level reset is permanently retired on this combo die. */
     Context->StartPathWindowMask = mask;
     Context->StartPathBootstage = bootstage;
     Context->StartPathRtiStatus = rtiStatus;
@@ -2527,53 +2421,6 @@ AppleBcmBtProbeStartPath(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
           AppleBcmBtStartPathName(Context->StartPath), mask,
           APPLE_BCM_BT_CONFIG_WINDOW_ALL, bootstage, rtiStatus);
     AppleBcmBtPersistTelemetry(Context);
-}
-
-/*
- * MAKE A RUNNING CONTROLLER STOP BEING A BUS MASTER, THEN LET THE RESET RUN.
- *
- * This is the missing step, and it is missing in the most expensive possible
- * way: the start path issues a function-level reset into a controller that is
- * still executing firmware and still DMA-ing into the previous instance's
- * IOVAs, then reports that the function did not come back. Every
- * STATUS_DEVICE_NOT_READY in the reset/config-restore path is that symptom.
- *
- * Two writes, in this order, and both are BAR0 -- the aperture whose windows
- * were just verified against configuration space:
- *
- *   1. HOST_WINDOW_SIZE = 0 (with LO/HI zeroed) revokes the controller's
- *      permission to reach host memory at all. This comes FIRST: after it, no
- *      further DMA can land, whatever the firmware does next.
- *   2. RTI_CONTROL = 0 takes the transport interface down.
- *
- * Then a settle, and the caller's ordinary reset. Failure here is NOT fatal --
- * the reset is still attempted, and the record says the quiesce did not take,
- * because "we could not quiesce it" and "we never tried" must not look alike.
- */
-static VOID
-AppleBcmBtQuiesceRunningController(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
-{
-    BOOLEAN ok;
-
-    ok = AppleBcmBtBar0Write32(Context, APPLE_BCM_BT_BAR0_HOST_WINDOW_SIZE, 0) &&
-         AppleBcmBtBar0Write32(Context, APPLE_BCM_BT_BAR0_HOST_WINDOW_LO, 0) &&
-         AppleBcmBtBar0Write32(Context, APPLE_BCM_BT_BAR0_HOST_WINDOW_HI, 0) &&
-         AppleBcmBtBar0Write32(Context, APPLE_BCM_BT_BAR0_RTI_CONTROL, 0);
-    Context->StartPathQuiesced = ok;
-    AppleBcmBtTelemetrySetStartPathQuiesced(&Context->Telemetry, ok);
-    if (!ok) {
-        BT_LOG(DPFLTR_WARNING_LEVEL, "%s",
-              "stage=start-path the running controller could not be quiesced; "
-              "the reset below is being issued into a live bus master, which "
-              "is the state every failed warm restart was in\n");
-        return;
-    }
-    /* The controller has to notice. 10 ms is the same settle the reset path
-     * already uses between its own steps. */
-    AppleBcmBtStallMs(10);
-    BT_LOG(DPFLTR_INFO_LEVEL, "%s",
-          "stage=start-path running controller quiesced: host window revoked "
-          "and RTI taken down before the reset\n");
 }
 
 static NTSTATUS
@@ -2638,7 +2485,6 @@ AppleBcmBtProgramConfigWindows(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
  * cannot include ntddk.h (it has to build on the host), so this is the only
  * place the two can be compared.
  */
-C_ASSERT(APPLE_BCM_BT_PCIE_CAP_ID == PCI_CAPABILITY_ID_PCI_EXPRESS);
 C_ASSERT(APPLE_BCM_BT_CMD_MEMORY_SPACE == PCI_ENABLE_MEMORY_SPACE);
 C_ASSERT(APPLE_BCM_BT_CMD_BUS_MASTER == PCI_ENABLE_BUS_MASTER);
 
@@ -2649,241 +2495,6 @@ AppleBcmBtStallMs(ULONG Milliseconds)
 
     interval.QuadPart = -((LONGLONG)Milliseconds * 10 * 1000);
     (VOID) KeDelayExecutionThread(KernelMode, FALSE, &interval);
-}
-
-/*
- * Walks the legacy capability list and returns the offset of the PCI Express
- * capability, or 0 if there is not one.
- *
- * Bounded three ways, because a malformed list must not be able to send the
- * driver reading outside the 256-byte legacy window or looping forever: the
- * pointer must be dword aligned, must land inside 0x40..0xfc with room for
- * the Device Control register, and the walk gives up after 48 hops (the most
- * capabilities that can fit).
- */
-static ULONG
-AppleBcmBtFindPcieCapability(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
-{
-    ULONG capabilitiesPointer = 0;
-    ULONG header = 0;
-    ULONG offset;
-    ULONG guard;
-
-    if (!NT_SUCCESS(AppleBcmBtConfigRead32(
-            Context, APPLE_BCM_BT_CFG_CAP_POINTER, &capabilitiesPointer)))
-        return 0;
-    if (AppleBcmBtConfigReadIsAllOnes(capabilitiesPointer))
-        return 0;
-
-    offset = capabilitiesPointer & 0xffu;
-    for (guard = 0; guard < 48 && offset != 0; guard++) {
-        if ((offset & 0x3u) != 0 ||
-            offset < APPLE_BCM_BT_CFG_FIRST_CAP_OFFSET ||
-            (offset + APPLE_BCM_BT_PCIE_DEVICE_CONTROL + 4u) >
-                APPLE_BCM_BT_CONFIG_SNAPSHOT_BYTES)
-            return 0;
-        if (!NT_SUCCESS(AppleBcmBtConfigRead32(Context, offset, &header)))
-            return 0;
-        if ((header & 0xffu) == APPLE_BCM_BT_PCIE_CAP_ID)
-            return offset;
-        offset = (header >> 8) & 0xffu;
-    }
-    return 0;
-}
-
-/*
- * pci_save_state()'s half of the sandwich (pci.c:1750-1757), widened to the
- * whole 256-byte legacy window so the MSI capability and this chip's vendor
- * config windows are covered without having to find each one first.
- */
-static NTSTATUS
-AppleBcmBtSaveConfigSpace(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
-{
-    ULONG index;
-    NTSTATUS status;
-
-    Context->SavedConfigValid = FALSE;
-    RtlZeroMemory(Context->SavedConfig, sizeof(Context->SavedConfig));
-
-    for (index = 0; index < APPLE_BCM_BT_CONFIG_SNAPSHOT_DWORDS; index++) {
-        status = AppleBcmBtConfigRead32(Context, index * 4u,
-                                        &Context->SavedConfig[index]);
-        if (!NT_SUCCESS(status)) {
-            BT_LOG(DPFLTR_ERROR_LEVEL,
-                  "stage=function-reset cannot snapshot config dword 0x%02lx "
-                  "(0x%08lx); refusing to issue a reset whose damage could "
-                  "not be undone\n",
-                  index * 4u, status);
-            return status;
-        }
-    }
-
-    if (AppleBcmBtConfigReadIsAllOnes(
-            Context->SavedConfig[APPLE_BCM_BT_CFG_VENDOR_DEVICE / 4u])) {
-        BT_LOG(DPFLTR_ERROR_LEVEL, "%s",
-              "stage=function-reset config space reads all-ones; the function "
-              "is not responding to configuration requests\n");
-        AppleBcmBtTelemetrySetStartPathPrecondition(
-            &Context->Telemetry, (uint8_t)AppleBcmBtPreconditionConfigAllOnes);
-        return STATUS_DEVICE_NOT_READY;
-    }
-
-    /*
-     * Windows' PCI bus driver programs the decodes on its own half of
-     * IRP_MN_START_DEVICE, which completes before KMDF calls
-     * EvtDevicePrepareHardware -- so by the time this runs, COMMAND is
-     * expected to already have memory space and bus master enabled. If it
-     * does not, something cleared it before this driver got here and the
-     * snapshot about to be taken is of the damaged state, not the good one.
-     * Say so; the pre-BAR gate later repairs it either way.
-     */
-    if (!AppleBcmBtCommandEnablesMemoryDecode(
-            Context->SavedConfig[APPLE_BCM_BT_CFG_COMMAND / 4u])) {
-        BT_LOG(DPFLTR_ERROR_LEVEL,
-              "stage=function-reset COMMAND is 0x%04lx BEFORE this driver "
-              "touched anything -- memory decode is already off. The PCI bus "
-              "driver enables it before PrepareHardware runs, so this "
-              "snapshot is of an already-broken state\n",
-              Context->SavedConfig[APPLE_BCM_BT_CFG_COMMAND / 4u] & 0xffffu);
-    }
-
-    Context->SavedConfigValid = TRUE;
-    return STATUS_SUCCESS;
-}
-
-/*
- * PCIe base spec section 6.6.2: after Initiate FLR the host must not issue a
- * configuration request for at least 100 ms, and the function is allowed up
- * to 1 s in total before it has to respond to one. A function still in reset
- * is terminated as an Unsupported Request, which the host bridge synthesises
- * as all-ones -- so a non-all-ones vendor id is the readiness signal.
- */
-static NTSTATUS
-AppleBcmBtWaitFunctionReady(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
-{
-    ULONG attempt;
-    ULONG identity = 0xffffffffu;
-
-    AppleBcmBtStallMs(100);
-    for (attempt = 0; attempt < 100; attempt++) {
-        if (NT_SUCCESS(AppleBcmBtConfigRead32(
-                Context, APPLE_BCM_BT_CFG_VENDOR_DEVICE, &identity)) &&
-            !AppleBcmBtConfigReadIsAllOnes(identity))
-            return STATUS_SUCCESS;
-        AppleBcmBtStallMs(10);
-    }
-
-    BT_LOG(DPFLTR_ERROR_LEVEL,
-          "stage=function-reset the function never came back from the "
-          "function-level reset: config dword 0x00 still reads 0x%08lx after "
-          "the spec's full 1 s budget. If the start path reports a WARM device "
-          "this is the signature of resetting a live bus master\n",
-          identity);
-    AppleBcmBtTelemetrySetStartPathPrecondition(
-        &Context->Telemetry, (uint8_t)AppleBcmBtPreconditionResetNoReturn);
-    return STATUS_DEVICE_NOT_READY;
-}
-
-/*
- * pci_restore_state()'s half of the sandwich. Writes the snapshot back in the
- * order AppleBcmBtBuildConfigRestoreOrder() defines (capabilities, then the
- * header with the BARs before COMMAND), then READS BACK the two registers
- * that decide whether the very next BAR access aborts.
- *
- * The read-back is not paranoia for its own sake. BUS_INTERFACE_STANDARD's
- * SetBusData is the only configuration writer this driver has, and whether
- * the PCI bus driver passes a write to COMMAND or to a BAR through to the
- * hardware is not something that can be established offline. If it does not,
- * this returns failure and physical bring-up stops with the reason logged --
- * which is strictly better than continuing into an unrecoverable external
- * abort, and tells the next boot exactly which mechanism has to be used
- * instead.
- */
-static NTSTATUS
-AppleBcmBtRestoreConfigSpace(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
-{
-    uint32_t order[APPLE_BCM_BT_CONFIG_SNAPSHOT_DWORDS];
-    size_t count;
-    size_t step;
-    ULONG command = 0;
-    ULONG bar0 = 0;
-    ULONG savedBar0;
-    NTSTATUS status;
-
-    if (!Context->SavedConfigValid)
-        return STATUS_INVALID_DEVICE_STATE;
-
-    count = AppleBcmBtBuildConfigRestoreOrder(
-        order, (size_t)APPLE_BCM_BT_CONFIG_SNAPSHOT_DWORDS);
-    if (count != (size_t)APPLE_BCM_BT_CONFIG_SNAPSHOT_DWORDS)
-        return STATUS_INTERNAL_ERROR;
-
-    for (step = 0; step < count; step++) {
-        ULONG offset = (ULONG)order[step];
-        ULONG value;
-
-        /* Vendor/device id is read-only; it is in the plan only so that no
-         * saved dword is silently dropped. */
-        if (offset == APPLE_BCM_BT_CFG_VENDOR_DEVICE)
-            continue;
-
-        value = (ULONG)AppleBcmBtSanitizeConfigRestoreValue(
-            (uint32_t)offset, (uint32_t)Context->SavedConfig[offset / 4u],
-            (uint32_t)Context->PcieCapOffset);
-
-        status = AppleBcmBtConfigWrite32(Context, offset, value);
-        if (!NT_SUCCESS(status)) {
-            BT_LOG(DPFLTR_ERROR_LEVEL,
-                  "stage=function-reset restoring config dword 0x%02lx = "
-                  "0x%08lx failed (0x%08lx). The function-level reset has "
-                  "already happened, so its configuration space is now in "
-                  "post-reset defaults and every BAR access would abort\n",
-                  offset, value, status);
-            return status;
-        }
-    }
-
-    status = AppleBcmBtConfigRead32(Context, APPLE_BCM_BT_CFG_COMMAND,
-                                    &command);
-    if (!NT_SUCCESS(status))
-        return status;
-    if (!AppleBcmBtCommandEnablesMemoryDecode(command)) {
-        BT_LOG(DPFLTR_ERROR_LEVEL,
-              "stage=function-reset COMMAND read back as 0x%04lx after the "
-              "restore, but 0x%04lx was written: memory decode did not come "
-              "back. BUS_INTERFACE_STANDARD SetBusData is not reaching this "
-              "register, so the reset must be delegated to the PCI bus driver "
-              "(GUID_DEVICE_RESET_INTERFACE_STANDARD) instead of issued here. "
-              "Stopping rather than reading a BAR the function no longer "
-              "decodes\n",
-              command & 0xffffu,
-              Context->SavedConfig[APPLE_BCM_BT_CFG_COMMAND / 4u] & 0xffffu);
-        AppleBcmBtTelemetrySetStartPathPrecondition(
-            &Context->Telemetry,
-            (uint8_t)AppleBcmBtPreconditionDecodeNotRestored);
-        return STATUS_DEVICE_NOT_READY;
-    }
-
-    savedBar0 = Context->SavedConfig[0x10u / 4u];
-    status = AppleBcmBtConfigRead32(Context, 0x10u, &bar0);
-    if (!NT_SUCCESS(status))
-        return status;
-    if (bar0 != savedBar0) {
-        BT_LOG(DPFLTR_ERROR_LEVEL,
-              "stage=function-reset BAR0 read back as 0x%08lx but 0x%08lx was "
-              "saved. Memory decode is on but pointed somewhere else, which "
-              "is worse than it being off. Stopping\n",
-              bar0, savedBar0);
-        AppleBcmBtTelemetrySetStartPathPrecondition(
-            &Context->Telemetry, (uint8_t)AppleBcmBtPreconditionBarMoved);
-        return STATUS_DEVICE_NOT_READY;
-    }
-
-    BT_LOG(DPFLTR_INFO_LEVEL,
-          "stage=function-reset configuration space restored and verified: "
-          "COMMAND=0x%04lx BAR0=0x%08lx\n",
-          command & 0xffffu, bar0);
-    return STATUS_SUCCESS;
 }
 
 /*
@@ -2913,392 +2524,20 @@ AppleBcmBtVerifyFunctionPresent(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
               "this combo part die together, so Wi-Fi is gone too, and only a "
               "link reset (PERST) brings them back. Failing the start\n",
               Where, identity, status,
-              Context->SavedConfigValid
-                  ? Context->SavedConfig[APPLE_BCM_BT_CFG_VENDOR_DEVICE / 4u]
+              Context->Variant != NULL
+                  ? ((ULONG)Context->Variant->PciDeviceId << 16) | 0x14e4u
                   : 0u);
         return STATUS_DEVICE_NOT_CONNECTED;
     }
-    if (Context->SavedConfigValid &&
-        identity != Context->SavedConfig[APPLE_BCM_BT_CFG_VENDOR_DEVICE / 4u]) {
+    if (Context->Variant != NULL &&
+        identity != (((ULONG)Context->Variant->PciDeviceId << 16) | 0x14e4u)) {
         BT_LOG(DPFLTR_ERROR_LEVEL,
-              "stage=%hs config dword 0x00 now reads 0x%08lx but was 0x%08lx; "
+              "stage=%hs config dword 0x00 reads 0x%08lx, expected 0x%08lx; "
               "this is not the same function\n",
               Where, identity,
-              Context->SavedConfig[APPLE_BCM_BT_CFG_VENDOR_DEVICE / 4u]);
+              ((ULONG)Context->Variant->PciDeviceId << 16) | 0x14e4u);
         return STATUS_DEVICE_NOT_CONNECTED;
     }
-    return STATUS_SUCCESS;
-}
-
-/*
- * Read-only: did configuration space survive whatever just happened to the
- * function? Returns success when COMMAND still enables the memory decode and
- * BAR0 still reads what was snapshotted, i.e. when nothing needs repairing.
- */
-static NTSTATUS
-AppleBcmBtVerifyConfigIntact(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
-{
-    ULONG command = 0;
-    ULONG bar0 = 0;
-    NTSTATUS status;
-
-    if (!Context->SavedConfigValid)
-        return STATUS_INVALID_DEVICE_STATE;
-
-    status = AppleBcmBtConfigRead32(Context, APPLE_BCM_BT_CFG_COMMAND,
-                                    &command);
-    if (!NT_SUCCESS(status))
-        return status;
-    if (!AppleBcmBtCommandEnablesMemoryDecode(command))
-        return STATUS_DEVICE_NOT_READY;
-
-    status = AppleBcmBtConfigRead32(Context, 0x10u, &bar0);
-    if (!NT_SUCCESS(status))
-        return status;
-    if (bar0 != Context->SavedConfig[0x10u / 4u])
-        return STATUS_DEVICE_NOT_READY;
-
-    BT_LOG(DPFLTR_INFO_LEVEL,
-          "stage=function-reset configuration space is intact after the "
-          "reset: COMMAND=0x%04lx BAR0=0x%08lx\n",
-          command & 0xffffu, bar0);
-    return STATUS_SUCCESS;
-}
-
-/*
- * The ONLY way this driver resets the function: ask the bus driver to do it.
- * pci.sys owns COMMAND, the BARs and the MSI capability; when it performs the
- * reset it also saves and restores them, and its own cached view of the
- * device stays in sync. Nothing here has to guess.
- *
- * Returns failure (without side effects) if the interface is not published or
- * does not advertise a function-level reset, in which case the caller
- * continues WITHOUT a reset. See AppleBcmBtResetFunction for why there is no
- * hand-rolled fallback any more.
- */
-static NTSTATUS
-AppleBcmBtResetFunctionViaBusDriver(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
-{
-    DEVICE_RESET_INTERFACE_STANDARD resetInterface;
-    NTSTATUS status;
-
-    RtlZeroMemory(&resetInterface, sizeof(resetInterface));
-    status = WdfFdoQueryForInterface(
-        Context->Device, &AppleBcmBtGuidDeviceResetInterfaceStandard,
-        (PINTERFACE)&resetInterface, sizeof(resetInterface),
-        DEVICE_RESET_INTERFACE_VERSION, NULL);
-    if (!NT_SUCCESS(status)) {
-        BT_LOG(DPFLTR_INFO_LEVEL,
-              "stage=function-reset GUID_DEVICE_RESET_INTERFACE_STANDARD is "
-              "not available (0x%08lx); falling back to issuing the reset "
-              "here with an explicit config save/restore\n",
-              status);
-        return status;
-    }
-
-    if (resetInterface.DeviceReset == NULL ||
-        (resetInterface.SupportedResetTypes &
-         (1ul << FunctionLevelDeviceReset)) == 0) {
-        BT_LOG(DPFLTR_INFO_LEVEL,
-              "stage=function-reset the reset interface is published but does "
-              "not offer a function-level reset (SupportedResetTypes=0x%08lx); "
-              "falling back\n",
-              resetInterface.SupportedResetTypes);
-        if (resetInterface.InterfaceDereference != NULL)
-            resetInterface.InterfaceDereference(resetInterface.Context);
-        return STATUS_NOT_SUPPORTED;
-    }
-
-    status = resetInterface.DeviceReset(resetInterface.Context,
-                                        FunctionLevelDeviceReset, 0, NULL);
-    if (resetInterface.InterfaceDereference != NULL)
-        resetInterface.InterfaceDereference(resetInterface.Context);
-
-    if (!NT_SUCCESS(status)) {
-        BT_LOG(DPFLTR_WARNING_LEVEL,
-              "stage=function-reset the bus driver's DeviceReset returned "
-              "0x%08lx; falling back to issuing the reset here\n",
-              status);
-        return status;
-    }
-    return STATUS_SUCCESS;
-}
-
-/*
- * READ-ONLY: record which resets this function even claims to implement.
- *
- * Works entirely from the configuration snapshot AppleBcmBtSaveConfigSpace
- * just took -- zero additional bus traffic, no writes, nothing issued. Two
- * facts, both 0xff when unreadable:
- *
- *   - PCIe Device Capabilities bit 28 (Function Level Reset Capability,
- *     PCIe base spec 7.5.3.3). Linux's pcie_reset_flr() probes exactly this
- *     bit before using FLR (pci.c:4402-4415). If it reads 0 here, the
- *     measured raw-FLR wedge was a write to a RESERVED bit and Linux never
- *     used FLR on this part at all.
- *
- *   - PM capability PMCSR bit 3 (NO_SOFT_RESET, PCI PM spec 3.2.4). 0 is the
- *     device's own declaration that D3hot->D0 resets the function
- *     internally, which is the next method in Linux's reset order
- *     (pci_pm_reset, pci.c:4487-4497, listed after FLR in
- *     pci_reset_fn_methods, pci.c:5091-5098) and per-function by
- *     construction -- the power state lives in fn1's own PMCSR.
- *
- * DELIBERATELY OBSERVED AND NOT ACTED ON. A PM reset has never been measured
- * on this die, and this die has already violated one spec-scoping guarantee
- * (the FLR took fn0 down with fn1). Recording the two bits costs nothing and
- * makes the record say what a reference reset WOULD have been, so the
- * decision to ever implement one can be made from evidence.
- */
-static VOID
-AppleBcmBtRecordResetCapabilities(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
-{
-    uint8_t flrAdvertised = 0xffu;
-    uint8_t pmNoSoftReset = 0xffu;
-    ULONG offset;
-    ULONG guard;
-
-    if (Context->SavedConfigValid) {
-        if (Context->PcieCapOffset != 0) {
-            ULONG deviceCaps =
-                Context->SavedConfig[(Context->PcieCapOffset + 4u) / 4u];
-
-            flrAdvertised = (deviceCaps & (1u << 28)) != 0 ? 1u : 0u;
-        }
-        /* Walk the snapshot's capability list for PM (id 0x01), with the
-         * same three bounds AppleBcmBtFindPcieCapability applies to the
-         * live list. */
-        offset = Context->SavedConfig[APPLE_BCM_BT_CFG_CAP_POINTER / 4u] &
-                 0xffu;
-        for (guard = 0; guard < 48 && offset != 0; guard++) {
-            ULONG header;
-
-            if ((offset & 0x3u) != 0 ||
-                offset < APPLE_BCM_BT_CFG_FIRST_CAP_OFFSET ||
-                (offset + 8u) > APPLE_BCM_BT_CONFIG_SNAPSHOT_BYTES)
-                break;
-            header = Context->SavedConfig[offset / 4u];
-            if ((header & 0xffu) == 0x01u) {
-                ULONG pmcsr = Context->SavedConfig[(offset + 4u) / 4u];
-
-                pmNoSoftReset = ((pmcsr >> 3) & 1u) != 0 ? 1u : 0u;
-                break;
-            }
-            offset = (header >> 8) & 0xffu;
-        }
-    }
-
-    AppleBcmBtTelemetrySetResetCaps(&Context->Telemetry, flrAdvertised,
-                                    pmNoSoftReset);
-    BT_LOG(DPFLTR_INFO_LEVEL,
-          "stage=function-reset capability facts (recorded only, nothing "
-          "issued): DevCap.FLR=%lu PM.NO_SOFT_RESET=%lu (0xff = unreadable/"
-          "absent). Linux's reset order for this function would be FLR if "
-          "advertised, else the PM D3hot->D0 cycle if NO_SOFT_RESET is 0 "
-          "(pci.c:5091-5098); neither is issued here\n",
-          (ULONG)flrAdvertised, (ULONG)pmNoSoftReset);
-}
-
-/*
- * Function-level reset -- delegated to the PCI bus driver, or not performed.
- *
- * WHY THERE IS NO HAND-ROLLED FLR HERE ANY MORE
- * ---------------------------------------------
- * There were two bugs, found one after the other on real hardware, and the
- * second one is why this function looks like it does.
- *
- * The first was that this driver wrote Initiate FLR into the PCI Express
- * capability's Device Control register and did nothing else. That is only the
- * middle third of hci_bcm4377.c:2316's pci_reset_function_locked(), which in
- * drivers/pci/pci.c:5258-5275 is a sandwich of pci_save_state() / the reset /
- * pci_restore_state(). With the two outer thirds missing, the reset left
- * COMMAND at 0x0000 and the first BAR read -- AppleBcmBtReadOtp's byte at
- * BAR0 + 0x415c -- became an Unsupported Request and an unhandled synchronous
- * external abort (ESR 0x92000010, DFSC 0b010000).
- *
- * Adding the save and the restore removed the abort. It also exposed the
- * second, worse bug: on this part the raw FLR does not merely reset the
- * function, it takes the whole device off the bus. Measured from EL2 through
- * physical ECAM, independently of Windows, at a mid-boot hold:
- *
- *     14e4:4434 [01:00.0] Wi-Fi     ident=0xffffffff   absent
- *     14e4:5f72 [01:00.1] Bluetooth ident=0xffffffff   absent
- *     106b:100c [00:00.0] root port command=0x407 status=0x16   HEALTHY
- *
- * with m1n1 having logged "Port 0 link up (status 0xd9000001)" before Windows
- * even started. The link trains, the bridge is fine, and the endpoint stops
- * answering configuration cycles once Windows runs. Both functions go
- * together, which is expected for one die behind one link, and recovering
- * needs a PERST cycle. Windows saw it as CODE 45 on both radios.
- *
- * So the raw FLR is deleted, not fixed. The trade is not close:
- *
- *   - A driver that cannot reset its device is a driver that STARTS. The
- *     chip comes out of iBoot and m1n1 in a defined state, and everything
- *     between here and firmware download is configuration-space writes and
- *     an OTP read, none of which depend on a reset having happened.
- *   - A driver that wedges its device off the bus takes Wi-Fi down with it
- *     and cannot recover without a link reset it has no way to issue.
- *
- * Linux licenses exactly this. hci_bcm4377.c:2316-2320 only WARNS when the
- * reset fails -- "trying to continue anyway" -- and continues to probe. It
- * does not treat a reset as a precondition, and neither does this.
- *
- * IS THE RESET LOAD-BEARING FOR THE OTP READ? NO.
- * ----------------------------------------------
- * bcm4377_probe()'s order is reset -> msleep(100) -> pcim_enable_device ->
- * pci_set_master -> bcm4377_init_cfg (the vendor windows) -> iomap BAR0/BAR2
- * -> bcm4377_parse_otp -> MSI -> ... -> bcm4377_boot (hci_bcm4377.c:2404).
- * The reset comes before the OTP read only because probe does its disruptive
- * work first; OTP is a fuse array read through the BAR0 vendor window and
- * needs nothing from a reset. What a reset genuinely protects is
- * bcm4377_boot() -- downloading firmware into a chip that may already have
- * firmware running. That is a later, separately diagnosable stage: this
- * driver reads BOOTSTAGE and can tell an already-booted chip from a cold one,
- * so if firmware download ever fails for that reason it will say so rather
- * than being silently prevented by a missing reset here.
- *
- * (Also checked and ruled out as an explanation for the wedge: BCM4388 does
- * NOT set hw->disable_aspm -- only BCM4377 does, hci_bcm4377.c:2479 -- so the
- * ASPM errata workaround Linux applies to the older part is not a missing
- * step here.)
- *
- * WHAT REMAINS
- * ------------
- * Path 1 only: GUID_DEVICE_RESET_INTERFACE_STANDARD. pci.sys performs the
- * reset and owns saving and restoring configuration space, which is the
- * layering this driver should have used from the start. The snapshot and the
- * restore machinery are kept, but demoted to verification and repair of the
- * bus driver's own work -- and the snapshot is taken unconditionally because
- * it is 64 configuration reads and it is what gives every later check
- * something to compare against.
- *
- * Never returns failure for "no reset was performed". Returns failure only
- * when a reset DID happen and left the function unusable, because continuing
- * from there is the crash this function exists to prevent.
- */
-static NTSTATUS
-AppleBcmBtResetFunction(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
-{
-    NTSTATUS status;
-
-    Context->PcieCapOffset = AppleBcmBtFindPcieCapability(Context);
-    Context->ConfigResetByBusDriver = FALSE;
-    Context->ConfigRestoredByDriver = FALSE;
-    Context->ResetSkipped = FALSE;
-
-    /*
-     * Snapshot first and unconditionally. Even on the path where no reset
-     * happens at all, this is what AppleBcmBtVerifyFunctionPresent and
-     * AppleBcmBtVerifyConfigIntact compare against later, so an external
-     * clobber has something to be measured from.
-     */
-    status = AppleBcmBtSaveConfigSpace(Context);
-    if (!NT_SUCCESS(status))
-        return status;
-
-    /* Read-only, from the snapshot just taken: which resets does this
-     * function even advertise? Recorded so the warm-restart record carries
-     * the facts a reset decision would need; nothing is issued. */
-    AppleBcmBtRecordResetCapabilities(Context);
-
-    /*
-     * Default-deny. See AppleBcmBtFunctionResetAllowed: the bus driver's
-     * function-level reset is the SAME physical reset that was measured to
-     * take this part off the bus, and a function that stops answering
-     * configuration cycles cannot be re-enumerated by pci.sys at all.
-     */
-    if (!AppleBcmBtFunctionResetAllowed(Context->Device)) {
-        Context->ResetSkipped = TRUE;
-        /*
-         * RECORDED, not just logged. This return and the two below all yield
-         * STATUS_SUCCESS, so stage 5's status cannot distinguish them and the
-         * one question the default-deny gate exists to answer -- "was a reset
-         * attempted on a part where a reset removes both radios from the bus?"
-         * -- had no persisted answer at all.
-         */
-        AppleBcmBtTelemetrySetResetPath(
-            &Context->Telemetry, (uint8_t)AppleBcmBtResetPathSkippedByPolicy);
-        BT_LOG(DPFLTR_INFO_LEVEL, "%s",
-              "stage=function-reset path=none NO RESET WAS REQUESTED. This is "
-              "the default and is not an error: on this part a function-level "
-              "reset -- whoever issues it -- has been measured to take the "
-              "whole BCM4388 off the PCIe bus until PERST, after which pci.sys "
-              "can no longer enumerate either function and the devnode does "
-              "not come back from a rescan. Nothing between here and firmware "
-              "download needs a reset. Set AllowFunctionLevelReset=1 in this "
-              "devnode's Device Parameters key to request one anyway\n");
-        return STATUS_SUCCESS;
-    }
-
-    BT_LOG(DPFLTR_WARNING_LEVEL, "%s",
-          "stage=function-reset AllowFunctionLevelReset=1 is set on this "
-          "devnode, so a function-level reset is being REQUESTED. If both "
-          "radios disappear after this line, this is the cause and only a "
-          "power cycle recovers them\n");
-
-    status = AppleBcmBtResetFunctionViaBusDriver(Context);
-    if (!NT_SUCCESS(status)) {
-        Context->ResetSkipped = TRUE;
-        AppleBcmBtTelemetrySetResetPath(
-            &Context->Telemetry,
-            (uint8_t)AppleBcmBtResetPathBusDriverUnavailable);
-        BT_LOG(DPFLTR_WARNING_LEVEL,
-              "stage=function-reset path=none NO RESET WAS PERFORMED "
-              "(0x%08lx). This is deliberate and is not an error: this driver "
-              "no longer issues a raw Initiate FLR, because doing so on this "
-              "part takes the whole BCM4388 -- both Wi-Fi and Bluetooth -- off "
-              "the PCIe bus until PERST. hci_bcm4377.c:2316-2320 likewise only "
-              "warns and continues when its reset fails. Bring-up proceeds "
-              "with the chip in the state iBoot and m1n1 left it in\n",
-              status);
-        return STATUS_SUCCESS;
-    }
-
-    Context->ConfigResetByBusDriver = TRUE;
-    AppleBcmBtTelemetrySetResetPath(&Context->Telemetry,
-                                    (uint8_t)AppleBcmBtResetPathBusDriver);
-    BT_LOG(DPFLTR_INFO_LEVEL, "%s",
-          "stage=function-reset path=bus-driver the PCI bus driver performed "
-          "the function-level reset through "
-          "GUID_DEVICE_RESET_INTERFACE_STANDARD and owns restoring "
-          "configuration space\n");
-
-    /*
-     * Trust, then verify. The bus driver's DeviceReset is supposed to return
-     * only once the function is back and its configuration space reapplied,
-     * but the failure mode being guarded against here -- the endpoint silently
-     * leaving the bus -- has already been observed on this exact device, and
-     * discovering it at the first BAR read is an unrecoverable abort rather
-     * than a status code.
-     */
-    status = AppleBcmBtWaitFunctionReady(Context);
-    if (!NT_SUCCESS(status))
-        return status;
-
-    status = AppleBcmBtVerifyFunctionPresent(Context, "function-reset");
-    if (!NT_SUCCESS(status))
-        return status;
-
-    if (NT_SUCCESS(AppleBcmBtVerifyConfigIntact(Context)))
-        return STATUS_SUCCESS;
-
-    /*
-     * The bus driver reset the function but its configuration space did not
-     * come all the way back. Repairing it from this driver's own snapshot is
-     * legitimate here for the same narrow reason it always was: a reset this
-     * driver asked for is a divergence this driver caused.
-     */
-    BT_LOG(DPFLTR_WARNING_LEVEL, "%s",
-          "stage=function-reset the bus driver's reset did not fully restore "
-          "configuration space; repairing from this driver's own snapshot\n");
-    status = AppleBcmBtRestoreConfigSpace(Context);
-    if (!NT_SUCCESS(status))
-        return status;
-
-    Context->ConfigRestoredByDriver = TRUE;
-    AppleBcmBtTelemetrySetResetPath(
-        &Context->Telemetry, (uint8_t)AppleBcmBtResetPathBusDriverRepaired);
     return STATUS_SUCCESS;
 }
 
@@ -3312,25 +2551,9 @@ AppleBcmBtResetFunction(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
  * before -- and one 32-bit configuration read is a negligible price for
  * turning an unrecoverable bugcheck into a logged, failed start.
  *
- * IS REPAIRING COMMAND LEGITIMATE HERE?
- * ------------------------------------
- * As a rule, no: COMMAND and the BARs belong to the bus driver, and a
- * function driver that writes them behind pci.sys's back desynchronises
- * pci.sys's cached view of the device. That is why the repair below is a
- * last resort rather than routine, and why AppleBcmBtResetFunction prefers
- * GUID_DEVICE_RESET_INTERFACE_STANDARD, which keeps ownership where it
- * belongs.
- *
- * The exception is narrow and applies here: this driver issues a reset that
- * pci.sys does not know about, so this driver -- not pci.sys -- caused the
- * hardware to diverge from what pci.sys programmed. Repairing what you broke
- * is not a layering violation; leaving it broken is. Linux draws the line in
- * the same place, restoring the whole saved configuration state around its
- * own reset rather than expecting the PCI core to notice.
- *
- * READING COMMAND is unconditionally legitimate regardless of any of that,
- * which is why the check runs even on the paths where the bus driver did the
- * reset and no repair should ever be needed.
+ * One repair is permitted before failing closed because pci.sys owns the
+ * command register and may legitimately have left memory decode disabled
+ * across a stop/start transition.
  */
 static NTSTATUS
 AppleBcmBtEnsureMemoryDecodeEnabled(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
@@ -4549,11 +3772,10 @@ AppleBcmBtDrainCompletionRings(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
                      */
                     if (isReply && Context->CommandPending &&
                         completion->Length <= APPLE_BCM_BT_MAX_EVENT_SIZE) {
-                        BOOLEAN matches =
-                            !Context->StrictReplyMatch ||
-                            AppleBcmBtHciReplyMatchesPending(
-                                completedOpcode,
-                                Context->CommandPendingOpcode) != 0;
+                        BOOLEAN matches = AppleBcmBtHciReplyMatchesPending(
+                                              completedOpcode,
+                                              Context->CommandPendingOpcode) !=
+                                          0;
 
                         if (matches) {
                             RtlCopyMemory(Context->CommandResponse, payload,
@@ -5233,6 +4455,8 @@ AppleBcmBtSetupDartArena(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
     Context->FirmwareIova = iova;
 
     Context->ArenaReady = TRUE;
+    /* The controller has not been given this IOVA yet. */
+    Context->DartReleaseSafe = TRUE;
     BT_LOG(DPFLTR_INFO_LEVEL,
           "stage=dart-arena arena iova=0x%llx len=0x%lx; ctx=0x%llx "
           "acl-h2d=0x%llx acl-d2h=0x%llx fw=0x%llx\n",
@@ -5298,11 +4522,16 @@ AppleBcmBtBootFirmware(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
      * this range by construction (the whole client window is at 0x20000000,
      * far below 0xfffffe00).
      */
+    Context->DartReleaseSafe = FALSE;
     if (!AppleBcmBtBar0Write32(Context, APPLE_BCM_BT_BAR0_HOST_WINDOW_LO, 0) ||
         !AppleBcmBtBar0Write32(Context, APPLE_BCM_BT_BAR0_HOST_WINDOW_HI, 0) ||
         !AppleBcmBtBar0Write32(Context, APPLE_BCM_BT_BAR0_HOST_WINDOW_SIZE,
                                APPLE_BCM_BT_DEVICE_DMA_MASK))
         return AppleBcmBtBarRefusalStatus();
+    if (Context->StartPath != AppleBcmBtStartPathCold)
+        AppleBcmBtTelemetrySetWarmRecovery(
+            &Context->Telemetry,
+            (uint8_t)AppleBcmBtWarmRecoveryHostWindowProgrammed);
 
     /* hci_bcm4377.c:1870-1876: firmware IOVA + size, then the doorbell. */
     if (!AppleBcmBtBar2Write32(Context, APPLE_BCM_BT_BAR2_FW_LO,
@@ -5335,77 +4564,57 @@ AppleBcmBtBootFirmware(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
 }
 
 /*
- * THE WARM-RTI-IDLE ATTACH: adopt a RUNNING firmware whose transport is down,
- * instead of downloading one.
- *
- * Runs only when the start-path probe classified warm-rti-idle -- vendor
- * windows ours, bootstage 2, RTI_STATUS 0 -- the state only this driver's own
- * orderly teardown produces (rings destroyed by control message, host window
- * revoked, RTI_CONTROL written 0). bcm4377_boot() must not run against it:
- * its own gate refuses bootstage != 0 (hci_bcm4377.c:1838-1842, mirrored in
- * AppleBcmBtBootFirmware), and ringing FW_DOORBELL into executing firmware is
- * the one write with no reference precedent at all. What DOES have reference
- * shape is everything after boot: reopen the host window exactly as
- * :1865-1868 does, then let AppleBcmBtSetupRti run the ordinary 0->1->2
- * handshake against a FRESH converged-IPC context, whose every address is in
- * THIS instance's DART arena -- so unlike ring adoption, no retracted IOVA is
- * ever handed to the bus master.
- *
- * WHAT IS NOT REFERENCE-DETERMINED, STATED PLAINLY: the reference never
- * re-enters the RTI handshake from state 0 on a booted controller -- its
- * probe-time pci_reset_function_locked() (:2316) makes that unnecessary, and
- * on this part that reset removes BOTH radios until PERST (measured; see
- * AppleBcmBtResetFunction). Whether Broadcom's firmware re-latches a new
- * context at the next 0->1->2 is therefore a HYPOTHESIS THIS PATH MEASURES:
- * every step is bounded by the existing RTI timeouts, every write is to this
- * function's own BAR0/BAR2 transport registers (nothing here can address
- * fn0/Wi-Fi), and a firmware that does not answer fails the start exactly
- * where the pre-0.23 refusal did -- with the radio no more dead than the
- * teardown already left it, and with WarmRecoveryOutcome saying how far it
- * got.
+ * A driver replacement creates a new WDF device object, so it cannot retain
+ * the previous object's DART arena. The old object revokes the controller's
+ * host-DMA window before its cleanup releases that arena; with DMA fenced, a
+ * new object can stop RTI and publish a fresh arena without resetting the PCI
+ * function (FLR is fatal to both functions of this combo die).
  */
 static NTSTATUS
-AppleBcmBtAttachRunningFirmware(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
+AppleBcmBtStopWarmRti(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
 {
-    ULONG bootstage = 0;
-    ULONG rtiStatus = 0;
+    NTSTATUS status;
 
-    /* Re-measure in THIS callback rather than trusting PrepareHardware's
-     * probe: phase 2 runs later, and the whole classification rests on these
-     * two values. */
-    if (!AppleBcmBtBar2Read32(Context, APPLE_BCM_BT_BAR2_BOOTSTAGE,
-                              &bootstage) ||
-        !AppleBcmBtBar2Read32(Context, APPLE_BCM_BT_BAR2_RTI_STATUS,
-                              &rtiStatus))
+    if (!Context->WarmFirmwareRebind)
+        return STATUS_INVALID_DEVICE_STATE;
+    if (!AppleBcmBtBar0Write32(Context,
+                               APPLE_BCM_BT_BAR0_HOST_WINDOW_SIZE, 0) ||
+        !AppleBcmBtBar0Write32(Context, APPLE_BCM_BT_BAR0_HOST_WINDOW_LO, 0) ||
+        !AppleBcmBtBar0Write32(Context, APPLE_BCM_BT_BAR0_HOST_WINDOW_HI, 0))
         return AppleBcmBtBarRefusalStatus();
-    if (bootstage != APPLE_BCM_BT_BOOTSTAGE_BOOTED || rtiStatus != 0) {
+    Context->DartReleaseSafe = TRUE;
+
+    KeClearEvent(&Context->BootEvent);
+    if (!AppleBcmBtBar0Write32(Context, APPLE_BCM_BT_BAR0_RTI_CONTROL, 0))
+        return AppleBcmBtBarRefusalStatus();
+    status = AppleBcmBtWaitBootProgress(
+        Context, APPLE_BCM_BT_BAR2_RTI_STATUS, 0,
+        APPLE_BCM_BT_TIMEOUT_MS, "warm-rebind-rti-stop");
+    AppleBcmBtTelemetrySetTeardownRtiStatus(
+        &Context->Telemetry, NT_SUCCESS(status) ? 0u : Context->LastRtiStatus);
+    if (!NT_SUCCESS(status)) {
         BT_LOG(DPFLTR_ERROR_LEVEL,
-              "stage=warm-attach bootstage=%lu rti_status=%lu no longer read "
-              "2/0; the controller changed state between the probe and phase "
-              "2. Refusing the attach rather than driving RTI into an "
-              "unclassified state\n",
-              bootstage, rtiStatus);
-        AppleBcmBtTelemetrySetWarmRecovery(
-            &Context->Telemetry, (uint8_t)AppleBcmBtWarmRecoveryStateChanged);
-        return STATUS_DEVICE_NOT_READY;
+               "stage=warm-rebind RTI did not stop (status=0x%x, rti=%lu); "
+               "host DMA remains revoked and the start is refused\n",
+               status, Context->LastRtiStatus);
+        return status;
     }
-
-    /* hci_bcm4377.c:1865-1868 -- the same host-DMA window bcm4377_boot opens
-     * before the download; the teardown revoked it, and RTI + the control
-     * ring cannot DMA without it. */
-    if (!AppleBcmBtBar0Write32(Context, APPLE_BCM_BT_BAR0_HOST_WINDOW_LO, 0) ||
-        !AppleBcmBtBar0Write32(Context, APPLE_BCM_BT_BAR0_HOST_WINDOW_HI, 0) ||
-        !AppleBcmBtBar0Write32(Context, APPLE_BCM_BT_BAR0_HOST_WINDOW_SIZE,
-                               APPLE_BCM_BT_DEVICE_DMA_MASK))
-        return AppleBcmBtBarRefusalStatus();
-
     AppleBcmBtTelemetrySetWarmRecovery(
         &Context->Telemetry,
-        (uint8_t)AppleBcmBtWarmRecoveryHostWindowProgrammed);
-    BT_LOG(DPFLTR_INFO_LEVEL, "%s",
-          "stage=warm-attach firmware is alive with RTI idle; host window "
-          "reopened, firmware download skipped, proceeding to the RTI "
-          "handshake against a fresh context\n");
+        (uint8_t)AppleBcmBtWarmRecoveryRtiStopped);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+AppleBcmBtOpenFreshHostWindow(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
+{
+    Context->DartReleaseSafe = FALSE;
+    if (!AppleBcmBtBar0Write32(Context, APPLE_BCM_BT_BAR0_HOST_WINDOW_LO, 0) ||
+        !AppleBcmBtBar0Write32(Context, APPLE_BCM_BT_BAR0_HOST_WINDOW_HI, 0) ||
+        !AppleBcmBtBar0Write32(Context,
+                               APPLE_BCM_BT_BAR0_HOST_WINDOW_SIZE,
+                               APPLE_BCM_BT_DEVICE_DMA_MASK))
+        return AppleBcmBtBarRefusalStatus();
     return STATUS_SUCCESS;
 }
 
@@ -5907,7 +5116,8 @@ AppleBcmBtPrepareHardwareSynthetic(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
         Context->Bar0Length = 0;
         return status;
     }
-    status = AppleBcmBtCreateChild(Context);
+    status = Context->ChildCreated ? STATUS_SUCCESS
+                                   : AppleBcmBtCreateChild(Context);
     if (!NT_SUCCESS(status)) {
         MmUnmapIoSpace(Context->Bar2, Context->Bar2Length);
         MmUnmapIoSpace(Context->Bar0, Context->Bar0Length);
@@ -5916,106 +5126,57 @@ AppleBcmBtPrepareHardwareSynthetic(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
         Context->Bar2Length = 0;
         Context->Bar0Length = 0;
         Context->TransportReady = FALSE;
-    }
+    } else
+        AppleBcmBtStartBthxIo(Context);
     return status;
 }
 
-static VOID
-AppleBcmBtCleanupPhysicalFailure(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
+static BOOLEAN
+AppleBcmBtRevokeHostWindow(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
+                           BOOLEAN StopRti)
 {
-    Context->TransportReady = FALSE;
-    Context->ExtendedRingsReady = FALSE;
-    /*
-     * REVOKE THE CONTROLLER'S ACCESS TO HOST MEMORY BEFORE THE DART MAPPINGS
-     * GO AWAY. THIS IS THE ONE THING THAT MUST HAPPEN BEFORE THE GATE CLOSES.
-     *
-     * This driver had NO teardown path at all: bcm4377's hci_close destroys
-     * every transfer and completion ring by control message
-     * (hci_bcm4377.c:1014-1032, :1104-1122, :1377-1396), and this function
-     * went straight from "stop using the device" to tearing down the DART
-     * arena. A disable, a driver upgrade or any failed restart therefore left
-     * a LIVE BUS MASTER holding twelve rings and an RTI in state 2, pointing
-     * at IOVAs the provider was about to retract -- which is verbatim the
-     * hazard this driver's own 0.14.0.0 and 0.15.0.0 entries refuse to create
-     * on the START path ("adopting it would leave a bus master writing into
-     * retracted mappings") while creating it on the STOP path.
-     *
-     * The four writes are the same revocation the warm-start probe uses, in
-     * the same order: take host memory away FIRST, then drop RTI. They are
-     * issued through AppleBcmBtBar0Write32, so they are gated by the aperture
-     * planner and by VendorWindowsProgrammed exactly like every other BAR
-     * access -- on a teardown where the windows were never programmed, or the
-     * aperture is already gone, they are refused with a named reason rather
-     * than issued into a window whose decode is not established. That is what
-     * makes it safe to do this BEFORE the gate is closed, and it is why the
-     * gate close below has not moved.
-     *
-     * Ring DESTROY messages are deliberately NOT sent: they would have to go
-     * through the control ring, which needs a reply from a controller this
-     * driver is in the middle of abandoning, and a teardown that can block is
-     * worse than one that leaves rings allocated in a device about to be
-     * reset or powered down. Revoking the window makes the rings harmless
-     * whether or not they still exist.
-     */
-    if (Context->VendorWindowsProgrammed) {
-        BOOLEAN revoked =
-            AppleBcmBtBar0Write32(Context, APPLE_BCM_BT_BAR0_HOST_WINDOW_SIZE,
-                                  0) &&
-            AppleBcmBtBar0Write32(Context, APPLE_BCM_BT_BAR0_HOST_WINDOW_LO,
-                                  0) &&
-            AppleBcmBtBar0Write32(Context, APPLE_BCM_BT_BAR0_HOST_WINDOW_HI,
-                                  0) &&
-            AppleBcmBtBar0Write32(Context, APPLE_BCM_BT_BAR0_RTI_CONTROL, 0);
+    BOOLEAN revoked;
+    ULONG rtiAfter = 0xffffffffu;
 
-        BT_LOG(revoked ? DPFLTR_INFO_LEVEL : DPFLTR_WARNING_LEVEL,
-              "stage=teardown host window revoked=%u; the controller can no "
-              "longer master into the DART arena about to be released\n",
-              (ULONG)revoked);
-        if (revoked) {
-            ULONG rtiAfter = 0xffffffffu;
+    if (!Context->VendorWindowsProgrammed)
+        return TRUE;
 
-            AppleBcmBtStallMs(10);
-            /*
-             * MEASURE WHAT RTI_CONTROL = 0 ACTUALLY DID. One gated BAR2 read
-             * after the settle, recorded and persisted with this session's
-             * record. This is the decisive observable for the whole
-             * warm-restart question: 0 here means the firmware takes its
-             * transport back to idle and the next start can classify
-             * warm-rti-idle; 2 means the transport never leaves state 2
-             * without a reset this part does not survive, and the warm
-             * refusal is the permanent answer. Nobody had ever read it.
-             */
-            if (!AppleBcmBtBar2Read32(Context, APPLE_BCM_BT_BAR2_RTI_STATUS,
-                                      &rtiAfter))
-                rtiAfter = 0xffffffffu;
-            AppleBcmBtTelemetrySetTeardownRtiStatus(&Context->Telemetry,
-                                                    rtiAfter);
-            BT_LOG(DPFLTR_INFO_LEVEL,
-                  "stage=teardown RTI_STATUS reads 0x%lx after RTI_CONTROL=0 "
-                  "(0 = transport idle, re-enterable; 2 = still up; "
-                  "0xffffffff = unreadable)\n",
-                  rtiAfter);
-        }
+    revoked =
+        AppleBcmBtBar0Write32(Context, APPLE_BCM_BT_BAR0_HOST_WINDOW_SIZE, 0) &&
+        AppleBcmBtBar0Write32(Context, APPLE_BCM_BT_BAR0_HOST_WINDOW_LO, 0) &&
+        AppleBcmBtBar0Write32(Context, APPLE_BCM_BT_BAR0_HOST_WINDOW_HI, 0);
+    if (revoked)
+        Context->DartReleaseSafe = TRUE;
+    if (revoked && StopRti)
+        revoked = AppleBcmBtBar0Write32(Context,
+                                        APPLE_BCM_BT_BAR0_RTI_CONTROL, 0);
+    if (!revoked) {
+        BT_LOG(DPFLTR_WARNING_LEVEL, "%s",
+               "stage=teardown host-window revocation failed\n");
+        return FALSE;
     }
-    /*
-     * Re-arm the BAR gate, before anything is torn down.
-     *
-     * Teardown unmaps the apertures and can be re-entered from a failure path
-     * at any stage, and the DPC can still be running against a device whose
-     * windows are about to stop meaning anything. Clearing this here makes
-     * every BAR access from this instant refused with a named reason instead
-     * of issued into a window whose decode is no longer established -- which
-     * on this platform is the difference between a logged refusal and a
-     * machine that needs a physical power cycle.
-     */
-    Context->VendorWindowsProgrammed = FALSE;
-    /*
-     * Order matters: the arena must be unmapped (and its PTEs retracted by the
-     * provider) BEFORE the client is released, and the memory must not be freed
-     * while the controller could still DMA to it. AppleBcmDartArenaDestroy
-     * deliberately leaks the allocation rather than freeing it if the unmap
-     * fails, for exactly that reason.
-     */
+
+    AppleBcmBtStallMs(10);
+    if (!AppleBcmBtBar2Read32(Context, APPLE_BCM_BT_BAR2_RTI_STATUS,
+                              &rtiAfter))
+        rtiAfter = 0xffffffffu;
+    AppleBcmBtTelemetrySetTeardownRtiStatus(&Context->Telemetry, rtiAfter);
+    BT_LOG(DPFLTR_INFO_LEVEL,
+           "stage=teardown host-window-revoked rti=0x%lx retained=%u\n",
+           rtiAfter, StopRti ? 0u : 1u);
+    return StopRti ? rtiAfter == 0u
+                   : rtiAfter == APPLE_BCM_BT_RTI_STATE_TWO;
+}
+
+static VOID
+AppleBcmBtReleaseDartResources(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
+{
+    if (Context->ArenaReady && !Context->DartReleaseSafe) {
+        BT_LOG(DPFLTR_ERROR_LEVEL, "%s",
+               "stage=teardown host DMA revocation was not confirmed; "
+               "retaining the DART arena rather than retracting live PTEs\n");
+        return;
+    }
     if (Context->ArenaReady) {
         AppleBcmDartArenaDestroy(&Context->DartClient, &Context->Arena,
                                  "AppleBcmBluetooth");
@@ -6023,7 +5184,9 @@ AppleBcmBtCleanupPhysicalFailure(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
         Context->ContextVirtual = NULL;
         Context->ContextIova = 0;
         Context->AclH2dVirtual = NULL;
+        Context->AclH2dIova = 0;
         Context->AclD2hVirtual = NULL;
+        Context->AclD2hIova = 0;
         Context->FirmwareVirtual = NULL;
         Context->FirmwareIova = 0;
         Context->FirmwareLength = 0;
@@ -6054,6 +5217,13 @@ AppleBcmBtCleanupPhysicalFailure(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
      */
     AppleBcmDartClientClose(&Context->DartClient, "AppleBcmBluetooth");
     Context->DartClientAcquired = FALSE;
+    Context->DartReleaseSafe = FALSE;
+}
+
+static VOID
+AppleBcmBtReleaseMappedResources(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
+{
+    Context->VendorWindowsProgrammed = FALSE;
     if (Context->BusInterfaceAcquired)
         AppleBcmBtReleaseBusInterface(Context);
     if (Context->Bar2 != NULL) {
@@ -6066,6 +5236,20 @@ AppleBcmBtCleanupPhysicalFailure(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
         Context->Bar0 = NULL;
         Context->Bar0Length = 0;
     }
+}
+
+static VOID
+AppleBcmBtCleanupPhysicalFailure(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
+{
+    Context->TransportReady = FALSE;
+    Context->ExtendedRingsReady = FALSE;
+    Context->WarmTransportRetained = FALSE;
+    Context->WarmFirmwareRebind = FALSE;
+    (VOID)AppleBcmBtRevokeHostWindow(Context, TRUE);
+    AppleBcmBtReleaseDartResources(Context);
+    if (Context->ArenaReady)
+        Context->WarmTransportRetained = TRUE;
+    AppleBcmBtReleaseMappedResources(Context);
 }
 
 static NTSTATUS
@@ -6086,6 +5270,7 @@ AppleBcmBtPrepareHardwarePhysical(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
     NTSTATUS status;
 
     Context->PhysicalDevice = TRUE;
+    Context->WarmFirmwareRebind = FALSE;
     AppleBcmBtTelemetryInit(&Context->Telemetry,
                             AppleBcmBtTelemetryTransportPhysical);
     AppleBcmBtTelemetrySetStage(&Context->Telemetry,
@@ -6301,126 +5486,70 @@ AppleBcmBtPrepareHardwarePhysical(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
                                 STATUS_SUCCESS, 0);
     AppleBcmBtPersistTelemetry(Context);
 
-    /*
-     * Resets fn1 AND puts its configuration space back. Fails only when the
-     * reset happened and the restore did not -- which is precisely the state
-     * that used to bugcheck the machine a few lines below, at the first OTP
-     * byte read.
-     */
-    /*
-     * WHICH DEVICE IS THIS -- COLD, OR STILL RUNNING? Answered here, BEFORE
-     * the reset below, because the reset is the destructive step and every
-     * warm restart on this machine has died inside it. Configuration space
-     * only on a cold part; see AppleBcmBtProbeStartPath.
-     */
-    AppleBcmBtProbeStartPath(Context);
-    if (Context->StartPath == (UCHAR)AppleBcmBtStartPathWarmRtiIdle) {
-        /*
-         * FIRMWARE ALIVE, TRANSPORT IDLE: the state only this driver's own
-         * 0.23.0.0 orderly teardown produces (rings destroyed by control
-         * message, host window revoked, RTI_CONTROL = 0, and the firmware
-         * observed taking RTI_STATUS back to 0). No reset is needed and none
-         * is requested: the firmware download is what a reset protects, and
-         * it will be SKIPPED -- phase 2 re-verifies bootstage 2 / RTI 0 and
-         * then runs the ordinary RTI handshake and ring creation against a
-         * fresh context (see AppleBcmBtAttachRunningFirmware for why this is
-         * function-scoped, bounded, and fails closed into the same refusal
-         * outcome as before). Nothing is touched HERE, preserving the
-         * config-space-only doctrine of this callback; the 0.15.0.0 rule --
-         * never half-destroy a device you cannot rebuild -- is kept because
-         * this path destroys nothing at all.
-         */
-        AppleBcmBtTelemetrySetWarmRecovery(
-            &Context->Telemetry, (uint8_t)AppleBcmBtWarmRecoveryAttempted);
-        BT_LOG(DPFLTR_INFO_LEVEL, "%s",
-              "stage=start-path WARM-RTI-IDLE: firmware is running with its "
-              "transport idle after an orderly teardown. Attempting the "
-              "flagged RTI-recovery start: no reset, no firmware download, "
-              "RTI handshake against a fresh context in phase 2. This "
-              "re-entry is NOT in hci_bcm4377.c (its probe FLR makes it "
-              "unnecessary; that FLR kills both radios on this part), so "
-              "this boot IS the measurement -- WarmRecoveryOutcome records "
-              "how far it got\n");
-    } else if (Context->StartPath != AppleBcmBtStartPathCold) {
-        /*
-         * THE QUIESCE MUST NEVER RUN WITHOUT THE RESET THAT UNDOES IT.
-         *
-         * 0.14.0.0 got this wrong and the hardware said so. The quiesce
-         * revokes the running controller's host window and takes RTI down --
-         * which is correct ONLY as the first half of "make it cold", where the
-         * second half is a function-level reset. But
-         * AppleBcmBtResetFunction is DEFAULT-DENY on this part, for a measured
-         * and very good reason: an FLR here takes the whole BCM4388 off the
-         * PCIe bus until PERST, after which pci.sys cannot enumerate either
-         * function. So unless the operator has explicitly opted in, the reset
-         * silently does nothing and returns STATUS_SUCCESS.
-         *
-         * The 0.14.0.0 warm restart therefore quiesced a live, working
-         * controller and then never reset it: half-destroyed, unrecoverable,
-         * and the firmware boot in the D0 phase failed against it. That is
-         * what the live record showed -- StartPath 2, Quiesced 1,
-         * Precondition NONE, and the failure moved out of PrepareHardware and
-         * into the power callback.
-         *
-         * So the decision is made BEFORE anything is touched. Without a reset
-         * a warm device cannot be made cold, and this driver cannot adopt one
-         * (see AppleBcmBluetoothCore.h: our IOVAs are fresh and the previous
-         * instance's are retracted, and the firmware's RTI handshake is not
-         * re-enterable from state 2). Refusing here leaves the running radio
-         * EXACTLY AS IT WAS -- which is strictly better than breaking it, and
-         * is why this refusal comes first rather than after the quiesce.
-         */
-        if (!AppleBcmBtFunctionResetAllowed(Context->Device)) {
-            BT_LOG(DPFLTR_ERROR_LEVEL, "%s",
-                  "stage=start-path WARM device and no function-level reset is "
-                  "permitted (AllowFunctionLevelReset is not 1), so this "
-                  "controller cannot be made cold and this driver will not "
-                  "adopt a running one. REFUSING THE START WITHOUT TOUCHING "
-                  "IT: the radio the previous instance booted is left intact. "
-                  "Recover with a cold boot, or set AllowFunctionLevelReset=1 "
-                  "on this devnode to permit the reset -- noting that on this "
-                  "part a reset has been measured to remove BOTH radios from "
-                  "the bus until PERST\n");
-            AppleBcmBtTelemetrySetStartPathPrecondition(
-                &Context->Telemetry,
-                (uint8_t)AppleBcmBtPreconditionWarmStartNeedsReset);
-            AppleBcmBtTelemetrySetStage(&Context->Telemetry,
-                                        AppleBcmBtStageFailed,
-                                        STATUS_DEVICE_NOT_READY, 0);
-            AppleBcmBtPersistTelemetry(Context);
-            return STATUS_DEVICE_NOT_READY;
-        }
-        AppleBcmBtQuiesceRunningController(Context);
-        if (!Context->StartPathQuiesced) {
-            /* The reset below is about to be issued into a device we could not
-             * stop. That is the exact state every failed warm restart was in,
-             * and it is now named rather than merely logged. */
-            AppleBcmBtTelemetrySetStartPathPrecondition(
-                &Context->Telemetry,
-                (uint8_t)AppleBcmBtPreconditionQuiesceFailed);
-        }
-    }
-
-    status = AppleBcmBtResetFunction(Context);
-    AppleBcmBtTelemetrySetStage(&Context->Telemetry,
-                                AppleBcmBtStageFunctionReset, status, 0);
-    AppleBcmBtPersistTelemetry(Context);
+    status = AppleBcmBtEnsureMemoryDecodeEnabled(Context, "pre-start-path");
     if (!NT_SUCCESS(status)) {
         AppleBcmBtCleanupPhysicalFailure(Context);
-        AppleBcmBtTelemetrySetStage(&Context->Telemetry, AppleBcmBtStageFailed,
-                                    status, 0);
+        AppleBcmBtTelemetrySetStage(&Context->Telemetry,
+                                    AppleBcmBtStageFailed, status, 0);
         AppleBcmBtPersistTelemetry(Context);
         return status;
     }
 
-    /* "Wait 100 ms before BAR access. The known implementation needs at
-     * least about 50 ms; early access can crash the function."
-     * (drivers/AppleBcmWifi/README.md, and the same figure in
-     * hci_bcm4377.c:2324-2330). This is the chip's own settle time and is
-     * owed whether or not a reset happened, so it is unconditional and
-     * separate from any post-reset wait AppleBcmBtResetFunction performed. */
-    interval.QuadPart = -100 * 1000 * 10;
-    KeDelayExecutionThread(KernelMode, FALSE, &interval);
+    /* Classify through configuration space before the first BAR access. */
+    AppleBcmBtProbeStartPath(Context);
+    if (Context->WarmTransportRetained ||
+        (!Context->WarmTransportRetained &&
+         Context->StartPath == AppleBcmBtStartPathWarmRunning))
+        AppleBcmBtTelemetrySetWarmRecovery(
+            &Context->Telemetry,
+            (uint8_t)AppleBcmBtWarmRecoveryAttempted);
+    if (Context->WarmTransportRetained &&
+        Context->StartPath == AppleBcmBtStartPathCold) {
+        /* A platform reset stopped the old DMA engine. The quarantined arena
+         * can now be retracted and this same device object can cold-start. */
+        Context->DartReleaseSafe = TRUE;
+        AppleBcmBtReleaseDartResources(Context);
+        Context->WarmTransportRetained = FALSE;
+        BT_LOG(DPFLTR_INFO_LEVEL, "%s",
+               "stage=start-path external reset made the retained DART arena "
+               "safe to release; continuing with a cold start\n");
+    }
+    if (!Context->WarmTransportRetained &&
+        Context->StartPath == AppleBcmBtStartPathWarmRunning) {
+        Context->WarmFirmwareRebind = TRUE;
+        BT_LOG(DPFLTR_INFO_LEVEL, "%s",
+               "stage=start-path warm firmware has no retained device-object "
+               "arena; will stop RTI with host DMA revoked and publish a "
+               "fresh DART context\n");
+    }
+    if ((Context->WarmTransportRetained &&
+         Context->StartPath != AppleBcmBtStartPathWarmRunning) ||
+        (!Context->WarmTransportRetained &&
+         !Context->WarmFirmwareRebind &&
+         Context->StartPath != AppleBcmBtStartPathCold)) {
+        AppleBcmBtPersistTelemetry(Context);
+        status = STATUS_DEVICE_NOT_READY;
+        AppleBcmBtTelemetrySetStartPathPrecondition(
+            &Context->Telemetry,
+            (uint8_t)AppleBcmBtPreconditionWarmStateNotRetained);
+        AppleBcmBtTelemetrySetStage(&Context->Telemetry,
+                                    AppleBcmBtStageFailed, status, 0);
+        AppleBcmBtPersistTelemetry(Context);
+        BT_LOG(DPFLTR_ERROR_LEVEL,
+               "stage=start-path %hs cannot resume: retained=%u. A warm "
+               "controller is usable only by the device object that owns its "
+               "DART arena\n",
+               AppleBcmBtStartPathName(Context->StartPath),
+               Context->WarmTransportRetained ? 1u : 0u);
+        AppleBcmBtCleanupPhysicalFailure(Context);
+        return status;
+    }
+
+    if (Context->StartPath == AppleBcmBtStartPathCold) {
+        /* Preserve the proven cold-attach settle from the working 0.28 path. */
+        interval.QuadPart = -100 * 1000 * 10;
+        KeDelayExecutionThread(KernelMode, FALSE, &interval);
+    }
 
     status = AppleBcmBtProgramConfigWindows(Context);
     if (!NT_SUCCESS(status)) {
@@ -6440,13 +5569,7 @@ AppleBcmBtPrepareHardwarePhysical(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
                                 STATUS_SUCCESS, 0);
     AppleBcmBtPersistTelemetry(Context);
 
-    /*
-     * THE FIRST BAR ACCESS OF THE WHOLE DRIVER IS THE NEXT LINE. Everything
-     * up to here was configuration space, which works whatever state the
-     * decodes are in. AppleBcmBtReadOtp reads BAR0 + 0x415c, and if
-     * COMMAND.MEMORY_SPACE is clear that read is an unhandled synchronous
-     * external abort rather than an error this driver could report.
-     */
+    /* Config-space window programming made this BAR access safe. */
     status = AppleBcmBtEnsureMemoryDecodeEnabled(Context, "pre-otp");
     if (!NT_SUCCESS(status)) {
         AppleBcmBtCleanupPhysicalFailure(Context);
@@ -6633,16 +5756,25 @@ AppleBcmBtPrepareHardwarePhysical(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
          * path" -- and "the provider interface never appeared" and "the
          * provider answered and refused" need opposite repairs.
          */
-        openStatus = AppleBcmDartClientOpen(Context->Device,
-                                            &Context->DartClient,
-                                            "AppleBcmBluetooth");
-        status = openStatus;
-        if (NT_SUCCESS(status)) {
-            acquireStatus = AppleBcmDartClientAcquire(&Context->DartClient,
-                                                      APPLE_BCM_BT_DART_RID,
-                                                      APPLE_BCM_BT_DART_SID,
-                                                      "AppleBcmBluetooth");
-            status = acquireStatus;
+        if (Context->WarmTransportRetained) {
+            openStatus = STATUS_SUCCESS;
+            acquireStatus = STATUS_SUCCESS;
+            status = Context->DartClientAcquired && Context->ArenaReady &&
+                             Context->ContextVirtual != NULL &&
+                             Context->ContextIova != 0
+                         ? STATUS_SUCCESS
+                         : STATUS_INVALID_DEVICE_STATE;
+        } else {
+            openStatus = AppleBcmDartClientOpen(Context->Device,
+                                                &Context->DartClient,
+                                                "AppleBcmBluetooth");
+            status = openStatus;
+            if (NT_SUCCESS(status)) {
+                acquireStatus = AppleBcmDartClientAcquire(
+                    &Context->DartClient, APPLE_BCM_BT_DART_RID,
+                    APPLE_BCM_BT_DART_SID, "AppleBcmBluetooth");
+                status = acquireStatus;
+            }
         }
         Context->DartClientAcquired = NT_SUCCESS(status);
         AppleBcmBtTelemetrySetDartClient(&Context->Telemetry,
@@ -6751,6 +5883,131 @@ AppleBcmBtPrepareHardwarePhysical(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
  *     fallback becomes a real fallback rather than the only possible path.
  * ------------------------------------------------------------------ */
 
+static VOID
+AppleBcmBtResetRetainedRings(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
+{
+    static const uint8_t completionRings[] = { 1, 2, 3, 4 };
+    static const uint8_t transferRings[] = {
+        AppleBcmBtHciH2D, AppleBcmBtHciD2H, AppleBcmBtScoH2D,
+        AppleBcmBtScoD2H, AppleBcmBtAclH2D, AppleBcmBtAclD2H,
+    };
+    APPLE_BCM_BT_RING_STATE *state = (APPLE_BCM_BT_RING_STATE *)
+        AppleBcmBtDmaVirtual(Context, APPLE_BCM_BT_RING_STATE_OFFSET);
+    size_t index;
+
+    for (index = 0;
+         index < sizeof(completionRings) / sizeof(completionRings[0]); index++) {
+        const APPLE_BCM_BT_COMPLETION_RING_CONFIG *config =
+            AppleBcmBtGetCompletionRingConfig(completionRings[index]);
+
+        state->CompletionHead[completionRings[index]] = 0;
+        state->CompletionTail[completionRings[index]] = 0;
+        if (config != NULL)
+            RtlZeroMemory(
+                AppleBcmBtDmaVirtual(Context, config->RingOffset),
+                config->EntryCount *
+                    (sizeof(APPLE_BCM_BT_COMPLETION_ENTRY) + config->FooterSize));
+    }
+    for (index = 0; index < sizeof(transferRings) / sizeof(transferRings[0]);
+         index++) {
+        const APPLE_BCM_BT_TRANSFER_RING_CONFIG *config =
+            AppleBcmBtGetTransferRingConfig(transferRings[index]);
+
+        state->TransferHead[transferRings[index]] = 0;
+        state->TransferTail[transferRings[index]] = 0;
+        if (config != NULL && config->RingOffset != 0)
+            RtlZeroMemory(
+                AppleBcmBtDmaVirtual(Context, config->RingOffset),
+                config->EntryCount *
+                    (sizeof(APPLE_BCM_BT_TRANSFER_ENTRY) + config->FooterSize));
+    }
+
+    WdfSpinLockAcquire(Context->EventLock);
+    Context->EventQueue.Read = Context->EventQueue.Write = 0;
+    Context->AclRxQueue.Read = Context->AclRxQueue.Write = 0;
+    WdfSpinLockRelease(Context->EventLock);
+
+    WdfSpinLockAcquire(Context->InterruptLock);
+    Context->ControlAckPending = FALSE;
+    Context->ControlAckFailed = FALSE;
+    Context->CommandPending = FALSE;
+    Context->CommandPendingOpcode = 0;
+    Context->CommandResponseLength = 0;
+    Context->CommandSuppressPublish = FALSE;
+    Context->CommandSentQpc = 0;
+    Context->PendingEventLength = 0;
+    RtlZeroMemory(Context->HostCommands, sizeof(Context->HostCommands));
+    KeClearEvent(&Context->ControlAckEvent);
+    KeClearEvent(&Context->CommandEvent);
+    WdfSpinLockRelease(Context->InterruptLock);
+    Context->ExtendedRingsReady = FALSE;
+    Context->HciGeneration++;
+    if (Context->HciGeneration == 0)
+        Context->HciGeneration = 1;
+    AppleBcmDartArenaWriteBarrier();
+}
+
+static NTSTATUS
+AppleBcmBtResumeRetainedTransport(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
+{
+    ULONG bootstage;
+    ULONG rtiStatus;
+    ULONG contextLo;
+    ULONG contextHi;
+    ULONGLONG firmwareContext;
+
+    if (!Context->WarmTransportRetained || !Context->ArenaReady ||
+        !Context->DartClientAcquired || Context->ContextVirtual == NULL ||
+        Context->ContextIova == 0 || Context->ControlGeneration == 0)
+        return STATUS_INVALID_DEVICE_STATE;
+    if (!AppleBcmBtBar2Read32(Context, APPLE_BCM_BT_BAR2_BOOTSTAGE,
+                              &bootstage) ||
+        !AppleBcmBtBar2Read32(Context, APPLE_BCM_BT_BAR2_RTI_STATUS,
+                              &rtiStatus) ||
+        !AppleBcmBtBar2Read32(Context, APPLE_BCM_BT_BAR2_CONTEXT_LO,
+                              &contextLo) ||
+        !AppleBcmBtBar2Read32(Context, APPLE_BCM_BT_BAR2_CONTEXT_HI,
+                              &contextHi))
+        return AppleBcmBtBarRefusalStatus();
+
+    firmwareContext = ((ULONGLONG)contextHi << 32) | contextLo;
+    if (bootstage != APPLE_BCM_BT_BOOTSTAGE_BOOTED ||
+        rtiStatus != APPLE_BCM_BT_RTI_STATE_TWO ||
+        firmwareContext != Context->ContextIova) {
+        BT_LOG(DPFLTR_ERROR_LEVEL,
+               "stage=warm-resume retained context mismatch: boot=%lu rti=%lu "
+               "firmware-context=0x%llx retained-context=0x%llx\n",
+               bootstage, rtiStatus, (unsigned long long)firmwareContext,
+               (unsigned long long)Context->ContextIova);
+        return STATUS_DEVICE_NOT_READY;
+    }
+    AppleBcmBtTelemetrySetWarmRecovery(
+        &Context->Telemetry,
+        (uint8_t)AppleBcmBtWarmRecoveryContextValidated);
+
+    AppleBcmBtResetRetainedRings(Context);
+    Context->DartReleaseSafe = FALSE;
+    if (!AppleBcmBtBar2Write32(Context, APPLE_BCM_BT_BAR2_RTI_WINDOW_LO, 0) ||
+        !AppleBcmBtBar2Write32(Context, APPLE_BCM_BT_BAR2_RTI_WINDOW_HI, 0) ||
+        !AppleBcmBtBar2Write32(Context, APPLE_BCM_BT_BAR2_RTI_WINDOW_SIZE,
+                               APPLE_BCM_BT_DEVICE_DMA_MASK) ||
+        !AppleBcmBtBar0Write32(Context, APPLE_BCM_BT_BAR0_HOST_WINDOW_LO, 0) ||
+        !AppleBcmBtBar0Write32(Context, APPLE_BCM_BT_BAR0_HOST_WINDOW_HI, 0) ||
+        !AppleBcmBtBar0Write32(Context, APPLE_BCM_BT_BAR0_HOST_WINDOW_SIZE,
+                               APPLE_BCM_BT_DEVICE_DMA_MASK))
+        return AppleBcmBtBarRefusalStatus();
+
+    AppleBcmBtTelemetrySetRtiState(&Context->Telemetry,
+                                   APPLE_BCM_BT_RTI_STATE_TWO);
+    AppleBcmBtTelemetrySetWarmRecovery(
+        &Context->Telemetry,
+        (uint8_t)AppleBcmBtWarmRecoveryHostWindowProgrammed);
+    BT_LOG(DPFLTR_INFO_LEVEL,
+           "stage=warm-resume retained context 0x%llx reopened\n",
+           (unsigned long long)Context->ContextIova);
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS
 AppleBcmBtConfigReadThunk(PVOID Context, ULONG Offset, PULONG Value)
 {
@@ -6761,6 +6018,8 @@ AppleBcmBtConfigReadThunk(PVOID Context, ULONG Offset, PULONG Value)
 static NTSTATUS
 AppleBcmBtStartInterruptDependentPhase(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
 {
+    BOOLEAN warmResume = Context->WarmTransportRetained;
+    BOOLEAN warmRebind = Context->WarmFirmwareRebind;
     NTSTATUS status;
 
     /*
@@ -6819,8 +6078,12 @@ AppleBcmBtStartInterruptDependentPhase(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
         return STATUS_DEVICE_NOT_READY;
     }
 
-    /* ---- Read the verified firmware, size and map the arena, boot ---- */
-    {
+    if (warmResume) {
+        status = AppleBcmBtResumeRetainedTransport(Context);
+        if (!NT_SUCCESS(status))
+            goto FailAfterDart;
+    } else {
+        /* Read the verified firmware, map a fresh arena, and boot. */
         WCHAR directoryBuffer[APPLE_BCM_BT_MANIFEST_PATH_MAX];
         UNICODE_STRING directory;
         USHORT rawChars = 0;
@@ -6849,25 +6112,24 @@ AppleBcmBtStartInterruptDependentPhase(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
         if (!NT_SUCCESS(status))
             goto FailAfterDart;
 
+        if (warmRebind) {
+            status = AppleBcmBtStopWarmRti(Context);
+            if (!NT_SUCCESS(status)) {
+                ExFreePoolWithTag(firmware, APPLE_BCM_BT_POOL_TAG);
+                goto FailAfterDart;
+            }
+        }
+
         status = AppleBcmBtSetupDartArena(Context, firmwareLength);
         if (!NT_SUCCESS(status)) {
             ExFreePoolWithTag(firmware, APPLE_BCM_BT_POOL_TAG);
             goto FailAfterDart;
         }
 
-        /*
-         * WARM-RTI-IDLE: the firmware is already running; adopt it instead
-         * of downloading over it. AppleBcmBtBootFirmware's own gate would
-         * refuse (bootstage != 0, hci_bcm4377.c:1838-1842) -- the attach
-         * re-verifies 2/0 and reopens the host window, and everything after
-         * this line (RTI, rings, HCI) is identical on both paths. The blob
-         * read and arena sizing above are deliberately kept identical too,
-         * so the two paths differ in exactly one step.
-         */
-        if (Context->StartPath == (UCHAR)AppleBcmBtStartPathWarmRtiIdle)
-            status = AppleBcmBtAttachRunningFirmware(Context);
-        else
-            status = AppleBcmBtBootFirmware(Context, firmware, firmwareLength);
+        status = warmRebind
+                     ? AppleBcmBtOpenFreshHostWindow(Context)
+                     : AppleBcmBtBootFirmware(Context, firmware,
+                                              firmwareLength);
         ExFreePoolWithTag(firmware, APPLE_BCM_BT_POOL_TAG);
         AppleBcmBtTelemetrySetStage(
             &Context->Telemetry,
@@ -6879,23 +6141,17 @@ AppleBcmBtStartInterruptDependentPhase(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
             goto FailAfterDart;
     }
 
-    /* ---- RTI handshake, then the control and HCI rings ---- */
-    status = AppleBcmBtSetupRti(Context);
-    if (!NT_SUCCESS(status))
-        goto FailAfterDart;
-    if (Context->StartPath == (UCHAR)AppleBcmBtStartPathWarmRtiIdle) {
-        /* THE MEASUREMENT LANDED: a running firmware re-entered the RTI
-         * handshake from idle and acknowledged state 2 on a fresh context.
-         * This is the fact the warm-rti-idle hypothesis rested on. */
-        AppleBcmBtTelemetrySetWarmRecovery(
-            &Context->Telemetry, (uint8_t)AppleBcmBtWarmRecoveryRtiReady);
-        BT_LOG(DPFLTR_INFO_LEVEL, "%s",
-              "stage=warm-attach RTI re-entered state 2 on the running "
-              "firmware; warm recovery is past its unproven step\n");
+    if (!warmResume) {
+        status = AppleBcmBtSetupRti(Context);
+        if (!NT_SUCCESS(status))
+            goto FailAfterDart;
+        if (warmRebind)
+            AppleBcmBtTelemetrySetWarmRecovery(
+                &Context->Telemetry,
+                (uint8_t)AppleBcmBtWarmRecoveryFreshContext);
+        Context->ControlGeneration = 1;
+        Context->HciGeneration = 1;
     }
-
-    Context->ControlGeneration = 1;
-    Context->HciGeneration = 1;
     status = AppleBcmBtSetupHciRings(Context);
     if (!NT_SUCCESS(status)) {
         BT_LOG(DPFLTR_ERROR_LEVEL,
@@ -6918,6 +6174,17 @@ AppleBcmBtStartInterruptDependentPhase(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
 
     /* ---- SCO + ACL rings (best effort, as on the synthetic path) ---- */
     AppleBcmBtSetupExtendedRings(Context);
+    if (warmResume) {
+        AppleBcmBtTelemetrySetWarmRecovery(
+            &Context->Telemetry,
+            (uint8_t)AppleBcmBtWarmRecoveryRingsReady);
+        Context->WarmTransportRetained = FALSE;
+    } else if (warmRebind) {
+        AppleBcmBtTelemetrySetWarmRecovery(
+            &Context->Telemetry,
+            (uint8_t)AppleBcmBtWarmRecoveryFreshRingsReady);
+        Context->WarmFirmwareRebind = FALSE;
+    }
 
     /*
      * Publish the HCI child PDO. Without it the transport can be perfectly
@@ -6960,6 +6227,7 @@ AppleBcmBtStartInterruptDependentPhase(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
                                 AppleBcmBtStageTransportReady, STATUS_SUCCESS,
                                 0);
     AppleBcmBtPersistTelemetry(Context);
+    AppleBcmBtStartBthxIo(Context);
     return STATUS_SUCCESS;
 
 FailAfterDart:
@@ -7011,6 +6279,13 @@ AppleBcmBtEvtD0EntryPostInterruptsEnabled(WDFDEVICE Device,
         AppleBcmBtTelemetrySetFailPhase(
             &context->Telemetry,
             (uint8_t)AppleBcmBtFailPhaseD0EntryPostInterrupts);
+        /*
+         * A failed post-interrupts D0 callback is not guaranteed to be
+         * followed by ReleaseHardware before PnP retries START. Tear down the
+         * DART lease here as well; the phase's deeper failure paths already do
+         * this, and the cleanup is deliberately idempotent.
+         */
+        AppleBcmBtCleanupPhysicalFailure(context);
         BT_LOG(DPFLTR_ERROR_LEVEL,
               "stage=d0-entry status=0x%x the interrupt-dependent phase "
               "failed. PnP will report this on the devnode as 0xC000009E "
@@ -7580,22 +6855,6 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
  *                                         stale; leave it absent and the
  *                                         default dirty-gated 1000 ms
  *                                         behaviour is unchanged.
- *   HciStrictReplyMatch        REG_DWORD  0 restores the pre-0.16.0.0
- *                                         behaviour of consuming the first
- *                                         Command Complete/Status seen while
- *                                         a command is pending, whatever
- *                                         opcode it carries. Default 1.
- *   LeForceLegacyScan          REG_DWORD  1 presents the controller as
- *                                         legacy-scan-only (see
- *                                         AppleBcmBtMaskLeExtendedScanClaims)
- *                                         so BthPort cannot choose extended
- *                                         scanning. Default 0. The A/B lever
- *                                         for the Add-a-device modal; needs a
- *                                         cold boot to change, like every
- *                                         value here (PLUGPLAY_REGKEY_DRIVER
- *                                         is read at device add and BthPort
- *                                         reads capabilities once per radio
- *                                         start).
  *
  * FAILING TO CREATE THE TIMER IS NOT FATAL. Without it the rings are still
  * drained by the MSI DPC, by a command's own poll slice and by every
@@ -7633,8 +6892,6 @@ AppleBcmBtCreatePollTimer(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
     DECLARE_CONST_UNICODE_STRING(pollName, L"HciPollIntervalMs");
     DECLARE_CONST_UNICODE_STRING(idleName, L"HciPollIdleIntervalMs");
     DECLARE_CONST_UNICODE_STRING(persistName, L"TelemetryPersistIntervalMs");
-    DECLARE_CONST_UNICODE_STRING(strictName, L"HciStrictReplyMatch");
-    DECLARE_CONST_UNICODE_STRING(legacyScanName, L"LeForceLegacyScan");
     WDF_TIMER_CONFIG timerConfig;
     WDF_WORKITEM_CONFIG workItemConfig;
     WDF_OBJECT_ATTRIBUTES attributes;
@@ -7731,26 +6988,12 @@ AppleBcmBtCreatePollTimer(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
         AppleBcmBtReadDriverDword(Device, &persistName, 1000u, &present);
     Context->TelemetryPersistExplicit =
         present && Context->TelemetryPersistIntervalMs != 0;
-    Context->StrictReplyMatch =
-        AppleBcmBtReadDriverDword(Device, &strictName, 1u, NULL) != 0;
-    Context->LeForceLegacyScan =
-        AppleBcmBtReadDriverDword(Device, &legacyScanName, 0u, NULL) != 0;
-    if (Context->LeForceLegacyScan)
-        BT_LOG(DPFLTR_WARNING_LEVEL, "%s",
-              "LeForceLegacyScan=1 is configured on this devnode: the "
-              "controller will be presented as legacy-scan-only (extended/"
-              "periodic advertising masked from LE features, the two "
-              "extended-scan command bits masked from octet 37). This is the "
-              "A/B lever for the Add-a-device modal, not a default\n");
-
     BT_LOG(DPFLTR_INFO_LEVEL,
           "stage=device-add poll=%lums poll-idle=%lums persist=%lums "
-          "persist-fast=%u strict-reply-match=%u force-legacy-scan=%u\n",
+          "persist-fast=%u\n",
           Context->PollIntervalMs, Context->PollIdleIntervalMs,
           Context->TelemetryPersistIntervalMs,
-          (ULONG)Context->TelemetryPersistExplicit,
-          (ULONG)Context->StrictReplyMatch,
-          (ULONG)Context->LeForceLegacyScan);
+          (ULONG)Context->TelemetryPersistExplicit);
 
     /* The work item first: the timer's callback enqueues it, so it must exist
      * before the timer can fire. */
@@ -7821,9 +7064,14 @@ AppleBcmBtEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     callbacks.EvtDeviceD0EntryPostInterruptsEnabled =
         AppleBcmBtEvtD0EntryPostInterruptsEnabled;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &callbacks);
+    /* This FDO owns the HCI PDO. Even on a failed power-up/down, finish the
+     * child's teardown before revoking the transport it dispatches through. */
+    WdfDeviceInitSetReleaseHardwareOrderOnFailure(
+        DeviceInit, WdfReleaseHardwareOrderOnFailureAfterDescendants);
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(
         &attributes, APPLE_BCM_BT_DEVICE_CONTEXT);
+    attributes.EvtCleanupCallback = AppleBcmBtEvtDeviceCleanup;
     status = WdfDeviceCreate(&DeviceInit, &attributes, &device);
     if (!NT_SUCCESS(status)) {
         AppleBcmBtRecordAddDeviceStep(AppleBcmBtAddStepDeviceCreate, status);
@@ -7886,7 +7134,7 @@ AppleBcmBtEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     queueAttributes.ParentObject = device;
     queueAttributes.ExecutionLevel = WdfExecutionLevelPassive;
     status = WdfIoQueueCreate(device, &queueConfig, &queueAttributes,
-                              WDF_NO_HANDLE);
+                              &context->BthxQueue);
     if (!NT_SUCCESS(status)) {
         AppleBcmBtRecordAddDeviceStep(AppleBcmBtAddStepDefaultQueue, status);
         return status;
@@ -7964,6 +7212,8 @@ AppleBcmBtEvtReleaseHardware(WDFDEVICE Device,
                              WDFCMRESLIST ResourcesTranslated)
 {
     PAPPLE_BCM_BT_DEVICE_CONTEXT context = AppleBcmBtGetContext(Device);
+    BOOLEAN wasTransportReady = context->TransportReady;
+    BOOLEAN retainTransport = FALSE;
 
     UNREFERENCED_PARAMETER(ResourcesTranslated);
     /*
@@ -7972,37 +7222,48 @@ AppleBcmBtEvtReleaseHardware(WDFDEVICE Device,
      * tearing either down underneath a running DPC is the kind of race that
      * only ever reproduces on the machine that cannot be debugged.
      */
+    context->TransportReady = FALSE;
+    AppleBcmBtStopBthxIo(context);
     if (context->PollTimer != NULL)
         (VOID)WdfTimerStop(context->PollTimer, TRUE);
-    /*
-     * THE hci_close HALF OF TEARDOWN, ADDED 0.23.0.0: destroy the negotiated
-     * rings by control message while the transport is still whole
-     * (hci_bcm4377.c:1377-1396). Orderly, physical stops only -- a failure
-     * path already dropped TransportReady and gets 0.21.0.0's revoke-only
-     * teardown, whose "a teardown that can block is worse" judgement still
-     * stands there. This is what lets the firmware take its transport back
-     * to idle instead of holding twelve orphaned rings, and it MUST run
-     * before TransportReady drops and before the cleanup below tears the
-     * apertures down.
-     */
-    if (context->PhysicalDevice && context->TransportReady)
-        AppleBcmBtDestroyRingsOrderly(context);
-    context->TransportReady = FALSE;
+    /* Destroy non-control rings while the retained control ring and BARs are
+     * still usable. Only a complete teardown may retain the DART arena. */
+    if (context->PhysicalDevice && wasTransportReady &&
+        AppleBcmBtDestroyRingsOrderly(context) && context->ArenaReady &&
+        context->DartClientAcquired)
+        retainTransport = AppleBcmBtRevokeHostWindow(context, FALSE);
+    context->ExtendedRingsReady = FALSE;
     /* One last record while the world is still intact, so a session that ends
      * in a surprise removal is not the one session that leaves no evidence. */
     AppleBcmBtPersistTelemetry(context);
-    /* Shares the physical teardown path so the arena-before-client ordering
-     * exists in exactly one place. Harmless on the synthetic path, where
-     * neither the arena nor the DART client was ever created. */
-    AppleBcmBtCleanupPhysicalFailure(context);
-    /* Persist ONCE MORE, after the cleanup: the cleanup just measured
-     * TeardownRtiStatus (the post-quiesce RTI readback), and a registry
-     * write needs no aperture, so recording it costs nothing and the record
-     * above would otherwise be the one that never carries it. */
+    if (retainTransport) {
+        context->WarmTransportRetained = TRUE;
+        AppleBcmBtReleaseMappedResources(context);
+        BT_LOG(DPFLTR_INFO_LEVEL, "%s",
+               "stage=teardown retained the DART arena and running RTI "
+               "context for the next PrepareHardware on this device object\n");
+    } else {
+        AppleBcmBtCleanupPhysicalFailure(context);
+    }
+    /* Persist once more with the teardown outcome. */
     AppleBcmBtPersistTelemetry(context);
     context->InterruptPhaseEligible = FALSE;
     context->InterruptPhaseComplete = FALSE;
+    context->Interrupt = NULL;
     return STATUS_SUCCESS;
+}
+
+VOID
+AppleBcmBtEvtDeviceCleanup(WDFOBJECT Object)
+{
+    PAPPLE_BCM_BT_DEVICE_CONTEXT context =
+        AppleBcmBtGetContext((WDFDEVICE)Object);
+
+    /* ReleaseHardware revoked the host window before retaining this memory.
+     * Object cleanup has no hardware resources, so it only retracts the DART
+     * mapping and closes the provider client. */
+    AppleBcmBtReleaseDartResources(context);
+    context->WarmTransportRetained = FALSE;
 }
 
 /*

@@ -33,15 +33,18 @@ MODE="${1:-apply}"
 
 read -r -d '' PS <<'PSEOF' || true
 $apply = "__APPLY__" -eq "apply"
-$sys = Get-ChildItem "C:\Windows\System32\DriverStore\FileRepository" -Filter "AppleAgxWddm.sys" -Recurse -ErrorAction SilentlyContinue |
-       Sort-Object LastWriteTime -Descending | Select-Object -First 1
-if (-not $sys) { Write-Output "ERROR: no installed AppleAgxWddm.sys"; exit 1 }
-$dir = $sys.Directory.FullName
+$pkgdir = Get-ChildItem "C:\Windows\System32\DriverStore\FileRepository" -Directory -Filter "appleagxwddm.inf_*" -ErrorAction SilentlyContinue |
+           Sort-Object LastWriteTime -Descending |
+           Where-Object { Test-Path (Join-Path $_.FullName "AppleAgxWddm.sys") } |
+           Select-Object -First 1
+if (-not $pkgdir) { Write-Output "ERROR: no installed AppleAgxWddm.sys"; exit 1 }
+$sys = Get-Item (Join-Path $pkgdir.FullName "AppleAgxWddm.sys")
+$dir = $pkgdir.FullName
 Write-Output ("package dir : " + $dir)
 $stale = 0
 
 # 1. service ImagePath
-$want = "\SystemRoot\System32\DriverStore\FileRepository\" + $sys.Directory.Name + "\AppleAgxWddm.sys"
+$want = "\SystemRoot\System32\DriverStore\FileRepository\" + $pkgdir.Name + "\AppleAgxWddm.sys"
 $cur  = (Get-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\AppleAgxWddm" -ErrorAction SilentlyContinue).ImagePath
 if ($cur -ne $want) {
   $stale++
@@ -88,9 +91,41 @@ if ($drv -and (Test-Path $umd)) {
   } else { Write-Output "UMD name    : ok" }
 }
 
+# 4. VulkanDriverName on the devnode's class key -- the PnP-registry ICD path.
+#    The Vulkan loader reads this SEPARATELY from HKLM\SOFTWARE\Khronos and adds
+#    it FIRST; if it is stale the loader then DISCARDS the correct Khronos entry
+#    as a duplicate, fails to open the dead file, and vkCreateInstance returns
+#    VK_ERROR_INCOMPATIBLE_DRIVER with zero drivers -- so DXVK cannot make a DXGI
+#    factory and D3D11CreateDevice fails, i.e. nothing renders at all.
+if ($drv -and (Test-Path $icd)) {
+  $ck2 = "SYSTEM\CurrentControlSet\Control\Class\" + $drv
+  $cur2 = (Get-ItemProperty -LiteralPath ("HKLM:\" + $ck2) -ErrorAction SilentlyContinue).VulkanDriverName
+  if ($cur2 -ne $icd) {
+    $stale++
+    Write-Output ("VulkanDrvNam: STALE -> " + $cur2)
+    if ($apply) {
+      $c2 = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($ck2, $true)
+      if ($c2) { $c2.SetValue("VulkanDriverName", $icd, [Microsoft.Win32.RegistryValueKind]::String); $c2.Flush(); $c2.Close(); Write-Output "VulkanDrvNam: repointed" }
+    }
+  } else { Write-Output "VulkanDrvNam: ok" }
+}
+
 Write-Output ("stale count : " + $stale)
 if (-not $apply -and $stale -gt 0) { exit 1 }
 PSEOF
 
 if [ "$MODE" = "--check" ]; then PS="${PS//__APPLY__/check}"; else PS="${PS//__APPLY__/apply}"; fi
-"$HERE/guest-ps.sh" "$PS"
+# `set -e` must not abort on a non-zero rc here: --check deliberately exits 1
+# when registrations are stale, and the report we want to show is on stdout.
+rc=0
+out=$(AURORA_GUEST_TIMEOUT="${AURORA_GUEST_TIMEOUT:-300}" "$HERE/guest-ps.sh" "$PS") || rc=$?
+printf '%s\n' "$out"
+# A repoint that prints nothing has NOT repointed anything -- it timed out or the
+# ssh call died. Treat that as failure rather than letting the caller believe the
+# registrations are correct and burn a boot on CM_PROB_DRIVER_FAILED_LOAD.
+if [ -z "$out" ]; then
+  echo "repoint-registrations: NO OUTPUT from the guest (timeout or ssh failure)" >&2
+  exit 4
+fi
+if printf '%s' "$out" | grep -q "^ERROR:"; then exit 5; fi
+exit $rc

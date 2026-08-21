@@ -686,9 +686,17 @@ class WifiPhaseSplitTests(unittest.TestCase):
         # depend on a caller publishing later.
         self.assertIn("APPLE_BCM_WIFI_SIGNED_STEP_IMAGE_NOT_RESIDENT", download)
         fail = download.index("APPLE_BCM_WIFI_SIGNED_STEP_IMAGE_NOT_RESIDENT")
+        publish = download.index("AppleBcmWifiHwPublishTelemetryAtSite", fail)
+        status = download.index("status = STATUS_DEVICE_NOT_READY", publish)
+        leave = download.index("goto cleanup", status)
+        cleanup = download.index("cleanup:", leave)
         self.assertLess(
-            download.index("AppleBcmWifiHwPublishTelemetryAtSite", fail),
-            download.index("return STATUS_DEVICE_NOT_READY", fail))
+            publish, status,
+            "the diagnostic must be durable before the failure is selected")
+        self.assertLess(status, leave)
+        self.assertLess(leave, cleanup)
+        self.assertIn("return status", download[cleanup:],
+                      "the shared cleanup must preserve the selected failure")
 
     def test_sram_is_sampled_either_side_of_the_ca7_release(self):
         """MEASURED 2026-08-06, 0.49 gen 66: image verified in SRAM, CA7
@@ -857,7 +865,11 @@ class WifiPhaseSplitTests(unittest.TestCase):
         self.assertIn("APPLE_BCM_WIFI_TCM_BACKEND_BACKPLANE", window,
                       "the backplane route must not be held behind the BAR2 "
                       "liveness gate")
-        self.assertIn("APPLE_BCM_WIFI_POST_RELEASE_VSTATUS_READ", download,
+        reader = strip_c_comments(
+            function_body(source, "AppleBcmWifiReadVerificationStatus"))
+        copied = reader.index("TcmCopyOut")
+        receipt = reader.index("APPLE_BCM_WIFI_POST_RELEASE_VSTATUS_READ")
+        self.assertLess(copied, receipt,
                       "the record must distinguish an unread verdict area "
                       "from a zero one")
 
@@ -966,7 +978,7 @@ class WifiPhaseSplitTests(unittest.TestCase):
         self.assertIn("APPLE_BCM_WIFI_MSGBUF_DOORBELL_ARMED", doorbell)
         self.assertIn("InterlockedIncrement(&hw->DoorbellWrites)", doorbell)
 
-    def test_the_msgbuf_samples_read_back_from_tcm_and_receipt_each_half(self):
+    def test_the_msgbuf_samples_read_back_from_device_storage_and_receipt_each_half(self):
         """Reporting Ring->State would prove only that this driver
         incremented one of its own variables -- the exact class of phantom
         that has cost this project seven rounds (a receipt declared and
@@ -979,20 +991,29 @@ class WifiPhaseSplitTests(unittest.TestCase):
                   "AppleBcmWifiHardware.c").read_text()
         sampler = strip_c_comments(
             function_body(source, "AppleBcmWifiSampleRingIndices"))
+        accessor = strip_c_comments(
+            function_body(source, "AppleBcmWifiRingIndexRead16"))
 
-        # Read back from TCM, not reported from the cached host state.
-        self.assertIn("TcmRead16", sampler)
+        # Read back through the negotiated device-visible index storage, not
+        # from cached host state. The accessor covers both firmware modes:
+        # TCM slots and the host DMA index buffer.
+        self.assertIn("AppleBcmWifiRingIndexRead16", sampler)
+        self.assertIn("TcmRead16", accessor)
+        self.assertIn("IndexBufferVirtual", accessor)
         self.assertNotIn("Ring->State.write_index", sampler)
         self.assertNotIn("Ring->State.read_index", sampler)
 
         # Both ends of the ring, and the right way round for each direction.
         self.assertIn("Ring->HostToDevice", sampler)
-        self.assertIn("Ring->WriteIndexTcm", sampler)
-        self.assertIn("Ring->ReadIndexTcm", sampler)
+        self.assertIn("Ring->WriteIndexSlot", sampler)
+        self.assertIn("Ring->ReadIndexSlot", sampler)
 
         # A receipt per half, set only when the read actually succeeded.
-        self.assertIn("if (TcmRead16(Context, hostTcm, &hostIndex))", sampler)
-        self.assertIn("if (TcmRead16(Context, deviceTcm, &deviceIndex))",
+        self.assertIn(
+            "if (AppleBcmWifiRingIndexRead16(Context, hostSlot, &hostIndex))",
+            sampler)
+        self.assertIn(
+            "if (AppleBcmWifiRingIndexRead16(Context, deviceSlot, &deviceIndex))",
                       sampler)
 
         # A ring that is not live has no meaningful TCM addresses yet.

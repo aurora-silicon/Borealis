@@ -59,6 +59,7 @@
     <ClCompile Include="AppleDisplayDcpResourceCore.c" />
     <ClCompile Include="AppleDisplayRtkitPlatform.c" />
     <ClCompile Include="AppleDisplayBrightnessCore.c" />
+    <ClCompile Include="AppleDisplayCursorCore.c" />
     <ClCompile Include="AppleDisplayModeCore.c" />
     <ClCompile Include="AppleDisplayEdidCore.c" />
     <ClCompile Include="AppleDisplayPresentCore.c" />
@@ -95,6 +96,7 @@
     <ClInclude Include="AppleDisplayDcpResourceCore.h" />
     <ClInclude Include="AppleDisplayRtkitPlatform.h" />
     <ClInclude Include="AppleDisplayBrightnessCore.h" />
+    <ClInclude Include="AppleDisplayCursorCore.h" />
     <ClInclude Include="AppleDisplayModeCore.h" />
     <ClInclude Include="AppleDisplayEdidCore.h" />
     <ClInclude Include="AppleDisplayPresentCore.h" />

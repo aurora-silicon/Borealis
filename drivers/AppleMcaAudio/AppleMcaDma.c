@@ -98,16 +98,60 @@ static NTSTATUS AppleMcaDartFlush(PNTASI_MCA_ADAPTER Adapter)
  */
 #define NTASI_MCA_ARENA_TABLE_BYTES (2u * (ULONG)NTASI_MCA_DART_PAGE_SIZE)
 
+/*
+ * The arena layout, in one place.
+ *
+ * tables | sense ring | mic ring | render ring, each ring rounded up to a DART
+ * page.  The offsets used to be recomputed at each call site with the same
+ * arithmetic written twice; they are helpers now because a third stream made
+ * that a question of when, not whether, the two copies would disagree -- and
+ * a wrong offset here hands the DART a mapping that overlaps another stream's
+ * buffer, which is a bus master writing over live audio with no diagnostic.
+ */
+static ULONG64 AppleMcaArenaSenseBytes(ULONG SensePeriods)
+{
+    return AppleMcaAlignUp64((ULONG64)NTASI_MCA_SENSE_PERIOD_FRAMES * 24u *
+                                 SensePeriods,
+                             NTASI_MCA_DART_PAGE_SIZE);
+}
+
+static ULONG64 AppleMcaArenaMicBytes(VOID)
+{
+    return AppleMcaAlignUp64((ULONG64)NTASI_MCA_MIC_PERIOD_FRAMES * 4u *
+                                 NTASI_MCA_MIC_PERIODS,
+                             NTASI_MCA_DART_PAGE_SIZE);
+}
+
+/*
+ * 24 bytes a frame: six amplifier slots of 32-bit words.  Written out rather
+ * than computed from the descriptor because these three helpers run before any
+ * descriptor is chosen and their results decide how big one contiguous
+ * allocation has to be -- the same reason the sense figure above is written
+ * out.  A drift between this and ntasi_mca_render_frame_bytes() cannot corrupt
+ * anything: AppleMcaDmaSetupRender refuses with STATUS_BUFFER_TOO_SMALL when
+ * the real geometry does not fit in the region reserved here.
+ */
+static ULONG64 AppleMcaArenaRenderBytes(VOID)
+{
+    return AppleMcaAlignUp64((ULONG64)NTASI_MCA_RENDER_PERIOD_FRAMES * 24u *
+                                 NTASI_MCA_RENDER_PERIODS,
+                             NTASI_MCA_DART_PAGE_SIZE);
+}
+
+static ULONG64 AppleMcaArenaMicOffset(ULONG SensePeriods)
+{
+    return NTASI_MCA_ARENA_TABLE_BYTES + AppleMcaArenaSenseBytes(SensePeriods);
+}
+
+static ULONG64 AppleMcaArenaRenderOffset(ULONG SensePeriods)
+{
+    return AppleMcaArenaMicOffset(SensePeriods) + AppleMcaArenaMicBytes();
+}
+
 static ULONG AppleMcaArenaBytes(ULONG SensePeriods)
 {
-    ULONG64 sense = AppleMcaAlignUp64(
-        (ULONG64)NTASI_MCA_SENSE_PERIOD_FRAMES * 24u * SensePeriods,
-        NTASI_MCA_DART_PAGE_SIZE);
-    ULONG64 mic = AppleMcaAlignUp64(
-        (ULONG64)NTASI_MCA_MIC_PERIOD_FRAMES * 4u * NTASI_MCA_MIC_PERIODS,
-        NTASI_MCA_DART_PAGE_SIZE);
-
-    return (ULONG)(NTASI_MCA_ARENA_TABLE_BYTES + sense + mic);
+    return (ULONG)(AppleMcaArenaRenderOffset(SensePeriods) +
+                   AppleMcaArenaRenderBytes());
 }
 
 static VOID AppleMcaDmaFreeArena(PNTASI_MCA_ADAPTER Adapter)
@@ -358,6 +402,7 @@ NTSTATUS AppleMcaDmaStart(PNTASI_MCA_ADAPTER Adapter)
 
     /* Everything past the two table pages is available for ring buffers. */
     Adapter->AdmacRxCarveoutBitmap = 0;
+    Adapter->AdmacTxCarveoutBitmap = 0;
     return STATUS_SUCCESS;
 }
 
@@ -376,6 +421,7 @@ VOID AppleMcaDmaStop(PNTASI_MCA_ADAPTER Adapter)
     RtlZeroMemory(&Adapter->Dart, sizeof(Adapter->Dart));
     RtlZeroMemory(Adapter->DartUsed, sizeof(Adapter->DartUsed));
     Adapter->AdmacRxCarveoutBitmap = 0;
+    Adapter->AdmacTxCarveoutBitmap = 0;
 }
 
 NTSTATUS AppleMcaDmaSetupCapture(PNTASI_MCA_ADAPTER Adapter, PNTASI_MCA_CAPTURE Cap,
@@ -408,12 +454,9 @@ NTSTATUS AppleMcaDmaSetupCapture(PNTASI_MCA_ADAPTER Adapter, PNTASI_MCA_CAPTURE 
      * and Cap->BufferIova is what ADMAC is given; they must never be confused,
      * which is why they have different types in the struct.
      */
-    offset = NTASI_MCA_ARENA_TABLE_BYTES;
-    if (Cap == &Adapter->Mic) {
-        offset += AppleMcaAlignUp64((ULONG64)NTASI_MCA_SENSE_PERIOD_FRAMES * 24u *
-                                        Adapter->SensePeriods,
-                                    NTASI_MCA_DART_PAGE_SIZE);
-    }
+    offset = (Cap == &Adapter->Mic)
+                 ? AppleMcaArenaMicOffset(Adapter->SensePeriods)
+                 : NTASI_MCA_ARENA_TABLE_BYTES;
 
     mapped_bytes = AppleMcaAlignUp64((ULONG64)PeriodFrames * frame_bytes * Periods,
                                      NTASI_MCA_DART_PAGE_SIZE);
@@ -428,6 +471,7 @@ NTSTATUS AppleMcaDmaSetupCapture(PNTASI_MCA_ADAPTER Adapter, PNTASI_MCA_CAPTURE 
 
     RtlZeroMemory(&cfg, sizeof(cfg));
     cfg.channel = Desc->admac_channel;
+    cfg.playback = false;
     cfg.iova_base = iova;
     cfg.period_bytes = PeriodFrames * frame_bytes;
     cfg.periods = Periods;
@@ -713,4 +757,537 @@ ULONG AppleMcaDmaDrain(PNTASI_MCA_ADAPTER Adapter, PNTASI_MCA_CAPTURE Cap,
 
     *OutFirstOffset = first;
     return reports;
+}
+
+/* ============================================================ the TX side ==
+ *
+ * The render stream's DMA, kept in this file rather than in AppleMcaRender.c
+ * because it is the same arena, the same DART domain and the same ring
+ * accounting as the two capture streams, and splitting it would mean two
+ * places that know the arena layout.
+ *
+ * What is NOT here: anything that opens the path from the SERDES to the pins.
+ * PORT_ENABLES_TX_DATA and the TX SERDES_STATUS enable both require a render
+ * authorisation token, so they live in AppleMcaRender.c next to the code that
+ * obtains one.  Everything below can run with the amplifiers in shutdown and
+ * produces no sound.
+ */
+
+NTSTATUS AppleMcaDmaSetupRender(PNTASI_MCA_ADAPTER Adapter,
+                                const struct ntasi_mca_render_desc *Desc,
+                                ULONG PeriodFrames, ULONG Periods, ULONG SampleRate)
+{
+    PNTASI_MCA_RENDER ren = &Adapter->Render;
+    struct ntasi_mca_ring_cfg cfg;
+    ULONG frame_bytes;
+    ULONG64 offset;
+    ULONG64 mapped_bytes;
+    uint64_t iova = 0;
+    uint32_t carveout = 0;
+    uint32_t sram_size;
+
+    if (!Adapter->DartInstalled || Adapter->DmaArena == NULL) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    if (ntasi_mca_render_validate(Desc) != NTASI_MCA_RENDER_OK) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    /*
+     * Both halves of one physical link have to agree about the frame.  This is
+     * the check that stops a render stream being configured against a sense
+     * stream measuring a different bus -- which would model six speakers that
+     * are not the six being driven.
+     */
+    if (ntasi_mca_render_validate_against_sense(
+            Desc, &ntasi_mca_j414s_capture[NTASI_MCA_CAPTURE_SENSE]) !=
+        NTASI_MCA_RENDER_OK) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+
+    frame_bytes = ntasi_mca_render_frame_bytes(Desc);
+    if (frame_bytes == 0u) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    offset = AppleMcaArenaRenderOffset(Adapter->SensePeriods);
+    mapped_bytes = AppleMcaAlignUp64((ULONG64)PeriodFrames * frame_bytes * Periods,
+                                     NTASI_MCA_DART_PAGE_SIZE);
+    if (offset + mapped_bytes > Adapter->DmaArenaLength) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+
+    if (ntasi_dart_runtime_map(&Adapter->Dart, Adapter->DmaArenaPhysical + offset,
+                               mapped_bytes, &iova) != NTASI_DART_RUNTIME_OK) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    RtlZeroMemory(&cfg, sizeof(cfg));
+    cfg.channel = Desc->admac_channel;
+    cfg.playback = true;
+    cfg.iova_base = iova;
+    cfg.period_bytes = PeriodFrames * frame_bytes;
+    cfg.periods = Periods;
+    cfg.frame_bytes = frame_bytes;
+
+    if (ntasi_mca_ring_init(&ren->Ring, &cfg) != NTASI_MCA_DMA_OK) {
+        (VOID)ntasi_dart_runtime_unmap(&Adapter->Dart, iova, mapped_bytes);
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    /* TX SRAM, not RX: the transmit and receive carveout pools are separate
+     * and the controller reports their sizes separately. */
+    sram_size = (uint32_t)Adapter->Telemetry.AdmacTxSramSize;
+    if (ntasi_admac_alloc_carveout(sram_size, &Adapter->AdmacTxCarveoutBitmap,
+                                   &carveout) != NTASI_ADMAC_OK) {
+        (VOID)ntasi_dart_runtime_unmap(&Adapter->Dart, iova, mapped_bytes);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    ren->Desc = Desc;
+    ren->BufferVa = (PUCHAR)Adapter->DmaArena + offset;
+    ren->BufferIova = iova;
+    ren->BufferLength = (ULONG)mapped_bytes;
+    ren->Carveout = carveout;
+    ren->SampleRate = SampleRate;
+    ren->Configured = TRUE;
+    ren->Running = FALSE;
+    ren->PeriodsQueued = 0;
+    /*
+     * Zeroed, and it matters.  An underrun here does not glitch, it repeats
+     * whatever bytes are in the ring -- so the ring's resting content is
+     * silence and a late refill is inaudible rather than a buzz.
+     */
+    RtlZeroMemory(ren->BufferVa, ren->BufferLength);
+
+    Adapter->Telemetry.RenderIova = iova;
+    return STATUS_SUCCESS;
+}
+
+/*
+ * Configure the transmit SERDES, the duplex DMA adapter register and the
+ * ADMAC channel.  Requires a token: ntasi_mca_render_build_serdes_plan() and
+ * ntasi_mca_render_build_admac_plan() both refuse without one.
+ *
+ * The DMA adapter write is the subtle one.  There is a single
+ * REG_DMA_ADAPTER_A per cluster and it carries TX_LSB_PAD and RX_MSB_PAD in
+ * different fields, so once both directions run, the value has to be computed
+ * from both widths at once.  Using the capture-only computation here would
+ * reprogram the sense side's pad from 16 to 8 and scale every I/V sample by
+ * 256 -- silently, and in the direction that makes the thermal model think the
+ * speakers are cold.
+ */
+NTSTATUS AppleMcaDmaConfigureRender(PNTASI_MCA_ADAPTER Adapter,
+                                    struct ntasi_mca_render_auth Auth)
+{
+    PNTASI_MCA_RENDER ren = &Adapter->Render;
+    ntasi_mca_render_write plan[NTASI_MCA_RENDER_MAX_PLAN];
+    PVOID clusters = Adapter->Mapped[NTASI_MCA_RES_MCA_CLUSTERS];
+    PVOID sw = Adapter->Mapped[NTASI_MCA_RES_MCA_SWITCH];
+    PVOID admac = Adapter->Mapped[NTASI_MCA_RES_ADMAC];
+    ULONG cl_off;
+    uint32_t adapter_offset = 0;
+    uint32_t adapter_value = 0;
+    size_t count = 0;
+    size_t i;
+
+    if (!ren->Configured || clusters == NULL || sw == NULL || admac == NULL) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+
+    cl_off = ntasi_mca_cluster_offset(ren->Desc->cluster);
+
+    if (ntasi_mca_render_build_serdes_plan(Auth, ren->Desc, plan,
+                                           RTL_NUMBER_OF(plan), &count) !=
+        NTASI_MCA_RENDER_OK) {
+        return STATUS_ACCESS_DENIED;
+    }
+    for (i = 0; i < count; i++) {
+        AppleMcaModify32(clusters, cl_off + plan[i].offset, plan[i].mask,
+                         plan[i].value);
+    }
+
+    if (ntasi_mca_render_dma_adapter_duplex(
+            ren->Desc, &ntasi_mca_j414s_capture[NTASI_MCA_CAPTURE_SENSE],
+            &adapter_offset, &adapter_value) != NTASI_MCA_RENDER_OK) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    AppleMcaWrite32(sw, adapter_offset, adapter_value);
+
+    if (ntasi_mca_render_build_admac_plan(Auth, ren->Desc,
+                                          NTASI_ADMAC_T6020_AUDIO_IRQ_IDX,
+                                          ren->Carveout, plan,
+                                          RTL_NUMBER_OF(plan), &count) !=
+        NTASI_MCA_RENDER_OK) {
+        return STATUS_ACCESS_DENIED;
+    }
+    for (i = 0; i < count; i++) {
+        AppleMcaWrite32(admac, plan[i].offset, plan[i].value);
+    }
+
+    return STATUS_SUCCESS;
+}
+
+/*
+ * Start the transmit channel.  Every gate is re-checked here even though the
+ * caller has already checked them: the token, the channel's direction, and the
+ * descriptor's own validity.
+ *
+ * The port's clocks and the SERDES enable are emitted last, in that order,
+ * after the ring has been primed, so the transmit unit never runs against an
+ * unprimed FIFO.  Neither of them connects the amplifier pins; that is
+ * AppleMcaDmaConnectRenderPort, and it is not in the binary below bring-up
+ * phase 2.
+ *
+ * PASSIVE_LEVEL, and NOT with CaptureLock held: it stalls for 150 us over the
+ * SERDES reset dance.  It needs no lock -- the refill is inert until this
+ * function sets Running at the end.
+ */
+NTSTATUS AppleMcaDmaStartRender(PNTASI_MCA_ADAPTER Adapter,
+                                struct ntasi_mca_render_auth Auth)
+{
+    PNTASI_MCA_RENDER ren = &Adapter->Render;
+    ntasi_mca_render_write plan[NTASI_MCA_RENDER_MAX_PLAN];
+    ntasi_mca_render_write enable;
+    PVOID clusters = Adapter->Mapped[NTASI_MCA_RES_MCA_CLUSTERS];
+    PVOID admac = Adapter->Mapped[NTASI_MCA_RES_ADMAC];
+    ULONG cl_off;
+    ULONG ch;
+    size_t count = 0;
+    size_t rst_after = 0;
+    size_t settle_after = 0;
+    size_t i;
+    ULONG primed = 0;
+
+    if (!ren->Configured || clusters == NULL || admac == NULL) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    if (ntasi_mca_render_validate(ren->Desc) != NTASI_MCA_RENDER_OK) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    ch = ren->Desc->admac_channel;
+    if (ntasi_admac_chan_direction(ch) != NTASI_ADMAC_MEM_TO_DEV) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+
+    cl_off = ntasi_mca_cluster_offset(ren->Desc->cluster);
+
+    if (ntasi_mca_render_build_trigger_plan(Auth, ren->Desc, plan,
+                                            RTL_NUMBER_OF(plan), &count,
+                                            &rst_after, &settle_after) !=
+        NTASI_MCA_RENDER_OK) {
+        return STATUS_ACCESS_DENIED;
+    }
+    for (i = 0; i < count; i++) {
+        AppleMcaModify32(clusters, cl_off + plan[i].offset, plan[i].mask,
+                         plan[i].value);
+        if (i + 1u == rst_after) {
+            KeStallExecutionProcessor(NTASI_MCA_EARLY_TRIGGER_RST_DELAY_US);
+        }
+        if (i + 1u == settle_after) {
+            KeStallExecutionProcessor(NTASI_MCA_EARLY_TRIGGER_SETTLE_US);
+        }
+    }
+
+    AppleMcaWrite32(admac, ntasi_admac_reg_chan_ctl(ch),
+                    NTASI_ADMAC_CHAN_CTL_RST_RINGS);
+    AppleMcaWrite32(admac, ntasi_admac_reg_chan_ctl(ch), 0);
+
+    ntasi_mca_ring_set_started(&ren->Ring, true);
+    for (;;) {
+        ULONG ring_value = AppleMcaRead32(admac, ntasi_admac_reg_desc_ring(ch));
+        uint64_t addr = 0;
+        uint32_t words[4];
+        size_t w;
+
+        if (ntasi_mca_ring_submit(&ren->Ring, ring_value, &addr, words) !=
+            NTASI_MCA_DMA_OK) {
+            break;
+        }
+        for (w = 0; w < 4u; w++) {
+            AppleMcaWrite32(admac, ntasi_admac_reg_desc_write(ch), words[w]);
+        }
+        primed++;
+    }
+
+    if (primed == 0u) {
+        ntasi_mca_ring_set_started(&ren->Ring, false);
+        return STATUS_DEVICE_HARDWARE_ERROR;
+    }
+    ren->PeriodsQueued = primed;
+
+    KeMemoryBarrier();
+    AppleMcaWrite32(admac, ntasi_admac_reg_start_for(ch),
+                    ntasi_admac_start_stop_bit(ch));
+
+    /*
+     * The port's clocks, then the SERDES.  Neither reaches
+     * PORT_ENABLES_TX_DATA: after these two the transmit unit is running and
+     * consuming the ring, and nothing is connected to an amplifier pin.
+     */
+    if (ntasi_mca_render_build_port_clocks_plan(Auth, ren->Desc, plan,
+                                                RTL_NUMBER_OF(plan), &count) !=
+        NTASI_MCA_RENDER_OK) {
+        AppleMcaWrite32(admac, ntasi_admac_reg_stop_for(ch),
+                        ntasi_admac_start_stop_bit(ch));
+        ntasi_mca_ring_set_started(&ren->Ring, false);
+        return STATUS_ACCESS_DENIED;
+    }
+    for (i = 0; i < count; i++) {
+        AppleMcaModify32(clusters, cl_off + plan[i].offset, plan[i].mask,
+                         plan[i].value);
+    }
+
+    if (ntasi_mca_render_serdes_enable(Auth, ren->Desc, &enable) !=
+        NTASI_MCA_RENDER_OK) {
+        AppleMcaDmaStopRender(Adapter);
+        return STATUS_ACCESS_DENIED;
+    }
+    AppleMcaModify32(clusters, cl_off + enable.offset, enable.mask, enable.value);
+
+    /*
+     * Running last, behind a barrier, and that ordering is the whole of the
+     * synchronisation with the refill.  The refill does nothing at all while
+     * this is FALSE, so everything above is exclusive by construction; without
+     * the barrier another processor could observe the flag before the ring
+     * accounting that goes with it.
+     */
+    KeMemoryBarrier();
+    ren->Running = TRUE;
+    Adapter->Telemetry.RenderRunning = TRUE;
+    return STATUS_SUCCESS;
+}
+
+/*
+ * Connect the transmit SERDES to the amplifier pins.
+ *
+ * The single write that separates a machine which is provably rendering from a
+ * machine which is audible, and the only caller of
+ * ntasi_mca_render_build_port_connect().  Compiled out entirely in bring-up
+ * phase 1 -- not skipped at run time, not guarded by a flag somebody could set,
+ * but absent from the binary -- so the phase-1 driver has no code path to the
+ * pin path at all.
+ */
+NTSTATUS AppleMcaDmaConnectRenderPort(PNTASI_MCA_ADAPTER Adapter,
+                                      struct ntasi_mca_render_auth Auth)
+{
+#if NTASI_MCA_RENDER_PHASE >= NTASI_MCA_RENDER_PHASE_AUDIBLE
+    PNTASI_MCA_RENDER ren = &Adapter->Render;
+    PVOID clusters = Adapter->Mapped[NTASI_MCA_RES_MCA_CLUSTERS];
+    ntasi_mca_render_write connect;
+
+    if (!ren->Running || clusters == NULL) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    if (ntasi_mca_render_build_port_connect(Auth, ren->Desc, &connect) !=
+        NTASI_MCA_RENDER_OK) {
+        return STATUS_ACCESS_DENIED;
+    }
+
+    AppleMcaModify32(clusters,
+                     ntasi_mca_cluster_offset(ren->Desc->cluster) + connect.offset,
+                     connect.mask, connect.value);
+    Adapter->Telemetry.RenderPortConnected = TRUE;
+    return STATUS_SUCCESS;
+#else
+    UNREFERENCED_PARAMETER(Adapter);
+    UNREFERENCED_PARAMETER(Auth);
+    return STATUS_NOT_SUPPORTED;
+#endif
+}
+
+/*
+ * Stop the transmit channel.  Takes no token: silencing the speakers must
+ * never depend on being allowed to drive them.  Order is the reverse of start
+ * -- pins, then SERDES, then the controller -- so the last thing the
+ * amplifiers see is a disconnected data line rather than a truncated frame.
+ *
+ * CALL WITH CaptureLock HELD.  Everything it touches is also touched by the
+ * refill, which runs from the capture timer at DISPATCH_LEVEL, and a stop that
+ * interleaved with a refill would leave the ring's software accounting
+ * describing descriptors the controller no longer has.
+ */
+VOID AppleMcaDmaStopRender(PNTASI_MCA_ADAPTER Adapter)
+{
+    PNTASI_MCA_RENDER ren = &Adapter->Render;
+    ntasi_mca_render_write disable;
+    PVOID clusters = Adapter->Mapped[NTASI_MCA_RES_MCA_CLUSTERS];
+    PVOID admac = Adapter->Mapped[NTASI_MCA_RES_ADMAC];
+    ULONG cl_off;
+    ULONG ch;
+
+    if (!ren->Configured || ren->Desc == NULL) {
+        return;
+    }
+    ch = ren->Desc->admac_channel;
+    cl_off = ntasi_mca_cluster_offset(ren->Desc->cluster);
+
+    if (clusters != NULL) {
+        /* Unconditional, in both phases.  In phase 1 the bit was never set and
+         * clearing it is a no-op; making the stop path identical either way is
+         * worth more than the write it saves. */
+        ntasi_mca_render_build_port_disable(ren->Desc, &disable);
+        AppleMcaModify32(clusters, cl_off + disable.offset, disable.mask,
+                         disable.value);
+        Adapter->Telemetry.RenderPortConnected = FALSE;
+
+        ntasi_mca_render_serdes_disable(ren->Desc, &disable);
+        AppleMcaModify32(clusters, cl_off + disable.offset, disable.mask,
+                         disable.value);
+    }
+    if (admac != NULL) {
+        AppleMcaWrite32(admac, ntasi_admac_reg_stop_for(ch),
+                        ntasi_admac_start_stop_bit(ch));
+        AppleMcaWrite32(admac, ntasi_admac_reg_chan_ctl(ch),
+                        NTASI_ADMAC_CHAN_CTL_RST_RINGS);
+        AppleMcaWrite32(admac, ntasi_admac_reg_chan_ctl(ch), 0);
+    }
+
+    ntasi_mca_ring_set_started(&ren->Ring, false);
+    ren->Running = FALSE;
+    Adapter->Telemetry.RenderRunning = FALSE;
+}
+
+/*
+ * Give back the IOVA window and the TX SRAM carveout.
+ *
+ * Separate from AppleMcaDmaStopRender because stopping and releasing are not
+ * the same event: the render stream starts and stops once per application that
+ * opens the speakers, and a setup that only ever allocated would hand out a
+ * fresh IOVA window and a fresh carveout on every one of them until both pools
+ * were exhausted.  The two capture streams never hit this because they are set
+ * up once per device.
+ *
+ * PASSIVE_LEVEL, and it must NOT be called with CaptureLock held: it takes the
+ * lock itself to claim the resources, then unmaps outside it because the DART
+ * unmap walks page tables and flushes a TLB.
+ *
+ * Claiming under the lock is what makes concurrent stops safe.  A pause and a
+ * surprise removal can both reach here, and without it both would read the
+ * same non-zero length and both would unmap the same window -- the second
+ * tearing down a mapping a subsequent start had already handed out.
+ */
+VOID AppleMcaDmaReleaseRender(PNTASI_MCA_ADAPTER Adapter)
+{
+    PNTASI_MCA_RENDER ren = &Adapter->Render;
+    ULONG64 iova;
+    ULONG length;
+    ULONG carveout;
+
+    WdfSpinLockAcquire(Adapter->CaptureLock);
+    iova = ren->BufferIova;
+    length = ren->BufferLength;
+    carveout = ren->Carveout;
+
+    ren->Desc = NULL;
+    ren->BufferVa = NULL;
+    ren->BufferIova = 0;
+    ren->BufferLength = 0;
+    ren->Carveout = 0;
+    ren->Configured = FALSE;
+    WdfSpinLockRelease(Adapter->CaptureLock);
+
+    if (length != 0u) {
+        (VOID)ntasi_dart_runtime_unmap(&Adapter->Dart, iova, length);
+        ntasi_admac_free_carveout(carveout, &Adapter->AdmacTxCarveoutBitmap);
+    }
+    Adapter->Telemetry.RenderIova = 0;
+}
+
+/*
+ * Reclaim completed transmit periods and tell the caller how many buffers the
+ * controller is ready to be given again.  The mirror of AppleMcaDmaDrain: same
+ * report ring, same reclaim arithmetic, opposite meaning -- a report here says
+ * "these bytes have been played", not "these bytes have arrived".
+ */
+ULONG AppleMcaDmaReclaimRender(PNTASI_MCA_ADAPTER Adapter, ULONG64 *OutFirstOffset)
+{
+    PNTASI_MCA_RENDER ren = &Adapter->Render;
+    PVOID admac = Adapter->Mapped[NTASI_MCA_RES_ADMAC];
+    ULONG ch;
+    ULONG reports = 0;
+    uint64_t first = 0;
+
+    if (OutFirstOffset != NULL) {
+        *OutFirstOffset = 0;
+    }
+    if (!ren->Running || admac == NULL || ren->Ring.faulted) {
+        return 0;
+    }
+    ch = ren->Desc->admac_channel;
+
+    while (reports < NTASI_ADMAC_RING_DEPTH) {
+        ULONG report_ring = AppleMcaRead32(admac, ntasi_admac_reg_report_ring(ch));
+        ULONG w;
+
+        if ((report_ring & NTASI_ADMAC_RING_EMPTY) != 0u) {
+            break;
+        }
+        for (w = 0; w < 4u; w++) {
+            (VOID)AppleMcaRead32(admac, ntasi_admac_reg_report_read(ch));
+        }
+        reports++;
+    }
+
+    {
+        ULONG desc_ring = AppleMcaRead32(admac, ntasi_admac_reg_desc_ring(ch));
+        ULONG report_ring = AppleMcaRead32(admac, ntasi_admac_reg_report_ring(ch));
+
+        if ((desc_ring & NTASI_ADMAC_RING_ERR) != 0u) {
+            AppleMcaWrite32(admac, ntasi_admac_reg_desc_ring(ch), NTASI_ADMAC_RING_ERR);
+            ntasi_mca_ring_fault(&ren->Ring);
+        }
+        if ((report_ring & NTASI_ADMAC_RING_ERR) != 0u) {
+            AppleMcaWrite32(admac, ntasi_admac_reg_report_ring(ch),
+                            NTASI_ADMAC_RING_ERR);
+            ntasi_mca_ring_fault(&ren->Ring);
+        }
+    }
+
+    if (reports == 0u || ren->Ring.faulted) {
+        return 0;
+    }
+    if (ntasi_mca_ring_reclaim(&ren->Ring, reports, &first) != NTASI_MCA_DMA_OK) {
+        return 0;
+    }
+
+    Adapter->Telemetry.RenderPeriodsDone = ren->Ring.periods_done;
+    if (OutFirstOffset != NULL) {
+        *OutFirstOffset = first;
+    }
+    return reports;
+}
+
+/*
+ * Hand the controller one more period.  Called after the refill has written
+ * fresh samples into the buffer at `Offset`, so the descriptor and the data it
+ * describes are always submitted in that order -- the reverse would let the
+ * controller read a period the mixer has not finished writing.
+ */
+NTSTATUS AppleMcaDmaQueueRenderPeriod(PNTASI_MCA_ADAPTER Adapter)
+{
+    PNTASI_MCA_RENDER ren = &Adapter->Render;
+    PVOID admac = Adapter->Mapped[NTASI_MCA_RES_ADMAC];
+    ULONG ch;
+    ULONG ring_value;
+    uint64_t addr = 0;
+    uint32_t words[4];
+    size_t w;
+
+    if (!ren->Running || admac == NULL || ren->Ring.faulted) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    ch = ren->Desc->admac_channel;
+
+    ring_value = AppleMcaRead32(admac, ntasi_admac_reg_desc_ring(ch));
+    if (ntasi_mca_ring_submit(&ren->Ring, ring_value, &addr, words) !=
+        NTASI_MCA_DMA_OK) {
+        return STATUS_DEVICE_BUSY;
+    }
+
+    KeMemoryBarrier();
+    for (w = 0; w < 4u; w++) {
+        AppleMcaWrite32(admac, ntasi_admac_reg_desc_write(ch), words[w]);
+    }
+    ren->PeriodsQueued++;
+    return STATUS_SUCCESS;
 }

@@ -442,6 +442,21 @@ struct asi_dcpep_swap_submit_v13_5 {
     bool use_backlight;
     uint32_t backlight_dac;
     uint8_t backlight_power;
+    /* Optional zpos-1 blend surface. The full-screen primary is zpos 0 in
+     * slot 2; DCP maps zpos 1 to slot 1. Slot 0 stays unused because upstream
+     * documents it as broken on some machines. */
+    bool cursor_visible;
+    uint32_t cursor_surface_id;
+    uint64_t cursor_iova;
+    uint32_t cursor_width;
+    uint32_t cursor_height;
+    uint32_t cursor_stride;
+    uint32_t cursor_src_x;
+    uint32_t cursor_src_y;
+    uint32_t cursor_dst_x;
+    uint32_t cursor_dst_y;
+    uint32_t cursor_rect_width;
+    uint32_t cursor_rect_height;
 };
 
 /* Validate all geometry/timestamp/backlight invariants without writing the

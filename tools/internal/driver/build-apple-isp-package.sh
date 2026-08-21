@@ -6,10 +6,13 @@
 # the AppleDart / AppleMcaAudio order: the .sys is Authenticode-signed on the
 # host first, then WinPE's makecat hashes the signed binary into the catalog.
 #
-# NOTE: installing this package does not produce a working webcam.  It
-# enumerates the ISP, measures whether the firmware carveout survived the boot
-# chain, runs the three-stage firmware handshake and configures a capture
-# channel -- and delivers no frames.  See drivers/AppleIsp/README.md.
+# NOTE: none of this driver has executed on the target.  It enumerates the
+# ISP, measures whether the firmware carveout survived the boot chain, runs the
+# three-stage firmware handshake, configures a capture channel and runs the
+# buffer-exchange loop that turns rendered frames into KS samples -- but the
+# first boot with it installed is the first time any of that happens.  Read the
+# frame-loop counters through the private KS property set afterwards; see
+# drivers/AppleIsp/README.md.
 #
 # The SSDT this driver binds to is integration/hardware/m2-pro/isp/ISP.asl and
 # is NOT built here: it has to be compiled into Mu by whoever owns Mu's

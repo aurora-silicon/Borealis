@@ -115,6 +115,52 @@ if timeout 10 ssh -o ConnectTimeout=5 -o BatchMode=yes "$GUEST" 'exit' 2>/dev/nu
     } else { "    gpu devnode not disabled" }' 2>/dev/null || true
 fi
 
+# ROTATE the guest logs so the coming boot gets a CLEAN epoch of its own.
+#
+# The deploy already clears these, but we boot several times per deploy, and the
+# guest-side logs do NOT reset per boot: DXVK truncates <proc>_d3d11.log per
+# PROCESS start, and honeykrisp-va.log / triton.log only append. Without this a
+# single file mixes boots, and stale lines answer confidently and wrongly --
+# measured 2026-08-15, when 52 "BOOTSTRAP COLLISION" entries from a previous
+# build were read as current and sent an agent chasing a bug that no longer
+# existed.
+#
+# ROTATE, do not delete: the previous boot stays available as .prev for
+# comparison, so this can never destroy evidence that has not been read yet.
+# The volume flush is mandatory -- we end sessions with an m1n1-level reset, so
+# unflushed NTFS metadata is discarded and the rotation silently does nothing
+# (measured: files "cleared" at 14:26 were still present after a 14:42 boot).
+if timeout 10 ssh -o ConnectTimeout=5 -o BatchMode=yes "$GUEST" 'exit' 2>/dev/null; then
+  echo "==> rotating guest logs for a clean boot epoch"
+  AURORA_GUEST_TIMEOUT=120 "$HERE/guest-ps.sh" '
+    $ErrorActionPreference = "Stop"
+    $paths = @("C:\dxvklogs\*.log",
+               "C:\aurora\logs\triton.log",
+               "C:\aurora\logs\triton-abort.log",
+               "C:\aurora\logs\agx_d3dkmt_fail.log",
+               "C:\aurora\logs\agx-pack-assert.log",
+               "C:\aurora\logs\autoprobe.txt",
+               "C:\ProgramData\AuroraSilicon\honeykrisp-va.log",
+               "C:\ProgramData\AuroraSilicon\honeykrisp-gpuva-guard.log",
+               "C:\ProgramData\AuroraSilicon\kif-probe.log")
+    $n = 0
+    foreach ($p in $paths) {
+      Get-Item $p -EA SilentlyContinue | ForEach-Object {
+        Move-Item $_.FullName ($_.FullName + ".prev") -Force
+        $n++
+      }
+    }
+    $epochPath = "C:\aurora\logs\gpu-log-epoch.txt"
+    if (Test-Path -LiteralPath $epochPath) {
+      Move-Item $epochPath ($epochPath + ".prev") -Force
+    }
+    $epoch = [guid]::NewGuid().ToString("D")
+    @("kind=boot", ("utc=" + [DateTime]::UtcNow.ToString("o")), ("epoch=" + $epoch)) |
+      Set-Content -LiteralPath $epochPath -Encoding Ascii
+    Write-VolumeCache -DriveLetter C
+    "    rotated $n log file(s) to .prev; epoch=$epoch (volume flushed)"' 2>/dev/null
+fi
+
 echo "==> booting profile: $profile $*"
 # Never swallow this: when the boot refuses (a resident launcher still owns
 # m1n1, artifacts fail validation, the daemon is stale) the only evidence is on
@@ -144,13 +190,25 @@ if ! run_boot "$@"; then
 fi
 
 echo "==> waiting for ssh"
-for i in $(seq 1 90); do
-  if timeout 8 ssh -o ConnectTimeout=5 -o BatchMode=yes "$GUEST" 'exit' 2>/dev/null; then
-    echo "    ssh up after ~$((i*10))s"
-    "$HERE/guest-ps.sh" '"    booted: {0}" -f (Get-CimInstance Win32_OperatingSystem).LastBootUpTime'
+# Poll FAST. This used to sleep 10s between attempts with an 8s ssh timeout, so
+# the guest could be serving ssh for ~18s before we noticed -- on a loop that
+# boots dozens of times a day that is pure dead time, and it made the tooling
+# feel wedged when it was not. A refused connection returns immediately; only a
+# black-hole (booting) connection costs the timeout, so a 2s ConnectTimeout plus
+# a 1s gap costs nothing extra and detects within ~1s of the guest coming up.
+start=$SECONDS
+for i in $(seq 1 400); do
+  if timeout 4 ssh -o ConnectTimeout=2 -o BatchMode=yes "$GUEST" 'exit' 2>/dev/null; then
+    echo "    ssh up after ~$((SECONDS-start))s"
+    # NOT Get-CimInstance: WMI is broken on this guest ("Invalid namespace"),
+    # so the old call added latency and returned nothing. The kernel's own
+    # boot record is both reliable and what the health check scopes by.
+    AURORA_GUEST_TIMEOUT=30 "$HERE/guest-ps.sh" '
+      $b=(Get-WinEvent -FilterHashtable @{LogName="System";Id=12;ProviderName="Microsoft-Windows-Kernel-General"} -MaxEvents 1 -EA SilentlyContinue).TimeCreated
+      if($b){ "    booted: {0:HH:mm:ss}" -f $b } else { "    booted: (no kernel boot event yet)" }' 2>/dev/null || true
     exit 0
   fi
-  sleep 10
+  sleep 1
 done
 echo "    ssh did not return; the guest may still be RUNNING -- check passively before any reset" >&2
 exit 1

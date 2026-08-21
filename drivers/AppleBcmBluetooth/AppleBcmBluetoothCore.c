@@ -361,51 +361,6 @@ AppleBcmBt4388ApplySubsystemControl(uint32_t CurrentValue)
     return CurrentValue | (1u << 16);
 }
 
-size_t
-AppleBcmBtBuildConfigRestoreOrder(uint32_t *OffsetsOut, size_t OffsetsOutCount)
-{
-    size_t produced = 0;
-    uint32_t offset;
-    int index;
-
-    if (OffsetsOut == NULL ||
-        OffsetsOutCount < APPLE_BCM_BT_CONFIG_SNAPSHOT_DWORDS)
-        return 0;
-
-    /*
-     * 1. Capability region 0x40..0xfc, ascending. MSI and PCI Express live
-     *    here, and both must be back before the decodes are re-enabled below.
-     */
-    for (offset = APPLE_BCM_BT_CFG_FIRST_CAP_OFFSET;
-         offset < APPLE_BCM_BT_CONFIG_SNAPSHOT_BYTES; offset += 4u)
-        OffsetsOut[produced++] = offset;
-
-    /* 2. Header dwords 15..10 (0x3c..0x28), descending -- pci.c:1803. */
-    for (index = 15; index >= 10; index--)
-        OffsetsOut[produced++] = (uint32_t)index * 4u;
-
-    /* 3. Header dwords 9..4 (0x24..0x10): the BARs, before COMMAND -- :1805. */
-    for (index = 9; index >= 4; index--)
-        OffsetsOut[produced++] = (uint32_t)index * 4u;
-
-    /* 4. Header dwords 3..0 (0x0c..0x00): COMMAND at 0x04 next to last, and
-     *    the read-only ID dword at 0x00 last -- pci.c:1806. */
-    for (index = 3; index >= 0; index--)
-        OffsetsOut[produced++] = (uint32_t)index * 4u;
-
-    return produced;
-}
-
-uint32_t
-AppleBcmBtSanitizeConfigRestoreValue(uint32_t Offset, uint32_t Value,
-                                     uint32_t PcieCapOffset)
-{
-    if (PcieCapOffset != 0u &&
-        Offset == PcieCapOffset + APPLE_BCM_BT_PCIE_DEVICE_CONTROL)
-        return Value & ~(uint32_t)APPLE_BCM_BT_PCIE_INITIATE_FLR;
-    return Value;
-}
-
 int
 AppleBcmBtCommandEnablesMemoryDecode(uint32_t CommandDword)
 {
@@ -964,43 +919,6 @@ AppleBcmBtHciCommandCompleteStatus(const uint8_t *Event, size_t Length,
     return 0;
 }
 
-/*
- * The legacy-scan-force mask. See the header for the reference pinning of
- * every bit. One entry point for both replies so the call site cannot apply
- * half of the presentation: a controller claiming extended advertising in its
- * features while its extended-scan commands are masked (or the reverse) is
- * precisely the incoherent capability set this knob must never create.
- */
-int
-AppleBcmBtMaskLeExtendedScanClaims(uint8_t *Data, size_t Length)
-{
-    if (AppleBcmBtIsSuccessfulCommandComplete(
-            Data, Length, APPLE_BCM_BT_HCI_OP_LE_READ_LOCAL_FEATURES,
-            8u /* LE_Features */)) {
-        size_t extByte = APPLE_BCM_BT_LE_FEATURES_OFFSET +
-                         APPLE_BCM_BT_LE_FEATURE_EXT_ADV_BYTE;
-
-        if ((Data[extByte] & APPLE_BCM_BT_LE_FEATURE_EXT_ADV_MASK) == 0)
-            return 0;
-        Data[extByte] &= (uint8_t)~APPLE_BCM_BT_LE_FEATURE_EXT_ADV_MASK;
-        return 1;
-    }
-    if (AppleBcmBtIsSuccessfulCommandComplete(
-            Data, Length, APPLE_BCM_BT_HCI_OP_READ_LOCAL_COMMANDS,
-            APPLE_BCM_BT_SUPPORTED_COMMANDS_OCTETS)) {
-        size_t scanByte = APPLE_BCM_BT_LE_FEATURES_OFFSET +
-                          APPLE_BCM_BT_SUPPORTED_COMMANDS_EXT_SCAN_OCTET;
-
-        if ((Data[scanByte] & APPLE_BCM_BT_SUPPORTED_COMMANDS_EXT_SCAN_MASK) ==
-            0)
-            return 0;
-        Data[scanByte] &=
-            (uint8_t)~APPLE_BCM_BT_SUPPORTED_COMMANDS_EXT_SCAN_MASK;
-        return 1;
-    }
-    return 0;
-}
-
 uint8_t
 AppleBcmBtLatencyBucket(uint32_t Microseconds)
 {
@@ -1220,16 +1138,7 @@ AppleBcmBtClassifyStartPath(uint32_t WindowMask, uint32_t Bootstage,
         return (uint8_t)AppleBcmBtStartPathCold;
     if (Bootstage == APPLE_BCM_BT_CORE_BOOTSTAGE_BOOTED &&
         RtiStatus == APPLE_BCM_BT_CORE_RTI_STATE_TWO)
-        return (uint8_t)AppleBcmBtStartPathWarmQuiesced;
-    /*
-     * EXACTLY bootstage 2 with RTI 0, nothing looser. Firmware alive with its
-     * transport down is what an orderly 0.23.0.0 teardown leaves behind
-     * (rings destroyed, RTI_CONTROL written 0) and is the only warm state the
-     * RTI-recovery attempt may address. RTI 1 (a handshake interrupted
-     * mid-transition) and any unreadable value stay warm-unconfirmed.
-     */
-    if (Bootstage == APPLE_BCM_BT_CORE_BOOTSTAGE_BOOTED && RtiStatus == 0u)
-        return (uint8_t)AppleBcmBtStartPathWarmRtiIdle;
+        return (uint8_t)AppleBcmBtStartPathWarmRunning;
     return (uint8_t)AppleBcmBtStartPathWarmUnconfirmed;
 }
 
@@ -1241,12 +1150,10 @@ AppleBcmBtStartPathName(uint8_t Path)
         return "not-probed";
     case AppleBcmBtStartPathCold:
         return "cold";
-    case AppleBcmBtStartPathWarmQuiesced:
-        return "warm-quiesced";
+    case AppleBcmBtStartPathWarmRunning:
+        return "warm-running";
     case AppleBcmBtStartPathWarmUnconfirmed:
         return "warm-unconfirmed";
-    case AppleBcmBtStartPathWarmRtiIdle:
-        return "warm-rti-idle";
     default:
         return "unknown";
     }

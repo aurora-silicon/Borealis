@@ -39,21 +39,17 @@ EXPLICIT_SAFE_PROFILES = {
     # BCM4388 publication, no wireless SID-1 rails). Same ANS warm-handoff
     # posture; added 2026-08-14 for driver bring-up boots.
     "internal-storage-gpu-noacpi-no-wireless",
-    # internal-storage plus the five DCP mailbox/DART vectors {911,932,933,
-    # 934,935} on NTAS0024. display_interrupts is the ONLY variable against
-    # internal-storage: same ANS warm handoff, same GPU, same wireless.
+    # Retained alias of internal-storage. As of Mu profile ABI v7 the DCP
+    # recv-not-empty vector (935) is part of the default internal-storage
+    # shape, so both names build the same firmware. Kept so older scripts,
+    # docs and boot records keep resolving.
     #
-    # Why it is worth a profile: without those vectors the display side reports
-    # completion_source=NONE, so AppleAgxWddm selects DIAGNOSTIC_CPU scanout and
-    # CPU-copies the whole surface on every present -- the path that produced
-    # VIDEO_TDR_FAILURE. With them, D589 swap-complete arrives on 935 and the
-    # miniport can select DIRECT_V3, where a present is a flip.
-    #
-    # Explicitly requested only, never a default: publishing an interrupt is a
-    # promise PnP must keep, so a vector that cannot be routed makes NTAS0024
-    # fail to start at all. internal-storage remains the profile that works.
-    # Requires AppleAgxWddm >= 0.1.314, which accepts six interrupts; earlier
-    # builds hard-refuse anything but one and will not start against it.
+    # Why 935 moved into the default: without it the display side reports
+    # completion_source=NONE, so AppleAgxWddm selects DIAGNOSTIC_CPU scanout
+    # and CPU-copies the whole surface on every present. Measured 41.6 ms per
+    # present on this panel, which caps the desktop near 15 fps. With the
+    # vector, D589 swap-complete arrives on 935 and the miniport can select
+    # DIRECT_V3, where a present is a flip.
     "internal-storage-dcpirq",
     # internal-storage plus AOPA (NTAS0081), the internal microphone array.
     # AOP publication is the ONLY variable against internal-storage: same ANS

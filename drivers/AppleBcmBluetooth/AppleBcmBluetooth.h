@@ -148,8 +148,11 @@ typedef struct _APPLE_BCM_BT_DEVICE_CONTEXT {
     WDFCOMMONBUFFER AclH2dPayloadBuffer;
     WDFCOMMONBUFFER AclD2hPayloadBuffer;
 
+    WDFQUEUE BthxQueue;
     WDFQUEUE PendingEventReads;
     WDFQUEUE PendingAclReads;
+    BOOLEAN BthxQueueStopped;
+    BOOLEAN PendingReadsPurged;
     WDFSPINLOCK EventLock;
     WDFSPINLOCK RingLock;
 
@@ -192,27 +195,6 @@ typedef struct _APPLE_BCM_BT_DEVICE_CONTEXT {
      */
     const APPLE_BCM_BT_VARIANT *Variant;
 
-    /*
-     * Configuration-space snapshot taken immediately before this driver
-     * issues its own function-level reset, plus the offsets learned while
-     * walking the capability list to find where to write Initiate FLR.
-     *
-     * A PCIe FLR returns the function's configuration space to its defaults:
-     * COMMAND 0x0000 (no memory decode, no bus master), BARs zeroed, MSI
-     * capability blank. Windows' PCI bus driver does not restore any of that,
-     * because the reset was not its idea -- so this driver, having caused the
-     * divergence, owns putting it back. Without the restore the next BAR read
-     * is an Unsupported Request and the CPU takes an unhandled synchronous
-     * external abort. See AppleBcmBluetoothCore.h's save/restore section.
-     */
-    ULONG SavedConfig[APPLE_BCM_BT_CONFIG_SNAPSHOT_DWORDS];
-    ULONG PcieCapOffset;
-    BOOLEAN SavedConfigValid;
-    BOOLEAN ConfigRestoredByDriver;
-    BOOLEAN ConfigResetByBusDriver;
-    /* TRUE when no reset was performed at all, which is a supported outcome
-     * rather than a failure -- see AppleBcmBtResetFunction. */
-    BOOLEAN ResetSkipped;
     WDFINTERRUPT Interrupt;
     WDFSPINLOCK InterruptLock;
     KEVENT BootEvent;
@@ -237,6 +219,9 @@ typedef struct _APPLE_BCM_BT_DEVICE_CONTEXT {
     APPLE_BCM_DART_ARENA Arena;
     BOOLEAN DartClientAcquired;
     BOOLEAN ArenaReady;
+    BOOLEAN DartReleaseSafe;
+    BOOLEAN WarmTransportRetained;
+    BOOLEAN WarmFirmwareRebind;
 
     /* Arena sub-allocations (physical path only). */
     PUCHAR ContextVirtual;
@@ -623,9 +608,6 @@ typedef struct _APPLE_BCM_BT_DEVICE_CONTEXT {
     volatile LONG LeScanLastCompletionStatus;  /* biased +1; 0 = none seen */
     volatile LONG LeExtScanLastPhys;           /* 0 = no 0x2041 seen */
     volatile LONG LeScanLastEnable;            /* biased +1; 0 = none seen */
-    /* Replies edited by the LeForceLegacyScan lever (see LeForceLegacyScan
-     * below); stays 0 forever on a default-configured devnode. */
-    volatile LONG LeExtCapabilityStripped;
 
     /*
      * The rolling event trace, written under InterruptLock in the drain and
@@ -670,17 +652,6 @@ typedef struct _APPLE_BCM_BT_DEVICE_CONTEXT {
      * dirty gate, so an idle radio still costs zero registry writes.
      */
     BOOLEAN TelemetryPersistExplicit;
-    /*
-     * The LeForceLegacyScan A/B lever (REG_DWORD, default 0, read at device
-     * add like every other knob here). When set, the two capability replies
-     * BthPort learns extended scanning from are masked to a coherent
-     * legacy-scan-only presentation (AppleBcmBtMaskLeExtendedScanClaims) so
-     * the Add-a-device modal falls back to the scan dialect quick-settings
-     * pairing already proves works on this chip. Counted per edited reply in
-     * LeExtCapabilityStripped and echoed into the record.
-     */
-    BOOLEAN LeForceLegacyScan;
-    BOOLEAN StrictReplyMatch;
     ULONGLONG LastPersistQpc;
     ULONGLONG PerformanceFrequency;
 
@@ -692,7 +663,6 @@ typedef struct _APPLE_BCM_BT_DEVICE_CONTEXT {
      */
     UCHAR StartPath;             /* APPLE_BCM_BT_START_PATH */
     UCHAR StartPathPrecondition; /* APPLE_BCM_BT_PRECONDITION */
-    BOOLEAN StartPathQuiesced;
     ULONG StartPathWindowMask;
     ULONG StartPathBootstage;
     ULONG StartPathRtiStatus;
@@ -726,6 +696,7 @@ DRIVER_INITIALIZE DriverEntry;
 EVT_WDF_DRIVER_DEVICE_ADD AppleBcmBtEvtDeviceAdd;
 EVT_WDF_DEVICE_PREPARE_HARDWARE AppleBcmBtEvtPrepareHardware;
 EVT_WDF_DEVICE_RELEASE_HARDWARE AppleBcmBtEvtReleaseHardware;
+EVT_WDF_OBJECT_CONTEXT_CLEANUP AppleBcmBtEvtDeviceCleanup;
 EVT_WDF_DEVICE_D0_ENTRY_POST_INTERRUPTS_ENABLED
     AppleBcmBtEvtD0EntryPostInterruptsEnabled;
 /*

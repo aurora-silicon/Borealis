@@ -26,19 +26,28 @@
  * ABI: the outer miniport embeds APPLE_DISPLAY_DEVICE while AppleDisplay.c is
  * compiled as a separate translation unit and dereferences that storage.
  * WDK 26100 defaults an otherwise undefined DXGKDDI_INTERFACE_VERSION to
- * WDDM 3.2, whose DXGKRNL_INTERFACE is larger than WDDM 2.0.  Letting only
- * the library translation unit take that default shifts every field after
- * DxgkInterface (including Started) relative to the outer miniport.
+ * WDDM 3.2, and DXGKRNL_INTERFACE grows at nearly every revision boundary --
+ * WDDM 2.1 alone appends DxgkCbMultiPlaneOverlayDisabled and
+ * DxgkCbMitigatedRangeUpdate.  Letting only the library translation unit take
+ * a different revision shifts every field after DxgkInterface (including
+ * Started) relative to the outer miniport.  That is not theoretical: a live
+ * mismatch shifted Started and made three impossible NULL/state predicates
+ * return STATUS_INVALID_PARAMETER during unified StartDevice.
  *
  * Pin before the first WDK include in embedded mode.  The standalone KMDOD
  * keeps its independently selected interface; only the shared-object ABI is
- * constrained to the enclosing WDDM driver's 0x5023 contract.
+ * constrained, and it is constrained to whatever AGXW_DDI_INTERFACE_VERSION
+ * in drivers/AppleAgxWddm/km/AppleAgxWddm.h says -- currently 0x6003, WDDM
+ * 2.1.  THESE TWO NUMBERS MUST MOVE TOGETHER.  Layering forbids including the
+ * miniport header from here, so the value is defined unconditionally below and
+ * AppleAgxWddm.h static-asserts it against its own pin; that assertion is the
+ * mechanism that makes them move together, not this comment.
  */
+#define APPLE_DISPLAY_EMBEDDED_DDI_INTERFACE_VERSION 0x6003
 #if defined(APPLE_DISPLAY_EMBEDDED_LIBRARY)
-#define APPLE_DISPLAY_EMBEDDED_DDI_INTERFACE_VERSION 0x5023
 #if defined(DXGKDDI_INTERFACE_VERSION)
 #if DXGKDDI_INTERFACE_VERSION != APPLE_DISPLAY_EMBEDDED_DDI_INTERFACE_VERSION
-#error Embedded AppleDisplay must use the enclosing WDDM 2.0 DDI layout
+#error Embedded AppleDisplay must use the enclosing WDDM 2.1 DDI layout
 #endif
 #else
 #define DXGKDDI_INTERFACE_VERSION \
@@ -83,6 +92,7 @@ typedef struct _APPLE_DISPLAY_SCANOUT {
     uint64_t LastPresentedEpoch;
     BOOLEAN V3Tracked;
 } APPLE_DISPLAY_SCANOUT, *PAPPLE_DISPLAY_SCANOUT;
+
 
 typedef struct apple_display_debug_snapshot APPLE_DISPLAY_DEBUG_SNAPSHOT,
     *PAPPLE_DISPLAY_DEBUG_SNAPSHOT;
@@ -179,6 +189,7 @@ typedef struct _APPLE_DISPLAY_DEVICE {
     volatile LONG CurrentRotation;
     DEVICE_POWER_STATE AdapterPowerState;
 
+
     /* Outstanding users of GUID_APPLE_DISPLAY_GPU_INTERFACE. */
     volatile LONG InterfaceReferenceCount;
 
@@ -195,6 +206,14 @@ typedef struct _APPLE_DISPLAY_DEVICE {
     BOOLEAN BrightnessV1Configured;
     BOOLEAN BrightnessInterfaceEnabled;
     BOOLEAN BrightnessUpdatePending;
+    /* v2/v3 brightness policy, packed into the byte of padding that already
+     * followed the three BOOLEANs above.  Growing this structure is not free:
+     * AGXW_ADAPTER embeds it, and that adapter has pinned crash-forensics
+     * offset asserts, so a wider field here breaks the held-TDR decoder.
+     *   bit 0    : SmoothBrightness requested (v2 SetBrightnessState)
+     *   bits 1-3 : DXGK_BACKLIGHT_OPTIMIZATION_LEVEL (0..4)
+     * Protected by DcpRuntimeLock. */
+    UCHAR BrightnessPolicy;
 
     /* Serializes all polling DCP traffic and both dynamic DART allocators.
      * ScanoutList contains only validated opaque v2 handles. */

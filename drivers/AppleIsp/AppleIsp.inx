@@ -8,21 +8,21 @@
 ; header comment in AppleIsp.h.
 ;
 ; ==========================================================================
-; WHAT INSTALLING THIS DOES AND DOES NOT DO
+; WHAT INSTALLING THIS DOES
 ; ==========================================================================
-; It DOES: enumerate the ISP, adopt the DART page table iBoot left behind and
-; check that the firmware carveout survived the Windows boot chain, raise the
-; seven power domains, reset the coprocessor, run the three-stage firmware
-; handshake, identify the sensor, and configure a capture channel -- recording
-; exactly which of those fifteen phases it reached.
+; Enumerates the ISP, adopts the DART page table iBoot left behind and checks
+; that the firmware carveout survived the Windows boot chain, raises the seven
+; power domains, resets the coprocessor, runs the three-stage firmware
+; handshake, identifies the sensor, configures a capture channel, and runs the
+; buffer-exchange loop that turns rendered frames into KS samples.
 ;
-; It DOES NOT deliver frames.  The capture pin publishes five landscape NV12
-; formats and has no Process handler; an application that opens the camera will
-; get no samples.  That is the scope this bring-up was given, and the device
-; description below says so rather than implying a working webcam.
+; The capture pin publishes five landscape NV12 formats: 1920x1080, 1920x1440,
+; 1280x720, 1280x960 and 640x480, at 15-30 fps.
 ;
-; Read the phase reached with the private KS property set
-; {0D5B2F21-9E31-4F7A-9C2E-4B1F1C9A5D80}, property 0.
+; None of it has executed on the hardware yet.  Where it stopped is readable
+; without a debugger from the private KS property set
+; {0D5B2F21-9E31-4F7A-9C2E-4B1F1C9A5D80}, property 0, which reports the last
+; completed phase of seventeen along with the frame-loop counters.
 
 [Version]
 Signature = "$WINDOWS NT$"
@@ -56,8 +56,14 @@ CopyFiles = DriverCopyFiles
 [DriverCopyFiles]
 AppleIsp.sys
 
+; KSCATEGORY_VIDEO_CAMERA is what the Windows frame server enumerates and is
+; how the Camera app, Teams and anything else on Media Foundation find the
+; device.  KSCATEGORY_CAPTURE and KSCATEGORY_VIDEO are the DirectShow pair, and
+; are registered as well so an application that still uses the older graph --
+; every webcam test tool worth having during bring-up does -- sees it too.
 [AppleIsp_Install.NT.Interfaces]
 AddInterface = %KSCATEGORY_CAPTURE%,      %Reference%, AppleIsp.Interface
+AddInterface = %KSCATEGORY_VIDEO%,        %Reference%, AppleIsp.Interface
 AddInterface = %KSCATEGORY_VIDEO_CAMERA%, %Reference%, AppleIsp.Interface
 
 [AppleIsp.Interface]
@@ -85,7 +91,8 @@ DiskName = "Aurora Silicon Apple ISP camera bring-up driver"
 Reference = ""
 ProxyVCap.CLSID = "{17CCA71B-ECD7-11D0-B908-00A0C9223196}"
 KSCATEGORY_CAPTURE = "{65E8773D-8F56-11D0-A3B9-00A0C9223196}"
+KSCATEGORY_VIDEO = "{6994AD05-93EF-11D0-A3CC-00A0C9223196}"
 KSCATEGORY_VIDEO_CAMERA = "{E5323777-F976-4F5B-9B55-B94699C46E44}"
-AppleIsp.DeviceDesc = "Apple FaceTime Camera ISP (bring-up, no frames)"
-AppleIsp.ServiceDesc = "Apple ISP camera bring-up driver"
-AppleIsp.PinDesc = "Apple FaceTime Camera (bring-up)"
+AppleIsp.DeviceDesc = "Apple FaceTime Camera"
+AppleIsp.ServiceDesc = "Apple ISP camera driver"
+AppleIsp.PinDesc = "Apple FaceTime Camera"

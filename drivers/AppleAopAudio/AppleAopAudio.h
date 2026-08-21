@@ -81,6 +81,11 @@
 
 #define NTASI_AOP_POOL_TAG 'aPOA' /* "AOPa" */
 
+/* How long the optional APDM read may take before it is treated as absent.
+ * Bounded so a wedged ACPI path costs the microphone its coefficients, not the
+ * whole device start. */
+#define NTASI_AOP_ACPI_EVAL_TIMEOUT_SECONDS 5u
+
 /*
  * _CRS memory windows, in this exact order.  The order is a contract with
  * integration/hardware/m2-pro/aop-audio/AOPA.asl; a short list means the SSDT

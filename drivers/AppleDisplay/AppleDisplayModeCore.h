@@ -69,6 +69,26 @@
 #define ASI_DISP_J414S_NATIVE_FPS_16_16 \
     (ASI_DISP_J414S_REFRESH_HZ << 16)
 
+/* A firmware timing rate is NOT a whole number of frames per second.  The
+ * J414s ProMotion entry DCP actually advertises at 3024x1964 is 0x0078001F --
+ * 120.000473 fps, not 120.000000 -- so demanding equality with
+ * ASI_DISP_J414S_NATIVE_FPS_16_16 rejected the panel's own native timing by
+ * 31/65536 fps and failed the device post-start (code 43 /
+ * STATUS_GRAPHICS_MODE_NOT_PINNED).  Compare with this tolerance instead: it
+ * is far tighter than the gap between any two advertised rates, so 60 can
+ * never be mistaken for 120, and it fails closed on anything unexpected. */
+#define ASI_DISP_FPS_TOLERANCE_16_16 0x2000u /* 0.125 fps */
+
+/* True when a 16.16 rate is the named whole-Hz rate within tolerance. */
+static inline int asi_disp_fps_matches_hz(uint32_t fps_16_16, uint32_t hz)
+{
+    uint32_t target = hz << 16;
+
+    return fps_16_16 >= target
+               ? (fps_16_16 - target) <= ASI_DISP_FPS_TOLERANCE_16_16
+               : (target - fps_16_16) <= ASI_DISP_FPS_TOLERANCE_16_16;
+}
+
 /* ---- Status codes (drivers/AppleDcp convention) ---- */
 
 enum asi_disp_status {

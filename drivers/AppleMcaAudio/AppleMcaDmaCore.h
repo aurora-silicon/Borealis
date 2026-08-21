@@ -125,7 +125,7 @@ int ntasi_mca_dart_encode_ttbr(uint64_t l1_physical, uint32_t *out);
 enum ntasi_mca_dma_status {
     NTASI_MCA_DMA_OK = 0,
     NTASI_MCA_DMA_ERR_ARGUMENT = -1,
-    NTASI_MCA_DMA_ERR_DIRECTION = -2, /* not an odd (capture) channel */
+    NTASI_MCA_DMA_ERR_DIRECTION = -2, /* channel parity contradicts `playback` */
     NTASI_MCA_DMA_ERR_GEOMETRY = -3,  /* period/count/alignment unusable */
     NTASI_MCA_DMA_ERR_RANGE = -4,     /* would fall outside the ring buffer */
     NTASI_MCA_DMA_ERR_FULL = -5,      /* no descriptor slot available */
@@ -146,7 +146,20 @@ enum ntasi_mca_dma_status {
 #define NTASI_MCA_DMA_MAX_QUEUED  NTASI_ADMAC_RING_DEPTH
 
 struct ntasi_mca_ring_cfg {
-    uint32_t channel;      /* ADMAC channel; must be odd */
+    /*
+     * ADMAC channel.  Odd for capture, even for render, and `playback` says
+     * which the caller meant.
+     *
+     * The direction is a separate field rather than something derived from the
+     * channel number because deriving it would make the check vacuous: an even
+     * channel on MCA cluster 0 drives six amplifiers, and the point of the
+     * check is that a caller building a capture ring cannot end up with one by
+     * a typo in a channel index.  Stating the intent and comparing it against
+     * the channel catches exactly that, and it is the only way this struct can
+     * refuse a mismatch at all.
+     */
+    uint32_t channel;
+    bool     playback;     /* true: MEM_TO_DEV, even channel required */
     uint64_t iova_base;    /* device-visible base of the ring buffer */
     uint32_t period_bytes; /* one descriptor's length */
     uint32_t periods;      /* [MIN_PERIODS, MAX_PERIODS] */
@@ -166,7 +179,7 @@ struct ntasi_mca_ring {
 
 /*
  * Validate the geometry and zero the accounting.  Rejects:
- *   - an even channel (that is a playback channel; see the header comment),
+ *   - a channel whose parity contradicts cfg->playback,
  *   - period_bytes of zero, not a multiple of 4, or not a multiple of
  *     frame_bytes (a partial frame would split a sense sample across periods),
  *   - a period count outside [MIN_PERIODS, MAX_PERIODS],

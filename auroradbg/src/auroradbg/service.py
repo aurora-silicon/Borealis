@@ -828,6 +828,7 @@ class AuroraService:
                     usb3_left=params.get("usb3_left", False),
                     usb4_left=params.get("usb4_left", False),
                     gpu_initdata=params.get("gpu_initdata", False),
+                    skip_first_reboot=params.get("skip_first_reboot", False),
                     m1n1_artifacts=Path(prepared["m1n1"]["artifact"]["path"]),
                     mu_artifacts=Path(prepared["mu"]["artifact"]["path"]),
                     winpe_image=winpe_image,
