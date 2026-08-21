@@ -160,6 +160,21 @@ BOOLEAN AgxwProcessDeviceDereferenceLocked(
     return TRUE;
 }
 
+/* DeviceLock must be held by every caller.  Unlike SubmitCommandVirtual's
+ * system-worker PID, this value is captured when dxgkrnl creates the owning
+ * DXGPROCESS and remains stable for the process object's lifetime. */
+_Use_decl_annotations_
+HANDLE AgxwProcessOwnerPidLocked(PAGXW_ADAPTER Adapter, HANDLE ProcessHandle)
+{
+    PAGXW_PROCESS process =
+        AgxwProcessFindLocked(Adapter, ProcessHandle);
+
+    if (process == NULL || process->Magic != AGXW_PROCESS_MAGIC ||
+        process->Adapter != Adapter)
+        return NULL;
+    return process->OwnerProcessId;
+}
+
 /* DeviceLock must be held. A WDDM GPU-VA root belongs to the process, not to
  * an individual D3DKMT device. Vulkan legitimately opens separate physical-
  * and logical-device thunks in one process, so later device ASIDs must adopt
@@ -239,6 +254,7 @@ NTSTATUS AgxwCreateProcess(CONST HANDLE hAdapter,
     process->Magic = AGXW_PROCESS_MAGIC;
     process->Adapter = adapter;
     process->DxgkProcess = pArgs->hDxgkProcess;
+    process->OwnerProcessId = PsGetCurrentProcessId();
     process->Flags = pArgs->Flags.Value;
     process->NumPasid = pArgs->NumPasid;
     /* A GPU-MMU adapter without platform GPUVA-IOMMU support still has one

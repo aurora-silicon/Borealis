@@ -2909,7 +2909,9 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG SubmitDiagDdiFirstFailureFenceLow;
     volatile LONG SubmitDiagDdiFirstFailureFenceHigh;
     volatile LONG SubmitDiagDdiFirstFailureVm;
-    volatile LONG SubmitDiagDdiFirstFailureReserved;
+    volatile LONG SubmitDiagDdiFirstFailureOwnerPid;
+    volatile LONG SubmitDiagDdiFirstFailurePlanVaLow;
+    volatile LONG SubmitDiagDdiFirstFailurePlanVaHigh;
 
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
@@ -3011,8 +3013,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsCountersEnabled(
  * -> 0x57ad8 for the preempt-wake hint plus natural tail alignment;
  * -> 0x57b08 for the v100 D3D12 placement-fence queue state. */
 /* 0x57f40 -> 0x57f48 for the append-only CDD destination batch window;
- * -> 0x57f68 for diagnostics-v100 first-failure identity. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x57f68u,
+ * -> 0x57f68 for diagnostics-v100 first-failure identity;
+ * -> 0x57f70 for diagnostics-v101 strict-plan failure VA. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x57f70u,
                 "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, CreateAllocationFailureCount) == 0x57338u,
@@ -3097,6 +3100,7 @@ typedef struct _AGXW_PROCESS {
     PAGXW_ADAPTER Adapter;
     struct _AGXW_PROCESS *Next;
     HANDLE DxgkProcess;
+    HANDLE OwnerProcessId;
     ULONG Flags;
     ULONG Pasid;
     ULONG NumPasid;
@@ -3718,6 +3722,9 @@ BOOLEAN AgxwProcessDeviceReferenceLocked(
     ULONG Pasid,
     _Out_ BOOLEAN *SystemProcessOwner);
 BOOLEAN AgxwProcessDeviceDereferenceLocked(
+    _In_ PAGXW_ADAPTER Adapter,
+    _In_ HANDLE ProcessHandle);
+HANDLE AgxwProcessOwnerPidLocked(
     _In_ PAGXW_ADAPTER Adapter,
     _In_ HANDLE ProcessHandle);
 BOOLEAN AgxwProcessRootSnapshotLocked(

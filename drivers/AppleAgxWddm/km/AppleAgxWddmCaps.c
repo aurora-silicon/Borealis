@@ -984,6 +984,15 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
         diagnostics.submit_ddi_first_failure_vm =
             (uint32_t)InterlockedCompareExchange(
                 &Adapter->SubmitDiagDdiFirstFailureVm, 0, 0);
+        diagnostics.submit_ddi_first_failure_owner_pid =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->SubmitDiagDdiFirstFailureOwnerPid, 0, 0);
+        diagnostics.submit_ddi_first_failure_plan_va_low =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->SubmitDiagDdiFirstFailurePlanVaLow, 0, 0);
+        diagnostics.submit_ddi_first_failure_plan_va_high =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->SubmitDiagDdiFirstFailurePlanVaHigh, 0, 0);
         diagnostics.queue_destroy_live_records =
             (uint32_t)InterlockedCompareExchange(
                 &Adapter->QueueDestroyLiveRecords, 0, 0);

@@ -1801,7 +1801,10 @@ Provider    = %ProviderString%
 ; file logging: preserve its callback PID, context, scheduler fence, VM, and
 ; exact synchronization substage in append-only count telemetry. The callback
 ; PID is expected to be dxgkrnl's worker and is not claimed as app identity.
-DriverVer   = 08/21/2026,0.1.682.0
+; 0.1.683 preserves the owning DXGPROCESS PID captured at CreateProcess and
+; decomposes strict parsed-plan synchronization down to the exact attachment,
+; control, optional-resource, or USC range plus its GPU VA.
+DriverVer   = 08/21/2026,0.1.683.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

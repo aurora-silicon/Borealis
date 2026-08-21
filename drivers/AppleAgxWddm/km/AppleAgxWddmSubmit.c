@@ -1064,7 +1064,8 @@ static VOID AgxwSubmitDiagDdiEnter(
 static VOID AgxwSubmitDiagDdiFinish(
     _Inout_opt_ PAGXW_ADAPTER Adapter,
     _In_opt_ const DXGKARG_SUBMITCOMMANDVIRTUAL *Submit,
-    uint32_t VmId, LONG Stage, NTSTATUS Status)
+    uint32_t VmId, uint32_t OwnerPid, uint64_t PlanVa,
+    LONG Stage, NTSTATUS Status)
 {
     /* A zero entry count means this callback is completing a paging packet;
      * leave the sticky user-submit record untouched.  It is also what a gated
@@ -1109,6 +1110,11 @@ static VOID AgxwSubmitDiagDdiFinish(
             &Adapter->SubmitDiagDdiFirstFailureFenceHigh, fence);
         (void)InterlockedExchange(
             &Adapter->SubmitDiagDdiFirstFailureVm, (LONG)VmId);
+        (void)InterlockedExchange(
+            &Adapter->SubmitDiagDdiFirstFailureOwnerPid, (LONG)OwnerPid);
+        AgxwSubmitDiagStore64(
+            &Adapter->SubmitDiagDdiFirstFailurePlanVaLow,
+            &Adapter->SubmitDiagDdiFirstFailurePlanVaHigh, PlanVa);
         KeMemoryBarrier();
         (void)InterlockedExchange(
             &Adapter->SubmitDiagDdiFirstFailureStage, Stage);
@@ -1775,11 +1781,14 @@ static NTSTATUS AgxwSubmitApplyAttachmentSetLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ const struct agxw_dma_copy_source *Source,
     _In_ const struct ntasi_agx_submit_attachment_set *Set,
-    enum agxw_submit_shadow_action Action)
+    enum agxw_submit_shadow_action Action,
+    uint32_t CommandIndex, uint32_t SetIndex,
+    _Out_ LONG *FailureStage, _Out_ uint64_t *FailureVa)
 {
     uint32_t index;
 
-    if (Set == NULL || Set->count > NTASI_AGX_SUBMIT_MAX_ATTACHMENTS)
+    if (Set == NULL || Set->count > NTASI_AGX_SUBMIT_MAX_ATTACHMENTS ||
+        FailureStage == NULL || FailureVa == NULL)
         return STATUS_INVALID_PARAMETER;
     for (index = 0u; index < Set->count; index++) {
         uint64_t length = (uint64_t)Set->items[index].cache_lines << 7;
@@ -1787,6 +1796,9 @@ static NTSTATUS AgxwSubmitApplyAttachmentSetLocked(
 
         if (length == 0u)
             continue;
+        *FailureStage = (LONG)(1200u + CommandIndex * 100u +
+                               SetIndex * 20u + index);
+        *FailureVa = Set->items[index].address;
         status = AgxwSubmitApplyShadowRangeLocked(
             Adapter, Source, Set->items[index].address, length, Action);
         if (!NT_SUCCESS(status))
@@ -1803,11 +1815,13 @@ static NTSTATUS AgxwSubmitSyncPlanForGpuLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ const struct agxw_dma_copy_source *Source,
     _In_ const AGXW_SUBMIT_CONTEXT_VIEW *View,
-    _In_ const struct ntasi_agx_submit_plan *Plan)
+    _In_ const struct ntasi_agx_submit_plan *Plan,
+    _Out_ LONG *FailureStage, _Out_ uint64_t *FailureVa)
 {
     uint32_t index;
 
-    if (View == NULL || Plan == NULL)
+    if (View == NULL || Plan == NULL || FailureStage == NULL ||
+        FailureVa == NULL)
         return STATUS_INVALID_PARAMETER;
     for (index = 0u; index < Plan->hardware_command_count; index++) {
         const struct ntasi_agx_submit_hw_command *command =
@@ -1817,7 +1831,8 @@ static NTSTATUS AgxwSubmitSyncPlanForGpuLocked(
         for (set_index = 0u; set_index < 2u; set_index++) {
             NTSTATUS status = AgxwSubmitApplyAttachmentSetLocked(
                 Adapter, Source, &command->attachments[set_index],
-                AGXW_SUBMIT_SHADOW_SYNC_TO_GPU);
+                AGXW_SUBMIT_SHADOW_SYNC_TO_GPU, index, set_index,
+                FailureStage, FailureVa);
             if (!NT_SUCCESS(status))
                 return status;
         }
@@ -1832,17 +1847,23 @@ static NTSTATUS AgxwSubmitSyncPlanForGpuLocked(
                 return STATUS_INVALID_PARAMETER;
             stream_length = compute->cdm_ctrl_stream_end -
                             compute->cdm_ctrl_stream_base;
+            *FailureStage = (LONG)(1300u + index * 100u + 1u);
+            *FailureVa = compute->cdm_ctrl_stream_base;
             status = AgxwSubmitApplyShadowRangeLocked(
                 Adapter, Source, compute->cdm_ctrl_stream_base,
                 stream_length, AGXW_SUBMIT_SHADOW_SYNC_TO_GPU);
             if (!NT_SUCCESS(status))
                 return status;
+            *FailureStage = (LONG)(1300u + index * 100u + 2u);
+            *FailureVa = compute->sampler_heap;
             status = AgxwSubmitApplyOptionalShadowRangeLocked(
                 Adapter, Source, compute->sampler_heap,
                 NTASI_AGX_UAT_PAGE_SIZE,
                 AGXW_SUBMIT_SHADOW_SYNC_TO_GPU);
             if (!NT_SUCCESS(status))
                 return status;
+            *FailureStage = (LONG)(1300u + index * 100u + 3u);
+            *FailureVa = compute->helper.data;
             status = AgxwSubmitApplyOptionalShadowRangeLocked(
                 Adapter, Source, compute->helper.data,
                 NTASI_AGX_UAT_PAGE_SIZE,
@@ -1858,6 +1879,8 @@ static NTSTATUS AgxwSubmitSyncPlanForGpuLocked(
                 BOOLEAN helper_skipped;
 
                 helper = View->UscExecBase + compute->helper.binary;
+                *FailureStage = (LONG)(1300u + index * 100u + 4u);
+                *FailureVa = helper;
                 status = AgxwSubmitApplyUscShadowRangeLocked(
                     Adapter, Source, helper, NTASI_AGX_UAT_PAGE_SIZE,
                     AGXW_SUBMIT_SHADOW_SYNC_TO_GPU, &helper_skipped);
@@ -1893,7 +1916,12 @@ static NTSTATUS AgxwSubmitSyncPlanForGpuLocked(
             for (address_index = 0u;
                  address_index < RTL_NUMBER_OF(addresses);
                  address_index++) {
-                NTSTATUS status =
+                NTSTATUS status;
+
+                *FailureStage = (LONG)(1400u + index * 100u +
+                                       address_index);
+                *FailureVa = addresses[address_index];
+                status =
                     AgxwSubmitApplyOptionalShadowRangeLocked(
                         Adapter, Source, addresses[address_index],
                         NTASI_AGX_UAT_PAGE_SIZE,
@@ -1915,6 +1943,9 @@ static NTSTATUS AgxwSubmitSyncPlanForGpuLocked(
                 BOOLEAN usc_skipped;
 
                 usc = View->UscExecBase + usc_offsets[address_index];
+                *FailureStage = (LONG)(1500u + index * 100u +
+                                       address_index);
+                *FailureVa = usc;
                 status = AgxwSubmitApplyUscShadowRangeLocked(
                     Adapter, Source, usc, NTASI_AGX_UAT_PAGE_SIZE,
                     AGXW_SUBMIT_SHADOW_SYNC_TO_GPU, &usc_skipped);
@@ -4861,6 +4892,7 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
     uint32_t scene_slot[NTASI_AGX_SUBMIT_MAX_HW_COMMANDS];
     bool prior_events[2] = { false, false };
     uint64_t failure_va = 0u;
+    uint64_t diag_plan_failure_va = 0u;
     uint64_t scene_mask = 0u;
     uint64_t rebind_mask = 0u;
     uint64_t actual_init_mask = 0u;
@@ -4887,6 +4919,7 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
     BOOLEAN tvb_grew = FALSE;
     LONG diag_stage = 1;
     uint32_t diag_vm_id = UINT32_MAX;
+    uint32_t diag_owner_pid = 0u;
     NTSTATUS status;
     int result;
 
@@ -4900,7 +4933,7 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
             (void)InterlockedExchange(&adapter->MailboxPoisoned, 1);
         }
         AgxwSubmitDiagDdiFinish(
-            adapter, pSubmitCommand, UINT32_MAX, 101, status);
+            adapter, pSubmitCommand, UINT32_MAX, 0u, 0u, 101, status);
         return STATUS_SUCCESS;
     }
     status = AgxwSubmitSchedulerPacket(
@@ -4916,13 +4949,13 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
         }
         if (pSubmitCommand == NULL || !pSubmitCommand->Flags.Paging)
             AgxwSubmitDiagDdiFinish(
-                adapter, pSubmitCommand, UINT32_MAX, 2, status);
+                adapter, pSubmitCommand, UINT32_MAX, 0u, 0u, 2, status);
         return STATUS_SUCCESS;
     }
     status = AgxwSubmitArgumentsValidate(adapter, pSubmitCommand);
     if (!NT_SUCCESS(status)) {
         AgxwSubmitDiagDdiFinish(
-            adapter, pSubmitCommand, UINT32_MAX, 3, status);
+            adapter, pSubmitCommand, UINT32_MAX, 0u, 0u, 3, status);
         return STATUS_INVALID_PARAMETER;
     }
     diag_stage = 4;
@@ -4987,6 +5020,12 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
     if (!NT_SUCCESS(status))
         goto unlock;
     diag_vm_id = view.VmId;
+    device = adapter->UserDevices[view.VmId];
+    if (device != NULL && device->Magic == AGXW_DEVICE_MAGIC &&
+        device->Adapter == adapter) {
+        diag_owner_pid = (uint32_t)(ULONG_PTR)AgxwProcessOwnerPidLocked(
+            adapter, device->KmdProcess);
+    }
     diag_stage = 7;
     if (adapter->ResourceInventory.ranges[
             NTASI_AGX_RESOURCE_TTBS].start == 0u ||
@@ -5122,7 +5161,8 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
         goto unlock;
     diag_stage = 1002;
     status = AgxwSubmitSyncPlanForGpuLocked(
-        adapter, &source, &view, &preflight->plan);
+        adapter, &source, &view, &preflight->plan,
+        &diag_stage, &diag_plan_failure_va);
     if (!NT_SUCCESS(status))
         goto unlock;
     diag_stage = 1003;
@@ -5372,7 +5412,8 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
             adapter, &source, submit_private);
         if (NT_SUCCESS(status))
             status = AgxwSubmitSyncPlanForGpuLocked(
-                adapter, &source, &view, &preflight->plan);
+                adapter, &source, &view, &preflight->plan,
+                &diag_stage, &diag_plan_failure_va);
         if (NT_SUCCESS(status)) {
             diag_stage = 21;
             status = AgxwSubmitSyncComputeExecutablesLocked(
@@ -5781,11 +5822,13 @@ out:
     if (ddi_success)
     {
         AgxwSubmitDiagDdiFinish(
-            adapter, pSubmitCommand, diag_vm_id, 100, STATUS_SUCCESS);
+            adapter, pSubmitCommand, diag_vm_id, diag_owner_pid,
+            0u, 100, STATUS_SUCCESS);
         return STATUS_SUCCESS;
     }
     AgxwSubmitDiagDdiFinish(
-        adapter, pSubmitCommand, diag_vm_id, diag_stage, status);
+        adapter, pSubmitCommand, diag_vm_id, diag_owner_pid,
+        diag_plan_failure_va, diag_stage, status);
     return STATUS_INVALID_PARAMETER;
 }
 

@@ -1626,6 +1626,8 @@ paging_diagnostics:
                " first_entry=%" PRIu32 " pid=%" PRIu32
                " context=0x%08" PRIx32 "%08" PRIx32
                " fence=%" PRIu32 ":%" PRIu32 " vm=%" PRIu32
+               " owner_pid=%" PRIu32
+               " plan_va=0x%08" PRIx32 "%08" PRIx32
                " last_success_entry=%" PRIu32 "\n",
                diagnostics.submit_ddi_failure_count,
                diagnostics.submit_ddi_first_failure_stage,
@@ -1637,6 +1639,9 @@ paging_diagnostics:
                diagnostics.submit_ddi_first_failure_fence_high,
                diagnostics.submit_ddi_first_failure_fence_low,
                diagnostics.submit_ddi_first_failure_vm,
+               diagnostics.submit_ddi_first_failure_owner_pid,
+               diagnostics.submit_ddi_first_failure_plan_va_high,
+               diagnostics.submit_ddi_first_failure_plan_va_low,
                diagnostics.submit_ddi_last_success_entry);
         printf("BLT_FLIP queued=%" PRIu32 " no_slot=%" PRIu32
                " refused=%" PRIu32 "\n",
