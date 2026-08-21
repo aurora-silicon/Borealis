@@ -1750,7 +1750,13 @@ Provider    = %ProviderString%
 ; scanout. Fence 7 then remained at completed value 6, so DWM abandoned the
 ; fullscreen device for a redirected 1024x1024 surface. This preserves the
 ; wallpaper/icons frame instead of blacking out, but is not a stable desktop.
-DriverVer   = 08/21/2026,0.1.666.0
+; 0.1.667.0 does not alter scheduling or display behavior. At diagnostic
+; level 2, Honeykrisp retains a 16-entry in-memory submission history and
+; writes it once when a signal-only completion observes its queue timeline
+; behind. The record includes exact input/current values and callback stages,
+; distinguishing an unresolved pre-dispatch dependency from a lost completion
+; signal. Level 0/1 compile the trace and its timeline query out completely.
+DriverVer   = 08/21/2026,0.1.667.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

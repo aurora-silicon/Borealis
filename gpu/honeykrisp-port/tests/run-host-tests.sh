@@ -414,6 +414,7 @@ python3 "$here/test_submit_readset_cache_contract.py" \
     --build "$port/build-windows.sh"
 python3 "$here/test_empty_submit_sync_contract.py"
 python3 "$here/test_signal_only_empty_submit_contract.py"
+python3 "$here/test_sync_gap_trace_contract.py"
 
 # The byte-exact DMA payload is normally smaller than one native page and is
 # deliberately rejected by the shared range validator. The submit declaration

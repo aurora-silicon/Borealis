@@ -1,0 +1,294 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aurora Silicon <gpu@aurora.local>
+Date: Fri, 21 Aug 2026 01:20:00 -0400
+Subject: [PATCH] hk: trace the first queue timeline completion gap
+
+Live 0.1.666 completed six DWM direct fences and then blocked fence value 7
+at completed value 6.  KMD had no outstanding packet or fault, so distinguish
+an unresolved dependency before dispatch from a lost queue completion signal.
+
+At diagnostic level 2 only, retain the last 16 real D3DKMT submissions in
+memory.  When a signal-only empty submit first observes its queue timeline
+behind the required point, write one bounded snapshot containing queue,
+context, command size, input waits and current values, output signals, and
+which wait/submit/signal callbacks returned successfully.  Normal operation
+does no file I/O, and level 0/1 builds compile out the query, ring, and log.
+---
+ src/asahi/lib/agx_d3dkmt_priv.h   | 27 ++++++++++
+ src/asahi/lib/agx_device_d3dkmt.c | 130 ++++++++++++++++++++++++++++++++++++++
+ src/asahi/lib/agx_device_d3dkmt.h |  7 ++
+ src/asahi/vulkan/hk_queue.c       | 15 ++++
+ 4 files changed, 179 insertions(+)
+
+diff --git a/src/asahi/lib/agx_d3dkmt_priv.h b/src/asahi/lib/agx_d3dkmt_priv.h
+--- a/src/asahi/lib/agx_d3dkmt_priv.h
++++ b/src/asahi/lib/agx_d3dkmt_priv.h
+@@ -54,6 +54,26 @@ struct agx_d3dkmt_ctx {
+    struct agx_d3dkmt_submit_blob *submit_blob;
+ };
+ 
++#if AGX_GPU_DIAG >= 2
++#define AGX_D3DKMT_DIAG_SUBMIT_RING 16u
++#define AGX_D3DKMT_DIAG_SYNCS 4u
++
++struct agx_d3dkmt_diag_submit {
++   uint64_t sequence;
++   uint64_t tick_ms;
++   uint32_t queue_id;
++   uint32_t cmdbuf_size;
++   uint32_t in_count;
++   uint32_t out_count;
++   agx_kmt_handle context;
++   uint32_t callback_mask;
++   uint32_t wait_handles[AGX_D3DKMT_DIAG_SYNCS];
++   uint64_t wait_values[AGX_D3DKMT_DIAG_SYNCS];
++   uint32_t signal_handles[AGX_D3DKMT_DIAG_SYNCS];
++   uint64_t signal_values[AGX_D3DKMT_DIAG_SYNCS];
++};
++#endif
++
+ struct agx_d3dkmt_winsys {
+    struct agx_d3dkmt_fns fns;
+    struct agx_d3dkmt_policy policy;
+@@ -89,6 +109,13 @@ struct agx_d3dkmt_winsys {
+    uint32_t active_submits;
+    bool device_lost;
+ 
++#if AGX_GPU_DIAG >= 2
++   struct agx_d3dkmt_diag_submit
++      diag_submits[AGX_D3DKMT_DIAG_SUBMIT_RING];
++   uint64_t diag_submit_sequence;
++   bool diag_sync_gap_dumped;
++#endif
++
+    /* Protected by agx_device::bo_map_lock, which already protects the BO
+     * census used to build it.  CPU stores do not invalidate this vector:
+     * all members remain in every per-context submit blob so KMD performs the
+diff --git a/src/asahi/lib/agx_device_d3dkmt.h b/src/asahi/lib/agx_device_d3dkmt.h
+--- a/src/asahi/lib/agx_device_d3dkmt.h
++++ b/src/asahi/lib/agx_device_d3dkmt.h
+@@ -116,4 +116,11 @@ int agx_d3dkmt_bo_export_external(
+  */
+ struct util_sync_provider *util_sync_provider_d3dkmt(struct agx_device *dev);
+ 
++/* Capture the recent real-submit dependency chain when a signal-only empty
++ * submit finds its queue timeline behind.  Level 0/1 builds make this a
++ * no-op, so production carries no logging or counter cost. */
++void agx_d3dkmt_diag_sync_gap(struct agx_device *dev, uint32_t queue_id,
++                             uint32_t syncobj, uint64_t requested,
++                             uint64_t observed);
++
+ extern const agx_device_ops_t agx_device_d3dkmt_ops;
+diff --git a/src/asahi/lib/agx_device_d3dkmt.c b/src/asahi/lib/agx_device_d3dkmt.c
+--- a/src/asahi/lib/agx_device_d3dkmt.c
++++ b/src/asahi/lib/agx_device_d3dkmt.c
+@@ -165,6 +165,97 @@ agx_d3dkmt_fail(agx_kmt_status st)
+    return -1;
+ }
+ 
++void
++agx_d3dkmt_diag_sync_gap(struct agx_device *dev, uint32_t queue_id,
++                         uint32_t syncobj, uint64_t requested,
++                         uint64_t observed)
++{
++#if AGX_GPU_DIAG >= 2
++   struct agx_d3dkmt_winsys *ws = agx_d3dkmt_ws(dev);
++   struct agx_d3dkmt_diag_submit ring[AGX_D3DKMT_DIAG_SUBMIT_RING];
++   uint64_t wait_current[AGX_D3DKMT_DIAG_SUBMIT_RING]
++                        [AGX_D3DKMT_DIAG_SYNCS] = {{0}};
++   char output[8192];
++   size_t used = 0;
++
++   simple_mtx_lock(&ws->lock);
++   if (ws->diag_sync_gap_dumped) {
++      simple_mtx_unlock(&ws->lock);
++      return;
++   }
++   ws->diag_sync_gap_dumped = true;
++   memcpy(ring, ws->diag_submits, sizeof(ring));
++   for (unsigned i = 0; i < AGX_D3DKMT_DIAG_SUBMIT_RING; ++i) {
++      for (unsigned j = 0; j < AGX_D3DKMT_DIAG_SYNCS; ++j) {
++         if (ring[i].wait_handles[j] == 0)
++            continue;
++         struct agx_d3dkmt_sync *s =
++            agx_d3dkmt_sync_table_get(&ws->syncs, ring[i].wait_handles[j]);
++         if (s != NULL)
++            wait_current[i][j] = agx_d3dkmt_sync_current(s);
++      }
++   }
++   simple_mtx_unlock(&ws->lock);
++
++#define AGX_DIAG_APPEND(...)                                                   \
++   do {                                                                        \
++      if (used < sizeof(output)) {                                             \
++         int n = _snprintf_s(output + used, sizeof(output) - used, _TRUNCATE, \
++                             __VA_ARGS__);                                     \
++         if (n > 0)                                                           \
++            used += (size_t)n;                                                \
++      }                                                                        \
++   } while (0)
++
++   AGX_DIAG_APPEND(
++      "SYNC_GAP pid=%lu tick=%llu queue=%u sync=%u requested=%llu observed=%llu\n",
++      (unsigned long)GetCurrentProcessId(),
++      (unsigned long long)GetTickCount64(), queue_id, syncobj,
++      (unsigned long long)requested, (unsigned long long)observed);
++   for (unsigned i = 0; i < AGX_D3DKMT_DIAG_SUBMIT_RING; ++i) {
++      const struct agx_d3dkmt_diag_submit *d = &ring[i];
++      if (d->sequence == 0)
++         continue;
++      AGX_DIAG_APPEND(
++         "SYNC_SUBMIT seq=%llu tick=%llu queue=%u ctx=%u bytes=%u in=%u out=%u callbacks=0x%x",
++         (unsigned long long)d->sequence, (unsigned long long)d->tick_ms,
++         d->queue_id, d->context, d->cmdbuf_size, d->in_count, d->out_count,
++         d->callback_mask);
++      for (unsigned j = 0;
++           j < MIN2(d->in_count, AGX_D3DKMT_DIAG_SYNCS); ++j) {
++         AGX_DIAG_APPEND(" wait%u=%u:%llu/%llu", j, d->wait_handles[j],
++                         (unsigned long long)wait_current[i][j],
++                         (unsigned long long)d->wait_values[j]);
++      }
++      for (unsigned j = 0;
++           j < MIN2(d->out_count, AGX_D3DKMT_DIAG_SYNCS); ++j) {
++         AGX_DIAG_APPEND(" signal%u=%u:%llu", j, d->signal_handles[j],
++                         (unsigned long long)d->signal_values[j]);
++      }
++      AGX_DIAG_APPEND("\n");
++   }
++#undef AGX_DIAG_APPEND
++
++   if (used != 0) {
++      HANDLE file = CreateFileA(
++         "C:\\aurora\\logs\\agx_d3dkmt_sync.log", FILE_APPEND_DATA,
++         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
++         OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
++      if (file != INVALID_HANDLE_VALUE) {
++         DWORD written = 0;
++         (void)WriteFile(file, output, (DWORD)used, &written, NULL);
++         CloseHandle(file);
++      }
++   }
++#else
++   (void)dev;
++   (void)queue_id;
++   (void)syncobj;
++   (void)requested;
++   (void)observed;
++#endif
++}
++
+ int
+ agx_d3dkmt_poll_cpu_fences(const volatile uint64_t *const *current,
+                            const uint64_t *wanted, uint32_t count,
+@@ -1612,6 +1703,10 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
+    struct agxw_submit_private_v3 *priv = NULL;
+    uint32_t priv_size = 0;
+    int ret = -1;
++#if AGX_GPU_DIAG >= 2
++   uint32_t diag_slot = 0;
++   uint64_t diag_sequence = 0;
++#endif
+ 
+    (void)virt; /* no vdrm concept here, same as the Linux drm backend */
+ 
+@@ -1755,6 +1850,27 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
+    signals[n_sig] = ctx->fence;
+    signal_values[n_sig] = retire;
+    n_sig++;
++#if AGX_GPU_DIAG >= 2
++   diag_sequence = ++ws->diag_submit_sequence;
++   diag_slot = (uint32_t)((diag_sequence - 1) % AGX_D3DKMT_DIAG_SUBMIT_RING);
++   struct agx_d3dkmt_diag_submit *diag = &ws->diag_submits[diag_slot];
++   memset(diag, 0, sizeof(*diag));
++   diag->sequence = diag_sequence;
++   diag->tick_ms = GetTickCount64();
++   diag->queue_id = submit->queue_id;
++   diag->cmdbuf_size = submit->cmdbuf_size;
++   diag->in_count = n_in;
++   diag->out_count = n_out;
++   diag->context = ctx->hContext;
++   for (uint32_t i = 0; i < MIN2(n_in, AGX_D3DKMT_DIAG_SYNCS); ++i) {
++      diag->wait_handles[i] = syncs[i].handle;
++      diag->wait_values[i] = wait_values[i];
++   }
++   for (uint32_t i = 0; i < MIN2(n_out, AGX_D3DKMT_DIAG_SYNCS); ++i) {
++      diag->signal_handles[i] = syncs[n_in + i].handle;
++      diag->signal_values[i] = signal_values[i];
++   }
++#endif
+    simple_mtx_unlock(&ws->lock);
+ 
+    if (n_in > 0) {
+@@ -1770,6 +1886,12 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
+          agx_d3dkmt_mark_device_lost(ws, ctx);
+          goto out;
+       }
++#if AGX_GPU_DIAG >= 2
++      simple_mtx_lock(&ws->lock);
++      if (ws->diag_submits[diag_slot].sequence == diag_sequence)
++         ws->diag_submits[diag_slot].callback_mask |= 1u;
++      simple_mtx_unlock(&ws->lock);
++#endif
+    }
+ 
+    struct agx_kmt_submitcommand cmd = {
+@@ -1788,6 +1910,12 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
+       agx_d3dkmt_mark_device_lost(ws, ctx);
+       goto out;
+    }
++#if AGX_GPU_DIAG >= 2
++   simple_mtx_lock(&ws->lock);
++   if (ws->diag_submits[diag_slot].sequence == diag_sequence)
++      ws->diag_submits[diag_slot].callback_mask |= 2u;
++   simple_mtx_unlock(&ws->lock);
++#endif
+ 
+    struct agx_kmt_signalsyncfromgpu signal = {
+       .hContext = ctx->hContext,
+@@ -1803,6 +1931,12 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
+       agx_d3dkmt_mark_completion_unknown(ws, ctx);
+       goto out;
+    }
++#if AGX_GPU_DIAG >= 2
++   simple_mtx_lock(&ws->lock);
++   if (ws->diag_submits[diag_slot].sequence == diag_sequence)
++      ws->diag_submits[diag_slot].callback_mask |= 4u;
++   simple_mtx_unlock(&ws->lock);
++#endif
+ 
+    simple_mtx_lock(&ws->lock);
+    ctx->staging_retire[staging_slot] = retire;
+diff --git a/src/asahi/vulkan/hk_queue.c b/src/asahi/vulkan/hk_queue.c
+--- a/src/asahi/vulkan/hk_queue.c
++++ b/src/asahi/vulkan/hk_queue.c
+@@ -37,6 +37,10 @@
+ #include "vk_drm_syncobj.h"
+ #include "vk_sync.h"
+ 
++#ifdef _WIN32
++#include "agx_device_d3dkmt.h"
++#endif
++
+ /*
+  * We need to specially handle submits with no control streams. The kernel
+  * can't accept empty submits, but we can end up here in Vulkan for
+@@ -55,6 +59,17 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
+    if (submit->wait_count == 0 && submit->signal_count != 0) {
+       uint32_t queue_syncobj = queue->drm.syncobj;
+       uint64_t queue_point = queue->drm.timeline_value;
++
++#if defined(_WIN32) && AGX_GPU_DIAG >= 2
++      uint64_t observed = 0;
++
++      if (dev->vk.sync->query(dev->vk.sync, &queue_syncobj, &observed, 1, 0))
++         return vk_error(dev, VK_ERROR_DEVICE_LOST);
++
++      if (observed < queue_point)
++         agx_d3dkmt_diag_sync_gap(&dev->dev, queue->drm.id, queue_syncobj,
++                                  queue_point, observed);
++#endif
+ 
+       if (dev->vk.sync->timeline_wait(
+              dev->vk.sync, &queue_syncobj, &queue_point, 1, INT64_MAX,
+-- 
+2.50.1

@@ -93,7 +93,7 @@ case $winsys in
             build_kind="Honeykrisp D3DKMT ICD diagnostic legacy-render A/B (current transport and safety contracts; pre-0047 render semantics)"
         else
             out_component=honeykrisp-d3dkmt-windows
-            patch_summary="0004 through 0008, 0010 through 0016$patch_0017, 0030 through 0085"
+            patch_summary="0004 through 0008, 0010 through 0016$patch_0017, 0030 through 0086"
             build_kind="Honeykrisp D3DKMT ICD (dxgkrnl; REQUIRES a working AppleAgxWddm miniport)"
         fi
         [[ -f $wddm_core/agxw_contract.h && -f $wddm_core/agxw_contract.c ]] || {
@@ -500,6 +500,11 @@ if [[ $winsys == d3dkmt ]]; then
     # packet whose execution could make its callback pair authoritative.
     (cd "$scratch" && git apply \
         "$port/patches/0085-complete-signal-only-empty-submit-on-cpu.patch")
+    # Preserve the last real-submit dependency chain in memory and write one
+    # bounded record only if a signal-only completion finds the queue behind.
+    # This is compiled out below diagnostic level 2.
+    (cd "$scratch" && git apply \
+        "$port/patches/0086-trace-first-queue-timeline-gap.patch")
 fi
 rg -Fq "join_paths(meson.project_source_root(), 'src/asahi')" \
     "$scratch/src/asahi/libagx/meson.build" || {
