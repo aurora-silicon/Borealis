@@ -1839,7 +1839,13 @@ Provider    = %ProviderString%
 ; 0.1.700 restores Honeykrisp's normal UMA heap and live Windows memory budget.
 ; Cached KMD allocations are elastic system memory; the protected noncached
 ; scanout reserve is no longer misreported as a 640 MiB general heap ceiling.
-DriverVer   = 08/21/2026,0.1.700.0
+; 0.1.701 admits the exact allocationless 64-KiB DMA pool owned by every live
+; kernel lightweight paging context, rather than only the GDI instance. The
+; ownership proof is per DXGPROCESS and withdrawn at context teardown. Internal
+; paging failures remain fully captured, but the public BuildPagingBuffer DDI
+; now returns only WDDM-permitted statuses instead of bugchecking dxgmms2 with
+; VIDEO_MEMORY_MANAGEMENT_INTERNAL/0xB on a raw STATUS_INVALID_HANDLE.
+DriverVer   = 08/21/2026,0.1.701.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

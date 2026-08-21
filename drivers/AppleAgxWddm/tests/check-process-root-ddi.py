@@ -50,6 +50,12 @@ require("*SystemProcessOwner = (process->Flags & 0x1u) != 0u" in PROCESS and
 require("slot->description.process_cookie" in PROCESS and
         "return STATUS_DEVICE_BUSY;" in PROCESS,
         "DestroyProcess can free a live VM process_cookie")
+require("ULONG PagingDmaContextReferences;" in HEADER and
+        "AgxwProcessPagingDmaContextReferenceLocked(" in PROCESS and
+        "AgxwProcessPagingDmaContextDereferenceLocked(" in PROCESS and
+        "AgxwProcessOwnsPagingDmaContextLocked(" in PROCESS and
+        "process->PagingDmaContextReferences != 0u" in PROCESS,
+        "kernel paging-DMA context ownership is not process-scoped or leak-checked")
 destroy_process = PROCESS[PROCESS.index("NTSTATUS AgxwDestroyProcess"):
                           PROCESS.index("SIZE_T AgxwGetRootPageTableSize")]
 require("AgxwReleasePageTableShadowsForProcessLocked(" in destroy_process and

@@ -1398,13 +1398,14 @@ typedef struct _AGXW_ADAPTER {
      * N fails before the Nth newly prepared table resource is published. */
     volatile LONG PageTableTransactionFaultAfter;
     volatile LONG PageTableTransactionPrepareOrdinal;
-    /* dxgkrnl's privileged GDI DMA pool is mapped before VidMm publishes an
-     * aperture MAP and can consist of unrelated 4-KiB PFNs.  No registered
-     * KMD entry point can submit this InternalContext, so one immutable,
-     * adapter-lifetime 64-KiB zero twin is the exact AGX-representable backing
-     * for those scheduler bookkeeping VAs. */
-    PVOID GdiDmaTwinCpuAddress;
-    PHYSICAL_ADDRESS GdiDmaTwinPhysicalAddress;
+    /* Dxgkrnl gives every kernel-owned lightweight SystemContext/InternalContext
+     * a 64-KiB aperture DMA pool. VidMm can publish that bookkeeping pool as
+     * sixteen unrelated 4-KiB PFNs before any aperture MAP, and no registered
+     * KMD entry point can execute it as user commands. One immutable,
+     * adapter-lifetime 64-KiB zero twin is therefore the exact AGX-representable
+     * backing for these process-owned scheduler VAs. */
+    PVOID PagingDmaTwinCpuAddress;
+    PHYSICAL_ADDRESS PagingDmaTwinPhysicalAddress;
     HANDLE GdiKmdProcess;
     ULONG GdiInternalContextCount;
     /* Token-emitting paging-buffer identities (DeviceLock).  Bounds the
@@ -1414,11 +1415,10 @@ typedef struct _AGXW_ADAPTER {
         AGXW_PAGING_BUFFER_TRACK_CAPACITY];
     ULONG PagingBufferTrackClock;
     volatile LONG PagingPoisoned;
-    /* UPDATE_PAGE_TABLE has no recoverable semantic-failure return: any raw
-     * validation/translation failure is diagnostic and fatal to that paging
-     * stream. Only genuine caller DmaSize exhaustion may request a retry with
-     * STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER. Preserve the exact internal
-     * refusal for debugger inspection. */
+    /* Preserve the exact internal paging refusal for debugger inspection.
+     * DxgkDdiBuildPagingBuffer may return only SUCCESS, ALLOCATION_BUSY, or
+     * INSUFFICIENT_DMA_BUFFER; raw internal NTSTATUS values never cross the
+     * public DDI boundary. */
     volatile LONG PagingFailureCount;
     volatile LONG PagingFailureStatus;
     volatile LONG PagingFailureOperation;
@@ -3117,6 +3117,9 @@ typedef struct _AGXW_PROCESS {
     ULONG Pasid;
     ULONG NumPasid;
     ULONG DeviceReferences;
+    /* DeviceLock-owned count of live kernel lightweight contexts whose
+     * allocationless 64-KiB paging DMA pool may use PagingDmaTwin. */
+    ULONG PagingDmaContextReferences;
     uint64_t RootPhysicalAddress;
     UINT RootEntries;
 } AGXW_PROCESS, *PAGXW_PROCESS;
@@ -3737,6 +3740,15 @@ BOOLEAN AgxwProcessDeviceReferenceLocked(
     ULONG Pasid,
     _Out_ BOOLEAN *SystemProcessOwner);
 BOOLEAN AgxwProcessDeviceDereferenceLocked(
+    _In_ PAGXW_ADAPTER Adapter,
+    _In_ HANDLE ProcessHandle);
+BOOLEAN AgxwProcessPagingDmaContextReferenceLocked(
+    _In_ PAGXW_ADAPTER Adapter,
+    _In_ HANDLE ProcessHandle);
+BOOLEAN AgxwProcessPagingDmaContextDereferenceLocked(
+    _In_ PAGXW_ADAPTER Adapter,
+    _In_ HANDLE ProcessHandle);
+BOOLEAN AgxwProcessOwnsPagingDmaContextLocked(
     _In_ PAGXW_ADAPTER Adapter,
     _In_ HANDLE ProcessHandle);
 HANDLE AgxwProcessOwnerPidLocked(

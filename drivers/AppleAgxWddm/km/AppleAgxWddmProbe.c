@@ -877,6 +877,19 @@ VOID AgxwWriteVaInterlockDiagnostics(
     AGXW_VA_DIAG_DWORD(L"AgxwShadowSyncFailures", AllocationShadowSyncFailures);
     AGXW_VA_DIAG_DWORD(L"AgxwZcLeaf64KValid", ZcLeaf64KValidCount);
     AGXW_VA_DIAG_DWORD(L"AgxwZcLeaf4KValid", ZcLeaf4KValidCount);
+    AGXW_VA_DIAG_DWORD(L"AgxwPagingFailureCount", PagingFailureCount);
+    AGXW_VA_DIAG_DWORD(L"AgxwPagingFailureStatus", PagingFailureStatus);
+    AGXW_VA_DIAG_DWORD(L"AgxwPagingFailureOperation", PagingFailureOperation);
+    AGXW_VA_DIAG_DWORD(L"AgxwPagingFailureDetail", PagingFailureDetail);
+    AGXW_VA_DIAG_DWORD(L"AgxwPagingUpdateFlags", PagingUpdateFlags);
+    AGXW_VA_DIAG_DWORD(L"AgxwPagingUpdateLevel", PagingUpdateLevel);
+    AGXW_VA_DIAG_DWORD(L"AgxwPagingUpdateStartIndex", PagingUpdateStartIndex);
+    AGXW_VA_DIAG_DWORD(L"AgxwPagingUpdateEntryCount", PagingUpdateEntryCount);
+    AGXW_VA_DIAG_DWORD(L"AgxwPagingUpdateHasAllocation",
+                      PagingUpdateAllocationPresent);
+    AGXW_VA_DIAG_DWORD(L"AgxwPagingUpdateMode", PagingUpdateMode);
+    AGXW_VA_DIAG_DWORD(L"AgxwPagingUpdateFirstVaLow", PagingUpdateFirstVaLow);
+    AGXW_VA_DIAG_DWORD(L"AgxwPagingUpdateFirstVaHigh", PagingUpdateFirstVaHigh);
 #undef AGXW_VA_DIAG_DWORD
     ZwClose(key);
 }
@@ -884,7 +897,7 @@ VOID AgxwWriteVaInterlockDiagnostics(
 _Use_decl_annotations_
 VOID AgxwVaDiagFlushIfDirty(PAGXW_ADAPTER Adapter)
 {
-    /* This writes roughly forty REG_DWORD values through ZwSetValueKey on
+    /* This writes roughly fifty REG_DWORD values through ZwSetValueKey on
      * every context create.  It is pure telemetry, so it is gated with the
      * rest: AgxwDiagnosticsLevel 0 must not open the registry at all. */
     if (Adapter == NULL || Adapter->PhysicalDeviceObject == NULL ||

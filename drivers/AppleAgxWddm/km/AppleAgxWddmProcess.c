@@ -160,6 +160,54 @@ BOOLEAN AgxwProcessDeviceDereferenceLocked(
     return TRUE;
 }
 
+/* DeviceLock must be held. This is deliberately a per-process ownership edge,
+ * not an adapter-global latch: unrelated processes can own equal-shaped
+ * kernel DMA pools concurrently, and a stale/freed process must never inherit
+ * another process's allocationless admission. */
+_Use_decl_annotations_
+BOOLEAN AgxwProcessPagingDmaContextReferenceLocked(
+    PAGXW_ADAPTER Adapter, HANDLE ProcessHandle)
+{
+    PAGXW_PROCESS process =
+        AgxwProcessFindLocked(Adapter, ProcessHandle);
+
+    if (process == NULL || process->Magic != AGXW_PROCESS_MAGIC ||
+        process->Adapter != Adapter ||
+        process->PagingDmaContextReferences == MAXULONG) {
+        return FALSE;
+    }
+    process->PagingDmaContextReferences++;
+    return TRUE;
+}
+
+_Use_decl_annotations_
+BOOLEAN AgxwProcessPagingDmaContextDereferenceLocked(
+    PAGXW_ADAPTER Adapter, HANDLE ProcessHandle)
+{
+    PAGXW_PROCESS process =
+        AgxwProcessFindLocked(Adapter, ProcessHandle);
+
+    if (process == NULL || process->Magic != AGXW_PROCESS_MAGIC ||
+        process->Adapter != Adapter ||
+        process->PagingDmaContextReferences == 0u) {
+        return FALSE;
+    }
+    process->PagingDmaContextReferences--;
+    return TRUE;
+}
+
+_Use_decl_annotations_
+BOOLEAN AgxwProcessOwnsPagingDmaContextLocked(
+    PAGXW_ADAPTER Adapter, HANDLE ProcessHandle)
+{
+    PAGXW_PROCESS process =
+        AgxwProcessFindLocked(Adapter, ProcessHandle);
+
+    return process != NULL && process->Magic == AGXW_PROCESS_MAGIC &&
+           process->Adapter == Adapter &&
+           process->PagingDmaContextReferences != 0u;
+}
+
 /* DeviceLock must be held by every caller.  Unlike SubmitCommandVirtual's
  * system-worker PID, this value is captured when dxgkrnl creates the owning
  * DXGPROCESS and remains stable for the process object's lifetime. */
@@ -317,7 +365,8 @@ NTSTATUS AgxwDestroyProcess(CONST HANDLE hAdapter, CONST HANDLE hKmdProcess)
             adapter, 1u, STATUS_INVALID_HANDLE);
         return STATUS_INVALID_HANDLE;
     }
-    if (process->DeviceReferences != 0u) {
+    if (process->DeviceReferences != 0u ||
+        process->PagingDmaContextReferences != 0u) {
         AgxwProcessUnlock(adapter);
         AgxwTraceDestroyProcessResult(
             adapter, 2u, STATUS_DEVICE_BUSY);

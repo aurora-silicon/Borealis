@@ -289,7 +289,7 @@ require("if (has_plan && Update->PageTableLevel == 0u)" in PAGING and
         "effective_driver_protection =\n"
         "            agxw_update_protection_canonicalize(" in PAGING and
         "repeat, effective_driver_protection, staged, output_count" in PAGING and
-        "use_gdi_dma_twin, repeat, effective_driver_protection" in PAGING and
+        "use_paging_dma_twin, repeat, effective_driver_protection" in PAGING and
         PAGING.count("DriverProtection, Staged, TransactionOut") == 2 and
         "PagingUpdateEffectiveDriverProtectionLow" in PAGING and
         "PagingUpdateProtectionCanonicalizationReason" in PAGING,
@@ -414,44 +414,45 @@ require("MmGetMdlPfnArray(mapping->Mdl)" not in PAGING[
         ] and
         "Adapter->AperturePagePfns[request_page]" in PAGING,
         "post-MAP address resolution still dereferences a callback-scoped MDL")
-gdi_twin_classifier = PAGING[
-    PAGING.index("static BOOLEAN AgxwGdiDmaTwinUpdateValidLocked"):
+paging_twin_classifier = PAGING[
+    PAGING.index("static BOOLEAN AgxwPagingDmaTwinUpdateValidLocked"):
     PAGING.index("static NTSTATUS AgxwValidateAllocationRange")
 ]
 for predicate in (
     "(Flags != 0u && Flags != 0x2u)",
-    "Adapter->GdiInternalContextCount == 0u",
-    "Adapter->GdiKmdProcess != Update->hProcess",
+    "AgxwProcessOwnsPagingDmaContextLocked(",
     "Update->hAllocation != NULL",
     "Update->PageTableLevel != 0u",
+    "Update->DriverProtection != 0u",
     "Update->AllocationOffsetInBytes != 0u",
     "Update->NumPageTableEntries !=",
     "Update->pPageTableEntries64KB != NULL",
     "pte.segment != 0u",
+    "!pte.read_only",
     "pte.physical_adapter_index != 0u",
     "pte.page_table_page_size != 0u",
 ):
-    require(predicate in gdi_twin_classifier,
-            f"GDI DMA twin classifier omits {predicate}")
-require("AgxwAllocateGdiDmaTwin(" in PAGING and
+    require(predicate in paging_twin_classifier,
+            f"paging DMA twin classifier omits {predicate}")
+require("AgxwAllocatePagingDmaTwin(" in PAGING and
         "boundary.QuadPart = (LONGLONG)AGXW_WDDM_LARGE_PAGE_SIZE;" in PAGING and
         "RtlZeroMemory(hardware, (SIZE_T)AGXW_WDDM_LARGE_PAGE_SIZE);" in PAGING and
-        "MmFreeContiguousMemory(Adapter->GdiDmaTwinCpuAddress);" in PAGING and
-        "PVOID GdiDmaTwinCpuAddress;" in HEADER and
-        "PHYSICAL_ADDRESS GdiDmaTwinPhysicalAddress;" in HEADER,
-        "GDI DMA twin is not preallocated, aligned, zeroed, and adapter-owned")
-gdi_twin_prepare = PAGING[
+        "MmFreeContiguousMemory(Adapter->PagingDmaTwinCpuAddress);" in PAGING and
+        "PVOID PagingDmaTwinCpuAddress;" in HEADER and
+        "PHYSICAL_ADDRESS PagingDmaTwinPhysicalAddress;" in HEADER,
+        "paging DMA twin is not preallocated, aligned, zeroed, and adapter-owned")
+paging_twin_prepare = PAGING[
     PAGING.index("static NTSTATUS AgxwPrepareLeafEntries("):
     PAGING.index("static NTSTATUS AgxwPrepareTableEntries")
 ]
-require("allocationless_dma = UseGdiDmaTwin;" in gdi_twin_prepare and
-        "Adapter->GdiDmaTwinPhysicalAddress.QuadPart" in gdi_twin_prepare and
-        "group[group_index].page_address =" in gdi_twin_prepare and
-        "group[group_index].segment = 0u;" in gdi_twin_prepare and
-        gdi_twin_prepare.index("group[group_index].page_address =") <
-            gdi_twin_prepare.index("AgxwNormalizeDxgkPteLocked(") <
-            gdi_twin_prepare.index("agxw_pte_group_coalesce("),
-        "GDI DMA twin substitution does not precede normal validation/coalescing")
+require("allocationless_dma = UsePagingDmaTwin;" in paging_twin_prepare and
+        "Adapter->PagingDmaTwinPhysicalAddress.QuadPart" in paging_twin_prepare and
+        "group[group_index].page_address =" in paging_twin_prepare and
+        "group[group_index].segment = 0u;" in paging_twin_prepare and
+        paging_twin_prepare.index("group[group_index].page_address =") <
+            paging_twin_prepare.index("AgxwNormalizeDxgkPteLocked(") <
+            paging_twin_prepare.index("agxw_pte_group_coalesce("),
+        "paging DMA twin substitution does not precede normal validation/coalescing")
 require("Adapter->ApertureMappingCount == 0u" in allocationless_dma and
         allocationless_dma.index("Adapter->ApertureMappingCount == 0u") <
             allocationless_dma.index("for (mapping_index = 0u;"),
@@ -463,10 +464,11 @@ public_boundary = PAGING[PAGING.index("static NTSTATUS AgxwPagingFailClosed"):]
 fail_closed = PAGING[
     PAGING.index("static NTSTATUS AgxwPagingFailClosed"):
     PAGING.index("NTSTATUS AgxwBuildPagingBuffer")]
-require("return InternalStatus;" in fail_closed and
+require("return STATUS_GRAPHICS_ALLOCATION_BUSY;" in fail_closed and
+        "return InternalStatus;" not in fail_closed and
         "return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;" not in fail_closed and
         "return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;" in public_boundary and
-        "return STATUS_GRAPHICS_ALLOCATION_BUSY;" not in public_boundary and
+        "AgxwVaDiagFlushIfDirty(Adapter);" in fail_closed and
         "AGXW_PAGING_DMA_TOKEN_MAGIC" in PAGING and
         "emit_token = pBuildPagingBuffer->pDmaBuffer != NULL" in live_paging and
         "pBuildPagingBuffer->Operation != DXGK_OPERATION_UPDATE_PAGE_TABLE" in live_paging and

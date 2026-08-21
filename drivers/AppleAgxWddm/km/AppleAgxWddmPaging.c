@@ -201,7 +201,7 @@ static NTSTATUS AgxwAllocatePageTableTwinSlab(
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS AgxwAllocateGdiDmaTwin(
+static NTSTATUS AgxwAllocatePagingDmaTwin(
     PVOID *HardwareOut, PHYSICAL_ADDRESS *PhysicalOut)
 {
     PHYSICAL_ADDRESS lowest;
@@ -487,9 +487,9 @@ NTSTATUS AgxwInitializePagingState(PAGXW_ADAPTER Adapter)
         AGXW_ALLOCATION_SHADOW_LOOKUP_CAPACITY;
     Adapter->AllocationShadowLookupCount = 0u;
     Adapter->AllocationShadowLookupGeneration = 0u;
-    status = AgxwAllocateGdiDmaTwin(
-        &Adapter->GdiDmaTwinCpuAddress,
-        &Adapter->GdiDmaTwinPhysicalAddress);
+    status = AgxwAllocatePagingDmaTwin(
+        &Adapter->PagingDmaTwinCpuAddress,
+        &Adapter->PagingDmaTwinPhysicalAddress);
     if (!NT_SUCCESS(status)) {
         AgxwDestroyPagingState(Adapter);
         return status;
@@ -513,12 +513,12 @@ VOID AgxwDestroyPagingState(PAGXW_ADAPTER Adapter)
     if (Adapter == NULL) {
         return;
     }
-    if (Adapter->GdiDmaTwinCpuAddress != NULL) {
-        MmFreeContiguousMemory(Adapter->GdiDmaTwinCpuAddress);
-        Adapter->GdiDmaTwinCpuAddress = NULL;
+    if (Adapter->PagingDmaTwinCpuAddress != NULL) {
+        MmFreeContiguousMemory(Adapter->PagingDmaTwinCpuAddress);
+        Adapter->PagingDmaTwinCpuAddress = NULL;
         RtlZeroMemory(
-            &Adapter->GdiDmaTwinPhysicalAddress,
-            sizeof(Adapter->GdiDmaTwinPhysicalAddress));
+            &Adapter->PagingDmaTwinPhysicalAddress,
+            sizeof(Adapter->PagingDmaTwinPhysicalAddress));
     }
     Adapter->GdiKmdProcess = NULL;
     Adapter->GdiInternalContextCount = 0;
@@ -2354,15 +2354,14 @@ static BOOLEAN AgxwAllocationlessDmaRunMappedLocked(
     return FALSE;
 }
 
-/* DeviceLock must be held. The dedicated GDI device has no RenderKm entry and
- * every ordinary render/submit path rejects its InternalContext, so dxgmms2's
- * privileged DMA-pool pages are scheduler bookkeeping rather than executable
- * commands. VidMm publishes them as handleless, discontiguous 4-KiB PFNs
- * before any aperture MAP. The first pool buffer uses InitialUpdate and the
- * second uses an otherwise identical flags-zero update. Admit only those two
- * measured 64-KiB leaf shapes, owned by the exact GDI process, for
- * substitution with the immutable zero twin. */
-static BOOLEAN AgxwGdiDmaTwinUpdateValidLocked(
+/* DeviceLock must be held. Every kernel-owned lightweight SystemContext or
+ * InternalContext publishes the same non-executable 64-KiB scheduler DMA pool.
+ * VidMm can map it as sixteen handleless, discontiguous 4-KiB PFNs before any
+ * aperture MAP. The first buffer uses InitialUpdate and a later buffer can use
+ * flags zero. Admit only that exact measured leaf shape, and only while the
+ * request's live process owns at least one such context, for substitution with
+ * the immutable zero twin. */
+static BOOLEAN AgxwPagingDmaTwinUpdateValidLocked(
     PAGXW_ADAPTER Adapter,
     const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *Update,
     UINT Flags, BOOLEAN Repeat)
@@ -2372,14 +2371,14 @@ static BOOLEAN AgxwGdiDmaTwinUpdateValidLocked(
 
     if (Adapter == NULL || Update == NULL || Repeat ||
         (Flags != 0u && Flags != 0x2u) ||
-        Adapter->GdiInternalContextCount == 0u ||
-        Adapter->GdiKmdProcess == NULL ||
-        Adapter->GdiKmdProcess != Update->hProcess ||
-        Adapter->GdiDmaTwinCpuAddress == NULL ||
-        Adapter->GdiDmaTwinPhysicalAddress.QuadPart <= 0 ||
-        ((uint64_t)Adapter->GdiDmaTwinPhysicalAddress.QuadPart &
+        !AgxwProcessOwnsPagingDmaContextLocked(
+            Adapter, Update->hProcess) ||
+        Adapter->PagingDmaTwinCpuAddress == NULL ||
+        Adapter->PagingDmaTwinPhysicalAddress.QuadPart <= 0 ||
+        ((uint64_t)Adapter->PagingDmaTwinPhysicalAddress.QuadPart &
          (AGXW_WDDM_LARGE_PAGE_SIZE - 1u)) != 0u ||
         Update->hAllocation != NULL || Update->PageTableLevel != 0u ||
+        Update->DriverProtection != 0u ||
         Update->AllocationOffsetInBytes != 0u ||
         Update->NumPageTableEntries !=
             AGXW_WDDM_LARGE_PAGE_SIZE / PAGE_SIZE ||
@@ -2402,7 +2401,7 @@ static BOOLEAN AgxwGdiDmaTwinUpdateValidLocked(
 
         if (!AgxwDxgkPteConvert(
                 &Update->pPageTableEntries[index], &pte) ||
-            !pte.valid || pte.zero || pte.large_page ||
+            !pte.valid || !pte.read_only || pte.zero || pte.large_page ||
             pte.segment != 0u || pte.physical_adapter_index != 0u ||
             pte.page_table_page_size != 0u ||
             (pte.page_address & (PAGE_SIZE - 1u)) != 0u ||
@@ -2558,7 +2557,7 @@ static NTSTATUS AgxwPrepareLeafEntries(
     const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *Update,
     BOOLEAN HasPlan,
     BOOLEAN AllowAllocationlessDma,
-    BOOLEAN UseGdiDmaTwin,
+    BOOLEAN UsePagingDmaTwin,
     BOOLEAN Repeat,
     uint64_t DriverProtection,
     uint64_t *Staged,
@@ -2597,10 +2596,10 @@ static NTSTATUS AgxwPrepareLeafEntries(
                 return STATUS_DATA_ERROR;
             }
         }
-        allocationless_dma = UseGdiDmaTwin;
-        if (UseGdiDmaTwin) {
+        allocationless_dma = UsePagingDmaTwin;
+        if (UsePagingDmaTwin) {
             uint64_t twin =
-                (uint64_t)Adapter->GdiDmaTwinPhysicalAddress.QuadPart +
+                (uint64_t)Adapter->PagingDmaTwinPhysicalAddress.QuadPart +
                 (uint64_t)output_index * AGXW_PAGE_SIZE;
 
             for (group_index = 0;
@@ -3154,7 +3153,7 @@ static NTSTATUS AgxwUpdatePageTable(
     uint64_t effective_driver_protection = 0u;
     BOOLEAN has_plan = FALSE;
     BOOLEAN allow_allocationless_dma = FALSE;
-    BOOLEAN use_gdi_dma_twin = FALSE;
+    BOOLEAN use_paging_dma_twin = FALSE;
     BOOLEAN partial_initial_clear = FALSE;
     BOOLEAN initial_table_leaf = FALSE;
     BOOLEAN entries_prepared = FALSE;
@@ -3202,7 +3201,7 @@ static NTSTATUS AgxwUpdatePageTable(
         Update->hAllocation == NULL && !repeat &&
         (flags == 0x2u || flags == 0xau) &&
         Update->AllocationOffsetInBytes == 0u;
-    use_gdi_dma_twin = AgxwGdiDmaTwinUpdateValidLocked(
+    use_paging_dma_twin = AgxwPagingDmaTwinUpdateValidLocked(
         Adapter, Update, flags, repeat);
     if (use64k) {
         if (Update->PageTableLevel != 0u) {
@@ -3380,7 +3379,7 @@ static NTSTATUS AgxwUpdatePageTable(
         } else {
             status = AgxwPrepareLeafEntries(
                 Adapter, Update, has_plan, allow_allocationless_dma,
-                use_gdi_dma_twin, repeat, effective_driver_protection,
+                use_paging_dma_twin, repeat, effective_driver_protection,
                 staged, output_count,
                 &leaf_transaction, &zero_copy_4k_delta);
         }
@@ -3808,15 +3807,20 @@ static NTSTATUS AgxwPagingFailClosed(
                  InternalStatus == STATUS_INTERNAL_ERROR;
         if (poison)
             (VOID)InterlockedExchange(&Adapter->PagingPoisoned, 1);
+        /* This path is exceptional, not frame telemetry. Persist the exact
+         * already-captured shape once while still at PASSIVE_LEVEL so a
+         * watchdog reset cannot erase the first refusal. */
+        (VOID)InterlockedExchange(&Adapter->VaDiagDirty, 1);
+        AgxwVaDiagFlushIfDirty(Adapter);
     }
 
-    /* A larger DMA buffer cannot repair a semantic, resource, or internal
-     * failure.  Returning INSUFFICIENT here caused dxgmms2 to replay the exact
-     * refused UPDATE forever.  The only such return in this DDI is now the
-     * explicit token-capacity check, where additional DMA bytes really are
-     * sufficient.  Preserve the exact latched status here so an impossible
-     * supported-path failure stops diagnostically instead of burning a CPU. */
-    return InternalStatus;
+    /* The WDDM callback contract permits only SUCCESS, ALLOCATION_BUSY, and
+     * INSUFFICIENT_DMA_BUFFER. The latter is reserved for the explicit token-
+     * capacity path because a larger DMA buffer really can repair it. No
+     * paging state was published on this semantic failure, so report the only
+     * legal fail-closed status and retain InternalStatus solely in telemetry.
+     * Returning raw STATUS_INVALID_HANDLE here caused bugcheck 0x10E/0xB. */
+    return STATUS_GRAPHICS_ALLOCATION_BUSY;
 }
 
 _Use_decl_annotations_
