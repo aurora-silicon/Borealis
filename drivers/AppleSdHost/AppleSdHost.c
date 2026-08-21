@@ -460,6 +460,7 @@ static NTSTATUS AppleSdHostPioBlock(PAPPLE_SDHOST_SLOT Slot,
                                     PSDPORT_REQUEST Request)
 {
     ULONG blockSize = Request->Command.BlockSize;
+    ULONG index;
     ULONG words;
     PUCHAR buffer;
     BOOLEAN read;
@@ -478,14 +479,22 @@ static NTSTATUS AppleSdHostPioBlock(PAPPLE_SDHOST_SLOT Slot,
     words = blockSize / sizeof(ULONG);
 
     if (words != 0u) {
-        if (read) {
-            SdPortReadRegisterBufferUlong(Slot->RegisterBase,
-                                          NTASI_SDHOST_REG_BUFFER_DATA_PORT,
-                                          (PULONG)(PVOID)buffer, words);
-        } else {
-            SdPortWriteRegisterBufferUlong(Slot->RegisterBase,
-                                           NTASI_SDHOST_REG_BUFFER_DATA_PORT,
-                                           (PULONG)(PVOID)buffer, words);
+        PULONG wordBuffer = (PULONG)(PVOID)buffer;
+
+        /* Windows register-buffer accessors advance both pointers. The SDHCI
+         * data port is a FIFO at one fixed address, so use count one exactly
+         * as Microsoft's SDHC miniport does; a single count=words call walks
+         * into unrelated registers after the first dword. */
+        for (index = 0u; index < words; ++index) {
+            if (read) {
+                SdPortReadRegisterBufferUlong(
+                    Slot->RegisterBase, NTASI_SDHOST_REG_BUFFER_DATA_PORT,
+                    &wordBuffer[index], 1u);
+            } else {
+                SdPortWriteRegisterBufferUlong(
+                    Slot->RegisterBase, NTASI_SDHOST_REG_BUFFER_DATA_PORT,
+                    &wordBuffer[index], 1u);
+            }
         }
     }
 

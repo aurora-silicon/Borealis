@@ -61,6 +61,19 @@ if ! rg -Uq '(?s)case SdSetDriverType:.*SdDriverTypeB.*STATUS_SUCCESS' \
 fi
 echo "AppleSdHost: advertised Driver Type B is accepted"
 
+# ARM64 register-buffer accessors advance the register pointer too. The SDHCI
+# data port is one fixed FIFO address, so every call must transfer one dword.
+if rg -U -q 'SdPort(Read|Write)RegisterBufferUlong\([^;]*,\s*words\s*\)' \
+    "$driver_dir/AppleSdHost.c"; then
+    echo "FAIL: AppleSdHost PIO walks past the fixed SDHCI data port" >&2
+    exit 1
+fi
+if [ "$(rg -c '&wordBuffer\[index\], 1u\)' "$driver_dir/AppleSdHost.c")" -ne 2 ]; then
+    echo "FAIL: AppleSdHost PIO does not access the fixed FIFO one dword at a time" >&2
+    exit 1
+fi
+echo "AppleSdHost: PIO keeps every dword access on the fixed data port"
+
 # The access-width contract against the built ARM64 image, when one exists.
 # This is the check that cannot be satisfied by source-level convention alone.
 image="${APPLE_SDHOST_IMAGE:-$(dirname "$driver_dir")/../build/apple-sdhost/AppleSdHost.sys}"
