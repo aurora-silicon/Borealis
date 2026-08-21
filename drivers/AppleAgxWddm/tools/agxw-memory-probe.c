@@ -233,6 +233,7 @@ main(int argc, char **argv)
     UINT64 honeykrisp_reserved[2] = {0, 0};
     int honeykrisp_vm = 0;
     int get_params_only = 0;
+    int get_pool_only = 0;
     int scheduler_stats_only = 0;
     int paging_diagnostics_only = 0;
     int registry_paging_diagnostics_only = 0;
@@ -248,6 +249,8 @@ main(int argc, char **argv)
         honeykrisp_vm = 1;
     } else if (argc == 2 && strcmp(argv[1], "--get-params") == 0) {
         get_params_only = 1;
+    } else if (argc == 2 && strcmp(argv[1], "--get-pool") == 0) {
+        get_pool_only = 1;
     } else if (argc == 2 && strcmp(argv[1], "--scheduler-stats") == 0) {
         scheduler_stats_only = 1;
     } else if (argc == 2 && strcmp(argv[1], "--paging-diagnostics") == 0) {
@@ -272,7 +275,7 @@ main(int argc, char **argv)
     } else if (argc != 1) {
         fprintf(stderr,
                 "usage: agxw-memory-probe "
-                "[--honeykrisp-vm|--get-params|--scheduler-stats|"
+                "[--honeykrisp-vm|--get-params|--get-pool|--scheduler-stats|"
                 "--paging-diagnostics|--watch-fullscreen|"
                 "--registry-paging-diagnostics|"
                 "--reserve-range BASE SIZE]\n");
@@ -373,6 +376,44 @@ main(int argc, char **argv)
             goto cleanup;
         }
         printf("AGXW_GET_PARAMS_PROBE_PASS\n");
+        goto cleanup;
+    }
+
+    if (get_pool_only) {
+        struct {
+            struct agxw_escape_header header;
+            struct agxw_escape_pool pool;
+        } blob = {0};
+        D3DKMT_ESCAPE escape = {0};
+
+        blob.header.magic = AGXW_ESCAPE_MAGIC;
+        blob.header.version = AGXW_ESCAPE_VERSION;
+        blob.header.op = AGXW_ESC_GET_POOL;
+        blob.header.payload_size = sizeof(blob.pool);
+        escape.hAdapter = adapter;
+        escape.Type = D3DKMT_ESCAPE_DRIVERPRIVATE;
+        escape.pPrivateDriverData = &blob;
+        escape.PrivateDriverDataSize = sizeof(blob);
+
+        status = D3DKMTEscape(&escape);
+        printf("POOL ntstatus=0x%08" PRIx32
+               " escape_status=%" PRId32
+               " leased=%" PRIu32 "/%" PRIu32
+               " cached_free=%" PRIu32
+               " noncached_free=%" PRIu32
+               " noncached_largest=%" PRIu32
+               " page_size=%" PRIu32 "\n",
+               (uint32_t)status, blob.header.status,
+               blob.pool.leased_pages, blob.pool.total_pages,
+               blob.pool.cached_free_pages,
+               blob.pool.noncached_free_pages,
+               blob.pool.noncached_largest_free_run,
+               blob.pool.page_size);
+        if (status < 0 || blob.header.status != 0) {
+            result = 3;
+            goto cleanup;
+        }
+        printf("AGXW_GET_POOL_PROBE_PASS\n");
         goto cleanup;
     }
 
