@@ -202,7 +202,7 @@ supersedes its implementation.
   `build/gputriage/probe694-exit.txt`, and
   `build/gputriage/probe694-triton.log`.
 
-## 0.1.695 — D3D11 finalization fixed; later render submission stalls and TDR fails
+## 0.1.695 — D3D11 finalization fixed; capability-probe teardown can trigger TDR
 
 - Date: 2026-08-21
 - Target: J414s, 3024x1964 at 60 Hz
@@ -223,12 +223,21 @@ supersedes its implementation.
 - Broader desktop result: KMD recorded 431 accepted submissions, 109 fullscreen
   renders, 50 direct flips, and 99 completed DCP presents. The live scanout was
   fully nonzero (`1450/1450` pages), with no create-allocation or KICK failure.
-- Remaining failure: render submission 431, a 2282x1110 single-sample target,
-  stopped completing after fence 532. Windows invoked TDR once; retained
-  firmware restart failed at stage 21 with `STATUS_DEVICE_HARDWARE_ERROR`,
-  leaving the adapter and completion path poisoned. The six subsequent
-  `D3DDDIERR_DEVICEREMOVED` records are downstream. The next broken link is GPU
-  submission completion/recovery, not D3D11 capability or scanout.
+- First-run failure: after the interactive capability probe exited, Windows
+  invoked TDR once. The retained firmware restart failed at stage 21 with
+  `STATUS_DEVICE_HARDWARE_ERROR`, leaving the adapter and completion path
+  poisoned; six subsequent `D3DDDIERR_DEVICEREMOVED` records were downstream.
+  The original attribution to render submission 431 was wrong: fence 533 was
+  already the unified completed fence, the TDR-entry census had zero GPU,
+  legacy, and preempt owners outstanding, and all 85 accepted preempts had
+  terminalled. Submission 431 was only the rolling last-render snapshot.
+- Same-binary control: after a clean stop/reinstall/cold boot with no capability
+  probe, the compositor stayed healthy past the first run's failure window and
+  through 242 seconds of uptime. It reached 683 GPU completions, 186 direct
+  flips, and a fully nonzero 1450/1450-page scanout with zero TDR, poison,
+  firmware-down, scheduler-owner, preempt, or fault-report count. This isolates
+  the remaining reset trigger to the capability-probe device/teardown workload,
+  rather than ordinary DWM rendering or direct scanout.
 - Preserved host evidence: `build/gputriage/probe695-output.txt`,
   `build/gputriage/probe695-exit.txt`,
   `build/gputriage/probe695-triton.log`, and
