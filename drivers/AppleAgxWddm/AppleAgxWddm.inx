@@ -1817,10 +1817,10 @@ Provider    = %ProviderString%
 ; 0.1.687 adds a bounded DIAG=2 trace of each first-seen DXGI format's host,
 ; support2, and translated DDI masks to isolate ANGLE's invalid default RGBA
 ; backend-format decision without restoring per-frame capability-query spam.
-; 0.1.690 brackets the exact capability-query seam at DIAG=2 after hardware
-; proved 0.1.689 still stops after format 2. It records host CFS/support2 and
-; bounded DDI MSAA entry/return stages without changing the 1x/2x/4x policy.
-DriverVer   = 08/21/2026,0.1.690.0
+; 0.1.691 traces the exact Honeykrisp synchronization object and value after a
+; minidump proved finalization blocks in a CPU timeline wait before any local
+; queue submission. It does not change display, CDD, MSAA, or queue policy.
+DriverVer   = 08/21/2026,0.1.691.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

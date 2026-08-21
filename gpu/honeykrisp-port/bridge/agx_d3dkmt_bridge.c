@@ -1264,18 +1264,38 @@ static agx_kmt_status
 impl_signal_from_cpu(unsigned s, const struct agx_kmt_signalsyncfromcpu *a)
 {
    PROVIDER(s);
+   const agx_kmt_handle first_handle =
+      a->ObjectCount && a->ObjectHandleArray ? a->ObjectHandleArray[0] : 0u;
+   const uint64_t first_value =
+      a->ObjectCount && a->FenceValueArray ? a->FenceValueArray[0] : 0u;
+   agx_bridge_valog(
+      "QUEUE SignalSyncCpu slot=%u stage=entry count=%u first_sync=0x%08x first_value=%llu",
+      s, a->ObjectCount, first_handle, (unsigned long long)first_value);
    struct agxw_ddi_signalsyncfromcpu c = {
       .ObjectCount = a->ObjectCount,
       .ObjectHandleArray = a->ObjectHandleArray,
       .FenceValueArray = a->FenceValueArray,
    };
-   return cb->pfnSignalSynchronizationObjectFromCpuCb(dev, &c);
+   agx_kmt_status st = cb->pfnSignalSynchronizationObjectFromCpuCb(dev, &c);
+   agx_bridge_valog(
+      "QUEUE SignalSyncCpu slot=%u stage=return status=0x%08x count=%u first_sync=0x%08x first_value=%llu",
+      s, (unsigned)st, a->ObjectCount, first_handle,
+      (unsigned long long)first_value);
+   return st;
 }
 
 static agx_kmt_status
 impl_wait_from_cpu(unsigned s, const struct agx_kmt_waitsyncfromcpu *a)
 {
    PROVIDER(s);
+   const agx_kmt_handle first_handle =
+      a->ObjectCount && a->ObjectHandleArray ? a->ObjectHandleArray[0] : 0u;
+   const uint64_t first_value =
+      a->ObjectCount && a->FenceValueArray ? a->FenceValueArray[0] : 0u;
+   agx_bridge_valog(
+      "QUEUE WaitSyncCpu slot=%u stage=entry count=%u first_sync=0x%08x first_value=%llu event=%p flags=0x%08x",
+      s, a->ObjectCount, first_handle, (unsigned long long)first_value,
+      a->hAsyncEvent, a->Flags);
    struct agxw_ddi_waitsyncfromcpu c = {
       .ObjectCount = a->ObjectCount,
       .ObjectHandleArray = a->ObjectHandleArray,
@@ -1283,7 +1303,12 @@ impl_wait_from_cpu(unsigned s, const struct agx_kmt_waitsyncfromcpu *a)
       .hAsyncEvent = a->hAsyncEvent,
       .Flags = a->Flags,
    };
-   return cb->pfnWaitForSynchronizationObjectFromCpuCb(dev, &c);
+   agx_kmt_status st = cb->pfnWaitForSynchronizationObjectFromCpuCb(dev, &c);
+   agx_bridge_valog(
+      "QUEUE WaitSyncCpu slot=%u stage=return status=0x%08x count=%u first_sync=0x%08x first_value=%llu",
+      s, (unsigned)st, a->ObjectCount, first_handle,
+      (unsigned long long)first_value);
+   return st;
 }
 
 static agx_kmt_status
@@ -1303,7 +1328,21 @@ impl_signal_from_gpu(unsigned s, const struct agx_kmt_signalsyncfromgpu *a)
       .ObjectHandleArray = a->ObjectHandleArray,
       .MonitoredFenceValueArray = a->MonitoredFenceValueArray,
    };
-   return cb->pfnSignalSynchronizationObjectFromGpuCb(dev, &c);
+   const agx_kmt_handle first_handle =
+      a->ObjectCount && a->ObjectHandleArray ? a->ObjectHandleArray[0] : 0u;
+   const uint64_t first_value =
+      a->ObjectCount && a->MonitoredFenceValueArray
+         ? a->MonitoredFenceValueArray[0] : 0u;
+   agx_bridge_valog(
+      "QUEUE SignalSyncGpu slot=%u stage=entry context=0x%08x count=%u first_sync=0x%08x first_value=%llu",
+      s, (unsigned)(uintptr_t)hctx, a->ObjectCount, first_handle,
+      (unsigned long long)first_value);
+   agx_kmt_status st = cb->pfnSignalSynchronizationObjectFromGpuCb(dev, &c);
+   agx_bridge_valog(
+      "QUEUE SignalSyncGpu slot=%u stage=return status=0x%08x context=0x%08x count=%u first_sync=0x%08x first_value=%llu",
+      s, (unsigned)st, (unsigned)(uintptr_t)hctx, a->ObjectCount,
+      first_handle, (unsigned long long)first_value);
+   return st;
 }
 
 static agx_kmt_status

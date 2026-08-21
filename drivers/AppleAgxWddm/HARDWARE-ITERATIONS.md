@@ -82,3 +82,34 @@ supersedes its implementation.
   `build/gputriage/edge-0.1.690-probe-stage.txt`,
   `build/gputriage/edge-0.1.690-va-log.txt`, and
   `build/gputriage/live690-post-stall-diag.txt`.
+
+## 0.1.691 — rejected: binary QueueWaitIdle output signalled as timeline 0
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole package `oem284.inf`; devnode `CM_PROB_NONE`; guest log
+  epoch `24e86af3-6a56-4bcf-9e74-5a1eea9b08ae`
+- KMD SHA-256: `303E3E73142DCC2D298833ACC6CAC29C8837BB2E2FA25C2D3F66599B6F8576CF`
+- Triton SHA-256: `6BCB018A8E4B3DF1DC7DA8BC7C6F8B3D7C2753465CB86C74C5A45D011A9011CE`
+- Honeykrisp SHA-256:
+  `4D8FEB78DD55DA4A4513B1754CEA6FF67D786416C710058BEBFBD244639D151F`
+- Test: one interactive format probe ran for 15 seconds with only the bounded
+  DIAG=2 bridge trace enabled. After format 2 returned 2x quality `1`, the
+  trace created sync `0x40001740` at value 0, issued a CPU signal of value 0,
+  then blocked waiting for value 1. No queue submission or sync-gap file was
+  produced. The process was terminated after evidence collection.
+- Root cause: Mesa common `vkQueueWaitIdle` creates a temporary binary sync,
+  queues a signal with API value 0, then waits for the binary signalled epoch.
+  Honeykrisp's Windows signal-only fast path incorrectly called
+  `timeline_signal(..., 0)` for every output. That is a no-op on the monitored
+  fence; the subsequent binary wait correctly translates to epoch 1 and can
+  never complete. This teardown deadlock masked the original nested-device
+  finalization result.
+- Required correction: retain timeline signaling for timeline outputs, but
+  invoke the sync provider's binary `signal` operation for binary outputs.
+  The next hardware gate must first prove `vkQueueWaitIdle` completes, then
+  record whether outer D3D11 finalization succeeds or returns a bounded error.
+- Preserved host evidence: `build/gputriage/probe691-honeykrisp-va.log`,
+  `build/gputriage/probe691-triton.log`,
+  `build/gputriage/probe691-output.txt`, and
+  `build/gputriage/probe691-sync-gap.txt`.

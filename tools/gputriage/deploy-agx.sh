@@ -185,6 +185,7 @@ echo "--- clearing guest GPU logs (new measurement epoch) ---"
   'C:\aurora\logs\*_dxgi.log*',
   'C:\aurora\logs\*triton.log*',
   'C:\aurora\logs\agx_d3dkmt_fail.log*',
+  'C:\aurora\logs\agx_d3dkmt_sync.log*',
   'C:\aurora\logs\agx-pack-assert.log*',
   'C:\aurora\logs\autoprobe.txt*',
   'C:\ProgramData\AuroraSilicon\honeykrisp-va.log*',
