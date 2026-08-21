@@ -226,6 +226,7 @@ tritonPresentFlushAndWait(PTRITON_DEVICE pD, BOOL direct_scanout)
     EnterCriticalSection(&pD->presentLock);
     tritonPresentReturnEventLocked(pD, event, armed);
     LeaveCriticalSection(&pD->presentLock);
+#if AGX_GPU_DIAG >= 2
     if (FAILED(hr)) {
         UINT64 completed = ID3D11Fence_GetCompletedValue(fence);
         HRESULT removed = ID3D11Device1_GetDeviceRemovedReason(pD->pDev1);
@@ -236,6 +237,7 @@ tritonPresentFlushAndWait(PTRITON_DEVICE pD, BOOL direct_scanout)
                (unsigned long)hr, (unsigned long long)value,
                (unsigned long long)completed, (unsigned long)removed);
     }
+#endif
     ID3D11Fence_Release(fence);
     return hr;
 }

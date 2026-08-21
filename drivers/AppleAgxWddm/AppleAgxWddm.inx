@@ -1726,7 +1726,17 @@ Provider    = %ProviderString%
 ; snapshot then has no page to retain, so skip that unmapped leaf while keeping
 ; actual command and attachment addresses strictly validated. This repairs
 ; the live 0.1.663 stage-16 STATUS_CONFLICTING_ADDRESSES device-loss chain.
-DriverVer   = 08/21/2026,0.1.664.0
+; 0.1.665.0 removes the unvalidated DXVK synchronization rewrite introduced
+; after the last flip-active 0.1.653 userspace. 0.1.664 proved the KMD and DCP
+; idle cleanly while a D3D11 fence signal intermittently stayed exactly one
+; value behind, before any new KMD submit. Patch 0011 had globally replaced
+; every DXVK condition variable with a counting semaphore and changed fence
+; waits to an unbounded WAIT_ANY transaction in one step. Restore the bounded
+; predicate-polling worker contract that was live-proven to dispatch flips;
+; optimize it only after the command, submission, and fence workers each pass
+; independent hardware progress gates. CDD remains disabled and diagnostics
+; remain fully enabled.
+DriverVer   = 08/21/2026,0.1.665.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
