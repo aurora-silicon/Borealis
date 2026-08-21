@@ -1758,6 +1758,7 @@ static BOOLEAN AppleSdHostGetWriteProtectState(PVOID PrivateExtension)
 {
     PAPPLE_SDHOST_SLOT slot = (PAPPLE_SDHOST_SLOT)PrivateExtension;
     uint32_t state;
+    BOOLEAN writeProtected;
 
     if (slot == NULL) {
         return FALSE;
@@ -1768,15 +1769,21 @@ static BOOLEAN AppleSdHostGetWriteProtectState(PVOID PrivateExtension)
         return FALSE;
     }
 
+    /* SDPORT asks before it powers the card, when GL9755 PRESENT_STATE still
+     * reports WRITE_PROTECT low.  SDPORT caches a TRUE result permanently for
+     * this card session.  Treat the unpowered sample as unknown/writable; it
+     * asks again after SdSetPower, when the physical lock input is valid. */
+    writeProtected = FALSE;
+    if (slot->CurrentPowerControl != 0u) {
+        /* m1n1 programs GL9755's inverted WP polarity, so the resulting SDHCI
+         * bit reads 1 for a writable card and 0 for a locked card. */
+        writeProtected =
+            (state & NTASI_SDHOST_STATE_WRITE_PROTECT) != 0u ? FALSE : TRUE;
+    }
     slot->LastWriteProtectPresentState = state;
+    slot->LastWriteProtectResult = writeProtected;
     InterlockedIncrement(&slot->WriteProtectQuerySequence);
-
-    /* WRITE_PROTECT reads 1 when the card is writable.  The ADT declares
-     * write-protect-polarity = 1 for this slot, matching Asahi's
-     * `wp-inverted`, so the sense is inverted relative to the bare bit. */
-    slot->LastWriteProtectResult =
-        (state & NTASI_SDHOST_STATE_WRITE_PROTECT) != 0u ? FALSE : TRUE;
-    return (BOOLEAN)slot->LastWriteProtectResult;
+    return writeProtected;
 }
 
 _Use_decl_annotations_
@@ -2036,7 +2043,6 @@ static VOID AppleSdHostGetResponse(PVOID PrivateExtension,
         response[index] = ntasi_sdhost_read32(
             &slot->Bus, NTASI_SDHOST_REG_RESPONSE0 + index * sizeof(ULONG));
     }
-
 }
 
 _Use_decl_annotations_

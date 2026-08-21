@@ -90,6 +90,16 @@ if ! rg -Uq '(?s)AppleSdHostResetPciFunction.*APPLE_SDHOST_PCI_PM_D3HOT.*SdPortW
 fi
 echo "AppleSdHost: GL9755 probe performs the guarded PCI PM reset"
 
+# GL9755 reports WRITE_PROTECT low before SDPORT powers the card.  SDPORT
+# treats TRUE as sticky for the card session, so the callback must not consume
+# that physically invalid early sample.  It will be called again after power.
+if ! rg -Uq '(?s)AppleSdHostGetWriteProtectState.*writeProtected = FALSE;.*CurrentPowerControl != 0u.*NTASI_SDHOST_STATE_WRITE_PROTECT' \
+    "$driver_dir/AppleSdHost.c"; then
+    echo "FAIL: AppleSdHost caches GL9755 write protect before card power" >&2
+    exit 1
+fi
+echo "AppleSdHost: write-protect sampling waits for powered hardware"
+
 # SDPORT does not carry a built-in allowlist for client-issued commands. It
 # reads the two tables from the active host miniport's service Parameters key.
 # Omitting them lets card enumeration finish but makes SDSTOR child START fail
