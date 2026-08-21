@@ -51,7 +51,11 @@ jobs:
           failed=""
           for runner in drivers/*/tests/run-host-tests.sh; do
             echo "== $runner"
-            if ! sh "$runner"; then
+            # Run it, do not force sh. Two of these declare
+            # #!/usr/bin/env bash and use `set -o pipefail`; sh is dash on
+            # Ubuntu and rejects it, while sh is bash on macOS and did not,
+            # which is why this only failed on one leg.
+            if ! "$runner"; then
               failed="$failed $runner"
             fi
           done
