@@ -201,3 +201,35 @@ supersedes its implementation.
 - Preserved host evidence: `build/gputriage/probe694-output.txt`,
   `build/gputriage/probe694-exit.txt`, and
   `build/gputriage/probe694-triton.log`.
+
+## 0.1.695 — D3D11 finalization fixed; later render submission stalls and TDR fails
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole package `oem295.inf`; boot-time bind; devnode
+  `CM_PROB_NONE`; guest log epoch `2dfbada0-3674-4978-baf7-e324df2edcc9`
+- KMD SHA-256: `1500668B595BBC6D9BF3DBDCA93B052660163D7E4568F0FE1D4CFAC60978FBAC`
+- Triton SHA-256: `F87DCDB99687F30471CF23DB34600F304ABBF812DB0E7D1F985F490BF72CC63A`
+- Honeykrisp SHA-256:
+  `265A0CB68D798773394B1E3F6D96B02A35B1E48B21139955741130FA685D0A8F`
+- Deployment precondition: 0.1.694 stopped successfully through the production
+  devnode path, DWM remained responsive, and 0.1.695 installed without a
+  no-GPU intermediate boot. The subsequent cold boot loaded 0.1.695 directly.
+- Proven correction: the interactive format probe returned `S_OK` from
+  `D3D11CreateDevice` at feature level 11.1. Formats 19/20 kept 2x and 4x
+  quality `1`, formats 21/22 correctly returned zero multisample quality, and
+  the probe created an RGBA typeless texture plus SRV and RTV. It exited zero
+  with balanced Honeykrisp context/synchronization teardown.
+- Broader desktop result: KMD recorded 431 accepted submissions, 109 fullscreen
+  renders, 50 direct flips, and 99 completed DCP presents. The live scanout was
+  fully nonzero (`1450/1450` pages), with no create-allocation or KICK failure.
+- Remaining failure: render submission 431, a 2282x1110 single-sample target,
+  stopped completing after fence 532. Windows invoked TDR once; retained
+  firmware restart failed at stage 21 with `STATUS_DEVICE_HARDWARE_ERROR`,
+  leaving the adapter and completion path poisoned. The six subsequent
+  `D3DDDIERR_DEVICEREMOVED` records are downstream. The next broken link is GPU
+  submission completion/recovery, not D3D11 capability or scanout.
+- Preserved host evidence: `build/gputriage/probe695-output.txt`,
+  `build/gputriage/probe695-exit.txt`,
+  `build/gputriage/probe695-triton.log`, and
+  `build/gputriage/live695-paging-diag.txt`.
