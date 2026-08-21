@@ -258,13 +258,6 @@ typedef struct _APPLE_DISPLAY_DEVICE {
      * completion capability so it is reported as evidence, not as hope. */
     BOOLEAN PolledSwapCompletionProven;
 
-#if defined(APPLE_DISPLAY_EMBEDDED_LIBRARY) || defined(APPLE_AGX_WDDM_H)
-    /* Keep the enclosing AGX adapter's crash-snapshot ABI stable while
-     * standalone display features are developed independently.  Embedded
-     * features consume this tail reserve instead of moving every subsequent
-     * AGXW_ADAPTER diagnostic field between driver iterations. */
-    UCHAR EmbeddedAbiReserve[0xB00u];
-#endif
 } APPLE_DISPLAY_DEVICE, *PAPPLE_DISPLAY_DEVICE;
 
 #if !defined(APPLE_DISPLAY_EMBEDDED_LIBRARY)
