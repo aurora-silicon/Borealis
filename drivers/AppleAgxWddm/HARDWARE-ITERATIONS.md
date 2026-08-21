@@ -731,3 +731,36 @@ supersedes its implementation.
   `build/gputriage/live708-baseline-paging.txt` (poisoned first boot),
   `build/gputriage/live708-retry-baseline-paging.txt`, and
   `build/gputriage/live708-triangle-final-paging.txt`.
+
+## 0.1.709 — ordered batches work; cache publication remains per-byte cost
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole package `oem302.inf`; boot-time bind; devnode
+  `CM_PROB_NONE`; diagnostics level 1; paging diagnostics ABI v104/9976.
+- KMD SHA-256:
+  `FFF8641B233964C25DE56CD3225BC1BF55620957E296AADFE5BABC30F71CAA43`
+- Controlled result: the exact 600-frame task returned success in 50.931
+  seconds (11.78 fps), with zero paging failure, TDR, poison, completion poison,
+  KICK failure, outstanding fence, allocation failure, or teardown failure.
+  Direct scanout completed 217 exact DCP presents and seven eligible cached
+  display surfaces retired.
+- Mechanism proof: the controlled delta attempted 2,093 ordered batches and
+  all 2,093 succeeded, covering all 131,950 writeback references with zero
+  fallback. The mean batch was 63.0 native pages, so fragmented backing PFNs no
+  longer prevent the intended one-megabyte publication path.
+- Performance verdict: reducing reserved-map calls was not the dominant win.
+  Completion still consumed 135,068,508 QPC ticks for 131,950 references, or
+  1,024 ticks / 42.65 microseconds per page at 24 MHz, unchanged from the
+  0.1.706 through 0.1.708 per-page cost. The path still invalidates every
+  cached backing page, copies every written byte into VidMm's source pages, and
+  cleans every destination page before exposing the fence; those byte/cache
+  operations now dominate rather than mapping call count.
+- Required correction: remove the shadow-to-VidMm publication for ordinary
+  GPU render targets by making one unified-memory allocation authoritative for
+  both GPU and CPU/display consumers. Until that contract is proven end to end,
+  retain this exact batch path as the safe fallback. Do not weaken cache
+  maintenance or publish a fence before authoritative bytes are visible.
+- Preserved evidence:
+  `build/gputriage/live709-baseline-paging.txt` and
+  `build/gputriage/live709-triangle-final-paging.txt`.
