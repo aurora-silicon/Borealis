@@ -1765,10 +1765,11 @@ Provider    = %ProviderString%
 ; repairs table relocation plus zero-class shader binds. 0.1.672 restored
 ; asynchronous direct-primary presentation. 0.1.673 adds DXVK's bounded
 ; queue-submission publication barrier so Present cannot outrun Honeykrisp/KMD
-; gpu_dirty validation; it still does not wait for GPU completion. Redirected
-; surfaces retain their explicit completion fence. Diagnostics remain 2 for
-; this bounded correctness gate.
-DriverVer   = 08/21/2026,0.1.673.0
+; gpu_dirty validation. 0.1.674 restores the WDDM visibility contract: a
+; successful source hide physically republishes the inherited framebuffer and
+; records the source hidden instead of leaving a withdrawn primary active.
+; Diagnostics remain 2 for this bounded correctness gate.
+DriverVer   = 08/21/2026,0.1.674.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

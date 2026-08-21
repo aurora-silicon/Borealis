@@ -30,6 +30,36 @@ def require(condition: bool, message: str) -> None:
 
 checks = 0
 
+visibility = APPLE_DISPLAY[
+    APPLE_DISPLAY.index("static NTSTATUS AppleDisplaySetSourceVisibilityLocked"):
+    APPLE_DISPLAY.index("/* ---- device lifecycle ---- */")
+]
+show = visibility[:visibility.index("/* Visibility FALSE is an ownership handoff.")]
+hide = visibility[visibility.index("/* Visibility FALSE is an ownership handoff."):]
+require("Device->FullscreenPresentPending = TRUE;" in show and
+        show.index("Device->FullscreenPresentPending = TRUE;") <
+        show.index("Device->SourceVisible = TRUE;"),
+        "visibility ON does not require a full repaint after a hidden source")
+checks += 1
+for token in (
+    "AppleDisplayBlackInheritedFrameBuffer(Device)",
+    "AppleDisplayRtkitPlatformPublishSurface(",
+    "Device->DcpPlatform.InheritedFramebufferDva",
+    "asi_disp_scanout_state_restore_inherited(&Device->ScanoutState)",
+    "Device->SourceVisible = FALSE;",
+):
+    require(token in hide, f"visibility OFF omits {token}")
+    checks += 1
+require(hide.index("AppleDisplayBlackInheritedFrameBuffer(Device)") <
+        hide.index("AppleDisplayRtkitPlatformPublishSurface(") <
+        hide.index("asi_disp_scanout_state_restore_inherited(") <
+        hide.index("Device->SourceVisible = FALSE;"),
+        "visibility OFF is not black -> inherited publish -> retire -> hidden")
+checks += 1
+require("Device->SourceVisible = TRUE;" not in hide,
+        "visibility OFF still lies that the withdrawn source is visible")
+checks += 1
+
 for token in (
     "APPLE_DISPLAY_GPU_KERNEL_INTERFACE_V3 DisplayScanoutInterface;",
     "AGXW_DISPLAY_SCANOUT_SURFACE_COUNT 8u",

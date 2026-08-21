@@ -1087,6 +1087,8 @@ static NTSTATUS AppleDisplayRestoreInheritedForHandoffLocked(
 static NTSTATUS AppleDisplaySetSourceVisibilityLocked(
     _Inout_ PAPPLE_DISPLAY_DEVICE Device, _In_ BOOLEAN Visible)
 {
+    NTSTATUS Status;
+
     Visible = Visible != FALSE ? TRUE : FALSE;
     if (Visible) {
         if (!Device->Committed ||
@@ -1116,49 +1118,31 @@ static NTSTATUS AppleDisplaySetSourceVisibilityLocked(
         Device->SourceVisible = TRUE;
         return STATUS_SUCCESS;
     }
-    /* Do NOT blank the fallback here.  dxgkrnl hides the source across every
-     * mode set, and on this bring-up it does not hide-then-show: measured
-     * 0.1.373, SetVidPnSourceVisibility on x1 / off x12 with source_visible=0
-     * while DWM was healthy and idle (4 devices, none destroyed, 42 resource
-     * creates, 10 SetDisplayMode).  Blanking on each hide is what makes the
-     * panel black -- it erases exactly the pixels the CDD publish path just
-     * wrote.  Keeping the last published frame is strictly better here: the
-     * worst case is briefly stale pixels, which is what the original comment
-     * was avoiding, versus a black screen every time.  Re-introduce the blank
-     * behind a real hide/show handshake once presents drive the source. */
-    /* 0.1.424: do NOT republish the INHERITED framebuffer here.
-     *
-     * This block contradicted the comment directly above it.  It claimed to
-     * "keep the last published frame", then pointed DCP back at the
-     * pre-takeover inherited surface -- which is BLACK (measured by
-     * tools/gputriage/fb-capture.sh: 801 of 23,756,544 bytes non-zero).  With
-     * dxgkrnl hiding the source repeatedly and never issuing the matching show
-     * (measured 0.1.423: SetVidPnSourceVisibility on x2 / off x9, last=OFF),
-     * the first hide switched scanout from the composed WDDM primary to that
-     * black buffer and nothing ever switched it back: 72/72 successful
-     * full-frame CDD copies and a LogonUI presenting 29 times all landed on a
-     * surface the panel was no longer scanning out.
-     *
-     * Leaving the active surface published is safe: AppleDisplayUnmapScanout
-     * refuses (STATUS_DEVICE_BUSY) while asi_disp_scanout_state_can_unmap
-     * reports the surface is the active one, so the allocation cannot be
-     * pulled out from under DCP by a hide.  Recording the hide without acting
-     * on it keeps the last composed frame on the panel, which is exactly the
-     * trade the comment above already chose for SourceVisible. */
-    /* Keep the source marked VISIBLE even though dxgkrnl asked to hide it.
-     *
-     * dxgkrnl hides the source across every mode set and, on this bring-up,
-     * never issues the matching show: measured 0.1.382,
-     * SetVidPnSourceVisibility on x1 / off x22 with source_visible=0, against
-     * CommitVidPn x1 for 20 SetDisplayMode calls.  Honouring the hide makes
-     * AppleDisplayPresent drop every present ("hidden-source presents are
-     * intentionally dropped"), so a compositor that DOES present still shows
-     * nothing and the panel stays black forever.  Recording the state but not
-     * acting on it keeps the last frame on screen and lets presents through;
-     * the cost is that a deliberate blank (screen off) will not blank, which
-     * is the right trade while bringing the desktop up.  Revert this once the
-     * hide/show handshake actually round-trips. */
-    Device->SourceVisible = TRUE;
+    /* Visibility FALSE is an ownership handoff. Publish the driver-owned
+     * inherited surface before allowing dxgkrnl to retire the withdrawn user
+     * primary, then record the source hidden. Returning success while leaving
+     * the old primary active violates the DDI and strands its scanout refs. */
+    Status = AppleDisplayBlackInheritedFrameBuffer(Device);
+    if (!NT_SUCCESS(Status)) {
+        return Status;
+    }
+    if (Device->ScanoutState.active_handle != NULL) {
+        if (!Device->DcpTakeoverActive ||
+            !Device->DcpPlatform.InheritedFramebufferReady) {
+            return STATUS_DEVICE_NOT_READY;
+        }
+        Status = AppleDisplayRtkitPlatformPublishSurface(
+            &Device->DcpPlatform.Rtkit,
+            Device->DcpPlatform.InheritedFramebufferDva,
+            Device->FrameBuffer.stride, Device->FrameBuffer.width,
+            Device->FrameBuffer.height);
+        if (!NT_SUCCESS(Status)) {
+            return Status;
+        }
+        AppleDisplayBrightnessRecordAcceptedLocked(Device);
+        asi_disp_scanout_state_restore_inherited(&Device->ScanoutState);
+    }
+    Device->SourceVisible = FALSE;
     return STATUS_SUCCESS;
 }
 
