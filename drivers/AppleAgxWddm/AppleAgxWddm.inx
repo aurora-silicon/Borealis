@@ -1757,8 +1757,12 @@ Provider    = %ProviderString%
 ; Signal previously dispatched its flush to the command-submission worker and
 ; returned immediately; only D3D11-on-12 honored Synchronize. Wait now only
 ; until Signal's command list crosses vkQueueSubmit2, not for GPU completion.
-; All ordinary rendering remains asynchronous and diagnostics stay enabled.
-DriverVer   = 08/21/2026,0.1.669.0
+; All ordinary rendering remains asynchronous. The 0.1.669 live package then
+; exposed a provenance failure: Triton had silently been rebuilt at diagnostic
+; level zero, leaving the frozen generation-13 handoff without UMD evidence.
+; Package generation now rejects mixed diagnostic levels and this bounded
+; 0.1.670 replay explicitly carries level two through KMD, Triton and HK.
+DriverVer   = 08/21/2026,0.1.670.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

@@ -761,6 +761,7 @@ fi
     print "Mesa commit: $mesa_pin"
     print "Architecture: $target ($triple)"
     print "Winsys backend: $winsys"
+    print "GPU diagnostics: $gpu_diag"
     print "Patches: $patch_summary"
     print "KMD UAPI source: drivers/AppleAgxGpu/cores/kmd-uapi-core"
     if [[ $winsys == d3dkmt ]]; then

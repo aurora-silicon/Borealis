@@ -17,6 +17,7 @@ driver_build=${AGX_WDDM_BUILD_DIR:-$project_dir/build/apple-agx-wddm}
 # the package or leaves a UMD that loads but cannot render.
 umd_build=${AURORA_UMD_BUILD_DIR:-$project_dir/build/aurora-umd}
 honeykrisp_build=${HONEYKRISP_D3DKMT_BUILD_DIR:-$project_dir/build/honeykrisp-d3dkmt-windows/arm64}
+gpu_diag=${AGX_GPU_DIAG:-0}
 stage=${STAGE_DIR:-$project_dir/build/apple-agx-wddm-stage}
 stage_image=${STAGE_IMAGE:-$project_dir/build/apple-agx-wddm-stage.dmg}
 catalog_method=${AGX_WDDM_CATALOG_METHOD:-guest}
@@ -26,6 +27,11 @@ sdk=${SDK_ROOT:-$asahi_root/build/deps/windows-sdk-cpp-26100.6584/package/c}
 certs=$wdk/tools/certificates
 signer=${OSSLSIGNCODE:-$(command -v osslsigncode || true)}
 signtool=$sdk/bin/10.0.26100.0/arm64/signtool.exe
+
+case $gpu_diag in
+    0|1|2) ;;
+    *) print -u2 "AGX_GPU_DIAG must be 0, 1, or 2"; exit 2 ;;
+esac
 
 [[ $stage == $project_dir/build/apple-agx-wddm-stage ]] || {
     print -u2 "refusing an unexpected AppleAgxWddm stage directory: $stage"; exit 2
@@ -41,6 +47,7 @@ for required in "$driver_dir/build-macos.sh" "$driver_dir/AppleAgxWddm.cdf" \
     "$input_dir/make-apple-agx-wddm-catalog.cmd" \
     "$umd_build/AuroraD3D11Triton.dll" \
     "$umd_build/dxvk_d3d11.dll" "$umd_build/dxvk_dxgi.dll" \
+    "$umd_build/TRITON-BUILD-MANIFEST.txt" \
     "$honeykrisp_build/bin/vulkan_asahi.dll" \
     "$honeykrisp_build/icd/asahi_icd.json" \
     "$honeykrisp_build/BUILD-MANIFEST.txt" \
@@ -53,6 +60,14 @@ done
 grep -Fq 'Winsys backend: d3dkmt' "$honeykrisp_build/BUILD-MANIFEST.txt" || {
     print -u2 'Honeykrisp package input is not the D3DKMT winsys build'; exit 2
 }
+for manifest in "$umd_build/TRITON-BUILD-MANIFEST.txt" \
+                "$honeykrisp_build/BUILD-MANIFEST.txt"; do
+    grep -Fxq "GPU diagnostics: $gpu_diag" "$manifest" || {
+        print -u2 "$manifest does not match requested AGX_GPU_DIAG=$gpu_diag"
+        print -u2 'rebuild both UMD and Honeykrisp with the same explicit diagnostic level'
+        exit 2
+    }
+done
 python3 "$project_dir/gpu/honeykrisp-port/tests/check-readset-package.py" \
     --manifest "$honeykrisp_build/BUILD-MANIFEST.txt" \
     --contract "$driver_dir/core/agxw_contract.h"

@@ -543,6 +543,7 @@ backend_line=$(python3 "$port/tools/verify-backend-provenance.py" \
     print "Bridge:       vendored Triton D3D11 DDI -> D3D11 API"
     print "Backend:      dxvk_d3d11.dll + dxvk_dxgi.dll (renamed UMD-safe pair)"
     print "Allocator:    DXVK -> Vulkan ICD; Honeykrisp Windows uses D3DKMT/dxgkrnl"
+    print "GPU diagnostics: $gpu_diag"
     print "Proof level:  links; ARM64/export/import/symbol/backend pair audited"
     print "Present:      strict linear local alias + KMD write-completion ordering"
 } > "$out/TRITON-BUILD-MANIFEST.txt"
