@@ -9,21 +9,41 @@ for a SynchronizationOnly context, but the runtime callback rejected that
 shape before AppleAgxWddm's CreateContext DDI ran. queue_submit_empty then
 ignored both failed transfers and returned VK_SUCCESS.
 
-Use the ordinary private-backed virtual context shape already proven for every
-Honeykrisp queue. It submits no DMA and carries only the ordered WDDM GPU wait
-and signal operations, but unlike SynchronizationOnly it survives the runtime
-callback. Name a failed context callback through the existing D3DKMT failure
-path, and fail the Vulkan submit if any transfer fails.
+Use a dedicated lightweight VA_INTERLOCK context with the device's validated
+USC window. This is the same runtime/KMD contract already proven by the GPUVA
+context, but remains a separate HCONTEXT so transfer ordering cannot interleave
+with paging updates. It allocates no firmware work queue and carries only the
+ordered WDDM GPU wait and signal operations. Name a failed context callback
+through the existing D3DKMT failure path, and fail the Vulkan submit if any
+transfer fails.
 ---
- src/asahi/lib/agx_sync_d3dkmt.c |  7 +++++--
+ src/asahi/lib/agx_sync_d3dkmt.c | 16 +++++++++++++---
  src/asahi/vulkan/hk_queue.c     | 13 ++++++++-----
- 2 files changed, 13 insertions(+), 7 deletions(-)
+ 2 files changed, 21 insertions(+), 8 deletions(-)
 
 diff --git a/src/asahi/lib/agx_sync_d3dkmt.c b/src/asahi/lib/agx_sync_d3dkmt.c
 index f1e8ccc..e9eba5b 100644
 --- a/src/asahi/lib/agx_sync_d3dkmt.c
 +++ b/src/asahi/lib/agx_sync_d3dkmt.c
-@@ -545,14 +545,16 @@ xfer_context(struct agx_d3dkmt_winsys *ws)
+@@ -536,23 +536,32 @@ xfer_context(struct agx_d3dkmt_winsys *ws)
+    if (ws->xfer_ctx != 0)
+       return ws->xfer_ctx;
+-
++
+    struct agxw_context_private priv = {
+       .version = AGXW_CONTEXT_PRIVATE_VERSION,
+       .struct_size = sizeof(priv),
+       .priority = AGXW_PRIORITY_MEDIUM,
++      .flags = AGXW_CONTEXT_PRIVATE_FLAG_VA_INTERLOCK,
++      .usc_exec_base = ws->policy.usc_base,
+    };
+-
++   if (agxw_context_private_validate(&priv, sizeof(priv), ws->policy.usc_base,
++                                     ws->policy.usc_size) != 0) {
++      errno = EINVAL;
++      return 0;
++   }
++
     struct agx_kmt_createcontextvirtual create = {
        .hDevice = ws->device,
        .NodeOrdinal = ws->policy.node_ordinal,

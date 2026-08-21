@@ -23,9 +23,15 @@ require(".Flags = AGX_KMT_CREATECONTEXT_SYNCHRONIZATIONONLY" in PATCH and
         "-.Flags = AGX_KMT_CREATECONTEXT_SYNCHRONIZATIONONLY" in
         PATCH.replace("-      ", "-"),
         "live-rejected SynchronizationOnly flag is not removed")
+require(".flags = AGXW_CONTEXT_PRIVATE_FLAG_VA_INTERLOCK" in added and
+        ".usc_exec_base = ws->policy.usc_base" in added,
+        "transfer context is not the proven lightweight VM-only shape")
+require("agxw_context_private_validate(&priv, sizeof(priv), ws->policy.usc_base," in
+        PATCH and "ws->policy.usc_size" in PATCH,
+        "transfer context is not prevalidated against the device USC window")
 require(".pPrivateDriverData = &priv" in PATCH and
         ".PrivateDriverDataSize = sizeof(priv)" in PATCH,
-        "transfer context does not retain the proven private queue shape")
+        "transfer context does not carry its validated private contract")
 require("agx_d3dkmt_fail(st);" in added,
         "context-create rejection remains silent")
 require(added.count("return vk_error(dev, VK_ERROR_DEVICE_LOST);") == 2,
@@ -51,4 +57,4 @@ for results, expected in (
     require(verdict == expected,
             f"model returned {verdict}, expected {expected}")
 
-print("empty-submit-sync: PASS (ordinary wait/signal context, authoritative transfers)")
+print("empty-submit-sync: PASS (lightweight VM-only context, authoritative transfers)")
