@@ -584,8 +584,12 @@ tritonCheckFormatSupport(D3D10DDI_HDEVICE hDevice, DXGI_FORMAT Format, UINT *pOu
     HRESULT cfsHr = ID3D11Device1_CheckFormatSupport(pD->pDev1, Format, &s1);
     if (FAILED(cfsHr)) {
         /* Unsupported-format probes are part of normal runtime capability
-         * discovery.  Do not synchronously log one line per rejected format;
-         * the zero answer is the complete contract response. */
+         * discovery.  DIAG=2 records only the first cache-miss query for each
+         * format so client capability decisions can be reconstructed without
+         * restoring per-frame capability-query spam. */
+        TR_LOG("FORMAT_CAP format=%u host_hr=0x%08lx host1=0x%08x "
+               "host2=0x%08x ddi=0x%08x",
+               (unsigned)Format, (unsigned long)cfsHr, 0u, 0u, 0u);
         return;
     }
     /* FORMAT_SUPPORT2 (typed UAV load/store, OM logic op) has no DDI bit in
@@ -640,6 +644,9 @@ tritonCheckFormatSupport(D3D10DDI_HDEVICE hDevice, DXGI_FORMAT Format, UINT *pOu
     if ((UINT)Format < 256u)
         InterlockedExchange(&s_fmtCache[Format],
                             (LONG)(*pOut | TRITON_CACHE_VALID));
+    TR_LOG("FORMAT_CAP format=%u host_hr=0x%08lx host1=0x%08x "
+           "host2=0x%08x ddi=0x%08x",
+           (unsigned)Format, (unsigned long)cfsHr, s1, s2, *pOut);
 }
 
 void APIENTRY

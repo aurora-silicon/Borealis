@@ -1814,7 +1814,10 @@ Provider    = %ProviderString%
 ; publishes the runtime retrieval callback and exposes a truthful
 ; zero-capability video table without claiming decode, processing, or
 ; protected-video support.
-DriverVer   = 08/21/2026,0.1.686.0
+; 0.1.687 adds a bounded DIAG=2 trace of each first-seen DXGI format's host,
+; support2, and translated DDI masks to isolate ANGLE's invalid default RGBA
+; backend-format decision without restoring per-frame capability-query spam.
+DriverVer   = 08/21/2026,0.1.687.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
