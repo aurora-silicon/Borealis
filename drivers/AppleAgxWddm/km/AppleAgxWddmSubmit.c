@@ -25,11 +25,6 @@
 #include "agxw_dma_copy.h"
 #include "agxw_submit.h"
 
-#define AGXW_SUBMIT_CMDBUF_TAG 'BSGA'
-#define AGXW_SUBMIT_PREFLIGHT_TAG 'PSGA'
-#define AGXW_SUBMIT_MEMORY_TAG 'MSGA'
-#define AGXW_SUBMIT_TRANSACTION_TAG 'TSGA'
-#define AGXW_SUBMIT_PUBLICATION_TAG 'LSGA'
 #define AGXW_SUBMIT_FENCE_QUEUE_TAG 'FSGA'
 #define AGXW_SUBMIT_PHYSICAL_ADDRESS_LIMIT (UINT64_C(1) << 48)
 #define AGXW_SUBMIT_ASC_RETRY_BUDGET_100NS (200ull * 10ull * 1000ull)
@@ -788,6 +783,73 @@ static BOOLEAN AgxwSubmitPlanContainsRender(
  * still executing at the deadline retains its byte-exact firmware barrier;
  * a retired source never leaves a stale barrier referring to a freed slot.
  */
+VOID AgxwSubmitScratchRelease(PAGXW_ADAPTER Adapter)
+{
+    if (Adapter == NULL)
+        return;
+    /* Only ever released at teardown, where no submission can be in flight. */
+    if (Adapter->SubmitScratchCmdbuf != NULL) {
+        ExFreePoolWithTag(Adapter->SubmitScratchCmdbuf,
+                          AGXW_SUBMIT_CMDBUF_TAG);
+        Adapter->SubmitScratchCmdbuf = NULL;
+    }
+    if (Adapter->SubmitScratchPreflight != NULL) {
+        ExFreePoolWithTag(Adapter->SubmitScratchPreflight,
+                          AGXW_SUBMIT_PREFLIGHT_TAG);
+        Adapter->SubmitScratchPreflight = NULL;
+    }
+    if (Adapter->SubmitScratchMemoryPlan != NULL) {
+        ExFreePoolWithTag(Adapter->SubmitScratchMemoryPlan,
+                          AGXW_SUBMIT_MEMORY_TAG);
+        Adapter->SubmitScratchMemoryPlan = NULL;
+    }
+    if (Adapter->SubmitScratchTransaction != NULL) {
+        ExFreePoolWithTag(Adapter->SubmitScratchTransaction,
+                          AGXW_SUBMIT_TRANSACTION_TAG);
+        Adapter->SubmitScratchTransaction = NULL;
+    }
+    if (Adapter->SubmitScratchPublication != NULL) {
+        ExFreePoolWithTag(Adapter->SubmitScratchPublication,
+                          AGXW_SUBMIT_PUBLICATION_TAG);
+        Adapter->SubmitScratchPublication = NULL;
+    }
+    Adapter->SubmitScratchCmdbufBytes = 0u;
+    (VOID)InterlockedExchange(&Adapter->SubmitScratchInUse, 0);
+}
+
+/* One reusable set of the five per-submission buffers. Allocation failure is
+ * not fatal: a NULL member simply leaves every submission on the original pool
+ * path. */
+VOID AgxwSubmitScratchProvision(PAGXW_ADAPTER Adapter)
+{
+    if (Adapter == NULL)
+        return;
+    Adapter->SubmitScratchCmdbufBytes = (SIZE_T)AGXW_WDDM_LARGE_PAGE_SIZE;
+    Adapter->SubmitScratchCmdbuf = ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, Adapter->SubmitScratchCmdbufBytes,
+        AGXW_SUBMIT_CMDBUF_TAG);
+    Adapter->SubmitScratchPreflight = ExAllocatePool2(
+        POOL_FLAG_PAGED, sizeof(struct agxw_submit_preflight),
+        AGXW_SUBMIT_PREFLIGHT_TAG);
+    Adapter->SubmitScratchMemoryPlan = ExAllocatePool2(
+        POOL_FLAG_PAGED, sizeof(struct ntasi_agx_submission_memory_plan),
+        AGXW_SUBMIT_MEMORY_TAG);
+    Adapter->SubmitScratchTransaction = ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, sizeof(struct agxw_submit_transaction),
+        AGXW_SUBMIT_TRANSACTION_TAG);
+    Adapter->SubmitScratchPublication = ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, sizeof(AGXW_SUBMIT_PUBLICATION),
+        AGXW_SUBMIT_PUBLICATION_TAG);
+    if (Adapter->SubmitScratchCmdbuf == NULL ||
+        Adapter->SubmitScratchPreflight == NULL ||
+        Adapter->SubmitScratchMemoryPlan == NULL ||
+        Adapter->SubmitScratchTransaction == NULL ||
+        Adapter->SubmitScratchPublication == NULL) {
+        AgxwSubmitScratchRelease(Adapter);
+    }
+}
+
+
 /* Every blocking wait in the submit DDI goes through here.
  *
  * SUBMIT_PERF ticks is QPC wall-clock over the whole DDI, so a 1 ms
@@ -5104,6 +5166,7 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
     CONST DXGKARG_SUBMITCOMMANDVIRTUAL *pSubmitCommand)
 {
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
+    BOOLEAN scratch_owned = FALSE;
     struct agxw_submit_preflight *preflight = NULL;
     struct ntasi_agx_submission_memory_plan *memory = NULL;
     struct agxw_submit_transaction *transaction = NULL;
@@ -5196,18 +5259,45 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
     diag_stage = 4;
     cmdbuf_capacity = pSubmitCommand->DmaBufferSize -
                       sizeof(struct agxw_dma_header);
-    cmdbuf = (uint8_t *)ExAllocatePool2(
-        POOL_FLAG_NON_PAGED, cmdbuf_capacity, AGXW_SUBMIT_CMDBUF_TAG);
-    preflight = (struct agxw_submit_preflight *)ExAllocatePool2(
-        POOL_FLAG_PAGED, sizeof(*preflight), AGXW_SUBMIT_PREFLIGHT_TAG);
-    memory = (struct ntasi_agx_submission_memory_plan *)ExAllocatePool2(
-        POOL_FLAG_PAGED, sizeof(*memory), AGXW_SUBMIT_MEMORY_TAG);
-    transaction = (struct agxw_submit_transaction *)ExAllocatePool2(
-        POOL_FLAG_NON_PAGED, sizeof(*transaction),
-        AGXW_SUBMIT_TRANSACTION_TAG);
-    publication = (PAGXW_SUBMIT_PUBLICATION)ExAllocatePool2(
-        POOL_FLAG_NON_PAGED, sizeof(*publication),
-        AGXW_SUBMIT_PUBLICATION_TAG);
+    /* Claim the preallocated scratch if it is free and large enough,
+     * otherwise allocate exactly as before. The CAS is not a lock: a losing
+     * caller takes the old path rather than waiting, so concurrent submissions
+     * never serialize on it. */
+    if (adapter->SubmitScratchCmdbuf != NULL &&
+        cmdbuf_capacity <= adapter->SubmitScratchCmdbufBytes &&
+        InterlockedCompareExchange(&adapter->SubmitScratchInUse, 1, 0) == 0) {
+        scratch_owned = TRUE;
+        cmdbuf = (uint8_t *)adapter->SubmitScratchCmdbuf;
+        preflight = (struct agxw_submit_preflight *)
+            adapter->SubmitScratchPreflight;
+        memory = (struct ntasi_agx_submission_memory_plan *)
+            adapter->SubmitScratchMemoryPlan;
+        transaction = (struct agxw_submit_transaction *)
+            adapter->SubmitScratchTransaction;
+        publication =
+            (PAGXW_SUBMIT_PUBLICATION)adapter->SubmitScratchPublication;
+        /* Reused, so this replaces the zeroing ExAllocatePool2 used to do. */
+        RtlZeroMemory(cmdbuf, cmdbuf_capacity);
+        RtlZeroMemory(preflight, sizeof(*preflight));
+        RtlZeroMemory(memory, sizeof(*memory));
+        RtlZeroMemory(transaction, sizeof(*transaction));
+        RtlZeroMemory(publication, sizeof(*publication));
+        (void)InterlockedIncrement64(&adapter->SubmitScratchHitCount);
+    } else {
+        (void)InterlockedIncrement64(&adapter->SubmitScratchMissCount);
+        cmdbuf = (uint8_t *)ExAllocatePool2(
+            POOL_FLAG_NON_PAGED, cmdbuf_capacity, AGXW_SUBMIT_CMDBUF_TAG);
+        preflight = (struct agxw_submit_preflight *)ExAllocatePool2(
+            POOL_FLAG_PAGED, sizeof(*preflight), AGXW_SUBMIT_PREFLIGHT_TAG);
+        memory = (struct ntasi_agx_submission_memory_plan *)ExAllocatePool2(
+            POOL_FLAG_PAGED, sizeof(*memory), AGXW_SUBMIT_MEMORY_TAG);
+        transaction = (struct agxw_submit_transaction *)ExAllocatePool2(
+            POOL_FLAG_NON_PAGED, sizeof(*transaction),
+            AGXW_SUBMIT_TRANSACTION_TAG);
+        publication = (PAGXW_SUBMIT_PUBLICATION)ExAllocatePool2(
+            POOL_FLAG_NON_PAGED, sizeof(*publication),
+            AGXW_SUBMIT_PUBLICATION_TAG);
+    }
     if (cmdbuf == NULL || preflight == NULL || memory == NULL ||
         transaction == NULL || publication == NULL) {
         status = STATUS_INSUFFICIENT_RESOURCES;
@@ -6076,25 +6166,34 @@ out:
      * scrub already protects nothing the allocator does not guarantee; it is
      * kept purely as hygiene against a legacy non-zeroing allocator elsewhere
      * in the system, and hygiene does not justify an order of magnitude. */
-    if (publication != NULL) {
-        RtlZeroMemory(publication, sizeof(*publication));
-        ExFreePoolWithTag(publication, AGXW_SUBMIT_PUBLICATION_TAG);
-    }
-    if (transaction != NULL) {
-        RtlZeroMemory(transaction, sizeof(*transaction));
-        ExFreePoolWithTag(transaction, AGXW_SUBMIT_TRANSACTION_TAG);
-    }
-    if (memory != NULL) {
-        RtlZeroMemory(memory, sizeof(*memory));
-        ExFreePoolWithTag(memory, AGXW_SUBMIT_MEMORY_TAG);
-    }
-    if (preflight != NULL) {
-        RtlZeroMemory(preflight, sizeof(*preflight));
-        ExFreePoolWithTag(preflight, AGXW_SUBMIT_PREFLIGHT_TAG);
-    }
-    if (cmdbuf != NULL) {
-        RtlZeroMemory(cmdbuf, cmdbuf_capacity);
-        ExFreePoolWithTag(cmdbuf, AGXW_SUBMIT_CMDBUF_TAG);
+    if (scratch_owned) {
+        /* Released, not freed, and deliberately NOT scrubbed here: the next
+         * claimant zeroes what it takes, so scrubbing now would zero the same
+         * 210 KiB twice per submission. Nothing outside this DDI can observe
+         * the buffers between release and the next claim. */
+        KeMemoryBarrier();
+        (void)InterlockedExchange(&adapter->SubmitScratchInUse, 0);
+    } else {
+        if (publication != NULL) {
+            RtlZeroMemory(publication, sizeof(*publication));
+            ExFreePoolWithTag(publication, AGXW_SUBMIT_PUBLICATION_TAG);
+        }
+        if (transaction != NULL) {
+            RtlZeroMemory(transaction, sizeof(*transaction));
+            ExFreePoolWithTag(transaction, AGXW_SUBMIT_TRANSACTION_TAG);
+        }
+        if (memory != NULL) {
+            RtlZeroMemory(memory, sizeof(*memory));
+            ExFreePoolWithTag(memory, AGXW_SUBMIT_MEMORY_TAG);
+        }
+        if (preflight != NULL) {
+            RtlZeroMemory(preflight, sizeof(*preflight));
+            ExFreePoolWithTag(preflight, AGXW_SUBMIT_PREFLIGHT_TAG);
+        }
+        if (cmdbuf != NULL) {
+            RtlZeroMemory(cmdbuf, cmdbuf_capacity);
+            ExFreePoolWithTag(cmdbuf, AGXW_SUBMIT_CMDBUF_TAG);
+        }
     }
     if (perf_measure) {
         LARGE_INTEGER perf_end = KeQueryPerformanceCounter(NULL);

@@ -227,8 +227,8 @@ require(
 )
 
 require(
-    "#define AGXW_PAGING_DIAGNOSTICS_VERSION 110u" in CONTRACT
-    and "sizeof(struct agxw_paging_diagnostics) == 10168" in CONTRACT
+    "#define AGXW_PAGING_DIAGNOSTICS_VERSION 111u" in CONTRACT
+    and "sizeof(struct agxw_paging_diagnostics) == 10208" in CONTRACT
     and CONTRACT.index("render_barrier_destination_barrier_stamp")
         < CONTRACT.index("tdr_recovery_attempts")
         < CONTRACT.index("tdr_recovery_restart_status")

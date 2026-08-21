@@ -1966,28 +1966,28 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
-; 0.1.722 adds scanout seeding behind AgxwDisplaySeedPolicy, and stops paying
-; for a byte-at-a-time scrub of 210 KiB on every submit teardown.
-; Seeding copies the image currently on the panel into a freshly created,
-; never-written primary before publishing it, so a content-free ownership
-; transition shows a truthful frame instead of a zeroed one. It runs per
-; composition-chain transition, roughly 52 times a session, not per frame.
-; It ships OFF, because whether it helps is itself the measurement: a
-; production miniport seeds nothing, it programs the scanout address when told
-; to and is never asked to display an uncomposed buffer. If seeding removes the
-; blank then the buffer really is uncomposed and we are being asked to show it.
-; If it does not, the composition is landing in the other storage domain, the
-; hazard Memory.c records from 0.1.615 where resolving through the VidMm alias
-; copied zero bytes over completed GPU output, and the defect is resolution.
-; Source visibility is already ruled out: VIDPN_VISIBILITY on=4 off=2 across a
-; whole boot, so DWM is not hiding the source across the rebuild.
-; The submit teardown scrubbed about 210 KiB per submission with
-; RtlSecureZeroMemory, which lowers to a byte-at-a-time volatile loop on this
-; target. Every consumer here allocates through ExAllocatePool2, which zeroes on
-; allocation by contract, so the scrub guaranteed nothing the allocator did not.
-; Two buffers were also being re-zeroed immediately after ExAllocatePool2 had
-; already zeroed them, about 48 KiB of redundant memset per submit.
-DriverVer   = 08/21/2026,0.1.722.0
+; 0.1.724 gives the DCP swap wait sub-tick granularity.
+; 0.1.723 measured what actually limits the frame rate: PresentScanout blocked
+; 41.6 ms on average and 91.2 ms at worst across 222 presents, against a 16.7 ms
+; frame period. Only one present is outstanding at a time, so that IS the frame
+; time, and it explains why cutting submit cost from 23.8 ms to 15 ms changed
+; nothing visible. Rendering was never the limit; presentation was.
+; The cause is the same tick quantization already removed from the submit path.
+; PresentScanout waits for DCP's swap-complete message by polling, and the pump
+; between polls called KeDelayExecutionThread with a 100 us request. That runs
+; on the standard kernel timer, which only fires on the system clock tick, so
+; any delay shorter than a tick rounds up to a full one. Two or three of those
+; per swap lands exactly on the measured 41.6 ms.
+; An EX_TIMER_HIGH_RESOLUTION timer signalling an event honours the requested
+; interval, so the poll converges on the swap's real latency instead of on the
+; tick. It lives at file scope, not in APPLE_DISPLAY_RTKIT_PLATFORM, because
+; that struct is embedded in AGXW_ADAPTER ahead of every crash-decoder anchor.
+; This is a stopgap. The swap-complete interrupt (D589) is fully implemented
+; here -- ISR, bounded drain ring, COMPLETION_DCPEP_D589 completion source --
+; and dormant only because DISP.asl publishes no interrupt resources unless
+; built with NTASI_ENABLE_DISPLAY_INTERRUPTS. Enabling it removes the poll
+; entirely, which is what the submit path now does and what Asahi does.
+DriverVer   = 08/21/2026,0.1.724.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

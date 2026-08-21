@@ -2429,13 +2429,44 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
                     scanout_pa, reference_kind);
                 (VOID)InterlockedIncrement(
                     &adapter->DisplayScanoutPresentAttemptCount);
-                status = adapter->DisplayScanoutInterface.PresentScanout(
-                    adapter->DisplayScanoutInterface.InterfaceHeader.Context,
-                    (mpo_state.Kind != AGXW_DISPLAY_MPO_NONE &&
-                     !mpo_state.Enabled)
-                        ? NULL
-                        : surface->Handle,
-                    &swap_id);
+                {
+                    LARGE_INTEGER present_start =
+                        KeQueryPerformanceCounter(NULL);
+                    LARGE_INTEGER present_end;
+                    LONG64 present_delta;
+
+                    status =
+                        adapter->DisplayScanoutInterface.PresentScanout(
+                            adapter->DisplayScanoutInterface
+                                .InterfaceHeader.Context,
+                            (mpo_state.Kind != AGXW_DISPLAY_MPO_NONE &&
+                             !mpo_state.Enabled)
+                                ? NULL
+                                : surface->Handle,
+                            &swap_id);
+                    present_end = KeQueryPerformanceCounter(NULL);
+                    present_delta =
+                        present_end.QuadPart - present_start.QuadPart;
+                    if (present_delta > 0) {
+                        LONG64 previous_max;
+
+                        (VOID)InterlockedExchangeAdd64(
+                            &adapter->DisplayPresentScanoutTicks,
+                            present_delta);
+                        (VOID)InterlockedIncrement64(
+                            &adapter->DisplayPresentScanoutCount);
+                        do {
+                            previous_max = InterlockedCompareExchange64(
+                                &adapter->DisplayPresentScanoutMaxTicks,
+                                0, 0);
+                            if (present_delta <= previous_max)
+                                break;
+                        } while (InterlockedCompareExchange64(
+                                     &adapter->DisplayPresentScanoutMaxTicks,
+                                     present_delta, previous_max) !=
+                                 previous_max);
+                    }
+                }
                 if (swap_id != 0u) {
                     (VOID)InterlockedIncrement(
                         &adapter->DisplayScanoutPresentSubmittedCount);

@@ -1114,6 +1114,21 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
         diagnostics.allocation_shadow_gate_wait_count =
             (uint32_t)InterlockedCompareExchange(
                 &Adapter->AllocationShadowGateWaitCount, 0, 0);
+        diagnostics.display_present_scanout_ticks =
+            (uint64_t)InterlockedCompareExchange64(
+                &Adapter->DisplayPresentScanoutTicks, 0, 0);
+        diagnostics.display_present_scanout_count =
+            (uint64_t)InterlockedCompareExchange64(
+                &Adapter->DisplayPresentScanoutCount, 0, 0);
+        diagnostics.display_present_scanout_max_ticks =
+            (uint64_t)InterlockedCompareExchange64(
+                &Adapter->DisplayPresentScanoutMaxTicks, 0, 0);
+        diagnostics.submit_scratch_hit_count =
+            (uint64_t)InterlockedCompareExchange64(
+                &Adapter->SubmitScratchHitCount, 0, 0);
+        diagnostics.submit_scratch_miss_count =
+            (uint64_t)InterlockedCompareExchange64(
+                &Adapter->SubmitScratchMissCount, 0, 0);
         diagnostics.display_seed_count =
             (uint64_t)InterlockedCompareExchange64(
                 &Adapter->DisplaySeedCount, 0, 0);

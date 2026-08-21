@@ -494,6 +494,62 @@ static const struct asi_dcp_iboot_runtime_ops AppleDisplayIbootOps = {
  */
 #define APPLE_DISPLAY_IOMFB_SPIN_STALL_US 10u
 
+/* Sub-tick wait state for the DCPEP pump, kept at file scope on purpose.
+ *
+ * It cannot live in APPLE_DISPLAY_RTKIT_PLATFORM: that struct is embedded in
+ * AGXW_ADAPTER ahead of every crash-decoder anchor, and AppleAgxWddm.h states
+ * the rule plainly, that fields are appended at the tail and anchors remain
+ * unmoved. Growing the platform would move all of them.
+ *
+ * One instance is correct here because there is exactly one DCP display
+ * complex on this part: ASI_DISP_DCP_INTERRUPT_COUNT is 5, one DART fault line
+ * and four mailbox lines, and the driver constructs one platform for it. The
+ * timer is created on first use and destroyed by the platform release. */
+static PEX_TIMER AppleDisplayDcpepPumpTimer;
+static KEVENT AppleDisplayDcpepPumpEvent;
+static volatile LONG AppleDisplayDcpepPumpTimerState;
+
+static VOID AppleDisplayDcpepPumpTimerCallback(
+    PEX_TIMER Timer, PVOID Context)
+{
+    UNREFERENCED_PARAMETER(Timer);
+    UNREFERENCED_PARAMETER(Context);
+    (VOID)KeSetEvent(&AppleDisplayDcpepPumpEvent, IO_NO_INCREMENT, FALSE);
+}
+
+/* 0 = never tried, 1 = creating, 2 = ready, 3 = unavailable. */
+static BOOLEAN AppleDisplayDcpepPumpTimerReady(VOID)
+{
+    LONG state = InterlockedCompareExchange(
+        &AppleDisplayDcpepPumpTimerState, 1, 0);
+
+    if (state == 2)
+        return TRUE;
+    if (state != 0)
+        return FALSE;
+    KeInitializeEvent(&AppleDisplayDcpepPumpEvent, SynchronizationEvent,
+                      FALSE);
+    AppleDisplayDcpepPumpTimer = ExAllocateTimer(
+        AppleDisplayDcpepPumpTimerCallback, NULL,
+        EX_TIMER_HIGH_RESOLUTION);
+    (VOID)InterlockedExchange(
+        &AppleDisplayDcpepPumpTimerState,
+        AppleDisplayDcpepPumpTimer != NULL ? 2 : 3);
+    return AppleDisplayDcpepPumpTimer != NULL;
+}
+
+VOID AppleDisplayDcpepPumpTimerTeardown(VOID)
+{
+    if (InterlockedCompareExchange(
+            &AppleDisplayDcpepPumpTimerState, 3, 2) != 2)
+        return;
+    if (AppleDisplayDcpepPumpTimer != NULL) {
+        /* Cancel and wait: the callback touches file-scope state. */
+        (VOID)ExDeleteTimer(AppleDisplayDcpepPumpTimer, TRUE, TRUE, NULL);
+        AppleDisplayDcpepPumpTimer = NULL;
+    }
+}
+
 static int AppleDisplayDcpepPump(void *Opaque)
 {
     PAPPLE_DISPLAY_RTKIT_PLATFORM Platform = Opaque;
@@ -507,10 +563,38 @@ static int AppleDisplayDcpepPump(void *Opaque)
         return 0;
     }
     Delay.QuadPart = -(LONGLONG)ASI_DCP_DCPEP_WAIT_INTERVAL_US * 10;
+    /* Sub-tick wait when the high-resolution timer is available.
+     *
+     * KeDelayExecutionThread cannot sleep for less than the system timer
+     * granularity: it rounds up. That turned this 100 us request into a full
+     * tick, and since PresentScanout cannot return until DCP reports the swap
+     * terminal, the rounding landed directly on the frame time. Measured on
+     * 0.1.723 across 222 presents: 41.6 ms mean, 91.2 ms max, against a 16.7 ms
+     * frame period.
+     *
+     * An EX_TIMER_HIGH_RESOLUTION timer signalling an event honours the
+     * requested interval, so the loop converges on the swap's real latency.
+     * PASSIVE_LEVEL only, which every caller of this pump already is. */
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL &&
+        AppleDisplayDcpepPumpTimerReady()) {
+        KeClearEvent(&AppleDisplayDcpepPumpEvent);
+        if (ExSetTimer(AppleDisplayDcpepPumpTimer, Delay.QuadPart, 0,
+                       NULL)) {
+            /* Already queued: cancel and fall through rather than wait on a
+             * completion that belongs to an earlier request. */
+            (VOID)ExCancelTimer(AppleDisplayDcpepPumpTimer, NULL);
+        } else {
+            (VOID)KeWaitForSingleObject(
+                &AppleDisplayDcpepPumpEvent, Executive, KernelMode, FALSE,
+                NULL);
+            return 0;
+        }
+    }
     return NT_SUCCESS(KeDelayExecutionThread(KernelMode, FALSE, &Delay))
                ? 0
                : -1;
 }
+
 
 static uint64_t AppleDisplayDcpepNowUs(void *Opaque)
 {
@@ -2589,6 +2673,7 @@ NTSTATUS AppleDisplayRtkitPlatformRelease(
     if (CoreStatus != ASI_DCP_RTKIT_TRANSPORT_OK) {
         return STATUS_DEVICE_BUSY;
     }
+    AppleDisplayDcpepPumpTimerTeardown();
     RtlZeroMemory(Platform, sizeof(*Platform));
     return STATUS_SUCCESS;
 }

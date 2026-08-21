@@ -1892,6 +1892,7 @@ static VOID AgxwDisplaySeedWindowRelease(PAGXW_ADAPTER Adapter)
 static VOID AgxwSubmitDirectFlushWindowRelease(PAGXW_ADAPTER Adapter)
 {
     AgxwDisplaySeedWindowRelease(Adapter);
+    AgxwSubmitScratchRelease(Adapter);
     if (Adapter == NULL || Adapter->SubmitDirectFlushMdl == NULL)
         return;
     RtlSecureZeroMemory(
@@ -1935,6 +1936,7 @@ static BOOLEAN AgxwSubmitDirectFlushWindowProvision(PAGXW_ADAPTER Adapter)
         Adapter->DisplaySeedSourceMdlBytes =
             Adapter->DisplaySeedSourceMdl != NULL ? seed_bytes : 0u;
     }
+    AgxwSubmitScratchProvision(Adapter);
     return TRUE;
 }
 

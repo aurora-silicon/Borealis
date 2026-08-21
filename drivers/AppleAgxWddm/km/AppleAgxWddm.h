@@ -878,6 +878,15 @@ typedef struct _AGXW_ADOPT_DONOR_LATCH {
  * well inside the signed CSHORT MDL.Size ceiling. */
 #define AGXW_DISPLAY_SEED_WINDOW_PAGES ((SIZE_T)64)
 
+/* Per-submission scratch pool tags. Shared rather than private to Submit.c
+ * because the preallocated set is provisioned and released alongside the other
+ * adapter-lifetime windows in AppleAgxWddmMemory.c. */
+#define AGXW_SUBMIT_CMDBUF_TAG 'BSGA'
+#define AGXW_SUBMIT_PREFLIGHT_TAG 'PSGA'
+#define AGXW_SUBMIT_MEMORY_TAG 'MSGA'
+#define AGXW_SUBMIT_TRANSACTION_TAG 'TSGA'
+#define AGXW_SUBMIT_PUBLICATION_TAG 'LSGA'
+
 #define AGXW_DISPLAY_ALLOCATION_TRACE_MAGIC 0x54414441u /* 'ADAT', LE */
 #define AGXW_DISPLAY_ALLOCATION_TRACE_VERSION 1u
 #define AGXW_DISPLAY_ALLOCATION_TRACE_VALUE_NAME \
@@ -2981,6 +2990,42 @@ typedef struct _AGXW_ADAPTER {
      * completed GPU output -- and the fix is a resolution bug, not a copy. */
     volatile LONG TunableDisplaySeedPolicy;
 
+    /* --- preallocated submit scratch, appended at the TAIL ---------------
+     * Every submission allocated five pool buffers totalling roughly 210 KiB
+     * (a 64 KiB command buffer plus the preflight, memory-plan, transaction
+     * and publication structures), had the allocator zero all of it, then
+     * freed all of it. That is five ExAllocatePool2 and five ExFreePoolWithTag
+     * per submit, on the DDI thread, at whatever rate the compositor and
+     * applications submit.
+     *
+     * One set is preallocated at StartDevice and claimed with a CAS. The
+     * claim is not a lock: a second concurrent submission simply falls back to
+     * the old pool path, so nothing serializes and the slow path stays exactly
+     * as it was. The buffers are reused rather than reallocated, so the claim
+     * zeroes what the allocator used to zero. */
+    PVOID SubmitScratchCmdbuf;
+    PVOID SubmitScratchPreflight;
+    PVOID SubmitScratchMemoryPlan;
+    PVOID SubmitScratchTransaction;
+    PVOID SubmitScratchPublication;
+    SIZE_T SubmitScratchCmdbufBytes;
+    volatile LONG SubmitScratchInUse;
+    volatile LONG64 SubmitScratchHitCount;
+    volatile LONG64 SubmitScratchMissCount;
+
+    /* --- PresentScanout wall time, appended at the TAIL ------------------
+     * The one measurement that separates a starved compositor from a blocked
+     * one. PresentScanout blocks in AppleDisplayAwaitPollingSwap until DCP
+     * confirms the swap, and that loop's pump sleeps through
+     * KeDelayExecutionThread with a 100 us request -- which rounds up to a
+     * system timer tick exactly as the submit path's 1 ms request measured
+     * 8.15 ms. With one present outstanding at a time, whatever this costs is
+     * a hard per-frame floor no amount of submit-side work can recover.
+     * Measure it before assuming it. */
+    volatile LONG64 DisplayPresentScanoutTicks;
+    volatile LONG64 DisplayPresentScanoutCount;
+    volatile LONG64 DisplayPresentScanoutMaxTicks;
+
     /* --- prior-event retirement wake, appended at the TAIL ---------------
      * Signalled when a completion commit releases a queue event slot, which is
      * the exact edge a submit blocked on prior-event retirement waits for.
@@ -3217,8 +3262,10 @@ static __forceinline BOOLEAN AgxwDiagnosticsCountersEnabled(
  * -> 0x581e8 for its interrupt-time deadline;
  * -> 0x58200 for the prior-event retirement wake;
  * -> 0x58220 for the per-slot address-set flags;
- * -> 0x58250 for the scanout seed window, census and policy knob. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x58250u,
+ * -> 0x58250 for the scanout seed window, census and policy knob;
+ * -> 0x58298 for the preallocated per-submission scratch;
+ * -> 0x582b0 for PresentScanout wall time. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x582b0u,
                 "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, CreateAllocationFailureCount) == 0x57338u,
@@ -3754,6 +3801,12 @@ VOID AgxwDereferenceDisplayAllocation(
 /* Copy the displayed image into a freshly created scanout surface so a
  * content-free ownership transition can publish truthfully instead of showing
  * a zeroed buffer. PASSIVE only; DeviceLock held. */
+/* One reusable set of the five per-submission buffers, provisioned and
+ * released with the other adapter-lifetime windows. Defined in Submit.c where
+ * the buffer types are visible. */
+VOID AgxwSubmitScratchProvision(_Inout_ PAGXW_ADAPTER Adapter);
+VOID AgxwSubmitScratchRelease(_Inout_ PAGXW_ADAPTER Adapter);
+
 NTSTATUS AgxwDisplaySeedScanoutPagesLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_reads_(PageCount) const uint64_t *SourcePages,

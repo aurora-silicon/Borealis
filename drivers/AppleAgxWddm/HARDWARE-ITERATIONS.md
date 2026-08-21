@@ -1223,3 +1223,46 @@ supersedes its implementation.
   `completion_poison=0`, `ISR entries=6817 claims=6817` with none unclaimed,
   `DISPLAY_SCANOUT presents=129/129 completions=129 abandoned=0`. Submit cost
   15.0 ms across 476 submits, in line with 0.1.721's 15.2 ms.
+
+## 0.1.723 — presentation is the frame-rate limit, measured at 41.6 ms
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz; diagnostics level 1; ABI v111/10208.
+- Change 1: preallocate the five per-submission buffers. Every submission
+  allocated roughly 210 KiB across five pool buffers, had the allocator zero
+  all of it, then freed all of it. One set is now preallocated and claimed with
+  a CAS; a losing caller falls back to the old pool path rather than waiting,
+  so nothing serializes on it.
+- Change 2: measure how long `PresentScanout` actually blocks.
+- **The measurement is the result.** `PRESENT_SCANOUT ticks=221539778 count=222
+  max=2188722`. At 24 MHz that is **41.6 ms of blocking in every present**, with
+  a 91.2 ms worst case, against a 16.7 ms frame period. Only one present is
+  outstanding at a time (`AGXW_DISPLAY_MAX_OUTSTANDING_PRESENTS` is 1), so that
+  IS the frame time. Add the 18.3 ms submit and a frame costs about 60 ms,
+  which is 16.6 fps, and the operator independently reports the desktop feeling
+  like 15 fps or less while noting that applications themselves render quickly.
+- This explains why the submit work did not show up as frame rate. Submit cost
+  fell from 23.8 ms to 15 ms across 0.1.712 to 0.1.722 and none of it was
+  visible, because presentation costs more than twice submission. Rendering was
+  never the limit.
+- Cause, and it is the same defect already removed from the submit path:
+  `PresentScanout` waits for DCP's swap-complete message by polling, and
+  `AppleDisplayDcpepPump` sleeps between polls with
+  `KeDelayExecutionThread(100 us)`. That runs on the standard kernel timer,
+  which fires only on the system clock tick, so a delay shorter than a tick
+  rounds up to a whole one. Two or three of those per swap lands precisely on
+  41.6 ms. The same function already carries a `KeStallExecutionProcessor` spin
+  mode reserved for bring-up, which is evidence the original author hit this.
+- Preallocation proof: `SUBMIT_SCRATCH hits=998 misses=0`. Every submission in
+  the window claimed the preallocated set and none fell back.
+- Otherwise clean: `poison=0`, `completion_poison=0`,
+  `DISPLAY_SCANOUT presents=222/222 completions=222 abandoned=0`,
+  `SCANOUT_FULL byte_or=0xff nonzero_pages=1450/1450`,
+  `DISPLAY_SEED policy=1 seeds=13 pages=18850 failures=0`.
+- Operator observation with seeding on, which sharpens the blank diagnosis: the
+  panel no longer blanks, it freezes on the last frame for as long as the Start
+  menu is open and resumes the instant it closes. The menu is unquestionably
+  being composed during that time, so DWM's composition is landing somewhere
+  the driver is not scanning out. That is a resolution defect rather than an
+  uncomposed buffer, and it matches the hazard `AppleAgxWddmMemory.c` records
+  from 0.1.615.

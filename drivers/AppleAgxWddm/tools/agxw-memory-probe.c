@@ -798,6 +798,16 @@ paging_diagnostics:
                        diagnostics.display_seed_pages,
                        diagnostics.display_seed_failure_count);
             }
+            if (diagnostics.version >= 111u) {
+                printf("PRESENT_SCANOUT ticks=%" PRIu64 " count=%" PRIu64
+                       " max=%" PRIu64 "\n",
+                       diagnostics.display_present_scanout_ticks,
+                       diagnostics.display_present_scanout_count,
+                       diagnostics.display_present_scanout_max_ticks);
+                printf("SUBMIT_SCRATCH hits=%" PRIu64 " misses=%" PRIu64 "\n",
+                       diagnostics.submit_scratch_hit_count,
+                       diagnostics.submit_scratch_miss_count);
+            }
         }
         if (diagnostics.version >= 36u) {
             printf("COMPLETION_POLL_WORK request=%" PRIu32

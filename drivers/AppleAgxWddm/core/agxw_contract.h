@@ -153,7 +153,7 @@ _Static_assert(sizeof(struct agxw_adapter_identity) == 48, "sizeof adapter_ident
  * public paging failure actionable without logging or registry I/O from the
  * paging callback. */
 #define AGXW_PAGING_DIAGNOSTICS_MAGIC   0x44504741u /* 'AGPD' */
-#define AGXW_PAGING_DIAGNOSTICS_VERSION 110u
+#define AGXW_PAGING_DIAGNOSTICS_VERSION 111u
 
 /* v96: small crash-resilient event rings for the first desktop frames.  A
  * compositor can fill several full-screen buffers before its first flip is
@@ -2185,6 +2185,20 @@ struct agxw_paging_diagnostics {
     uint64_t display_seed_failure_count;
     uint32_t display_seed_policy;
     uint32_t display_seed_reserved0;
+
+    /* v111: PresentScanout wall time, and whether the preallocated submit
+     * scratch is being claimed.
+     *
+     * present ticks divided by count is the per-frame floor the compositor
+     * cannot beat: PresentScanout blocks until DCP confirms the swap, and only
+     * one present is outstanding at a time. If that mean approaches a frame
+     * period the desktop is blocked, not starved, and no amount of submit-side
+     * work will raise the frame rate. */
+    uint64_t display_present_scanout_ticks;
+    uint64_t display_present_scanout_count;
+    uint64_t display_present_scanout_max_ticks;
+    uint64_t submit_scratch_hit_count;
+    uint64_t submit_scratch_miss_count;
 };
 
 /* Why AgxwCreateAllocation refused at stage AGXW_CREATE_ALLOCATION_FAILURE_ENTRY
@@ -2206,7 +2220,7 @@ struct agxw_paging_diagnostics {
 #define AGXW_SUBMIT_WALK_SITE_RETAIN_WRITE   2u
 #define AGXW_SUBMIT_WALK_SITE_RETAIN_READ    3u
 
-_Static_assert(sizeof(struct agxw_paging_diagnostics) == 10168,
+_Static_assert(sizeof(struct agxw_paging_diagnostics) == 10208,
                "sizeof paging_diagnostics");
 
 /* Why an AGXW_ALLOC_ADOPT_EXISTING CreateAllocation was refused (v51

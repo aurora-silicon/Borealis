@@ -11,13 +11,13 @@ submit = (root / "km/AppleAgxWddmSubmit.c").read_text()
 queue = (root / "km/AppleAgxWddmQueue.c").read_text()
 probe = (root / "tools/agxw-memory-probe.c").read_text()
 
-assert "AGXW_PAGING_DIAGNOSTICS_VERSION 110u" in contract
-assert "sizeof(struct agxw_paging_diagnostics) == 10168" in contract
+assert "AGXW_PAGING_DIAGNOSTICS_VERSION 111u" in contract
+assert "sizeof(struct agxw_paging_diagnostics) == 10208" in contract
 assert "submit_perf_qpc_frequency" in contract
 assert "submit_perf_writeback_ticks" in contract
 assert "SubmitPerfCalls" in header
 assert "SubmitPerfWritebackTicks" in header
-assert "sizeof(AGXW_ADAPTER) == 0x58250u" in header
+assert "sizeof(AGXW_ADAPTER) == 0x582b0u" in header
 assert "submit_perf_writeback_batch_successes" in contract
 assert "SubmitPerfWritebackBatchSuccesses" in header
 assert "submit_perf_writeback_deferred_refs" in contract
