@@ -117,7 +117,11 @@ if [[ ! -f $scratch/meson.build ]]; then
     fi
     for p in "$patch_list[@]"; do
         print "applying ${p:t}"
-        git -C "$scratch" apply --verbose "$p" || {
+        # Patch files are kept whitespace-clean even where the pinned upstream
+        # source has whitespace-only context lines. Ignore context whitespace,
+        # but still require every non-whitespace token and hunk location to
+        # match the exact pinned DXVK tree.
+        git -C "$scratch" apply --ignore-whitespace --verbose "$p" || {
             print -u2 "failed to apply ${p:t}"
             exit 2
         }
