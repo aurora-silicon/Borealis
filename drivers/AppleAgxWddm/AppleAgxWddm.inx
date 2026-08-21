@@ -1791,7 +1791,10 @@ Provider    = %ProviderString%
 ; through the pre-reserved window, shares the alias-first row copier and 50 ms
 ; deadline with the fallback route, and never enters the per-row destination
 ; mapper for the measured 81x84 update.
-DriverVer   = 08/21/2026,0.1.679.0
+; 0.1.680 fixes last-frame delivery after a bounded CDD burst: a queue-full
+; retry is consumed only after the worker releases its current flip slot, so
+; the retry cannot deterministically relatch itself and remain stranded.
+DriverVer   = 08/21/2026,0.1.680.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

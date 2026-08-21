@@ -13,6 +13,7 @@ PROBE = (ROOT / "tools/agxw-memory-probe.c").read_text()
 CONTEXT = (ROOT / "km/AppleAgxWddmContext.c").read_text()
 COMPLETION = (ROOT / "km/AppleAgxWddmCompletion.c").read_text()
 SUBMIT = (ROOT / "km/AppleAgxWddmSubmit.c").read_text()
+DISPLAY = (ROOT / "km/AppleAgxWddmDisplay.c").read_text()
 
 
 def require(condition: bool, message: str) -> None:
@@ -342,6 +343,16 @@ require("AgxwCopyDisplayAllocationToFrameBuffer(" not in virtual_cdd and
         "AgxwDisplayQueueFlipForBlt(" in virtual_cdd and
         "No CPU publish, ever." in virtual_cdd,
         "virtual CDD can still copy into the actively scanned framebuffer")
+flip_worker = DISPLAY[
+    DISPLAY.index("static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)", 100) :
+    DISPLAY.index("VOID AgxwQueueDisplayFlipWorker(")
+]
+release_pos = flip_worker.index("AgxwDisplayReleaseFlipSlot(slot);")
+pending_pos = flip_worker.index(
+    "DisplayBltFlipPendingAllocation", release_pos)
+require(release_pos < pending_pos and
+        "AgxwDisplayQueueFlipForBlt(" in flip_worker[pending_pos:],
+        "queue-full CDD retry is not consumed after the worker frees a slot")
 require("AgxwCompletionEnqueueImmediateFence(\n        Adapter, Submit->SubmissionFenceId, FALSE)" in virtual_cdd and
         "dropped frame, not evidence of a GPU MMU/engine fault" in virtual_cdd,
         "CPU-only CDD failure can still manufacture a GPU page-fault terminal")

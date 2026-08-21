@@ -2235,9 +2235,26 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
         }
         (VOID)InterlockedExchange(
             &adapter->DisplayFlipLastStatus, (LONG)status);
-        /* A slot just freed.  If a blt-driven re-present was dropped because
-         * the queue was full, deliver it now -- otherwise an idle desktop
-         * keeps whatever frame happened to win the last slot. */
+        if (deferred) {
+            /* DEFERRED_OCCLUDED is invisible to the ordinary queue helper,
+             * but a later SetAddress is still runnable and needs its own
+             * compatibility completion.  Keep draining READY generations;
+             * successful child D0 drains this worker, coalesces the complete
+             * slot set, and promotes only its newest exact generation. */
+            continue;
+        }
+        AgxwDisplayReleaseFlipSlot(slot);
+        if (view.Allocation != NULL) {
+            AgxwDereferenceDisplayAllocation(adapter, view.Allocation);
+        }
+        /* The current slot is now genuinely free.  A queue-full CDD retry
+         * performed before AgxwDisplayReleaseFlipSlot was guaranteed to see
+         * all slots busy again, relatch itself, and then remain stranded once
+         * this worker went idle.  Take the last-writer-wins request only after
+         * releasing the slot so an idle desktop's final copied frame is
+         * always publishable.  A concurrent newer CDD request either wins
+         * this exchange or occupies another slot; both outcomes preserve the
+         * newest available frame. */
         {
             HANDLE pending = (HANDLE)InterlockedExchangePointer(
                 (PVOID volatile *)&adapter->DisplayBltFlipPendingAllocation,
@@ -2253,18 +2270,6 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
                 (void)AgxwDisplayQueueFlipForBlt(
                     adapter, pending, pending_address);
             }
-        }
-        if (deferred) {
-            /* DEFERRED_OCCLUDED is invisible to the ordinary queue helper,
-             * but a later SetAddress is still runnable and needs its own
-             * compatibility completion.  Keep draining READY generations;
-             * successful child D0 drains this worker, coalesces the complete
-             * slot set, and promotes only its newest exact generation. */
-            continue;
-        }
-        AgxwDisplayReleaseFlipSlot(slot);
-        if (view.Allocation != NULL) {
-            AgxwDereferenceDisplayAllocation(adapter, view.Allocation);
         }
     }
     (VOID)InterlockedExchange(&adapter->DisplayFlipWorkQueued, 0);
