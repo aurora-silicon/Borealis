@@ -22,10 +22,10 @@ Appended after CreateTexture2DFromD3DKMTAllocation, so every existing interop
 vtable slot keeps its position. Handle ownership stays with the caller; the
 texture owns only the opened resource reference.
 ---
- src/d3d11/d3d11_interop.cpp | 55 ++++++++++++++++++++++++++++++++++++
- src/d3d11/d3d11_interop.h   |  7 ++++-
- src/dxgi/dxgi_interfaces.h  | 26 +++++++++++++++++
- 3 files changed, 87 insertions(+), 1 deletion(-)
+ src/d3d11/d3d11_interop.cpp | 54 +++++++++++++++++++++++++++++++++++++
+ src/d3d11/d3d11_interop.h   | 11 ++++++++---
+ src/dxgi/dxgi_interfaces.h  | 21 +++++++++++++++
+ 3 files changed, 83 insertions(+), 3 deletions(-)
 
 diff --git a/src/d3d11/d3d11_interop.cpp b/src/d3d11/d3d11_interop.cpp
 --- a/src/d3d11/d3d11_interop.cpp
@@ -96,15 +96,17 @@ diff --git a/src/d3d11/d3d11_interop.h b/src/d3d11/d3d11_interop.h
              const D3D11_TEXTURE2D_DESC1* pDesc,
              UINT                         hAllocation,
              ID3D11Texture2D**            ppTexture2D);
--
+-    
+-  private:
+-    
 +
 +    HRESULT STDMETHODCALLTYPE CreateTexture2DFromNtShareHandle(
 +            const D3D11_TEXTURE2D_DESC1* pDesc,
 +            HANDLE                       hNtHandle,
 +            ID3D11Texture2D**            ppTexture2D);
 +
-   private:
-
++  private:
++
      IDXGIObject* m_container;
 diff --git a/src/dxgi/dxgi_interfaces.h b/src/dxgi/dxgi_interfaces.h
 --- a/src/dxgi/dxgi_interfaces.h
