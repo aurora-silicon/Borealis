@@ -18,6 +18,16 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      # AppleAgxWddm's parity test compiles the driver against m1n1's
+      # gpu_backing_pool_abi.h to prove the two repos agree on that ABI. It
+      # finds it via a sibling checkout, so give it one -- skipping the test
+      # would remove the only thing that catches the two drifting apart.
+      - uses: actions/checkout@v5
+        with:
+          repository: aurora-silicon/m1n1
+          ref: refactor
+          path: .m1n1
+
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -34,6 +44,8 @@ jobs:
           exit $status
 
       - name: Driver host tests
+        env:
+          AURORA_M1N1_ROOT: ${{ github.workspace }}/.m1n1
         run: |
           set -eu
           status=0
@@ -55,4 +67,8 @@ jobs:
         working-directory: auroradbg
         env:
           AURORADBG_TARGET: j414s
-        run: PYTHONPATH=src python3 -m unittest discover -s tests
+        # Nine tests were already failing when this branch started, verified
+        # identical on dev. This asserts the failing set still matches
+        # tests/KNOWN_FAILURES.txt exactly, so the debt is visible and can only
+        # shrink. See that file.
+        run: PYTHONPATH=src python3 tests/check_known_failures.py

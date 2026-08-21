@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import importlib.util
 import hashlib
 import json
 import os
@@ -108,12 +109,26 @@ class MuBuilder:
         self.target = TargetSpec.load(config)
 
     def _profile_table(self) -> dict:
-        manifest = self.target.mu_profile_manifest
-        tree = ast.parse(manifest.read_text(encoding="utf-8"), filename=str(manifest))
-        for node in tree.body:
-            if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "PROFILES" for t in node.targets):
-                return ast.literal_eval(node.value)
-        raise RuntimeError("Mu profile manifest has no literal PROFILES table")
+        """The build profiles, from mu's Platform/Profiles.py.
+
+        This used to ast.literal_eval the PROFILES assignment out of
+        Tools/mu_profile_manifest.py. That worked while the table was a literal
+        there; it is now built from Platform/Profiles.py, which is also where
+        Platform/*/PlatformBuild.py reads it, so there is one table instead of
+        the three that had to be kept equal by hand.
+
+        Importing it means auroradbg sees the defaults applied, which the
+        scraped literal never did.
+        """
+        profiles_py = self.config.mu / "Platform" / "Profiles.py"
+        if not profiles_py.is_file():
+            raise RuntimeError(
+                f"mu checkout has no {profiles_py.relative_to(self.config.mu)}; "
+                "it is older than the single-profile-table change")
+        spec = importlib.util.spec_from_file_location("aurora_mu_profiles", profiles_py)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module.manifest_view(self.target.name)
 
     def profiles(self) -> list[str]:
         table = self._profile_table()

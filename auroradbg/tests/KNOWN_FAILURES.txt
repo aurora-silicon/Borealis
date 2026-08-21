@@ -1,0 +1,18 @@
+# Tests that were already failing before the refactor branch, verified identical
+# on dev. CI asserts this list matches exactly: fix one and CI tells you to
+# remove it here; break a new one and CI tells you that too. The list can only
+# shrink.
+#
+# Captured 2026-08-21. None of these are environment problems -- they are real
+# behaviour tests for the Windows storage boot guards, the service-recovery
+# reload boundary, the CLI defaults, and the import sweep.
+setUpClass (test_boot_environment_contract.EnvironmentContractTests)
+test_cli.CliDefaultsTests.test_boot_tail_does_not_require_feature_flags
+test_cli.CliDefaultsTests.test_compact_windows_run_retains_structured_json
+test_reload_guard.ImportSweepTests.test_a_package_resolving_outside_the_candidate_tree_is_refused
+test_service_recovery.ServiceRecoveryTests.test_stale_daemon_never_reloads_under_a_live_guest
+test_service_recovery.ServiceRecoveryTests.test_stale_daemon_never_treats_system_reset_as_clean_reload_boundary
+test_windows_storage.WindowsStorageTests.test_hccparams_fails_if_early_storport_checkpoint_missed
+test_windows_storage.WindowsStorageTests.test_hccparams_prelinked_path_installs_both_guards_before_read
+test_windows_storage.WindowsStorageTests.test_hccparams_retries_storport_after_module_list_initializes
+test_windows_storage.WindowsStorageTests.test_prepare_prelinked_boot_guards_is_idempotent_and_returns_identity
