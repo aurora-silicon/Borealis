@@ -275,13 +275,13 @@ virtual_submit = SUBMIT[
     SUBMIT.rindex("static NTSTATUS AgxwSubmitCommandVirtualInner(") :
     SUBMIT.index("NTSTATUS AgxwSubmitCommandVirtual(")
 ]
-require("AGXW_CDD_REJECT_DIRECT_FLIP_ONLY" in HEADER and
-        "execute_status = STATUS_NOT_SUPPORTED;" in virtual_cdd and
+require("Windows uses this bounded copy as a transition" in virtual_cdd and
+        "execute_record = TRUE;" in virtual_cdd and
         "&record->State, AGXW_CDD_DMA_STATE_FAILED" in virtual_cdd and
         "!failure_recorded &&" in virtual_cdd and
-        virtual_cdd.index("execute_status = STATUS_NOT_SUPPORTED;") <
+        virtual_cdd.index("execute_record = TRUE;") <
         virtual_cdd.index("if (execute_record) {"),
-        "virtual CDD is not dropped before the CPU copy/DeviceLock path")
+        "bounded virtual CDD transition is not admitted before execution")
 for token in (
     "Submit->Flags.Value == UINT32_C(0x2)",
     "Submit->DmaBufferSize == 0u",

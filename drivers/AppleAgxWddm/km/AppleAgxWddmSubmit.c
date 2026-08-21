@@ -4039,28 +4039,13 @@ static NTSTATUS AgxwSubmitCddPresentPacket(
                            &record->State, AGXW_CDD_DMA_STATE_FAILED,
                            AGXW_CDD_DMA_STATE_BUILT) ==
                            AGXW_CDD_DMA_STATE_BUILT) {
-                /* The unified adapter has one presentation model: render into
-                 * a runtime-visible primary and flip those same UMA pages to
-                 * DCP.  0.1.657 was captured for minutes inside the old CPU
-                 * copy at AgxwExecuteCddPresentInternal+0x38d8, holding the
-                 * DeviceLock needed by CreateDevice/CreateAllocation.  Drop
-                 * this transition frame before any allocation reference,
-                 * lock, mapping, cache flush, or copy.  The scheduler packet
-                 * still retires normally; this is never a GPU fault. */
-                execute_status = STATUS_NOT_SUPPORTED;
-                (VOID)InterlockedExchange(
-                    &record->Status, (LONG)execute_status);
-                failure_recorded = TRUE;
-                if (AgxwDiagnosticsCountersEnabled(Adapter)) {
-                    (VOID)InterlockedIncrement(
-                        &Adapter->CddPresentFailureCount);
-                    (VOID)InterlockedExchange(
-                        &Adapter->CddPresentLastStatus,
-                        (LONG)execute_status);
-                    (VOID)InterlockedExchange(
-                        &Adapter->CddPresentLastRejectReason,
-                        AGXW_CDD_REJECT_DIRECT_FLIP_ONLY);
-                }
+                /* Windows uses this bounded copy as a transition after it
+                 * withdraws a direct primary.  The executor now preflights
+                 * the shape, uses a small number of large aperture batches,
+                 * and drops work that exceeds its mapping or time budget;
+                 * admit the packet so Windows can establish the next direct
+                 * presentation chain without reviving the per-row path. */
+                execute_record = TRUE;
             }
         }
         /* Nothing executable in it: this really is the zero-length rollover

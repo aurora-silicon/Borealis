@@ -1770,8 +1770,13 @@ Provider    = %ProviderString%
 ; records the source hidden instead of leaving a withdrawn primary active.
 ; 0.1.675 completes the one-plane WDDM 2.1 MPO path from Triton's runtime
 ; callback through DCP latch to type-7/type-10 VSync retirement.
-; Diagnostics remain 2 for this bounded correctness gate.
-DriverVer   = 08/21/2026,0.1.675.0
+; 0.1.676 admits Windows' CDD transition packets through the bounded batched
+; executor: at most four 8 MiB aperture batches, a 32 MiB linear cap, and a
+; 50 ms inter-batch deadline. Unsupported shapes fail closed instead of
+; entering the former per-row mapping path. Diagnostics remain 2 for this
+; bounded correctness gate; CDD must hand back to direct presentation rather
+; than become the steady-state desktop path.
+DriverVer   = 08/21/2026,0.1.676.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
