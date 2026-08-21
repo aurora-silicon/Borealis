@@ -19,11 +19,13 @@ added = "\n".join(
     if line.startswith("+") and not line.startswith("+++")
 )
 
-require("AGX_KMT_CREATECONTEXT_SYNCHRONIZATIONONLY" in PATCH,
-        "transfer context is not synchronization-only")
-require(".pPrivateDriverData" not in added and
-        ".PrivateDriverDataSize" not in added,
-        "synchronization-only context still carries an AGX queue blob")
+require(".Flags = AGX_KMT_CREATECONTEXT_SYNCHRONIZATIONONLY" in PATCH and
+        "-.Flags = AGX_KMT_CREATECONTEXT_SYNCHRONIZATIONONLY" in
+        PATCH.replace("-      ", "-"),
+        "live-rejected SynchronizationOnly flag is not removed")
+require(".pPrivateDriverData = &priv" in PATCH and
+        ".PrivateDriverDataSize = sizeof(priv)" in PATCH,
+        "transfer context does not retain the proven private queue shape")
 require("agx_d3dkmt_fail(st);" in added,
         "context-create rejection remains silent")
 require(added.count("return vk_error(dev, VK_ERROR_DEVICE_LOST);") == 2,
@@ -49,4 +51,4 @@ for results, expected in (
     require(verdict == expected,
             f"model returned {verdict}, expected {expected}")
 
-print("empty-submit-sync: PASS (blobless sync context, authoritative transfers)")
+print("empty-submit-sync: PASS (ordinary wait/signal context, authoritative transfers)")

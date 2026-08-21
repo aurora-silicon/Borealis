@@ -1706,14 +1706,14 @@ Provider    = %ProviderString%
 ; signal and waiting five seconds on a fence that was never armed. A successful
 ; signal that still times out now records the completed value and device-
 ; removal status, separating D3D11 admission from timeline publication.
-; 0.1.661.0 repairs the synchronization transaction isolated by 0.1.660.
-; Honeykrisp's fence-only Vulkan submit requested a SynchronizationOnly WDDM
-; context with a real-queue private blob; KMD rejected the mixed shape, while
-; Honeykrisp ignored the failed transfers and returned VK_SUCCESS. KMD now
-; admits the exact blobless lightweight synchronization context, every empty-
-; submit transfer is authoritative, and Triton passes the ABI-correct numeric
-; zero for D3D11_FENCE_FLAG_NONE. CDD remains disabled.
-DriverVer   = 08/20/2026,0.1.661.0
+; 0.1.662.0 follows the live 0.1.661 callback result instead of guessing at a
+; KMD contract: D3D's runtime rejected SynchronizationOnly with 0x88760870
+; before DxgkDdiCreateContext ran. The transfer queue is now an ordinary
+; private-backed virtual context, which is the same runtime/KMD shape already
+; proven by every Honeykrisp render queue; it still submits no DMA and carries
+; only ordered GPU wait/signal operations. Transfer failures remain fatal and
+; the D3D11 fence NONE wire value remains zero. CDD remains disabled.
+DriverVer   = 08/20/2026,0.1.662.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

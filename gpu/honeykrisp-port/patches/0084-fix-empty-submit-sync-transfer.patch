@@ -4,40 +4,33 @@ Date: Thu, 20 Aug 2026 23:40:00 -0400
 Subject: [PATCH] hk: make empty-submit synchronization authoritative
 
 An empty Vulkan submit is not optional work: DXVK uses it to publish D3D11
-fence signals after all earlier queue work. The D3DKMT transfer context was
-created with SynchronizationOnly while also passing the private blob reserved
-for a real AGX queue. AppleAgxWddm rejected that mixed shape, but
-queue_submit_empty ignored both transfer failures and returned VK_SUCCESS.
+fence signals after all earlier queue work. Honeykrisp asked the D3D runtime
+for a SynchronizationOnly context, but the runtime callback rejected that
+shape before AppleAgxWddm's CreateContext DDI ran. queue_submit_empty then
+ignored both failed transfers and returned VK_SUCCESS.
 
-Create the exact blobless SynchronizationOnly context, name a failed context
-callback through the existing D3DKMT failure path, and fail the Vulkan submit
-if any wait or signal transfer fails.
+Use the ordinary private-backed virtual context shape already proven for every
+Honeykrisp queue. It submits no DMA and carries only the ordered WDDM GPU wait
+and signal operations, but unlike SynchronizationOnly it survives the runtime
+callback. Name a failed context callback through the existing D3DKMT failure
+path, and fail the Vulkan submit if any transfer fails.
 ---
- src/asahi/lib/agx_sync_d3dkmt.c | 15 +++++----------
+ src/asahi/lib/agx_sync_d3dkmt.c |  7 +++++--
  src/asahi/vulkan/hk_queue.c     | 13 ++++++++-----
- 2 files changed, 13 insertions(+), 15 deletions(-)
+ 2 files changed, 13 insertions(+), 7 deletions(-)
 
 diff --git a/src/asahi/lib/agx_sync_d3dkmt.c b/src/asahi/lib/agx_sync_d3dkmt.c
 index f1e8ccc..e9eba5b 100644
 --- a/src/asahi/lib/agx_sync_d3dkmt.c
 +++ b/src/asahi/lib/agx_sync_d3dkmt.c
-@@ -536,23 +536,18 @@ xfer_context(struct agx_d3dkmt_winsys *ws)
-    if (ws->xfer_ctx != 0)
-       return ws->xfer_ctx;
- 
--   struct agxw_context_private priv = {
--      .version = AGXW_CONTEXT_PRIVATE_VERSION,
--      .struct_size = sizeof(priv),
--      .priority = AGXW_PRIORITY_MEDIUM,
--   };
--
+@@ -545,14 +545,16 @@ xfer_context(struct agx_d3dkmt_winsys *ws)
     struct agx_kmt_createcontextvirtual create = {
        .hDevice = ws->device,
        .NodeOrdinal = ws->policy.node_ordinal,
        .EngineAffinity = 1,
-       .Flags = AGX_KMT_CREATECONTEXT_SYNCHRONIZATIONONLY,
--      .pPrivateDriverData = &priv,
--      .PrivateDriverDataSize = sizeof(priv),
+-      .Flags = AGX_KMT_CREATECONTEXT_SYNCHRONIZATIONONLY,
+       .pPrivateDriverData = &priv,
+       .PrivateDriverDataSize = sizeof(priv),
     };
  
 -   if (!AGX_KMT_SUCCESS(ws->fns.CreateContextVirtual(&create)))
