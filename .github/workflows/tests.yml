@@ -85,6 +85,11 @@ jobs:
         with:
           python-version: '3.12'
 
+      # test_introspection and test_windows_debug_preload import m1n1.proxy to
+      # build the method catalog, which needs construct and pyserial.
+      - name: Install m1n1's python dependencies
+        run: python3 -m pip install -r ws/m1n1/requirements.txt
+
       - name: Unit tests
         working-directory: ws/AuroraSilicon/auroradbg
         env:
