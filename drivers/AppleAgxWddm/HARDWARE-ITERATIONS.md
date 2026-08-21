@@ -696,3 +696,38 @@ supersedes its implementation.
 - Preserved evidence:
   `build/gputriage/live707-baseline-paging.txt` and
   `build/gputriage/live707-triangle-final-paging.txt`.
+
+## 0.1.708 — physical-key traversal still does not form writeback runs
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole package `oem303.inf`; boot-time bind; devnode
+  `CM_PROB_NONE`; diagnostics level 1; paging diagnostics ABI v103/9944.
+- KMD SHA-256:
+  `6F3D3AF651C8F6BA1DDCEE29D4D9DC33B2BE08F4419A510ED722902201E9B1C3`
+- First-boot rejection: desktop startup finalized 220,400 references in
+  293,899,932 QPC ticks (12.25 seconds), Windows invoked TDR, and retained
+  firmware restart failed at stage 21 with `STATUS_DEVICE_HARDWARE_ERROR`.
+  The adapter was poisoned before the controlled task, so its immediate
+  `D3D11CreateDeviceAndSwapChain` failure is not a benchmark result.
+- Clean-retry result: the identical binary completed the exact 600-frame task
+  in 52.295 seconds (11.47 fps), with zero paging failure, TDR, poison,
+  completion poison, KICK failure, outstanding fence, or teardown failure.
+  Direct scanout completed 141 exact DCP presents and all six eligible cached
+  display surfaces retired.
+- Performance verdict: the intended batch still did not engage. The controlled
+  delta finalized 166,750 references in 170,961,820 QPC ticks, or 1,025 ticks /
+  42.7 microseconds per page at 24 MHz, statistically the same per-page cost as
+  0.1.706 and 0.1.707. The physical-address hash is a correct deduplication key,
+  but physical adjacency is not a reliable proxy for consecutive allocation
+  page order on this workload. The faster wall time is therefore not evidence
+  for the proposed mechanism.
+- Required correction: preserve an ordered writeback sidecar when references
+  are retained, keep the physical hash for deduplication, and form batches from
+  consecutive allocation/page-index entries. Batch success/fallback counters
+  must prove the fast path on hardware; the per-page publisher remains the
+  exact failure fallback.
+- Preserved evidence:
+  `build/gputriage/live708-baseline-paging.txt` (poisoned first boot),
+  `build/gputriage/live708-retry-baseline-paging.txt`, and
+  `build/gputriage/live708-triangle-final-paging.txt`.
