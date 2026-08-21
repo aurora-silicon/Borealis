@@ -764,3 +764,44 @@ supersedes its implementation.
 - Preserved evidence:
   `build/gputriage/live709-baseline-paging.txt` and
   `build/gputriage/live709-triangle-final-paging.txt`.
+
+## 0.1.710 — canonical direct scanout works; presentation is now limiting
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole package `oem303.inf`; boot-time bind; devnode
+  `CM_PROB_NONE`; diagnostics level 1; paging diagnostics ABI v105/9992.
+- KMD SHA-256:
+  `E4F75A1AEE7887124CD25355D6DE011FCC4AFB0B0C212613449BA67C3DA8B110`
+- Controlled result: the same interactive-session 600-frame task returned
+  success in 47.421 seconds (12.65 fps), versus 50.931 seconds (11.78 fps) on
+  0.1.709. There were zero paging failures, TDRs, poison events, KICK failures,
+  outstanding fences, allocation failures, or CDD presents.
+- Mechanism proof: the controlled delta terminalized 76,954 write references
+  in only 118,147 QPC ticks (4.92 ms total). Of those, 76,850 direct-primary
+  references used canonical backing and only 104 ordinary CPU-visible
+  references copied. The previous 23.7 MiB-per-frame direct-primary publish is
+  gone. Direct DCP scanout remained active and exact; the boot advanced through
+  more than 900 successful fullscreen flips without a reject or uncertain
+  completion.
+- Stability/lifetime result: Windows Terminal and Notepad opened together while
+  Edge remained on its normally registered Aurora D3D11/DXVK/Honeykrisp stack.
+  DWM, Explorer, Terminal, Notepad, and Edge remained responsive. Closing the
+  two test apps reduced active allocations from 1,444 to 1,117, UAT states
+  from 36 to 26, shadow records from 217 to 185, leases from 651 to 519, and
+  leased pages from 16,603 to 14,535. Pending destroy stayed zero; all queue
+  destroys succeeded and no firmware fault appeared.
+- Performance verdict: canonical display completion is proven but is not the
+  remaining frame-rate limit. Across the controlled run, all 900 KMD submits
+  consumed 157,544,501 QPC ticks (6.56 seconds) and read synchronization used
+  56,442,652 ticks (2.35 seconds), leaving about 40.9 seconds outside KMD
+  submission. The 600 redirected app presents produced only 16 new physical
+  compositor flips. The next iteration must attribute and remove the
+  redirected-present/compositor serialization without weakening allocation
+  ordering; reverting canonical backing or re-entering CDD is not justified.
+- Preserved evidence:
+  `build/gputriage/live710-triangle-baseline-paging.txt`,
+  `build/gputriage/live710-triangle-interactive-run.txt`,
+  `build/gputriage/live710-triangle-final-paging.txt`,
+  `build/gputriage/live710-apps-open-paging.txt`, and
+  `build/gputriage/live710-apps-killed-paging.txt`.
