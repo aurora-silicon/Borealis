@@ -254,9 +254,12 @@ ntasi_nt_image_parse(const uint8_t *base, uint32_t size, uint64_t base_va,
         if (s->size != 0u && !ntasi_image_readable(out, s->rva, s->size)) {
             return NTASI_NT_RESOLVE_TRUNCATED;
         }
-        s->executable = (characteristics & NTASI_SCN_MEM_EXECUTE) != 0u ? 1u
-                                                                        : 0u;
-        s->writable = (characteristics & NTASI_SCN_MEM_WRITE) != 0u ? 1u : 0u;
+        /* These are 1-bit fields; the 1u/0u literals are unsigned int, which
+         * GCC reports as a narrowing conversion. */
+        s->executable =
+            (unsigned char)((characteristics & NTASI_SCN_MEM_EXECUTE) != 0u);
+        s->writable =
+            (unsigned char)((characteristics & NTASI_SCN_MEM_WRITE) != 0u);
         s->pageable = (ntasi_name_has_page_prefix(s->name) &&
                        !ntasi_name_is_pagelk(s->name))
                           ? 1u

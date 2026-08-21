@@ -176,9 +176,8 @@ static void recompute_surface_retirement(struct asi_disp_swap_tracker *tracker)
 
         if (surface->used == 0)
             continue;
-        surface->retired = surface->token == tracker->active_surface_token
-                               ? 0u
-                               : 1u;
+        surface->retired =
+            (uint8_t)(surface->token != tracker->active_surface_token);
         for (j = 0; j < ASI_DISP_SWAP_MAX_TRACKED; j++) {
             if (record_holds_surface(&tracker->records[j], surface->token)) {
                 surface->retired = 0;

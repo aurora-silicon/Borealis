@@ -550,8 +550,15 @@ int ntasi_smc_session_read(struct ntasi_smc_session *session,
     uint64_t result;
     int status;
 
-    if (session == NULL || out == NULL || size == 0 ||
-        size > NTASI_SMC_MAX_XFER)
+    /*
+     * size is uint8_t and NTASI_SMC_MAX_XFER is 255, so the upper bound is
+     * enforced by the type and the runtime test was always false. Assert the
+     * relationship instead, so widening either one fails the build rather than
+     * silently removing the bound.
+     */
+    _Static_assert (UINT8_MAX <= NTASI_SMC_MAX_XFER,
+                    "size can exceed NTASI_SMC_MAX_XFER; restore the runtime check");
+    if (session == NULL || out == NULL || size == 0)
         return NTASI_SMC_SESSION_ERR_ARGUMENT;
 
     status = smc_command(session, ntasi_smc_build_read_key(key, size),

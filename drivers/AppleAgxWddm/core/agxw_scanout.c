@@ -117,14 +117,11 @@ int agxw_scanout_policy_from_caps(const void *caps, uint32_t reply_bytes,
      * buffer left the panel, and generation retirement with no completions
      * never advances.
      */
-    out_policy->requires_quiesce_for_retirement =
-        (retirement_model == AGXW_SCANOUT_RETIREMENT_COMPLETION_GENERATION) ? 0u
-                                                                            : 1u;
+    out_policy->requires_quiesce_for_retirement = (uint8_t)(
+        retirement_model != AGXW_SCANOUT_RETIREMENT_COMPLETION_GENERATION);
     out_policy->may_double_buffer =
-        (out_policy->has_present_completion &&
-         !out_policy->requires_quiesce_for_retirement)
-            ? 1u
-            : 0u;
+        (uint8_t)(out_policy->has_present_completion &&
+                  !out_policy->requires_quiesce_for_retirement);
 
     /*
      * Only a POSITIVE statement of PASSIVE_LEVEL relaxes this -- and a zero in
@@ -137,10 +134,8 @@ int agxw_scanout_policy_from_caps(const void *caps, uint32_t reply_bytes,
      * above) or full-length-but-empty (here), which the host tests check
      * directly -- they caught this exact inconsistency.
      */
-    out_policy->completion_may_be_dispatch_level =
-        (out_policy->has_present_completion && max_irql <= AGXW_KIRQL_PASSIVE)
-            ? 0u
-            : 1u;
+    out_policy->completion_may_be_dispatch_level = (uint8_t)(
+        !(out_policy->has_present_completion && max_irql <= AGXW_KIRQL_PASSIVE));
 
     out_policy->max_outstanding_presents =
         (max_outstanding == 0) ? 1u : max_outstanding;

@@ -826,8 +826,7 @@ int ntasi_agx_submission_materialize_ex(
     const struct ntasi_agx_submission_binding_set *bindings,
     const struct ntasi_agx_queue_reservation *reservation,
     const struct ntasi_agx_submission_queue_resources *resources,
-    const struct ntasi_agx_submission_user_timestamps
-        user_timestamps[NTASI_AGX_SUBMIT_MAX_HW_COMMANDS],
+    const struct ntasi_agx_submission_user_timestamps *user_timestamps,
     const uint32_t scene_slot[NTASI_AGX_SUBMIT_MAX_HW_COMMANDS],
     struct ntasi_agx_submission_materialized *out,
     struct ntasi_agx_submission_materialize_diag *diag)
@@ -867,11 +866,11 @@ int ntasi_agx_submission_materialize(
     const struct ntasi_agx_submission_binding_set *bindings,
     const struct ntasi_agx_queue_reservation *reservation,
     const struct ntasi_agx_submission_queue_resources *resources,
-    const struct ntasi_agx_submission_user_timestamps *timestamps,
+    const struct ntasi_agx_submission_user_timestamps *user_timestamps,
     const uint32_t scene_slot[NTASI_AGX_SUBMIT_MAX_HW_COMMANDS],
     struct ntasi_agx_submission_materialized *out)
 {
     return ntasi_agx_submission_materialize_ex(
-        submit, memory, bindings, reservation, resources, timestamps,
+        submit, memory, bindings, reservation, resources, user_timestamps,
         scene_slot, out, NULL);
 }

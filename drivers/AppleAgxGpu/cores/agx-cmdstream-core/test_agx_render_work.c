@@ -399,7 +399,7 @@ static void test_vertex_single_cluster_partition(void)
     check(get_u64le(work + NTASI_AGX_G14X_VTX_REGISTERS + 14u * 12u + 4u) ==
                   scene.preempt_dva + 0x540 &&
               get_u64le(work + NTASI_AGX_G14X_VTX_REGISTERS + 17u * 12u + 4u) ==
-                  (scene.preempt_dva + 0x540 + 0x280 |
+                  ((scene.preempt_dva + 0x540 + 0x280) |
                    UINT64_C(0x0004000000000000)),
           "single-cluster preempt2/preempt3 offsets use one allocation slice");
 }

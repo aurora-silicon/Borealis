@@ -17,6 +17,16 @@ CFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic
 #   overlay_smoke_test.c.
 CFLAGS += -Wno-c23-extensions -Wno-gnu-include-next
 
+# Those two are clang spellings. GCC rejects unknown -Wno- options only when
+# another diagnostic fires, so they are harmless there, but it needs its own
+# opt-out: it reports the same two things (asahi_drm.h's #include_next, and the
+# uapi enum that exceeds int) as -Wpedantic errors. Both are in third-party
+# headers we do not control, so drop -Wpedantic for this suite under GCC and
+# keep it everywhere else.
+ifeq ($(shell $(CC) --version 2>/dev/null | grep -c '^gcc'),1)
+CFLAGS += -Wno-pedantic
+endif
+
 # Sibling seam reused, not reimplemented: kmd-uapi-core is Side B (our
 # transcription) and also supplies ntasi_kmd_uapi_cmd_to_ctl()'s
 # implementation under test. Relative -I / source reference, matching the

@@ -464,9 +464,16 @@ static bool isp_buflist_entry_span(size_t raw_len, uint32_t index, size_t *offse
 {
     size_t base;
 
+    /*
+     * index is uint32_t, so on a 64-bit host this product cannot overflow and
+     * GCC reports the test as always false. It is a real guard on a 32-bit
+     * host, so compile it where it can fire rather than deleting it.
+     */
+#if (SIZE_MAX / NTASI_ISP_BUFLIST_ENTRY_SIZE) < UINT32_MAX
     if ((size_t)index > (SIZE_MAX - NTASI_ISP_BUFLIST_HEADER_SIZE) /
                             NTASI_ISP_BUFLIST_ENTRY_SIZE)
         return false;
+#endif
 
     base = NTASI_ISP_BUFLIST_HEADER_SIZE +
            (size_t)index * NTASI_ISP_BUFLIST_ENTRY_SIZE;

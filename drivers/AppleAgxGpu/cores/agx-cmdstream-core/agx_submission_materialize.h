@@ -135,8 +135,11 @@ int ntasi_agx_submission_materialize(
     const struct ntasi_agx_submission_binding_set *bindings,
     const struct ntasi_agx_queue_reservation *reservation,
     const struct ntasi_agx_submission_queue_resources *resources,
-    const struct ntasi_agx_submission_user_timestamps
-        user_timestamps[NTASI_AGX_SUBMIT_MAX_HW_COMMANDS],
+    /* Pointer, not [NTASI_AGX_SUBMIT_MAX_HW_COMMANDS]. GCC treats the array
+     * bound as a guarantee and reports callers that pass a shorter run as
+     * reading past the end; the parameter is really "however many commands
+     * this submission has". */
+    const struct ntasi_agx_submission_user_timestamps *user_timestamps,
     const uint32_t scene_slot[NTASI_AGX_SUBMIT_MAX_HW_COMMANDS],
     struct ntasi_agx_submission_materialized *out);
 

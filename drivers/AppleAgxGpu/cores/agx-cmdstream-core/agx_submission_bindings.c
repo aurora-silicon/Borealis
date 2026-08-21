@@ -226,8 +226,8 @@ static int validate_plan(
                 return NTASI_AGX_SUBMISSION_BINDINGS_ERR_MISMATCH;
         }
         if (global_role(plan, i,
-                        ((command->explicit_barrier_mask & 1u) != 0) +
-                        ((command->explicit_barrier_mask & 2u) != 0),
+                        (uint32_t)(((command->explicit_barrier_mask & 1u) != 0) +
+                                   ((command->explicit_barrier_mask & 2u) != 0)),
                         NTASI_AGX_MEMORY_COMPUTE_WORK)) {
             rc = validate_compute_shape(plan, i);
         } else {
