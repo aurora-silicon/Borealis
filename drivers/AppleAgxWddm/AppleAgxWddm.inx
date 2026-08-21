@@ -1825,7 +1825,10 @@ Provider    = %ProviderString%
 ; 0.1.694 applied the exact-host rule to every spelling of each depth cast set.
 ; 0.1.695 narrows it to the typeless resource parent plus typed DSV, excluding
 ; read-only depth/stencil views as required by the live WDDM finalization gate.
-DriverVer   = 08/21/2026,0.1.695.0
+; 0.1.696 gives cached fallback allocations chunked elastic CPU views before
+; any noncached spill, and confines the spill to the head outside the direct
+; scanout reserve. This removes the 64 MiB MDL ceiling and primary starvation.
+DriverVer   = 08/21/2026,0.1.696.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

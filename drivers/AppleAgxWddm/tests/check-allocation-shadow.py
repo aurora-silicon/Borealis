@@ -158,6 +158,13 @@ require(
     and fallback_provision.count("AgxwBackingPoolLease(") == 2
     and "if (block->PoolCacheType == MmCached)" in fallback_provision
     and "AgxwBackingPoolElasticAllocateLocked(" in fallback_provision
+    and "block->ElasticCpuPages" in fallback_provision
+    and "block->PhysicalPages, &lease_cpu," in fallback_provision
+    and "block->ElasticCpuPages);" in fallback_provision
+    and fallback_provision.index("AgxwBackingPoolElasticAllocateLocked(")
+    < fallback_provision.rindex("AgxwBackingPoolLease(")
+    and "block->PoolCacheType, FALSE" in fallback_provision
+    and "MmNonCached, FALSE" in fallback_provision
     and "block->PoolLeaseActive = TRUE" in fallback_provision
     and "block->PoolFirstPage" in fallback_provision
     and "Adapter->BackingPoolHeader.data_base" in fallback_provision
@@ -168,7 +175,7 @@ require(
     and "MmAllocatePagesForMdl" not in fallback_provision
     and "MmAllocateMappingAddress" not in fallback_provision
     and "IoAllocateMdl(" not in fallback_provision,
-    "allocation admission lacks one-range AGBP leasing, cached spill, or synthetic leaf MDLs",
+    "allocation admission lacks elastic-first cached backing, reserved noncached scanout capacity, or synthetic leaf MDLs",
 )
 primary_reserve = MEMORY[
     MEMORY.index("static NTSTATUS AgxwMemoryPrimaryArenaReserve(") :

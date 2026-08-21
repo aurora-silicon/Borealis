@@ -175,12 +175,29 @@ kernel_allocate = function_body(
 kernel_release = function_body(
     MEMORY, "AgxwBackingPoolReleaseKernelLocked"
 )
+lease_locked = function_body(MEMORY, "AgxwBackingPoolLeaseLocked")
+elastic_allocate = function_body(
+    MEMORY, "AgxwBackingPoolElasticAllocateLocked"
+)
 require(
     "AgxwBackingPoolLeaseLocked(" in kernel_allocate
     and "MmInitializeMdl(" in kernel_allocate
     and "MDL_PAGES_LOCKED" in kernel_allocate
     and "AgxwBackingPoolReleaseLocked(" in kernel_release,
     "firmware/RTKit/queue backing must use one adapter-owned range lease",
+)
+require(
+    "CacheType == MmCached && AllowCachedSpill" in lease_locked
+    and "spill_first + spillable_pages - PageCount" in lease_locked,
+    "cached spill must be explicit and remain outside the noncached donor reserve",
+)
+require(
+    "BOOLEAN page_mapped = CpuPages != NULL" in elastic_allocate
+    and "if (page_mapped)" in elastic_allocate
+    and "CpuPages[native_index]" in elastic_allocate
+    and "if (!page_mapped)" in elastic_allocate
+    and "MmMapLockedPagesSpecifyCache(" in elastic_allocate,
+    "elastic backing must support per-native-page CPU views beyond the MDL size ceiling",
 )
 for source_name in (
     "AppleAgxWddmQueue.c",

@@ -161,6 +161,7 @@ typedef struct _AGXW_ALLOCATION_FALLBACK_BLOCK {
     PVOID AliasMdlStorage;
     PVOID BackingMdlStorage;
     uint64_t *PhysicalPages;
+    PVOID *ElasticCpuPages;
     PAGXW_ADAPTER Adapter;
     ULONG PoolFirstPage;
     PVOID PoolCpuAddress;
@@ -698,7 +699,8 @@ static BOOLEAN AgxwBackingPoolCacheClass(
 
 static NTSTATUS AgxwBackingPoolLeaseLocked(
     PAGXW_ADAPTER Adapter, ULONG PageCount,
-    MEMORY_CACHING_TYPE CacheType, ULONG *FirstPage, PVOID *CpuAddress)
+    MEMORY_CACHING_TYPE CacheType, BOOLEAN AllowCachedSpill,
+    ULONG *FirstPage, PVOID *CpuAddress)
 {
     ULONG first;
     ULONG zone_first;
@@ -740,7 +742,7 @@ static NTSTATUS AgxwBackingPoolLeaseLocked(
          */
         BOOLEAN spilled = FALSE;
 
-        if (CacheType == MmCached) {
+        if (CacheType == MmCached && AllowCachedSpill) {
             ULONG spill_first = AGXW_BACKING_POOL_NONCACHED_FIRST_PAGE;
             ULONG spill_pages = AGXW_BACKING_POOL_NONCACHED_PAGE_COUNT;
             /* The cached->noncached spill may consume only the HEAD of the
@@ -762,7 +764,7 @@ static NTSTATUS AgxwBackingPoolLeaseLocked(
                 first = RtlFindClearBits(
                     &Adapter->BackingPoolBitmap, PageCount, spill_first);
                 if (first != 0xffffffffu && first >= spill_first &&
-                    first <= spill_first + spill_pages - PageCount) {
+                    first <= spill_first + spillable_pages - PageCount) {
                     zone_first = spill_first;
                     zone_pages = spill_pages;
                     zone_data = Adapter->BackingPoolNonCachedData;
@@ -825,13 +827,15 @@ static NTSTATUS AgxwBackingPoolLeaseLocked(
 
 static NTSTATUS AgxwBackingPoolLease(
     PAGXW_ADAPTER Adapter, ULONG PageCount,
-    MEMORY_CACHING_TYPE CacheType, ULONG *FirstPage, PVOID *CpuAddress)
+    MEMORY_CACHING_TYPE CacheType, BOOLEAN AllowCachedSpill,
+    ULONG *FirstPage, PVOID *CpuAddress)
 {
     NTSTATUS status;
 
     AgxwMemoryLock(Adapter);
     status = AgxwBackingPoolLeaseLocked(
-        Adapter, PageCount, CacheType, FirstPage, CpuAddress);
+        Adapter, PageCount, CacheType, AllowCachedSpill,
+        FirstPage, CpuAddress);
     AgxwMemoryUnlock(Adapter);
     return status;
 }
@@ -947,15 +951,17 @@ static SIZE_T AgxwBackingPoolKernelMdlSize(SIZE_T Size)
  *
  * Allocates NativePages 16 KiB pages from contiguous system memory in modest
  * chunks -- contiguity is only required WITHIN a UAT page -- fills
- * PhysicalPages with the per-page physical bases, and maps the whole set as one
- * contiguous system range through Mdl.  The record is retained on the adapter
- * so the free path can find it by mapped address.
+ * PhysicalPages with the per-page physical bases.  Kernel allocations request
+ * one contiguous system VA through Mdl; fallback blocks instead request a CPU
+ * pointer for every native page, avoiding the 16-bit MDL Size ceiling.  The
+ * record is retained on the adapter so the free path can find it by its first
+ * mapped address.
  *
  * CACHED only: a noncached system allocation would leave a cached linear-map
  * alias behind, the ARM64 hazard the carveout exists to avoid. */
 static NTSTATUS AgxwBackingPoolElasticAllocateLocked(
     PAGXW_ADAPTER Adapter, SIZE_T NativePages, PMDL CallerMdl,
-    uint64_t *PhysicalPages, PVOID *CpuAddress)
+    uint64_t *PhysicalPages, PVOID *CpuAddress, PVOID *CpuPages)
 {
     /* The mapping MDL is allocated here and owned by the record.
      *
@@ -979,20 +985,25 @@ static NTSTATUS AgxwBackingPoolElasticAllocateLocked(
     PHYSICAL_ADDRESS boundary;
     PPFN_NUMBER pfns;
     PVOID mapped = NULL;
+    BOOLEAN page_mapped = CpuPages != NULL;
 
     if (Adapter == NULL || PhysicalPages == NULL ||
         CpuAddress == NULL || NativePages == 0u ||
+        (page_mapped && CallerMdl != NULL) ||
         KeGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_INVALID_PARAMETER;
     *CpuAddress = NULL;
+    if (page_mapped)
+        RtlZeroMemory(CpuPages, NativePages * sizeof(*CpuPages));
     /* The caller may supply the MDL it will keep in its own record -- the
      * mapping and the recorded MDL MUST be the same object, or later
      * KeFlushIoBuffers calls run against an MDL with no PFN vector and fault on
      * the mapped view (measured: KiDispatchException with
      * far=0xfffff7da40005000, unwind failure, recursive dispatch, stack blown).
      * The block path cannot supply one -- its storage is an array of per-record
-     * MDLs -- so NULL means "allocate and own it". */
-    if (Mdl == NULL) {
+     * MDLs -- and instead supplies CpuPages.  NULL means "allocate and own one"
+     * only for the contiguous-VA mode. */
+    if (Mdl == NULL && !page_mapped) {
         mdl_bytes = AgxwBackingPoolKernelMdlSize(
             NativePages * NTASI_AGX_BO_UAT_PAGE_SIZE);
         if (mdl_bytes == 0u)
@@ -1024,9 +1035,13 @@ static NTSTATUS AgxwBackingPoolElasticAllocateLocked(
     }
     record->ChunkBytes = chunk_bytes + NTASI_AGX_BO_UAT_PAGE_SIZE;
     record->ChunkCount = 0u;
-    MmInitializeMdl(
-        Mdl, NULL, (ULONG)(NativePages * NTASI_AGX_BO_UAT_PAGE_SIZE));
-    pfns = MmGetMdlPfnArray(Mdl);
+    if (!page_mapped) {
+        MmInitializeMdl(
+            Mdl, NULL, (ULONG)(NativePages * NTASI_AGX_BO_UAT_PAGE_SIZE));
+        pfns = MmGetMdlPfnArray(Mdl);
+    } else {
+        pfns = NULL;
+    }
     for (chunk_index = 0u; chunk_index < chunk_count; chunk_index++) {
         SIZE_T pages_here = NativePages - chunk_index * chunk_pages;
         PHYSICAL_ADDRESS raw_physical;
@@ -1057,9 +1072,18 @@ static NTSTATUS AgxwBackingPoolElasticAllocateLocked(
                 aligned_physical +
                 (uint64_t)page_in_chunk * NTASI_AGX_BO_UAT_PAGE_SIZE;
             SIZE_T sub;
+            SIZE_T aligned_offset =
+                (SIZE_T)(aligned_physical -
+                         (uint64_t)raw_physical.QuadPart);
 
             PhysicalPages[native_index] = page_physical;
+            if (page_mapped) {
+                CpuPages[native_index] =
+                    (PUCHAR)raw + aligned_offset +
+                    page_in_chunk * NTASI_AGX_BO_UAT_PAGE_SIZE;
+            }
             for (sub = 0u;
+                 !page_mapped &&
                  sub < NTASI_AGX_BO_UAT_PAGE_SIZE / PAGE_SIZE; sub++) {
                 SIZE_T windows_index =
                     native_index *
@@ -1070,13 +1094,17 @@ static NTSTATUS AgxwBackingPoolElasticAllocateLocked(
             }
         }
     }
-    Mdl->MdlFlags |= MDL_PAGES_LOCKED;
-    mapped = MmMapLockedPagesSpecifyCache(
-        Mdl, KernelMode, MmCached, NULL, FALSE,
-        NormalPagePriority | MdlMappingNoExecute);
-    if (mapped == NULL) {
-        (VOID)InterlockedIncrement(&Adapter->BackingPoolElasticFailures);
-        goto fail;
+    if (page_mapped) {
+        mapped = CpuPages[0];
+    } else {
+        Mdl->MdlFlags |= MDL_PAGES_LOCKED;
+        mapped = MmMapLockedPagesSpecifyCache(
+            Mdl, KernelMode, MmCached, NULL, FALSE,
+            NormalPagePriority | MdlMappingNoExecute);
+        if (mapped == NULL) {
+            (VOID)InterlockedIncrement(&Adapter->BackingPoolElasticFailures);
+            goto fail;
+        }
     }
     record->CpuAddress = mapped;
     record->Mdl = Mdl;
@@ -1120,7 +1148,8 @@ static BOOLEAN AgxwBackingPoolElasticReleaseLocked(
         if (record->CpuAddress != CpuAddress)
             continue;
         RemoveEntryList(&record->Link);
-        MmUnmapLockedPages(record->CpuAddress, record->Mdl);
+        if (record->Mdl != NULL)
+            MmUnmapLockedPages(record->CpuAddress, record->Mdl);
         for (chunk = 0u; chunk < record->ChunkCount; chunk++)
             MmFreeContiguousMemorySpecifyCache(
                 record->Chunks[chunk], record->ChunkBytes, MmCached);
@@ -1185,7 +1214,7 @@ NTSTATUS AgxwBackingPoolAllocateKernelLocked(
     RtlZeroMemory(
         physical_pages, native_pages * sizeof(*physical_pages));
     status = AgxwBackingPoolLeaseLocked(
-        Adapter, (ULONG)native_pages, CacheType,
+        Adapter, (ULONG)native_pages, CacheType, TRUE,
         &first_page, &cpu_address);
     if (NT_SUCCESS(status)) {
         physical_base = Adapter->BackingPoolHeader.data_base +
@@ -1198,7 +1227,7 @@ NTSTATUS AgxwBackingPoolAllocateKernelLocked(
          * was already linked into BackingPoolElasticList, corrupting the list
          * (bugcheck 0x139 KERNEL_SECURITY_CHECK_FAILURE, P1=3). */
         status = AgxwBackingPoolElasticAllocateLocked(
-            Adapter, native_pages, mdl, physical_pages, &cpu_address);
+            Adapter, native_pages, mdl, physical_pages, &cpu_address, NULL);
         if (!NT_SUCCESS(status))
             goto fail;
         elastic_mapped = TRUE;
@@ -2085,57 +2114,53 @@ static NTSTATUS AgxwMemoryFallbackRecordsProvision(
             block->PhysicalPages,
             RecordCount * sizeof(*block->PhysicalPages));
         status = AgxwBackingPoolLease(
-            Adapter, (ULONG)RecordCount, block->PoolCacheType,
+            Adapter, (ULONG)RecordCount, block->PoolCacheType, FALSE,
             &block->PoolFirstPage, &lease_cpu);
         if (status == STATUS_INSUFFICIENT_RESOURCES) {
-            /* The AGBP data extent is split into a Normal-cached lower half
-             * and a noncached upper half, and a lease needs a CONTIGUOUS run
-             * inside its own class.  Under compositor churn the cached class
-             * fills (or fragments) while the noncached class sits idle, and
-             * the refusal is fatal to the caller: measured 0.1.350 with DWM
-             * crash-looping -- CREATE_ALLOCATION_FAILURE count=93 stage=6
-             * status=0xc000009a requested=0x16a7f00 cache_class=1, against
-             * BACKING_POOL cached=18817/13951/12635 noncached=6578/26190/24926
-             * and failures=126.  Every refusal killed dwm.exe, which restarted
-             * and allocated again, so the desktop never composed.
-             *
-             * Serving a cached request from the noncached class costs CPU read
-             * performance on that one allocation and nothing else: noncached
-             * is the stricter attribute, so ordering and coherency remain
-             * correct.  A slower desktop beats no desktop.
-             *
-             * The spill is ONE-WAY.  The reverse -- serving a noncached
-             * request out of the cached class -- is not a performance
-             * trade-off but a correctness violation: the noncached class is
-             * what the scanout-donor contract and DCP require, and pages the
-             * CPU may hold dirty in cache cannot be handed to the display
-             * controller.  A noncached request that cannot be met is refused
-             * (the reaper has already run by this point), never downgraded. */
+            /* Cached resources must not consume the noncached scanout reserve
+             * merely because the small cached carveout is full.  That policy
+             * starved the next 23.75 MiB primary during ordinary Terminal
+             * teardown (0.1.695): DWM failed fast with 0xc00001ad and DCP was
+             * left scanning an all-zero surface even though system RAM was
+             * available.  Prefer cached elastic backing, represented by one
+             * CPU pointer per 16 KiB leaf so 64 MiB requests do not exceed the
+             * 16-bit MDL Size field.  The noncached pool is only the final
+             * cached fallback and remains the sole source for direct primaries.
+             * Never serve a noncached request from cached memory. */
             NTSTATUS alternate_status = STATUS_INSUFFICIENT_RESOURCES;
 
             if (block->PoolCacheType == MmCached) {
-                alternate_status = AgxwBackingPoolLease(
-                    Adapter, (ULONG)RecordCount, MmNonCached,
-                    &block->PoolFirstPage, &lease_cpu);
+                block->ElasticCpuPages = (PVOID *)ExAllocatePool2(
+                    POOL_FLAG_NON_PAGED,
+                    RecordCount * sizeof(*block->ElasticCpuPages),
+                    AGXW_ALLOCATION_SHADOW_POOL_TAG);
+                if (block->ElasticCpuPages != NULL) {
+                    alternate_status = AgxwBackingPoolElasticAllocateLocked(
+                        Adapter, RecordCount, NULL,
+                        block->PhysicalPages, &lease_cpu,
+                        block->ElasticCpuPages);
+                    if (NT_SUCCESS(alternate_status))
+                        block->PoolFirstPage =
+                            AGXW_BACKING_POOL_PAGE_ELASTIC;
+                    else {
+                        ExFreePoolWithTag(
+                            block->ElasticCpuPages,
+                            AGXW_ALLOCATION_SHADOW_POOL_TAG);
+                        block->ElasticCpuPages = NULL;
+                    }
+                }
             }
 
             if (NT_SUCCESS(alternate_status)) {
-                block->PoolCacheType = MmNonCached;
                 status = alternate_status;
             } else if (block->PoolCacheType == MmCached) {
-                /* Both carveout classes are out.  This block is the display
-                 * shadow/fallback backing and its refusal is what kills the
-                 * compositor, so fall back to contiguous system memory rather
-                 * than fail: measured BACKING_POOL_ELASTIC pages=0 with
-                 * cached_spills=408 and both zones full, i.e. every earlier
-                 * elasticity improvement sat on a path the pressure never
-                 * reached.  PoolFirstPage is stamped ELASTIC so the release
-                 * path frees the record instead of clearing bitmap bits. */
-                status = AgxwBackingPoolElasticAllocateLocked(
-                    Adapter, RecordCount, NULL,
-                    block->PhysicalPages, &lease_cpu);
+                /* Preserve the historical one-way spill only as a last
+                 * resort if system-backed cached allocation genuinely fails. */
+                status = AgxwBackingPoolLease(
+                    Adapter, (ULONG)RecordCount, MmNonCached, FALSE,
+                    &block->PoolFirstPage, &lease_cpu);
                 if (NT_SUCCESS(status))
-                    block->PoolFirstPage = AGXW_BACKING_POOL_PAGE_ELASTIC;
+                    block->PoolCacheType = MmNonCached;
             }
         }
         if (!NT_SUCCESS(status))
@@ -2186,8 +2211,10 @@ static NTSTATUS AgxwMemoryFallbackRecordsProvision(
             backing_mdl->MdlFlags |= MDL_PAGES_LOCKED;
             record->Backing.Mdl = backing_mdl;
             record->Backing.CpuAddress =
-                (PUCHAR)lease_cpu +
-                index * NTASI_AGX_BO_UAT_PAGE_SIZE;
+                block->PoolFirstPage == AGXW_BACKING_POOL_PAGE_ELASTIC
+                    ? block->ElasticCpuPages[index]
+                    : (PUCHAR)lease_cpu +
+                          index * NTASI_AGX_BO_UAT_PAGE_SIZE;
             record->Backing.PhysicalPages =
                 &block->PhysicalPages[index];
             record->Backing.PageCount = 1u;
@@ -2213,6 +2240,14 @@ fail:
                 RecordCount * sizeof(*block->PhysicalPages));
             ExFreePoolWithTag(
                 block->PhysicalPages,
+                AGXW_ALLOCATION_SHADOW_POOL_TAG);
+        }
+        if (block->ElasticCpuPages != NULL) {
+            RtlZeroMemory(
+                block->ElasticCpuPages,
+                RecordCount * sizeof(*block->ElasticCpuPages));
+            ExFreePoolWithTag(
+                block->ElasticCpuPages,
                 AGXW_ALLOCATION_SHADOW_POOL_TAG);
         }
         if (block->BackingMdlStorage != NULL) {
@@ -2279,6 +2314,14 @@ static VOID AgxwMemoryFallbackRecordsDestroy(
             RecordCount * sizeof(*block->PhysicalPages));
         ExFreePoolWithTag(
             block->PhysicalPages,
+            AGXW_ALLOCATION_SHADOW_POOL_TAG);
+    }
+    if (block->ElasticCpuPages != NULL) {
+        RtlZeroMemory(
+            block->ElasticCpuPages,
+            RecordCount * sizeof(*block->ElasticCpuPages));
+        ExFreePoolWithTag(
+            block->ElasticCpuPages,
             AGXW_ALLOCATION_SHADOW_POOL_TAG);
     }
     if (block->BackingMdlStorage != NULL) {
