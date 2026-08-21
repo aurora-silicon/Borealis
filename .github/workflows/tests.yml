@@ -60,6 +60,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+
+      # test_usb4_ladder checks abg's error table against m1n1's decoder, so it
+      # needs the same sibling checkout the driver parity test does.
+      - uses: actions/checkout@v5
+        with:
+          repository: aurora-silicon/m1n1
+          ref: refactor
+          path: .m1n1
+
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -67,6 +76,7 @@ jobs:
         working-directory: auroradbg
         env:
           AURORADBG_TARGET: j414s
+          AURORA_M1N1_ROOT: ${{ github.workspace }}/.m1n1
         # Nine tests were already failing when this branch started, verified
         # identical on dev. This asserts the failing set still matches
         # tests/KNOWN_FAILURES.txt exactly, so the debt is visible and can only
