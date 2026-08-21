@@ -426,6 +426,11 @@ VOID AgxwLoadTunables(PAGXW_ADAPTER Adapter)
     /* SAFE-BY-DEFAULT: absent knob = 0 = clean every direct page, unchanged. */
     value = 0;
     (VOID)AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject,
+                                 L"AgxwDisplaySeedPolicy", &value);
+    (VOID)InterlockedExchange(&Adapter->TunableDisplaySeedPolicy,
+                              (LONG)value);
+    value = 0;
+    (VOID)AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject,
                                  L"AgxwDirectFlushPolicy", &value);
     (VOID)InterlockedExchange(&Adapter->TunableDirectFlushPolicy,
                               (LONG)value);

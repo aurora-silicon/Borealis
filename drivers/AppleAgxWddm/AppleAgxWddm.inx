@@ -1966,22 +1966,28 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
-; 0.1.721 stops scrubbing the leaf transaction a byte at a time and publishes
-; the fallback shadow submission gate's counters.
-; The leaf-transaction scrub runs at the end of every SUCCESSFUL commit, not
-; only on abort, so it is on the paging hot path: about 32 KiB per
-; UPDATE_PAGE_TABLE at 512 pages. RtlSecureZeroMemory lowers to a byte-at-a-time
-; loop on this target, which this driver measured itself and documented the
-; disassembly for. The buffer is adapter-owned scratch that is reused and never
-; freed, and every field is written before it is read again, so the secure
-; variant bought nothing; the page-table transaction next door already
-; plain-zeroes the identical shape.
-; The gate counters already existed in adapter memory and were never published.
-; The gate waits on the PREVIOUS submission's completion copy-out, and it is the
-; prime suspect for the roughly 8.8 ms per submit the stage partition still
-; cannot attribute. Publishing them either finds that time or rules out a whole
-; branch of the search at no cost.
-DriverVer   = 08/21/2026,0.1.721.0
+; 0.1.722 adds scanout seeding behind AgxwDisplaySeedPolicy, and stops paying
+; for a byte-at-a-time scrub of 210 KiB on every submit teardown.
+; Seeding copies the image currently on the panel into a freshly created,
+; never-written primary before publishing it, so a content-free ownership
+; transition shows a truthful frame instead of a zeroed one. It runs per
+; composition-chain transition, roughly 52 times a session, not per frame.
+; It ships OFF, because whether it helps is itself the measurement: a
+; production miniport seeds nothing, it programs the scanout address when told
+; to and is never asked to display an uncomposed buffer. If seeding removes the
+; blank then the buffer really is uncomposed and we are being asked to show it.
+; If it does not, the composition is landing in the other storage domain, the
+; hazard Memory.c records from 0.1.615 where resolving through the VidMm alias
+; copied zero bytes over completed GPU output, and the defect is resolution.
+; Source visibility is already ruled out: VIDPN_VISIBILITY on=4 off=2 across a
+; whole boot, so DWM is not hiding the source across the rebuild.
+; The submit teardown scrubbed about 210 KiB per submission with
+; RtlSecureZeroMemory, which lowers to a byte-at-a-time volatile loop on this
+; target. Every consumer here allocates through ExAllocatePool2, which zeroes on
+; allocation by contract, so the scrub guaranteed nothing the allocator did not.
+; Two buffers were also being re-zeroed immediately after ExAllocatePool2 had
+; already zeroed them, about 48 KiB of redundant memset per submit.
+DriverVer   = 08/21/2026,0.1.722.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

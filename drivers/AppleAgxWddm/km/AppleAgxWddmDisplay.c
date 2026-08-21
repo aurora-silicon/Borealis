@@ -2177,6 +2177,7 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
         PAGXW_DISPLAY_MPO_STATE slot_mpo_state;
         PHYSICAL_ADDRESS address;
         ULONG set_address_flags = 0u;
+        BOOLEAN seed_candidate = FALSE;
         ULONG64 generation;
         BOOLEAN deferred = FALSE;
         NTSTATUS status;
@@ -2305,6 +2306,7 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
                  * GPU write actually completes -- a real park, not a break. The
                  * flags are recorded and carried for that work; until it
                  * exists, both cases share the pass budget. */
+                seed_candidate = TRUE;
                 if (InterlockedIncrement(
                         &adapter->DisplayFirstFrameHoldPasses) <=
                     (LONG)AGXW_DISPLAY_FIRST_FRAME_HOLD_TICKS) {
@@ -2356,6 +2358,58 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
             } else {
                 status = AgxwDisplayGetOrMapSurface(
                     adapter, &view, address, generation, &surface);
+            }
+            /* Seed a never-written primary from what the panel is already
+             * showing, so a content-free ownership transition publishes a
+             * truthful frame instead of a zeroed one.
+             *
+             * Off by default. See TunableDisplaySeedPolicy for why this is a
+             * knob and not a behaviour: a production miniport does not seed,
+             * and whether this removes the blank tells us which defect we
+             * actually have. */
+            if (NT_SUCCESS(status) && surface != NULL &&
+                seed_candidate &&
+                InterlockedCompareExchange(
+                    &adapter->TunableDisplaySeedPolicy, 0, 0) != 0) {
+                PAGXW_DISPLAY_SCANOUT_SURFACE displayed = NULL;
+                LONG64 displayed_address = InterlockedCompareExchange64(
+                    &adapter->DisplayFlipDisplayedAddress, 0, 0);
+                ULONG scan;
+
+                for (scan = 0u;
+                     scan < AGXW_DISPLAY_SCANOUT_SURFACE_COUNT; scan++) {
+                    PAGXW_DISPLAY_SCANOUT_SURFACE candidate =
+                        &adapter->DisplayScanoutSurfaces[scan];
+
+                    if (candidate->InUse && !candidate->CleanupOnly &&
+                        candidate != surface &&
+                        candidate->PhysicalPages != NULL &&
+                        candidate->PhysicalReferenceCount ==
+                            surface->PhysicalReferenceCount &&
+                        candidate->PrimaryAddress.QuadPart ==
+                            displayed_address) {
+                        displayed = candidate;
+                        break;
+                    }
+                }
+                if (displayed != NULL &&
+                    surface->PhysicalPages != NULL &&
+                    surface->PhysicalReferenceCount != 0u) {
+                    NTSTATUS seed;
+
+                    KeEnterCriticalRegion();
+                    ExAcquirePushLockExclusive(&adapter->DeviceLock);
+                    seed = AgxwDisplaySeedScanoutPagesLocked(
+                        adapter, displayed->PhysicalPages,
+                        surface->PhysicalPages,
+                        surface->PhysicalReferenceCount, FALSE);
+                    ExReleasePushLockExclusive(&adapter->DeviceLock);
+                    KeLeaveCriticalRegion();
+                    if (!NT_SUCCESS(seed)) {
+                        (VOID)InterlockedIncrement64(
+                            &adapter->DisplaySeedFailureCount);
+                    }
+                }
             }
             if (NT_SUCCESS(status)) {
                 uint64_t scanout_pa =

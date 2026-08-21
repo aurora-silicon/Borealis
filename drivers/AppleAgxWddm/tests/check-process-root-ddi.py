@@ -307,9 +307,9 @@ for field in (
 ):
     require(field in HEADER and f"Adapter->{field}" in CAPS,
             f"SetRoot v43 field {field} is not exported append-only")
-require("#define AGXW_PAGING_DIAGNOSTICS_VERSION 109u" in CONTRACT and
-        "sizeof(struct agxw_paging_diagnostics) == 10136" in CONTRACT and
-        "sizeof(AGXW_ADAPTER) == 0x58220u" in HEADER and
+require("#define AGXW_PAGING_DIAGNOSTICS_VERSION 110u" in CONTRACT and
+        "sizeof(struct agxw_paging_diagnostics) == 10168" in CONTRACT and
+        "sizeof(AGXW_ADAPTER) == 0x58250u" in HEADER and
         'printf("SET_ROOT calls=%"' in PROBE and
         '" kind=%" PRIu32 " device=%"' in PROBE and
         "diagnostics.set_root_device_flags" in PROBE,

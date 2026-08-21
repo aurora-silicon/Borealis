@@ -1877,8 +1877,21 @@ static SIZE_T AgxwMemoryBatchMdlBytes(SIZE_T NativePages)
     return ALIGN_UP_BY(bytes, MEMORY_ALLOCATION_ALIGNMENT);
 }
 
+static VOID AgxwDisplaySeedWindowRelease(PAGXW_ADAPTER Adapter)
+{
+    if (Adapter == NULL || Adapter->DisplaySeedSourceMdl == NULL)
+        return;
+    RtlZeroMemory(Adapter->DisplaySeedSourceMdl,
+                  Adapter->DisplaySeedSourceMdlBytes);
+    ExFreePoolWithTag(Adapter->DisplaySeedSourceMdl,
+                      AGXW_ALLOCATION_SHADOW_META_TAG);
+    Adapter->DisplaySeedSourceMdl = NULL;
+    Adapter->DisplaySeedSourceMdlBytes = 0u;
+}
+
 static VOID AgxwSubmitDirectFlushWindowRelease(PAGXW_ADAPTER Adapter)
 {
+    AgxwDisplaySeedWindowRelease(Adapter);
     if (Adapter == NULL || Adapter->SubmitDirectFlushMdl == NULL)
         return;
     RtlSecureZeroMemory(
@@ -1908,6 +1921,20 @@ static BOOLEAN AgxwSubmitDirectFlushWindowProvision(PAGXW_ADAPTER Adapter)
         return FALSE;
     Adapter->SubmitDirectFlushMdlBytes = mdl_bytes;
     Adapter->SubmitDirectFlushPageCapacity = AGXW_SOURCE_ALIAS_BATCH_PAGES;
+    /* Seed source window. Sized for the seed window rather than the flush
+     * capacity, because a seed maps source and destination at once and the
+     * destination borrows the flush MDL above. Failure is not fatal: without
+     * it seeding is refused and the old bounded gate behaviour stands. */
+    {
+        SIZE_T seed_bytes =
+            AgxwMemoryBatchMdlBytes(AGXW_DISPLAY_SEED_WINDOW_PAGES);
+
+        Adapter->DisplaySeedSourceMdl = (PMDL)ExAllocatePool2(
+            POOL_FLAG_NON_PAGED, seed_bytes,
+            AGXW_ALLOCATION_SHADOW_META_TAG);
+        Adapter->DisplaySeedSourceMdlBytes =
+            Adapter->DisplaySeedSourceMdl != NULL ? seed_bytes : 0u;
+    }
     return TRUE;
 }
 
@@ -5025,6 +5052,138 @@ NTSTATUS AgxwDirectFlushRunFinish(
         return STATUS_SUCCESS;
     }
     return AgxwDirectFlushRunPublishLocked(Adapter, Run);
+}
+
+/* Seed a freshly created scanout surface with the image currently on the panel.
+ *
+ * DWM rebuilds its mode-sized composition chain whenever the window set
+ * changes, and dxgkrnl then retargets scanout onto a member of the new chain
+ * with an address-set that promises no content (ModeChange,
+ * SharedPrimaryTransition, IndependentFlipExclusive). Every backing-pool lease
+ * is zeroed, so that member is black, and DWM being damage-driven will not
+ * compose into it until the next damage event -- seconds away on a static
+ * desktop. Publishing it is what the operator sees as the panel blanking on
+ * every app open and recovering the moment anything is touched.
+ *
+ * Withholding the flip instead does not work and three builds proved it:
+ * holding breaks the dequeue loop and the worker re-arms immediately, so any
+ * bound on the hold is also the only bound on a spin (0.1.715 held=90121,
+ * 0.1.717 held=1138296, both poisoning paging), and an unbounded hold never
+ * releases because the completed-write signal never fires for surfaces that are
+ * not composed through the shadow-reference path (0.1.719, nothing ever
+ * presented).
+ *
+ * Copying is the honest option: after it, the new primary genuinely contains
+ * the pixels being displayed, so publishing it is truthful and the flip
+ * completes normally. The cost objection does not apply here. This is NOT the
+ * per-frame full-surface copy that direct scanout removed in 0.1.710; it runs
+ * once per composition-chain transition, measured at roughly 52 primaries per
+ * session, and the same range is already memset at lease by
+ * AgxwBackingPoolLeaseLocked. */
+NTSTATUS AgxwDisplaySeedScanoutPagesLocked(
+    PAGXW_ADAPTER Adapter,
+    const uint64_t *SourcePages, const uint64_t *DestinationPages,
+    SIZE_T PageCount, BOOLEAN Cached)
+{
+    MEMORY_CACHING_TYPE cache = Cached ? MmCached : MmWriteCombined;
+    SIZE_T done = 0u;
+
+    if (Adapter == NULL || SourcePages == NULL || DestinationPages == NULL ||
+        PageCount == 0u || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        Adapter->SubmitDirectFlushMdl == NULL ||
+        Adapter->DisplaySeedSourceMdl == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    while (done < PageCount) {
+        SIZE_T window = PageCount - done;
+        PMDL source_mdl = Adapter->DisplaySeedSourceMdl;
+        PMDL destination_mdl = Adapter->SubmitDirectFlushMdl;
+        PPFN_NUMBER source_pfns;
+        PPFN_NUMBER destination_pfns;
+        PVOID source_map;
+        PVOID destination_map;
+        SIZE_T index;
+
+        if (window > AGXW_DISPLAY_SEED_WINDOW_PAGES)
+            window = AGXW_DISPLAY_SEED_WINDOW_PAGES;
+        for (index = 0u; index < window; index++) {
+            uint64_t source = SourcePages[done + index];
+            uint64_t destination = DestinationPages[done + index];
+
+            /* Refuse the whole seed rather than copy a partial frame: a
+             * half-seeded primary is worse than the black one, because it
+             * looks like corruption instead of like a missing frame. */
+            if (source == 0u || destination == 0u ||
+                source >= AGXW_PHYSICAL_ADDRESS_LIMIT ||
+                destination >= AGXW_PHYSICAL_ADDRESS_LIMIT ||
+                (source & (NTASI_AGX_BO_UAT_PAGE_SIZE - 1u)) != 0u ||
+                (destination & (NTASI_AGX_BO_UAT_PAGE_SIZE - 1u)) != 0u) {
+                return STATUS_INVALID_PARAMETER;
+            }
+        }
+        MmInitializeMdl(source_mdl, NULL,
+                        window * NTASI_AGX_BO_UAT_PAGE_SIZE);
+        MmInitializeMdl(destination_mdl, NULL,
+                        window * NTASI_AGX_BO_UAT_PAGE_SIZE);
+        source_mdl->MdlFlags |= MDL_PAGES_LOCKED;
+        destination_mdl->MdlFlags |= MDL_PAGES_LOCKED;
+        source_pfns = MmGetMdlPfnArray(source_mdl);
+        destination_pfns = MmGetMdlPfnArray(destination_mdl);
+        if (source_pfns == NULL || destination_pfns == NULL) {
+            source_mdl->MdlFlags &= ~MDL_PAGES_LOCKED;
+            destination_mdl->MdlFlags &= ~MDL_PAGES_LOCKED;
+            return STATUS_INVALID_DEVICE_STATE;
+        }
+        for (index = 0u; index < window; index++) {
+            SIZE_T sub;
+
+            for (sub = 0u;
+                 sub < NTASI_AGX_BO_UAT_PAGE_SIZE / PAGE_SIZE; sub++) {
+                source_pfns[index * (NTASI_AGX_BO_UAT_PAGE_SIZE /
+                                     PAGE_SIZE) + sub] =
+                    (PFN_NUMBER)((SourcePages[done + index] >>
+                                  PAGE_SHIFT) + sub);
+                destination_pfns[index * (NTASI_AGX_BO_UAT_PAGE_SIZE /
+                                          PAGE_SIZE) + sub] =
+                    (PFN_NUMBER)((DestinationPages[done + index] >>
+                                  PAGE_SHIFT) + sub);
+            }
+        }
+        source_map = MmMapLockedPagesSpecifyCache(
+            source_mdl, KernelMode, cache, NULL, FALSE,
+            NormalPagePriority | MdlMappingNoExecute | MdlMappingNoWrite);
+        if (source_map == NULL) {
+            source_mdl->MdlFlags &= ~MDL_PAGES_LOCKED;
+            destination_mdl->MdlFlags &= ~MDL_PAGES_LOCKED;
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        destination_map = MmMapLockedPagesSpecifyCache(
+            destination_mdl, KernelMode, cache, NULL, FALSE,
+            NormalPagePriority | MdlMappingNoExecute);
+        if (destination_map == NULL) {
+            MmUnmapLockedPages(source_map, source_mdl);
+            source_mdl->MdlFlags &= ~MDL_PAGES_LOCKED;
+            destination_mdl->MdlFlags &= ~MDL_PAGES_LOCKED;
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        RtlCopyMemory(destination_map, source_map,
+                      window * NTASI_AGX_BO_UAT_PAGE_SIZE);
+        /* Publish the copied bytes to the device before the surface can be
+         * handed to DCP. The destination is a scanout page: the display
+         * controller reads it, so the write must be visible to a non-CPU
+         * consumer, exactly as the direct read-set path requires. */
+        KeFlushIoBuffers(destination_mdl, FALSE, TRUE);
+        KeMemoryBarrier();
+        MmUnmapLockedPages(destination_map, destination_mdl);
+        MmUnmapLockedPages(source_map, source_mdl);
+        source_mdl->MdlFlags &= ~MDL_PAGES_LOCKED;
+        destination_mdl->MdlFlags &= ~MDL_PAGES_LOCKED;
+        done += window;
+    }
+    (VOID)InterlockedIncrement64(&Adapter->DisplaySeedCount);
+    (VOID)InterlockedExchangeAdd64(
+        &Adapter->DisplaySeedPages, (LONG64)PageCount);
+    return STATUS_SUCCESS;
 }
 
 _Use_decl_annotations_

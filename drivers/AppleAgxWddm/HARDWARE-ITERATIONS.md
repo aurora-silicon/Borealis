@@ -1176,3 +1176,50 @@ supersedes its implementation.
   fix cannot come from the UMD side alone, because refusing scanout for
   app-owned chains pushes them to blt-model presents that `AgxwPresent` rejects
   outright, which would black out every application rather than one flip.
+
+## 0.1.722 — scanout seeding, and a 210 KiB byte-at-a-time scrub removed
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz; diagnostics level 1; ABI v110/10168.
+- Change 1: `AgxwDisplaySeedScanoutPagesLocked` copies the image currently on
+  the panel into a freshly created, never-written primary before it is
+  published, behind `AgxwDisplaySeedPolicy` (shipped OFF, set to 1 for this
+  boot). It maps source and destination in 64-page windows, copies, and flushes
+  the destination for the device before the surface can reach DCP. A seed is
+  all-or-nothing: a partial frame reads as corruption, which is worse than a
+  missing one.
+- Why a knob and not a behaviour: a production miniport seeds nothing. It
+  programs the scanout address when told to, and the OS does not ask it to
+  display an uncomposed buffer. Whether seeding removes the blank is therefore
+  the measurement. If it does, the buffer really is uncomposed and we are being
+  asked to show it, which is a modelling difference from a real miniport worth
+  chasing. If it does not, the composition is landing in the other storage
+  domain -- the hazard `AppleAgxWddmMemory.c` records from 0.1.615, where
+  resolving through the VidMm alias copied zero bytes over completed GPU
+  output -- and the defect is resolution, not a missing copy.
+- Ruled out cheaply before writing any of it: source visibility. If DWM hid the
+  source across its chain rebuild, a correct driver would show the old image
+  throughout, and our visibility-off path actively blanks while visibility-on
+  only sets a flag. But `VIDPN_VISIBILITY on=4 off=2` across an entire boot,
+  which is boot-time transitions and not per app open. The theory is dead.
+- Also corrected: an earlier claim in this log that Blt support gates the blank
+  fix. It does not. `tritonIsDirectScanoutCandidate` already requires the
+  allocation to equal the mode size, so a windowed app swapchain can never be a
+  scanout candidate and the mode-sized chains are DWM's own. Blt matters for
+  legacy bitblt-model apps rendering black; it is orthogonal to this defect.
+- Change 2: the submit teardown scrubbed roughly 210 KiB per submission with
+  `RtlSecureZeroMemory`, which lowers to a byte-at-a-time volatile loop on this
+  target. Every consumer here allocates through `ExAllocatePool2`, which zeroes
+  on allocation by contract, so the scrub guaranteed nothing the allocator did
+  not. Two buffers were additionally re-zeroed immediately after
+  `ExAllocatePool2` had already zeroed them, about 48 KiB of redundant memset
+  per submit.
+- Hardware result: `DISPLAY_SEED policy=1 seeds=8 pages=11600 failures=0`,
+  which is exactly 8 x 1450 pages with no partial or refused seed.
+  `DISPLAY_FIRST_FRAME held=128 forced=16`: half the forced publications had a
+  displayed surface to copy from and half did not, which is the correct split
+  rather than a miss -- early boot has nothing displayed yet.
+  `SCANOUT_FULL byte_or=0xff nonzero_pages=1450/1450`, `poison=0`,
+  `completion_poison=0`, `ISR entries=6817 claims=6817` with none unclaimed,
+  `DISPLAY_SCANOUT presents=129/129 completions=129 abandoned=0`. Submit cost
+  15.0 ms across 476 submits, in line with 0.1.721's 15.2 ms.

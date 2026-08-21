@@ -790,6 +790,14 @@ paging_diagnostics:
                        diagnostics.allocation_shadow_gate_wait_count,
                        diagnostics.allocation_shadow_gate_high_water);
             }
+            if (diagnostics.version >= 110u) {
+                printf("DISPLAY_SEED policy=%" PRIu32 " seeds=%" PRIu64
+                       " pages=%" PRIu64 " failures=%" PRIu64 "\n",
+                       diagnostics.display_seed_policy,
+                       diagnostics.display_seed_count,
+                       diagnostics.display_seed_pages,
+                       diagnostics.display_seed_failure_count);
+            }
         }
         if (diagnostics.version >= 36u) {
             printf("COMPLETION_POLL_WORK request=%" PRIu32

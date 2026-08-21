@@ -872,6 +872,11 @@ typedef struct _AGXW_ADOPT_DONOR_LATCH {
  * abundant for the "is the panel source still all zero" verdict while keeping
  * the diagnostics query bounded. */
 #define AGXW_DIAG_SCANOUT_SAMPLE_MAX 64u
+/* Native pages mapped per seed iteration. 64 pages is 1 MiB per window, so a
+ * full 1450-page primary is 23 map/copy/unmap rounds: few enough that the
+ * mapping cost is noise against the copy, small enough that the two MDLs stay
+ * well inside the signed CSHORT MDL.Size ceiling. */
+#define AGXW_DISPLAY_SEED_WINDOW_PAGES ((SIZE_T)64)
 
 #define AGXW_DISPLAY_ALLOCATION_TRACE_MAGIC 0x54414441u /* 'ADAT', LE */
 #define AGXW_DISPLAY_ALLOCATION_TRACE_VERSION 1u
@@ -2952,6 +2957,30 @@ typedef struct _AGXW_ADAPTER {
      * all. */
     ULONG DisplayFlipSlotSetAddressFlags[AGXW_DISPLAY_FLIP_SLOT_COUNT];
 
+    /* --- scanout seeding, appended at the TAIL ---------------------------
+     * A second MDL window so a seed can hold the source and destination
+     * mapped at once; the destination reuses SubmitDirectFlushMdl, which is
+     * idle whenever the display worker runs. */
+    PMDL DisplaySeedSourceMdl;
+    SIZE_T DisplaySeedSourceMdlBytes;
+    volatile LONG64 DisplaySeedCount;
+    volatile LONG64 DisplaySeedPages;
+    volatile LONG64 DisplaySeedFailureCount;
+    /* AgxwDisplaySeedPolicy: 0 (absent, shipped default) keeps the bounded
+     * hold; 1 seeds a never-written primary from the displayed image before
+     * publishing it.
+     *
+     * A knob rather than a behaviour because its necessity is itself evidence.
+     * A production miniport does not seed anything: it programs the scanout
+     * address when told to, and the OS does not ask it to display an
+     * uncomposed buffer. If seeding removes the blank, the buffer really was
+     * uncomposed and we are being asked to show it, which is a modelling
+     * difference worth chasing. If it does not, the composition is landing in
+     * the other storage domain -- the hazard Memory.c already documents from
+     * 0.1.615, where resolving through the VidMm alias copied zero bytes over
+     * completed GPU output -- and the fix is a resolution bug, not a copy. */
+    volatile LONG TunableDisplaySeedPolicy;
+
     /* --- prior-event retirement wake, appended at the TAIL ---------------
      * Signalled when a completion commit releases a queue event slot, which is
      * the exact edge a submit blocked on prior-event retirement waits for.
@@ -3187,8 +3216,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsCountersEnabled(
  * -> 0x581e0 for the v108 first-frame publication gate;
  * -> 0x581e8 for its interrupt-time deadline;
  * -> 0x58200 for the prior-event retirement wake;
- * -> 0x58220 for the per-slot address-set flags. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x58220u,
+ * -> 0x58220 for the per-slot address-set flags;
+ * -> 0x58250 for the scanout seed window, census and policy knob. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x58250u,
                 "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, CreateAllocationFailureCount) == 0x57338u,
@@ -3721,6 +3751,15 @@ BOOLEAN AgxwDisplayAllocationDestroyPending(
 VOID AgxwDereferenceDisplayAllocation(
     _In_ PAGXW_ADAPTER Adapter,
     _In_ HANDLE AllocationHandle);
+/* Copy the displayed image into a freshly created scanout surface so a
+ * content-free ownership transition can publish truthfully instead of showing
+ * a zeroed buffer. PASSIVE only; DeviceLock held. */
+NTSTATUS AgxwDisplaySeedScanoutPagesLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_reads_(PageCount) const uint64_t *SourcePages,
+    _In_reads_(PageCount) const uint64_t *DestinationPages,
+    _In_ SIZE_T PageCount, _In_ BOOLEAN Cached);
+
 NTSTATUS AgxwResyncDisplayFallbackBacking(
     PAGXW_ADAPTER Adapter, HANDLE AllocationHandle);
 /* Post-CDD-present refresh: if the destination primary's display-live panel
