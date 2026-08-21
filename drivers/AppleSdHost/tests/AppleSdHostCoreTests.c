@@ -786,36 +786,51 @@ static void test_interrupt_decode(void)
 {
     uint32_t events = 0xAAu;
     uint32_t errors = 0xBBu;
+    uint32_t notifications = 0xCCu;
     bool card = true;
 
-    ntasi_sdhost_decode_interrupt(NTASI_SDHOST_INT_CMD_COMPLETE, &events, &errors, &card);
+    ntasi_sdhost_decode_interrupt(NTASI_SDHOST_INT_CMD_COMPLETE, &events, &errors,
+                                  &card, &notifications);
     check(events == NTASI_SDHOST_INT_CMD_COMPLETE, "CMD_COMPLETE decodes");
     check(errors == 0u, "no error reported");
     check(!card, "no card change reported");
+    check(notifications == 0u, "no asynchronous notification reported");
 
     /* An error arrives with the summary bit set.  The summary bit must not
      * reach `events`, or a caller waiting for CMD_COMPLETE could mistake it
      * for progress. */
     ntasi_sdhost_decode_interrupt(NTASI_SDHOST_INT_ERROR | NTASI_SDHOST_ERR_CMD_TIMEOUT,
-                                  &events, &errors, &card);
+                                  &events, &errors, &card, &notifications);
     check(events == 0u, "the error summary bit is not an event");
     check(errors == NTASI_SDHOST_ERR_CMD_TIMEOUT, "the error is reported");
 
-    ntasi_sdhost_decode_interrupt(NTASI_SDHOST_INT_CARD_INSERT, &events, &errors, &card);
+    ntasi_sdhost_decode_interrupt(NTASI_SDHOST_INT_CARD_INSERT, &events, &errors,
+                                  &card, &notifications);
     check(card, "card insertion is reported");
     check(events == 0u, "card insertion is not a completion event");
+
+    ntasi_sdhost_decode_interrupt(NTASI_SDHOST_INT_CARD_INTERRUPT |
+                                      NTASI_SDHOST_INT_RETUNE,
+                                  &events, &errors, &card, &notifications);
+    check(events == 0u, "asynchronous notifications are not request events");
+    check(notifications == (NTASI_SDHOST_INT_CARD_INTERRUPT |
+                            NTASI_SDHOST_INT_RETUNE),
+          "asynchronous notifications are reported separately");
 }
 
 static void test_all_ones_interrupt_is_not_every_interrupt(void)
 {
     uint32_t events = 0u;
     uint32_t errors = 0u;
+    uint32_t notifications = 0u;
     bool card = false;
 
-    ntasi_sdhost_decode_interrupt(0xFFFFFFFFu, &events, &errors, &card);
+    ntasi_sdhost_decode_interrupt(0xFFFFFFFFu, &events, &errors, &card,
+                                  &notifications);
     check(events == 0u, "an all-ones status reports no events");
     check(errors == 0u, "an all-ones status reports no errors");
     check(!card, "an all-ones status reports no card change");
+    check(notifications == 0u, "an all-ones status reports no notifications");
 }
 
 static void test_acknowledge_is_write_one_to_clear(void)

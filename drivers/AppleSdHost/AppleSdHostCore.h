@@ -396,14 +396,14 @@ uint32_t ntasi_sdhost_required_events(const struct ntasi_sdhost_command *command
 /* Interrupt-status decode                                                   */
 /* ------------------------------------------------------------------------ */
 
-/* Splits a raw 0x30 dword into the normal events and the error bits, and
- * reports whether the card-detect state changed.  `events` never carries
- * NTASI_SDHOST_INT_ERROR: an error is reported through `errors` alone, so a
- * caller cannot mistake the summary bit for a completion. */
+/* Splits a raw 0x30 dword into request completions, asynchronous notifications,
+ * and error bits, and reports whether the card-detect state changed. `events`
+ * never carries ERROR, CARD_INTERRUPT, or RETUNE: none completes a request. */
 void ntasi_sdhost_decode_interrupt(uint32_t raw,
                                    uint32_t *events,
                                    uint32_t *errors,
-                                   bool *card_change);
+                                   bool *card_change,
+                                   uint32_t *notifications);
 
 /* The value to write back to 0x30 to acknowledge exactly what was decoded.
  * 0x30 is write-1-to-clear, so this is a plain write and never an OR of the

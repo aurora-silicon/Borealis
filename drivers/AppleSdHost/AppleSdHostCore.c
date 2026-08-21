@@ -417,10 +417,12 @@ uint32_t ntasi_sdhost_required_events(const struct ntasi_sdhost_command *command
 void ntasi_sdhost_decode_interrupt(uint32_t raw,
                                    uint32_t *events,
                                    uint32_t *errors,
-                                   bool *card_change)
+                                   bool *card_change,
+                                   uint32_t *notifications)
 {
     uint32_t normal;
     uint32_t error;
+    uint32_t asynchronous;
 
     if (raw == 0xFFFFFFFFu) {
         /* Not a measurement.  An aperture that is not decoding reads as all
@@ -431,25 +433,31 @@ void ntasi_sdhost_decode_interrupt(uint32_t raw,
 
     normal = raw & NTASI_SDHOST_INT_NORMAL_MASK;
     error = raw & NTASI_SDHOST_ERR_MASK;
+    asynchronous = normal & (NTASI_SDHOST_INT_CARD_INTERRUPT |
+                             NTASI_SDHOST_INT_RETUNE);
 
     if (card_change != NULL) {
         *card_change = (normal & (NTASI_SDHOST_INT_CARD_INSERT |
                                   NTASI_SDHOST_INT_CARD_REMOVE)) != 0u;
     }
 
-    /* Strip the summary bit and the card-detect bits out of `events`: the
-     * summary bit is not a completion and the card bits are reported
-     * separately, so a caller waiting on a completion mask cannot be woken by
-     * either. */
+    /* Strip every non-request bit. In particular, CARD_INTERRUPT can remain
+     * asserted on this GL9755 with an ordinary memory card inserted. Treating
+     * it as request progress prevents the bounded poll timeout from advancing. */
     normal &= (uint32_t)~(NTASI_SDHOST_INT_ERROR |
                           NTASI_SDHOST_INT_CARD_INSERT |
-                          NTASI_SDHOST_INT_CARD_REMOVE);
+                          NTASI_SDHOST_INT_CARD_REMOVE |
+                          NTASI_SDHOST_INT_CARD_INTERRUPT |
+                          NTASI_SDHOST_INT_RETUNE);
 
     if (events != NULL) {
         *events = normal;
     }
     if (errors != NULL) {
         *errors = error;
+    }
+    if (notifications != NULL) {
+        *notifications = asynchronous;
     }
 }
 
