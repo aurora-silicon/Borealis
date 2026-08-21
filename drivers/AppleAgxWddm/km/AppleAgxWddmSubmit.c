@@ -797,14 +797,26 @@ static BOOLEAN AgxwSubmitPlanContainsRender(
  * Count the sleeps and their elapsed time separately. */
 static VOID AgxwSubmitDelayCounted(
     _Inout_ PAGXW_ADAPTER Adapter, _In_ PLARGE_INTEGER Delay,
-    _Inout_ volatile LONG64 *Ticks, _Inout_ volatile LONG64 *Sleeps)
+    _Inout_ volatile LONG64 *Ticks, _Inout_ volatile LONG64 *Sleeps,
+    _In_opt_ PKEVENT Event)
 {
     LARGE_INTEGER start;
     BOOLEAN measure = Adapter != NULL &&
                       AgxwDiagnosticsCountersEnabled(Adapter);
 
     start.QuadPart = measure ? KeQueryPerformanceCounter(NULL).QuadPart : 0;
-    (void)KeDelayExecutionThread(KernelMode, FALSE, Delay);
+    /* With an event, wake on the completion itself and use Delay only as the
+     * upper bound. KeDelayExecutionThread rounds a 1 ms request up to system
+     * timer granularity -- measured 8.15 ms -- so a pure sleep here waits on a
+     * timer to notice a retirement the firmware doorbell interrupt already
+     * delivered. Callers that sleep while HOLDING DeviceLock must pass NULL:
+     * the signaller needs that same lock, so waiting on the event there would
+     * deadlock rather than merely stall. */
+    if (Event != NULL)
+        (void)KeWaitForSingleObject(
+            Event, Executive, KernelMode, FALSE, Delay);
+    else
+        (void)KeDelayExecutionThread(KernelMode, FALSE, Delay);
     if (!measure)
         return;
     {
@@ -839,6 +851,13 @@ static NTSTATUS AgxwSubmitWaitForPriorEventsRetirementLocked(
 
     deadline = KeQueryInterruptTime() +
                AGXW_SUBMIT_BARRIER_RETIRE_BUDGET_100NS;
+    /* Recomputed per iteration below to whatever is LEFT of the budget.
+     *
+     * A fixed 1 ms slice made this a poll: wake, re-query, sleep again. With
+     * the retirement event it only needs to be a deadline, so the thread sleeps
+     * exactly once and the firmware doorbell wakes it. The slice also never
+     * meant 1 ms -- KeDelayExecutionThread rounds up to timer granularity, so
+     * it measured 8.15 ms. */
     retry_delay.QuadPart = -AGXW_SUBMIT_BARRIER_RETIRE_DELAY_100NS;
     for (;;) {
         AGXW_SUBMIT_CONTEXT_VIEW refreshed;
@@ -853,6 +872,17 @@ static NTSTATUS AgxwSubmitWaitForPriorEventsRetirementLocked(
             KeQueryInterruptTime() >= deadline)
             return STATUS_SUCCESS;
 
+        /* Clear BEFORE dropping the lock. Retirement requires DeviceLock,
+         * which is still held here, so no signal can be missed in the gap
+         * between the clear and the wait. */
+        (VOID)KeClearEvent(&Adapter->PriorEventRetirementEvent);
+        {
+            ULONGLONG now = KeQueryInterruptTime();
+
+            retry_delay.QuadPart = now >= deadline
+                                       ? 0
+                                       : -(LONGLONG)(deadline - now);
+        }
         ExReleasePushLockExclusive(&Adapter->DeviceLock);
         KeLeaveCriticalRegion();
         /* The hardware poll timer can fire while its dxgkrnl DPC remains
@@ -865,7 +895,8 @@ static NTSTATUS AgxwSubmitWaitForPriorEventsRetirementLocked(
         AgxwSubmitDelayCounted(
             Adapter, &retry_delay,
             &Adapter->SubmitPerfBarrierWaitTicks,
-            &Adapter->SubmitPerfBarrierWaitSleeps);
+            &Adapter->SubmitPerfBarrierWaitSleeps,
+            &Adapter->PriorEventRetirementEvent);
         KeEnterCriticalRegion();
         ExAcquirePushLockExclusive(&Adapter->DeviceLock);
 
@@ -5469,6 +5500,29 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
     (void)InterlockedIncrement(&adapter->SubmissionPublicationInFlight);
     publication_in_flight = TRUE;
     diag_stage = 12;
+    /* Shed prior-submission barriers whose source has provably already
+     * terminated.
+     *
+     * This machinery -- the snapshot, the terminal receipts published by the
+     * completion path, the proof core in core/agxw_barrier_elision.c and its
+     * whole diagnostics surface -- was built end to end and then never called.
+     * It had zero callers in the tree, so every submission carried a firmware
+     * barrier on the previous one whether or not that one had already retired,
+     * and the driver serialized itself behind work the GPU had finished.
+     *
+     * It is safe to call unconditionally because it fails closed: a barrier is
+     * dropped only when the source pipe identity matches AND the terminal
+     * receipt matches token, scheduler fence, queue id, queue generation, pipe
+     * and target stamp exactly. Every other case returns a named reason and
+     * leaves the barrier in place, so an unproven source keeps its ordering.
+     *
+     * It runs after the plan is built and before the reservation, which is the
+     * only window where the plan is final and nothing has been published yet.
+     * The retirement wait above still bounds the racing case the .243 run
+     * found; this only removes the barriers that wait would have proven
+     * redundant anyway. */
+    AgxwQueueElideRedundantPriorBarriersLocked(
+        adapter, view.ContextId, view.QueueGeneration, &preflight->plan);
     status = AgxwQueueSubmitTransactionReserveLocked(
         adapter, &view, &preflight->plan, reserve_command_count,
         transaction);
@@ -5744,7 +5798,7 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
             AgxwSubmitDelayCounted(
                 adapter, &retry_delay,
                 &adapter->SubmitPerfTransportWaitTicks,
-                &adapter->SubmitPerfTransportWaitSleeps);
+                &adapter->SubmitPerfTransportWaitSleeps, NULL);
         }
         if (!NT_SUCCESS(status))
             goto unlock;
@@ -5880,7 +5934,7 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
             AgxwSubmitDelayCounted(
                 adapter, &retry_delay,
                 &adapter->SubmitPerfTransportWaitTicks,
-                &adapter->SubmitPerfTransportWaitSleeps);
+                &adapter->SubmitPerfTransportWaitSleeps, NULL);
         }
         if (terminal_faulted) {
             ddi_success = TRUE;

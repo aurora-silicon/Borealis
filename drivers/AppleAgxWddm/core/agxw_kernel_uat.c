@@ -46,11 +46,27 @@ static struct agxw_kernel_uat_table *agxw_kernel_uat_find_table(
     struct agxw_kernel_uat_mapper *mapper, uint64_t physical_address)
 {
     uint32_t index;
+    uint32_t seen = 0u;
 
-    for (index = 0; index < AGXW_KERNEL_UAT_MAX_TABLES; index++) {
+    /* Bounded by populated entries, not by the array capacity, for exactly the
+     * reason agxw_kernel_uat_resolve_cpu_span documents below: this runs on the
+     * innermost page-walk step, six to ten times per mapped page, and most of
+     * those lookups miss -- so walking all 256 slots to prove a negative is the
+     * same pure waste that path measured at ~370k iterations per present.
+     *
+     * Counting entries rather than breaking at table_count is deliberate and
+     * carries the same justification: agxw_kernel_uat_release_table decrements
+     * table_count while clearing in_use in place, so live entries can sit above
+     * the count and a plain break would silently stop finding them. */
+    for (index = 0;
+         index < AGXW_KERNEL_UAT_MAX_TABLES && seen < mapper->table_count;
+         index++) {
         struct agxw_kernel_uat_table *table = &mapper->tables[index];
 
-        if (table->in_use != 0u &&
+        if (table->in_use == 0u)
+            continue;
+        seen++;
+        if (
             physical_address >= table->page.physical_address &&
             physical_address - table->page.physical_address <
                 NTASI_AGX_UAT_PAGE_SIZE) {

@@ -1908,7 +1908,39 @@ Provider    = %ProviderString%
 ; Also adds AgxwDirectFlushPolicy, an off-by-default knob that skips only the
 ; whole-device advisory read-set clean, so the AttrIndex-2 coherency question
 ; can be measured on hardware instead of argued from contradictory comments.
-DriverVer   = 08/21/2026,0.1.714.0
+; 0.1.715 stops waiting on a timer for something an interrupt already
+; delivered. The prior-event retirement wait slept 1 ms, which
+; KeDelayExecutionThread rounds up to timer granularity -- measured 8.15 ms and
+; 5.81 ms per submit -- while the firmware doorbell ISR had already delivered
+; the completion (8897 entries, 8897 claims, 0 unclaimed, 18433 messages). It
+; now wakes on an event signalled where a completion commit releases the event
+; slot, with the old delay as an upper bound only. Asahi's driver on this
+; silicon has no such wait at all: the doorbell IRQ drains the ring directly.
+; Also wires AgxwQueueElideRedundantPriorBarriersLocked, which was built end to
+; end and had zero callers, so every submission carried a firmware barrier on
+; the previous one even after it had provably retired. It fails closed: a
+; barrier is shed only when the terminal receipt matches token, fence, queue,
+; generation, pipe and stamp exactly.
+; Three audit findings ship with it: allocation-DDI registry traces are gated
+; on the diagnostics level (the driver's own rule already said level 0 must not
+; open the registry); the page-table transaction zeroes its used prefix instead
+; of 130 KB twice per paging operation; and the UAT table lookup on the
+; innermost page-walk step stops at the populated count instead of scanning all
+; 256 slots to prove a negative.
+; 0.1.716 restores the pass bound on the first-frame hold and makes the
+; prior-event wait a single deadline instead of a 1 ms poll.
+; 0.1.715 replaced the hold's pass count with a two-second deadline, on the
+; correct observation that passes have no fixed relation to render time -- but
+; holding does not park the flip worker, it breaks the dequeue loop and the
+; worker re-arms immediately, so the pass count was also the only thing
+; bounding the spin. Measured: DISPLAY_FIRST_FRAME held=90121 against held=16,
+; which starved completion badly enough to poison paging; a poisoned firmware
+; gates the ISR, so the level-triggered mailbox FIFO never drained and the
+; interrupt storm reached 1,573,520 entries against 244 claims with no desktop.
+; The retirement wait now sleeps once until the existing 200 ms deadline and is
+; woken by the completion the firmware doorbell already delivered, rather than
+; re-querying every timer tick.
+DriverVer   = 08/21/2026,0.1.716.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

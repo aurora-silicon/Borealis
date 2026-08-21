@@ -4729,6 +4729,16 @@ int AgxwQueueCompletionNotificationCommitLocked(
         &state->SubmissionStore, CompletionStore, Notification);
     if (result == AGXW_COMPLETION_ERR_POISONED)
         AGXW_QUEUE_NOTE_POISON(state, 47);
+    else if (result == AGXW_COMPLETION_OK) {
+        /* This is where a pipe's event slot is actually released, so it is the
+         * exact edge a submit blocked on prior-event retirement is waiting
+         * for. Signalling here replaces an 8.15 ms timer round-trip with a
+         * wake on the completion the doorbell interrupt already delivered.
+         * KeSetEvent is legal at <= DISPATCH_LEVEL; this path runs at PASSIVE
+         * holding DeviceLock. */
+        (VOID)KeSetEvent(
+            &Adapter->PriorEventRetirementEvent, IO_NO_INCREMENT, FALSE);
+    }
     return result;
 }
 

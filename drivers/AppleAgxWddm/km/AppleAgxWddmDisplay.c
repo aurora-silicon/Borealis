@@ -65,16 +65,34 @@
  * one full-screen plane whose position cannot vary, so move and flip are the
  * same operation here. */
 #define AGXW_DISPLAY_FLIP_FLAG_MASK UINT32_C(0x000001e7)
+/* FlipImmediate (bit 1) and FlipOnNextVSync (bit 2). An address-set carrying
+ * either follows an actual present, so its buffer holds composed pixels.
+ * Everything else in the mask -- ModeChange, SharedPrimaryTransition,
+ * IndependentFlipExclusive, MoveFlip -- is an ownership or topology
+ * transition that promises nothing about content. */
+#define AGXW_DISPLAY_FLIP_FLAG_CONTENT_PROMISED UINT32_C(0x00000006)
 #define AGXW_DISPLAY_FLIP_DRAIN_ATTEMPTS 200u
 #define AGXW_DISPLAY_FLIP_DRAIN_MS 1
 #define AGXW_DISPLAY_PUBLICATION_CLOSED ((LONG)0x80000000u)
 #define AGXW_DISPLAY_PUBLICATION_COUNT_MASK ((LONG)0x7fffffffu)
 #define AGXW_DISPLAY_NATIVE_PAGE_SIZE UINT64_C(16384)
 /* How many flip-worker passes a never-written primary may hold the panel on
- * its previous frame before it is published anyway.  Eight is about an eighth
- * of a second at the current flip rate: long enough for a swapchain's first
- * render to retire, short enough that a genuinely black primary is not a
- * visible stall. */
+ * its previous frame before it is published anyway.
+ *
+ * This is a PASS COUNT and must stay one. It was briefly a two-second
+ * interrupt-time deadline, on the reasoning that a pass count has no fixed
+ * relationship to how long a first render takes. That reasoning was right and
+ * the change was still wrong: holding does not park the worker, it breaks the
+ * dequeue loop and the worker re-arms immediately, so the pass count was also
+ * the only thing bounding the spin. On a two-second deadline the worker span
+ * 90,121 times per episode instead of 8 -- measured on 0.1.715 as
+ * DISPLAY_FIRST_FRAME held=90121 against held=16 on 0.1.714 -- which starved
+ * the completion path badly enough to poison paging, and a poisoned firmware
+ * gates the ISR so the level-triggered mailbox FIFO never drains: 1,573,520
+ * interrupt entries against 244 claims, and a desktop that never drew LogonUI.
+ *
+ * Bounding the hold by TIME needs the worker to actually sleep for that time
+ * first. Until it does, passes are the honest bound. */
 #define AGXW_DISPLAY_FIRST_FRAME_HOLD_TICKS 8u
 
 #define AGXW_DISPLAY_MAX_OUTSTANDING_PRESENTS 1u
@@ -2158,6 +2176,7 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
         AGXW_DISPLAY_MPO_STATE mpo_state;
         PAGXW_DISPLAY_MPO_STATE slot_mpo_state;
         PHYSICAL_ADDRESS address;
+        ULONG set_address_flags = 0u;
         ULONG64 generation;
         BOOLEAN deferred = FALSE;
         NTSTATUS status;
@@ -2192,6 +2211,8 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
         }
         view = slot->View;
         address = slot->PrimaryAddress;
+        set_address_flags = adapter->DisplayFlipSlotSetAddressFlags[
+            (ULONG)(slot - &adapter->DisplayFlipSlots[0])];
         generation = slot->Generation;
         RtlZeroMemory(&mpo_state, sizeof(mpo_state));
         slot_mpo_state = AgxwDisplayMpoStateForSlot(adapter, slot);
@@ -2238,8 +2259,38 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
                  * Bounded, because a legitimately black primary is legal: a
                  * lock screen or a blanked desktop must not wedge the panel
                  * forever. */
-                if (InterlockedIncrement(
-                        &adapter->DisplayFirstFrameHoldTicks) <=
+                /* Hold on the PROMISE, not on a clock.
+                 *
+                 * A never-written primary named by an address-set that carries
+                 * no content promise must never reach DCP: dxgkrnl is
+                 * transferring scanout ownership to a freshly created,
+                 * zero-filled chain member, and DWM -- being damage-driven --
+                 * will not compose into it until the next damage event. That is
+                 * seconds away when the desktop is otherwise static, which is
+                 * exactly the reported symptom: the panel blanks on app open
+                 * and returns the moment the user touches anything.
+                 *
+                 * No timeout can fix that, and 0.1.713 through 0.1.715 proved
+                 * it: every bound simply chose how long the panel showed black
+                 * before showing it anyway (held=192 forced=24 with
+                 * SCANOUT_FULL byte_or=0x00 across all 1450 pages). So this
+                 * case has no bound at all. The panel keeps the previous
+                 * surface, which the surface cache still holds mapped, until
+                 * the first completed GPU write lands. Allocation destruction
+                 * and VidPn teardown release it, not wall time.
+                 *
+                 * A never-written primary named by a real FlipImmediate or
+                 * FlipOnNextVSync address-set is a different claim: dxgkrnl
+                 * says a present happened, so content is expected and a
+                 * driver-side disagreement must stay bounded. That keeps the
+                 * pass budget. */
+                if ((set_address_flags &
+                     AGXW_DISPLAY_FLIP_FLAG_CONTENT_PROMISED) == 0u) {
+                    gpu_write_blocked_allocation = view.Allocation;
+                    (VOID)InterlockedIncrement64(
+                        &adapter->DisplayFirstFrameHeldCount);
+                } else if (InterlockedIncrement(
+                        &adapter->DisplayFirstFrameHoldPasses) <=
                     (LONG)AGXW_DISPLAY_FIRST_FRAME_HOLD_TICKS) {
                     gpu_write_blocked_allocation = view.Allocation;
                     (VOID)InterlockedIncrement64(
@@ -2253,13 +2304,13 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
                      * and the counters would still look like the gate was
                      * working. */
                     (VOID)InterlockedExchange(
-                        &adapter->DisplayFirstFrameHoldTicks, 0);
+                        &adapter->DisplayFirstFrameHoldPasses, 0);
                     (VOID)InterlockedIncrement64(
                         &adapter->DisplayFirstFrameForcedCount);
                 }
             } else {
                 (VOID)InterlockedExchange(
-                    &adapter->DisplayFirstFrameHoldTicks, 0);
+                    &adapter->DisplayFirstFrameHoldPasses, 0);
             }
             ExReleasePushLockExclusive(&adapter->DeviceLock);
             KeLeaveCriticalRegion();
@@ -3554,6 +3605,8 @@ static NTSTATUS AgxwSetVidPnSourceAddressInternal(
         generation = 1;
     }
     slot->View = view;
+    adapter->DisplayFlipSlotSetAddressFlags[
+        (ULONG)(slot - &adapter->DisplayFlipSlots[0])] = Args->Flags.Value;
     slot->PrimaryAddress = Args->PrimaryAddress;
     slot->Generation = (ULONG64)generation;
     slot_mpo_state = AgxwDisplayMpoStateForSlot(adapter, slot);

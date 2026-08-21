@@ -10420,14 +10420,25 @@ NTSTATUS AgxwOpenAllocation(
                     pOpenAllocation->pOpenAllocation != NULL && count != 0u
                 ? (LONG)pOpenAllocation->pOpenAllocation[0].hAllocation
                 : 0);
-        AgxwWriteDisplayAllocationTrace(adapter);
-        AgxwWriteAdmissionTrace(
-            adapter->PhysicalDeviceObject, AGXW_ADMISSION_OPEN_ALLOCATION,
-            flags, status, count, subresource,
-            pOpenAllocation != NULL &&
-                    pOpenAllocation->pOpenAllocation != NULL && count != 0u
-                ? (UINT32)pOpenAllocation->pOpenAllocation[0].hAllocation
-                : 0u);
+        /* Registry I/O on a per-allocation DDI. A D3D title churns hundreds
+         * to thousands of Create/Open/Describe calls a second, and each of
+         * these is an IoOpenDeviceRegistryKey + ZwSetValueKey + ZwClose
+         * taking global hive locks on the DDI thread. The driver's own rule
+         * for telemetry is already written down: "AgxwDiagnosticsLevel 0
+         * must not open the registry at all" (AgxwVaDiagFlushIfDirty). These
+         * sites predate that rule. The interlocked latches above stay
+         * unconditional -- they are adapter memory, not I/O -- so a crash
+         * dump still names the last admission decision. */
+        if (AgxwDiagnosticsCountersEnabled(adapter)) {
+            AgxwWriteDisplayAllocationTrace(adapter);
+            AgxwWriteAdmissionTrace(
+                adapter->PhysicalDeviceObject, AGXW_ADMISSION_OPEN_ALLOCATION,
+                flags, status, count, subresource,
+                pOpenAllocation != NULL &&
+                        pOpenAllocation->pOpenAllocation != NULL && count != 0u
+                    ? (UINT32)pOpenAllocation->pOpenAllocation[0].hAllocation
+                    : 0u);
+        }
     }
     return status;
 }
@@ -11314,15 +11325,26 @@ NTSTATUS AgxwCreateAllocation(HANDLE hAdapter,
                     pCreateAllocation->pAllocationInfo != NULL && count != 0u
                 ? (LONG)pCreateAllocation->pAllocationInfo[0].Size
                 : 0);
-        AgxwWriteDisplayAllocationTrace(adapter);
-        AgxwWriteAdmissionTrace(
-            adapter->PhysicalDeviceObject,
-            AGXW_ADMISSION_CREATE_ALLOCATION, flags, status, count,
-            privateSizes,
-            pCreateAllocation != NULL &&
-                    pCreateAllocation->pAllocationInfo != NULL && count != 0u
-                ? (UINT32)pCreateAllocation->pAllocationInfo[0].Size
-                : 0u);
+        /* Registry I/O on a per-allocation DDI. A D3D title churns hundreds
+         * to thousands of Create/Open/Describe calls a second, and each of
+         * these is an IoOpenDeviceRegistryKey + ZwSetValueKey + ZwClose
+         * taking global hive locks on the DDI thread. The driver's own rule
+         * for telemetry is already written down: "AgxwDiagnosticsLevel 0
+         * must not open the registry at all" (AgxwVaDiagFlushIfDirty). These
+         * sites predate that rule. The interlocked latches above stay
+         * unconditional -- they are adapter memory, not I/O -- so a crash
+         * dump still names the last admission decision. */
+        if (AgxwDiagnosticsCountersEnabled(adapter)) {
+            AgxwWriteDisplayAllocationTrace(adapter);
+            AgxwWriteAdmissionTrace(
+                adapter->PhysicalDeviceObject,
+                AGXW_ADMISSION_CREATE_ALLOCATION, flags, status, count,
+                privateSizes,
+                pCreateAllocation != NULL &&
+                        pCreateAllocation->pAllocationInfo != NULL && count != 0u
+                    ? (UINT32)pCreateAllocation->pAllocationInfo[0].Size
+                    : 0u);
+        }
     }
     return status;
 }
@@ -11418,15 +11440,26 @@ NTSTATUS AgxwDescribeAllocation(
             pDescribeAllocation != NULL
                 ? (LONG)pDescribeAllocation->Format
                 : 0);
-        AgxwWriteDisplayAllocationTrace(adapter);
-        AgxwWriteAdmissionTrace(
-            adapter->PhysicalDeviceObject,
-            AGXW_ADMISSION_DESCRIBE_ALLOCATION, 0u, status,
-            pDescribeAllocation != NULL ? pDescribeAllocation->Width : 0u,
-            pDescribeAllocation != NULL ? pDescribeAllocation->Height : 0u,
-            pDescribeAllocation != NULL
-                ? (UINT32)pDescribeAllocation->Format
-                : 0u);
+        /* Registry I/O on a per-allocation DDI. A D3D title churns hundreds
+         * to thousands of Create/Open/Describe calls a second, and each of
+         * these is an IoOpenDeviceRegistryKey + ZwSetValueKey + ZwClose
+         * taking global hive locks on the DDI thread. The driver's own rule
+         * for telemetry is already written down: "AgxwDiagnosticsLevel 0
+         * must not open the registry at all" (AgxwVaDiagFlushIfDirty). These
+         * sites predate that rule. The interlocked latches above stay
+         * unconditional -- they are adapter memory, not I/O -- so a crash
+         * dump still names the last admission decision. */
+        if (AgxwDiagnosticsCountersEnabled(adapter)) {
+            AgxwWriteDisplayAllocationTrace(adapter);
+            AgxwWriteAdmissionTrace(
+                adapter->PhysicalDeviceObject,
+                AGXW_ADMISSION_DESCRIBE_ALLOCATION, 0u, status,
+                pDescribeAllocation != NULL ? pDescribeAllocation->Width : 0u,
+                pDescribeAllocation != NULL ? pDescribeAllocation->Height : 0u,
+                pDescribeAllocation != NULL
+                    ? (UINT32)pDescribeAllocation->Format
+                    : 0u);
+        }
     }
     return status;
 }

@@ -2934,7 +2934,44 @@ typedef struct _AGXW_ADAPTER {
      * primary (lock screen, blanked desktop) can never wedge the panel. */
     volatile LONG64 DisplayFirstFrameHeldCount;
     volatile LONG64 DisplayFirstFrameForcedCount;
-    volatile LONG DisplayFirstFrameHoldTicks;
+    volatile LONG DisplayFirstFrameHoldPasses;
+
+    /* --- address-set flags per flip slot, appended at the TAIL ------------
+     * Kept out of AGXW_DISPLAY_FLIP_SLOT for the same reason
+     * DisplayMpoFlipStates is: the slot array is embedded in this adapter, so
+     * growing the slot moves every crash-decoder anchor after it.
+     *
+     * The flags used to be validated and then dropped, which erased the only
+     * distinction that matters for a never-written primary -- whether dxgkrnl
+     * PROMISED pixels. FlipImmediate and FlipOnNextVSync follow a present, so
+     * the buffer holds composed content. ModeChange, SharedPrimaryTransition
+     * and IndependentFlipExclusive are ownership transitions that promise
+     * nothing: dxgkrnl programs the source address for a desktop that never
+     * presented. Measured FLIP_PRESENT ready=235 against DISPLAY_SCANOUT
+     * presents=317, so a large share of physical flips have no present at
+     * all. */
+    ULONG DisplayFlipSlotSetAddressFlags[AGXW_DISPLAY_FLIP_SLOT_COUNT];
+
+    /* --- prior-event retirement wake, appended at the TAIL ---------------
+     * Signalled when a completion commit releases a queue event slot, which is
+     * the exact edge a submit blocked on prior-event retirement waits for.
+     *
+     * That wait used to sleep 1 ms and re-query. KeDelayExecutionThread rounds
+     * up to system timer granularity, so it measured 8.15 ms and cost 5.81 ms
+     * per submit -- while the firmware doorbell interrupt had already delivered
+     * the completion (measured: ISR entries 8897, claims 8897, unclaimed 0,
+     * 18433 mailbox messages). The driver was waiting on a timer to notice
+     * something an interrupt had already told it.
+     *
+     * Asahi's driver on this silicon has no equivalent wait: the doorbell IRQ
+     * drains the event ring and signals owners directly, with no msleep,
+     * udelay or usleep_range anywhere on its completion path.
+     *
+     * NotificationEvent, because several submits may wait on the same
+     * retirement and all must wake. The waiter clears it while holding
+     * DeviceLock -- the same lock retirement needs -- so no wake is lost
+     * between the clear and the wait. */
+    KEVENT PriorEventRetirementEvent;
 
     /* --- AgxwDirectFlushPolicy: the AttrIndex-2 coherency experiment -------
      * 0 (absent, the shipped default) cleans every direct page named by the
@@ -3147,8 +3184,11 @@ static __forceinline BOOLEAN AgxwDiagnosticsCountersEnabled(
  * -> 0x58170 for the v106 vsync-retirement evidence;
  * -> 0x581c8 for the v107 submit-stage partition and the batched
  *    direct-page cache-maintenance window;
- * -> 0x581e0 for the v108 first-frame publication gate. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x581e0u,
+ * -> 0x581e0 for the v108 first-frame publication gate;
+ * -> 0x581e8 for its interrupt-time deadline;
+ * -> 0x58200 for the prior-event retirement wake;
+ * -> 0x58220 for the per-slot address-set flags. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x58220u,
                 "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, CreateAllocationFailureCount) == 0x57338u,

@@ -515,6 +515,12 @@ NTSTATUS AgxwInitializePagingState(PAGXW_ADAPTER Adapter)
     KeInitializeEvent(
         &Adapter->AllocationShadowSubmissionEvent,
         SynchronizationEvent, TRUE);
+    /* Notification, not synchronization: several submits may be waiting on the
+     * same retirement and all of them must wake. The waiter clears it while
+     * holding DeviceLock, which is the same lock retirement needs, so a wake
+     * cannot be lost between the clear and the wait. */
+    KeInitializeEvent(
+        &Adapter->PriorEventRetirementEvent, NotificationEvent, FALSE);
     (VOID)InterlockedExchange(
         &Adapter->AllocationShadowSubmissionOwned, 0);
     return STATUS_SUCCESS;
@@ -1027,7 +1033,11 @@ static NTSTATUS AgxwPageTableTransactionBeginLocked(
         return STATUS_INVALID_DEVICE_STATE;
     transaction = (PAGXW_PAGE_TABLE_TRANSACTION)
         Adapter->PageTableTransactionStorage;
-    RtlZeroMemory(transaction, sizeof(*transaction));
+    /* Header only. The release path scrubs the used prefix, so the arrays are
+     * already clean up to the counts, and an entry above the counts can never
+     * be read. */
+    transaction->ShadowCount = 0u;
+    transaction->ReclaimCount = 0u;
     transaction->Adapter = Adapter;
     (VOID)InterlockedExchange(
         &Adapter->PageTableTransactionPrepareOrdinal, 0);
@@ -1299,6 +1309,43 @@ static NTSTATUS AgxwPageTableTransactionPrepareCpuShadowLocked(
         VidMmCpuAddress, OwnerProcess, ShadowOut);
 }
 
+/* Release the shared page-table transaction, zeroing only what was used.
+ *
+ * The transaction embeds Shadow[2049] and Reclaim[4096] -- about 130 KB -- and
+ * a typical UPDATE_PAGE_TABLE fills one to three shadow slots. Zeroing the
+ * whole object at begin AND again at commit/abort was ~260 KB of memset per
+ * paging operation, under DeviceLock, to scrub a few hundred used bytes. Under
+ * a MakeResident burst that is tens of MB/s of pure memset on the paging
+ * thread.
+ *
+ * Only the prefixes are zeroed because only the prefixes are ever read: every
+ * iteration in this file is bounded by ShadowCount or ReclaimCount, never by
+ * the array capacity, and each shadow plan is explicitly zeroed as it is
+ * appended (AgxwPageTableTransactionAppendShadow). Entries above the counts
+ * are unreachable by construction, so scrubbing them bought nothing. */
+static VOID AgxwPageTableTransactionScrubLocked(
+    _Inout_ PAGXW_PAGE_TABLE_TRANSACTION Transaction)
+{
+    ULONG shadow_count = Transaction->ShadowCount;
+    ULONG reclaim_count = Transaction->ReclaimCount;
+
+    if (shadow_count > AGXW_PAGE_TABLE_TRANSACTION_MAX_SHADOWS)
+        shadow_count = AGXW_PAGE_TABLE_TRANSACTION_MAX_SHADOWS;
+    if (reclaim_count > AGXW_PAGE_TABLE_SHADOW_CAPACITY)
+        reclaim_count = AGXW_PAGE_TABLE_SHADOW_CAPACITY;
+    if (shadow_count != 0u) {
+        RtlZeroMemory(Transaction->Shadow,
+                      (SIZE_T)shadow_count * sizeof(Transaction->Shadow[0]));
+    }
+    if (reclaim_count != 0u) {
+        RtlZeroMemory(Transaction->Reclaim,
+                      (SIZE_T)reclaim_count * sizeof(Transaction->Reclaim[0]));
+    }
+    Transaction->Adapter = NULL;
+    Transaction->ShadowCount = 0u;
+    Transaction->ReclaimCount = 0u;
+}
+
 static VOID AgxwPageTableTransactionAbortLocked(
     PAGXW_PAGE_TABLE_TRANSACTION Transaction)
 {
@@ -1315,7 +1362,7 @@ static VOID AgxwPageTableTransactionAbortLocked(
         if (plan->NewShadow)
             AgxwPageTableShadowDiscardBacking(Adapter, plan->Shadow);
     }
-    RtlZeroMemory(Transaction, sizeof(*Transaction));
+    AgxwPageTableTransactionScrubLocked(Transaction);
     (VOID)InterlockedExchange(
         &Adapter->PageTableTransactionInUse, 0);
 }
@@ -1377,7 +1424,7 @@ static VOID AgxwPageTableTransactionCommitLocked(
             Adapter->PageTableShadowCount++;
         }
     }
-    RtlZeroMemory(Transaction, sizeof(*Transaction));
+    AgxwPageTableTransactionScrubLocked(Transaction);
     (VOID)InterlockedExchange(
         &Adapter->PageTableTransactionInUse, 0);
 }

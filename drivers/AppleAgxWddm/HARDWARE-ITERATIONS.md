@@ -996,3 +996,54 @@ supersedes its implementation.
   DWORD knob, resolving the PLUGPLAY_REGKEY_DRIVER node from the devnode's
   `Driver` value rather than hardcoding a class index, and flushes the hive so
   the value survives the reboot it exists to be read on.
+
+## 0.1.715 — a hold that spun; 0.1.716 — interrupt-driven retirement
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz; diagnostics level 1; ABI v108/10120.
+- 0.1.715 replaced the first-frame hold's pass count with a two-second
+  interrupt-time deadline, reasoning that a pass count has no fixed relation to
+  how long a first render takes. The reasoning was right and the change was
+  wrong: holding does not park the flip worker, it breaks the dequeue loop and
+  the worker re-arms immediately, so the pass count was also the only thing
+  bounding the spin.
+- 0.1.715 hardware result, a regression and worth recording in full:
+  `DISPLAY_FIRST_FRAME held=90121` against `held=16` on 0.1.714. That spin
+  starved the completion path until `poison=1` and `completion_poison=1`, and a
+  poisoned firmware gates the ISR, so the level-triggered mailbox FIFO was never
+  drained and re-asserted forever: `ISR entries=1573520 claims=244` against a
+  healthy 8897/8897/0. `SUBMIT_PERF calls=24`. The desktop never drew LogonUI.
+  The lesson is narrow and worth keeping: before changing what bounds a loop,
+  find out what else that bound was load-bearing for.
+- 0.1.716 restores the pass bound and keeps the interrupt work. Clean:
+  `poison=0 completion_poison=0`, `ISR entries=3080 claims=3080`,
+  `DISPLAY_FIRST_FRAME held=16 forced=2`, `SCANOUT_FULL byte_or=0xff
+  nonzero_pages=1450/1450`.
+- Interrupt-driven retirement, measured: `SUBMIT_PERF_WAIT barrier=19023665/221`
+  is 3.59 ms per wait against 8.15 ms on 0.1.712, or 2.3 ms per submit against
+  5.81 ms. The wait now sleeps once until the existing 200 ms deadline and is
+  woken by the completion the firmware doorbell already delivered, instead of
+  re-querying every timer tick. What is left is real GPU latency rather than
+  timer granularity.
+- Context for why this was available at all: the doorbell interrupt was always
+  working. `ISR entries=8897 claims=8897 unclaimed=0` with 18,433 mailbox
+  messages on 0.1.712, while the submit path slept on a timer waiting for what
+  the interrupt had already delivered. Asahi's driver on this silicon has no
+  such wait: the mailbox recv-not-empty IRQ (`devm_request_irq`,
+  `drivers/soc/apple/mailbox.c:371`) delivers `MSG_RX_DOORBELL` and
+  `recv_message` drains the rings immediately, with no `msleep`, `udelay` or
+  `usleep_range` anywhere on the completion path.
+- Also in 0.1.715/0.1.716, from the driver-wide inefficiency audit:
+  `AgxwQueueElideRedundantPriorBarriersLocked` is now called. It was built end
+  to end -- snapshot, terminal receipts, proof core, diagnostics -- and had zero
+  callers, so every submission carried a firmware barrier on the previous one
+  even after it had provably retired. It fails closed: a barrier is shed only
+  when the terminal receipt matches token, scheduler fence, queue id, queue
+  generation, pipe and target stamp exactly. First hardware read was
+  `BARRIER_ELISION attempts=0` because the run never reached a second
+  submission on the same queue; it needs a real workload to exercise.
+- Allocation-DDI registry traces are gated on the diagnostics level, which the
+  driver's own rule already required; the page-table transaction zeroes its used
+  prefix instead of 130 KB twice per paging operation; and the UAT table lookup
+  on the innermost page-walk step stops at the populated count instead of
+  scanning all 256 slots to prove a negative.
