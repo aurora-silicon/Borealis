@@ -1680,7 +1680,14 @@ Provider    = %ProviderString%
 ; scanout pages can be correlated in one boot. It does not enable MPO and does
 ; not add or select a CDD copy path. User-mode forensic logging is compiled by
 ; the package build with AGX_GPU_DIAG=2; release timing is not measured here.
-DriverVer   = 08/20/2026,0.1.656.0
+; 0.1.657.0 restores the display dependency snapshot that the proven 0.1.655
+; IOMFB binary was built from but which had not been present on the clean
+; 0.1.656 branch. In particular, zero-length/NULL dcpep replies are legal, so
+; nested A373 reaches DCP; memdesc zero remains the wire failure sentinel;
+; piodma and system-endpoint callbacks are serviced; and the full open uses
+; its measured polling/deadline contract. This is a source-lineage repair,
+; not a presentation-path change. Full diagnostics remain enabled.
+DriverVer   = 08/20/2026,0.1.657.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

@@ -196,13 +196,17 @@ describe = block(
     "NTSTATUS AgxwDescribeAllocation(",
 )
 require("refresh_hz = adapter->Display.ActiveRefreshHz;" in describe and
-        "RefreshRate.Numerator = refresh_hz;" in describe and
+        "AppleDisplayLibraryGetVSyncFrequency(" in describe and
+        "&pDescribeAllocation->RefreshRate.Numerator" in describe and
+        "&pDescribeAllocation->RefreshRate.Denominator" in describe and
+        "RefreshRate.Numerator = refresh_hz;" not in describe and
         "RefreshRate.Numerator = 60u;" not in describe,
-        "DescribeAllocation still hardcodes 60 Hz")
+        "DescribeAllocation does not use the exact active VidPN rational")
 checks += 1
 require("ASI_DISP_J414S_FALLBACK_REFRESH_HZ" in describe and
         "ASI_DISP_J414S_REFRESH_HZ" in describe and
-        "STATUS_GRAPHICS_INVALID_FREQUENCY" in describe,
+        "STATUS_INVALID_PARAMETER" in describe and
+        "return STATUS_GRAPHICS_INVALID_FREQUENCY;" not in describe,
         "DescribeAllocation does not fail closed outside fixed 60/120")
 checks += 1
 

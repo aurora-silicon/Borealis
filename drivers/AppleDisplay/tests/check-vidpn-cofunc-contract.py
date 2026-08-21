@@ -195,7 +195,7 @@ assert "Diagnostics->LastScalingSupportAfter !=" in enum_cofunc
 assert "Diagnostics->LastScalingSupportBefore" in enum_cofunc
 assert "Diagnostics->LastRotationSupportAfter !=" in enum_cofunc
 assert "Diagnostics->LastRotationSupportBefore" in enum_cofunc
-assert "if (SupportFieldsChanged)" in enum_cofunc
+assert "if (SupportFieldsChanged && !Device->PathEverLive)" in enum_cofunc
 assert "SupportFieldsDetermined" not in enum_cofunc
 
 # An unpinned constraint is not necessarily empty.  Preserve a nonempty set
