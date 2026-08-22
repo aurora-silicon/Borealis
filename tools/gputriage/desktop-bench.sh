@@ -20,7 +20,16 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"
 OUT="${AURORA_TRIAGE_OUT:-$REPO/build/gputriage}"
 GUEST="${AURORA_GUEST:-j414s}"
-TRIANGLE='C:\Aurora\Tests\d3d11-triangle-710.exe'
+# FLIP_DISCARD, not the legacy blt sample.
+#
+# d3d11-triangle-710.exe used DXGI_SWAP_EFFECT_DISCARD, which this driver
+# refuses on a normal context (FLIP_PRESENT reject_reason 2, NOT_FLIP). Every
+# frame it "presented" was rejected, it rendered a black window, and the panel
+# numbers it produced described the rejection path rather than the desktop --
+# measured 600 of 627 flip-present entries in one run were its rejected blts.
+# The flip build uses FLIP_DISCARD with three buffers, which is what DWM and
+# every modern app actually do.
+TRIANGLE='C:\Aurora\Tests\d3d11-triangle-flip.exe'
 
 mode="${1:-idle}"
 mkdir -p "$OUT"
@@ -45,7 +54,7 @@ triangle)
     # driver failure and is not one.  A scheduled task with an Interactive
     # principal is the only launcher that reaches the real desktop.
     run=$("$HERE/guest-ps.sh" "
-        \$exe = 'C:\\Aurora\\Tests\\d3d11-triangle-710.exe'
+        \$exe = 'C:\\Aurora\\Tests\\d3d11-triangle-flip.exe'
         \$out = 'C:\\aurora\\bench-triangle'
         New-Item -ItemType Directory -Force -Path \$out | Out-Null
         \$cmd = '/d /c \"\"' + \$exe + '\" --frames=$frames 1>\"' + \$out +

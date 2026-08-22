@@ -165,8 +165,25 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
   }
   ShowWindow(hwnd, nCmdShow);
 
+  /* FLIP_DISCARD, not DISCARD.
+   *
+   * The legacy blt swap effect made this sample useless as a measurement: the
+   * driver refuses blt presents on a normal context (FLIP_PRESENT reject_reason
+   * 2, NOT_FLIP), so every frame this app "presented" was rejected, it rendered
+   * a black window, and the panel numbers it produced described the rejection
+   * path rather than the desktop. Measured on 0.1.755: 600 of 627 flip-present
+   * entries in one run were this sample's rejected blts.
+   *
+   * FLIP_DISCARD is also what DWM and every modern app actually use, which is
+   * the entire point of measuring with it. BufferCount goes to 3 because the
+   * flip model requires at least 2 and a third lets the app keep drawing while
+   * one buffer is queued and one is on the panel -- without it the app blocks
+   * on the swapchain and measures our present latency twice over.
+   *
+   * FLIP_DISCARD requires a flip-model-legal format: R8G8B8A8_UNORM qualifies,
+   * and the driver already reports it display-capable (support 0x13def3f3). */
   DXGI_SWAP_CHAIN_DESC scd = {};
-  scd.BufferCount = 2;
+  scd.BufferCount = 3;
   scd.BufferDesc.Width = 800;
   scd.BufferDesc.Height = 600;
   scd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -176,7 +193,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
   scd.OutputWindow = hwnd;
   scd.SampleDesc.Count = 1;
   scd.Windowed = TRUE;
-  scd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+  scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
 
   D3D_FEATURE_LEVEL requested[] = { D3D_FEATURE_LEVEL_11_0 };
   D3D_FEATURE_LEVEL obtained;
