@@ -1966,6 +1966,38 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
+; 0.1.757 fixes the taskbar-flyout FREEZE, which is what the blank became once
+; 0.1.756 stopped publishing zeroed primaries.
+;
+; Two halves of one path, both on SetVidPnSourceVisibility(FALSE):
+;
+; 1. The visibility handoff BLACKED the inherited framebuffer before publishing
+;    it. Windows hides the source while Search or Start is up, so the panel was
+;    handed a zeroed buffer for the duration. The handoff itself is required
+;    and still happens -- the inherited surface is published so the withdrawn
+;    primary's scanout refs are released as the DDI demands -- but the erase is
+;    gone, so the panel keeps its last image. Same correction as StopDevice in
+;    0.1.755: nothing else is bound to this head, so erasing does not hand the
+;    screen over, it destroys it.
+;
+; 2. Presents to a hidden source were FAILED with STATUS_DEVICE_NOT_READY
+;    rather than dropped. The code's own comment says hidden-source presents
+;    are "intentionally dropped", but a failure is not a drop: dxgkrnl stalls
+;    and retries instead of moving on, so the desktop sits frozen on its last
+;    frame until the flyout closes. They are accepted and dropped now, with
+;    FullscreenPresentPending set so the first present after the show rebuilds
+;    the whole image instead of trusting a dirty-rect delta against pixels we
+;    no longer retain. Nothing is visible while the source is hidden, so
+;    success is truthful about the only thing that matters.
+;
+; This explains the reported shape exactly: Search never rendered once because
+; it holds the source hidden throughout, while Start was intermittent because
+; whether it hides the source depends on how it opens.
+;
+; 0.1.756 remains correct and is confirmed working: DISPLAY_SEED went from
+; seeds=1 for a whole boot to seeds=48 pages=69600 failures=0, which is why the
+; symptom changed from black to frozen rather than disappearing.
+;
 ; 0.1.756 fixes the Start-menu blank. Traced live, not guessed.
 ;
 ; A 1 Hz counter trace across two user-triggered episodes:
@@ -2586,7 +2618,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/22/2026,0.1.756.0
+DriverVer   = 08/22/2026,0.1.757.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

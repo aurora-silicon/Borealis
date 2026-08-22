@@ -1121,11 +1121,24 @@ static NTSTATUS AppleDisplaySetSourceVisibilityLocked(
     /* Visibility FALSE is an ownership handoff. Publish the driver-owned
      * inherited surface before allowing dxgkrnl to retire the withdrawn user
      * primary, then record the source hidden. Returning success while leaving
-     * the old primary active violates the DDI and strands its scanout refs. */
-    Status = AppleDisplayBlackInheritedFrameBuffer(Device);
-    if (!NT_SUCCESS(Status)) {
-        return Status;
-    }
+     * the old primary active violates the DDI and strands its scanout refs.
+     *
+     * Do NOT black it on the way. Blacking here is what makes a taskbar flyout
+     * darken the whole panel: Windows hides the source while Search or Start is
+     * up, we hand the panel a zeroed framebuffer, and presents are refused
+     * further down (STATUS_DEVICE_NOT_READY while !SourceVisible), so the
+     * screen stays dark for exactly as long as the flyout is open. Search holds
+     * the source hidden throughout, which is why it never rendered once; Start
+     * is intermittent because whether it hides the source depends on how it
+     * opens.
+     *
+     * The handoff itself is still required and still happens -- the inherited
+     * surface is published below, so the withdrawn primary's scanout refs are
+     * released exactly as the DDI demands. Only the erase is dropped, so the
+     * panel keeps the last image it was given instead of going black. This is
+     * the same correction as StopDevice in 0.1.755: on this platform nothing
+     * else is bound to the head, so erasing the framebuffer does not hand the
+     * screen over, it destroys it. */
     if (Device->ScanoutState.active_handle != NULL) {
         if (!Device->DcpTakeoverActive ||
             !Device->DcpPlatform.InheritedFramebufferReady) {
@@ -6358,9 +6371,28 @@ static NTSTATUS AppleDisplayPresentScanout(
         Status = STATUS_DEVICE_HARDWARE_ERROR;
         goto PresentExit;
     }
-    if (Handle != NULL &&
-        (!Device->Committed || !Device->SourceVisible)) {
+    /* A hidden source ACCEPTS and drops its presents; it does not fail them.
+     *
+     * Returning DEVICE_NOT_READY here is what freezes the desktop while a
+     * taskbar flyout is open. Windows hides the source for the duration, every
+     * present dxgkrnl sends is failed rather than dropped, and it stalls
+     * retrying instead of moving on -- so the panel sits on its last frame
+     * until the flyout closes. Search holds the source hidden throughout,
+     * which is why it never rendered once.
+     *
+     * The code above already states the intended contract: hidden-source
+     * presents are intentionally dropped, and FullscreenPresentPending makes
+     * the first present after a show rebuild the whole image rather than
+     * trusting a dirty-rect delta against pixels we no longer retain. Nothing
+     * is visible while the source is hidden, so reporting success is truthful
+     * about the only thing that matters -- there is no pixel to get wrong. */
+    if (Handle != NULL && !Device->Committed) {
         Status = STATUS_DEVICE_NOT_READY;
+        goto PresentExit;
+    }
+    if (Handle != NULL && !Device->SourceVisible) {
+        Device->FullscreenPresentPending = TRUE;
+        Status = STATUS_SUCCESS;
         goto PresentExit;
     }
     if (Handle == NULL) {
@@ -6640,8 +6672,28 @@ static NTSTATUS AppleDisplayPresentScanoutV3(
         Status = STATUS_GRAPHICS_PRESENT_OCCLUDED;
         goto PresentV3Exit;
     }
-    if (Handle != NULL && (!Device->Committed || !Device->SourceVisible)) {
+    /* A hidden source ACCEPTS and drops its presents; it does not fail them.
+     *
+     * Returning DEVICE_NOT_READY here is what freezes the desktop while a
+     * taskbar flyout is open. Windows hides the source for the duration, every
+     * present dxgkrnl sends is failed rather than dropped, and it stalls
+     * retrying instead of moving on -- so the panel sits on its last frame
+     * until the flyout closes. Search holds the source hidden throughout,
+     * which is why it never rendered once.
+     *
+     * The code above already states the intended contract: hidden-source
+     * presents are intentionally dropped, and FullscreenPresentPending makes
+     * the first present after a show rebuild the whole image rather than
+     * trusting a dirty-rect delta against pixels we no longer retain. Nothing
+     * is visible while the source is hidden, so reporting success is truthful
+     * about the only thing that matters -- there is no pixel to get wrong. */
+    if (Handle != NULL && !Device->Committed) {
         Status = STATUS_DEVICE_NOT_READY;
+        goto PresentV3Exit;
+    }
+    if (Handle != NULL && !Device->SourceVisible) {
+        Device->FullscreenPresentPending = TRUE;
+        Status = STATUS_SUCCESS;
         goto PresentV3Exit;
     }
     if (Handle == NULL) {
