@@ -63,11 +63,18 @@ ring_worker = block(
     "static VOID AppleDisplayDpcRoutine(",
 )
 for token in (
-    "asi_dcp_dcpep_runtime_poll(&Device->DcpPlatform.Rtkit.Dcpep)",
+    # service(), not poll(). poll() dispatches DCP-initiated callbacks only and
+    # cannot complete a PUSHED call, so a pushed ACK would sit in the mailbox
+    # forever -- measured on 0.1.768 as 948,927 ISR entries against 990
+    # messages, an interrupt storm with presents=54/0.
+    "asi_dcp_dcpep_runtime_service(",
     "ExAcquireFastMutex(&Device->DcpRuntimeLock)",
     "ExReleaseFastMutex(&Device->DcpRuntimeLock)",
     "AppleDisplayDrainPresentCallbacks(Device)",
-    "Dcpep.call_pending == 0u",
+    # Refuse only under a BLOCKING call, which consumes its own ACK. A pushed
+    # call consumes nothing and depends on this worker; testing call_pending == 0
+    # conflated the two and deadlocked the transport against itself.
+    "blocking_call_active",
 ):
     require(token in ring_worker, f"ring worker omits {token}")
     checks += 1

@@ -232,7 +232,10 @@ static VOID AppleDisplayRtkitSwapEvent(
         return;
     }
     RtlZeroMemory(&Completion, sizeof(Completion));
-    Completion.swap_id = Event->swap_id;
+    /* Report the token PresentScanout returned, not DCP's internal id. With
+     * A407 pushed those differ, and the interface contract says swap_id is
+     * "the value present_scanout returned". */
+    Completion.swap_id = AppleDisplaySwapTokenForDcpId(Event->swap_id);
     Completion.status = Event->outcome == ASI_DISP_SWAP_OUTCOME_COMPLETED
                             ? APPLE_DISPLAY_PRESENT_COMPLETED
                             : APPLE_DISPLAY_PRESENT_ABANDONED;

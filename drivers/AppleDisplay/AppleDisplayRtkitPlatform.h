@@ -404,3 +404,15 @@ extern volatile LONG64 AppleDisplayPresentDrainMax;
 VOID AppleDisplayAccountSwapPhase(
     volatile LONG64 *Ticks, volatile LONG64 *Count, volatile LONG64 *Max,
     LONG64 Start);
+
+/* Swap identity translation for the pushed A407.
+ *
+ * A407's REPLY carries DCP's swap id, so once it is pushed the id does not
+ * exist when PresentScanout must return one. The display therefore hands the
+ * miniport its own monotonic TOKEN and keeps DCP's id internal, translating
+ * back when a completion is reported. The interface contract is unchanged:
+ * swap_id in a completion is still "the value present_scanout returned".
+ *
+ * One pair is enough. The runtime permits one outstanding call and the
+ * miniport arms one pending present, so two swaps can never be in flight. */
+uint32_t AppleDisplaySwapTokenForDcpId(uint32_t DcpSwapId);

@@ -1966,6 +1966,24 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
+; 0.1.770 pushes A407 swap_start too, so the entire per-present DCP path is
+; asynchronous. A407 was the last blocking call left and it was almost all of
+; the cost: 11.76 ms of a 12.01 ms present.
+;
+; The hard part was never the push. It was that A407's reply carries DCP's swap
+; id, and PresentScanoutV3 has to hand a swap id back to its caller before the
+; wire has answered. The fix is a monotonic token: the display mints one, returns
+; that immediately, and AppleDisplaySwapTokenForDcpId translates it back at the
+; single point where D589 swap_complete arrives.
+;
+; Everything that needs the real swap id moved into AppleDisplaySwapStartDone --
+; the payload validation, asi_disp_swap_reserve, and the A408 push. That is the
+; lesson from 0.1.761 applied on purpose this time: a push cannot be separated
+; from the consumers of its reply.
+;
+; Both reply buffers live in the file-scope submit context now. A stack buffer
+; would be freed before the ACK lands.
+;
 ; 0.1.769 makes something actually COMPLETE the pushed A408. 0.1.768 pushed it
 ; and nothing ever finished it.
 ;
@@ -2937,7 +2955,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/22/2026,0.1.769.0
+DriverVer   = 08/22/2026,0.1.770.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

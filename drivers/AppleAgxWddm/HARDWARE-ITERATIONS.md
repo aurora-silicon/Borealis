@@ -1266,3 +1266,35 @@ supersedes its implementation.
   the driver is not scanning out. That is a resolution defect rather than an
   uncomposed buffer, and it matches the hazard `AppleAgxWddmMemory.c` records
   from 0.1.615.
+
+## 0.1.770 -- A407 swap_start pushed; the present path is fully asynchronous
+
+`SWAP_PHASE start=11318/99/563`, `PRESENT_SCANOUT ticks=16220 count=97 max=654`.
+At 24 MHz:
+
+| phase | 0.1.769 | 0.1.770 |
+| --- | --- | --- |
+| `swap_start` | 11.76 ms | 4.76 us avg, 23.5 us max |
+| `PresentScanout` | 12.01 ms | 6.97 us avg, 27.3 us max |
+
+A407 was the last blocking call on the per-present path and it was essentially
+all of the cost. `presents=97/97 uncertain=0 completions=97 completed=97
+abandoned=0`, `DISPLAY_FLIP completed=0x61 status=0x00000000`,
+`FIRMWARE_DOWN count=0 mailbox_poisoned=0 mailbox_overflow=0`.
+
+The obstacle was never the push. A407's reply carries DCP's swap id, and
+`PresentScanoutV3` has to return a swap id to its caller before the wire has
+answered. The display now mints a monotonic token, returns that, and translates
+back at the one point where D589 `swap_complete` arrives
+(`AppleDisplaySwapTokenForDcpId`).
+
+Everything needing the real swap id moved into `AppleDisplaySwapStartDone`: the
+payload validation, `asi_disp_swap_reserve`, and the A408 push. That is 0.1.761's
+lesson applied deliberately -- a push cannot be separated from the consumers of
+its reply. Both reply buffers moved into the file-scope submit context, since a
+stack buffer is freed before the ACK lands.
+
+`SWAP_PHASE submit=0/0/0` is instrumentation, not a stall: the A408 push now runs
+inside the A407 completion and no longer passes the phase counter.
+`completions=97 completed=97` is the proof it runs.
+
