@@ -244,6 +244,19 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
       agxAdapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, flags,
       requested, 1, D3D11_SDK_VERSION, &scd, &swapchain, &device,
       &obtained, &context);
+  // The guest has no D3D11 debug layer installed, so a debug-flagged create
+  // returns DXGI_ERROR_SDK_COMPONENT_MISSING and no device is made at all.
+  // This sample is a benchmark harness: a run that creates no device still
+  // spins its frame loop and reports a large fps that measures nothing, which
+  // is worse than failing. Drop the flag and retry.
+  if (hr == 0x887A002D /* DXGI_ERROR_SDK_COMPONENT_MISSING */ &&
+      (flags & D3D11_CREATE_DEVICE_DEBUG) != 0) {
+    flags &= ~(UINT)D3D11_CREATE_DEVICE_DEBUG;
+    hr = D3D11CreateDeviceAndSwapChain(
+        agxAdapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, flags,
+        requested, 1, D3D11_SDK_VERSION, &scd, &swapchain, &device,
+        &obtained, &context);
+  }
   agxAdapter->Release();
   if (FAILED(hr)) {
     return Fail("D3D11CreateDeviceAndSwapChain", hr) ? 0 : 1;

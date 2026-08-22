@@ -1581,6 +1581,8 @@ static NTSTATUS AppleDisplayDcpepRuntimeStatus(int CoreStatus)
  * File scope rather than platform fields: APPLE_DISPLAY_RTKIT_PLATFORM is
  * embedded in AGXW_ADAPTER ahead of every crash-decoder anchor, so growing it
  * moves all of them. One DCP complex, one set of counters. */
+volatile LONG64 AppleDisplaySwapStartFailures;
+volatile LONG AppleDisplaySwapStartFailReason;
 volatile LONG64 AppleDisplaySwapStartTicks;
 volatile LONG64 AppleDisplaySwapStartCount;
 volatile LONG64 AppleDisplaySwapStartMax;
@@ -1713,6 +1715,44 @@ static struct AppleDisplaySwapSubmitContext AppleDisplaySwapSubmitCtx;
  * the entire present now that A408 and the D589 wait are gone. Asahi pushes
  * this one too: dcp_swap_start takes a callback and dcp_swap_started continues
  * the chain from inside it. */
+/* A407 failed, so no swap will ever complete -- but PresentScanout already
+ * returned this token and the miniport armed a pending present against it.
+ *
+ * Simply clearing the token and returning strands that present forever. Only
+ * one present may be outstanding, so the slot is never released and every
+ * queued flip stalls behind it. Measured on 0.1.770 with a frozen desktop:
+ * DISPLAY_FLIP generation=0x12 dequeued=0x0a completed=0x09, presents=10/10,
+ * completions=9 -- DWM had eight flips queued that the driver would never
+ * dequeue. This is 0.1.757's stranding bug in a new shape.
+ *
+ * The A408 reject path reaches a terminal state through
+ * asi_disp_swap_abandoned_event, but that needs a RESERVED swap and every
+ * failure here happens before the reservation exists. So the terminal event is
+ * synthesized for the token itself. AppleDisplaySwapTokenForDcpId passes an
+ * unmapped id through unchanged, which is exactly what is wanted: the miniport
+ * sees the token it was given, marks the present abandoned, and frees the slot.
+ *
+ * Reason is recorded because all three failures were previously silent, which
+ * is why a frozen desktop carried no counter naming its cause. */
+static void AppleDisplaySwapStartFailed(
+    PAPPLE_DISPLAY_RTKIT_PLATFORM Platform, uint32_t Reason)
+{
+    struct asi_disp_swap_event Event;
+    uint32_t Token = AppleDisplaySwapTokenActive;
+
+    (void)InterlockedIncrement64(&AppleDisplaySwapStartFailures);
+    (void)InterlockedExchange(&AppleDisplaySwapStartFailReason, (LONG)Reason);
+    AppleDisplaySwapTokenActive = 0u;
+    AppleDisplaySwapTokenDcpId = 0u;
+    if (Platform == NULL || Token == 0u)
+        return;
+    RtlZeroMemory(&Event, sizeof(Event));
+    Event.swap_id = Token;
+    Event.outcome = ASI_DISP_SWAP_OUTCOME_ABANDONED;
+    Event.reason = ASI_DISP_SWAP_ABANDON_REJECTED;
+    AppleDisplayRtkitPlatformNotifySwap(Platform, &Event);
+}
+
 static void AppleDisplaySwapStartDone(void *cookie, int status,
                                       const uint8_t *output,
                                       uint32_t output_len)
@@ -1737,7 +1777,8 @@ static void AppleDisplaySwapStartDone(void *cookie, int status,
          * complete. The token stays unmapped and the present it belongs to is
          * retired by the miniport's own deadline rather than waiting forever
          * on an id that does not exist. */
-        AppleDisplaySwapTokenActive = 0u;
+        AppleDisplaySwapStartFailed(Platform,
+                                    APPLE_DISPLAY_SWAP_START_FAIL_REPLY);
         return;
     }
     Platform->SwapId = SwapId;
@@ -1748,13 +1789,15 @@ static void AppleDisplaySwapStartDone(void *cookie, int status,
 
     ctx->Config.swap_id = SwapId;
     if (asi_dcpep_swap_submit_v13_5_validate(&ctx->Config) != ASI_DCPEP_OK) {
-        AppleDisplaySwapTokenActive = 0u;
+        AppleDisplaySwapStartFailed(Platform,
+                                    APPLE_DISPLAY_SWAP_START_FAIL_VALIDATE);
         return;
     }
     SwapStatus = asi_disp_swap_reserve(
         &Platform->Swap, SwapId, ctx->SurfaceToken, AppleDisplayNowNs());
     if (SwapStatus != ASI_DISP_SWAP_OK) {
-        AppleDisplaySwapTokenActive = 0u;
+        AppleDisplaySwapStartFailed(Platform,
+                                    APPLE_DISPLAY_SWAP_START_FAIL_RESERVE);
         return;
     }
     CoreStatus = asi_dcp_dcpep_runtime_push(

@@ -4648,6 +4648,11 @@ NTSTATUS AgxwRestartFirmwareRetained(
 BOOLEAN AgxwMailboxRingPop(_Inout_ PAGXW_ADAPTER Adapter,
                            _Out_ struct ntasi_asc_message *Message);
 VOID AgxwMailboxQueueWorker(_Inout_ PAGXW_ADAPTER Adapter);
+/* Read the I2A FIFO purely to deassert vector 46 when the ASC CPU is stopped.
+ * Keeps the power and mapping checks; drops only the firmware-liveness one. */
+BOOLEAN AgxwMailboxReceiveForSilence(_Inout_ PAGXW_ADAPTER Adapter,
+                                     _Out_ struct ntasi_asc_message *Message);
+
 BOOLEAN AgxwMailboxReceiveRaw(_Inout_ PAGXW_ADAPTER Adapter,
                               _Out_ struct ntasi_asc_message *Message);
 VOID AgxwAscBootTraceCaptureTerminal(_Inout_ PAGXW_ADAPTER Adapter);

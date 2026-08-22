@@ -42,10 +42,10 @@ static void test_layout(void)
     check(sizeof(struct agxw_sync) == 16, "agxw_sync is 16 bytes");
     check(sizeof(struct agxw_submit_private) == 24, "submit_private is 24 bytes");
     check(sizeof(struct agxw_escape_header) == 24, "escape_header is 24 bytes");
-    check(sizeof(struct agxw_paging_diagnostics) == 10328,
-          "paging diagnostics v114 is 10328 bytes");
-    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 114,
-          "paging diagnostics version 114");
+    check(sizeof(struct agxw_paging_diagnostics) == 10360,
+          "paging diagnostics v116 is 10360 bytes");
+    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 116,
+          "paging diagnostics version 116");
     /* v108 appended the first-frame publication gate census. */
     check(offsetof(struct agxw_paging_diagnostics,
                    display_first_frame_held_count) == 10104,

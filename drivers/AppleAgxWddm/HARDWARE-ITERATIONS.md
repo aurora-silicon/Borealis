@@ -1267,6 +1267,68 @@ supersedes its implementation.
   uncomposed buffer, and it matches the hazard `AppleAgxWddmMemory.c` records
   from 0.1.615.
 
+## 0.1.775 -- the vector-46 storm, and why four fixes before it were wrong
+
+Frames are back. The whole outage was ONE bug, and it was not in the swap path.
+
+| | broken (0.1.774) | fixed (0.1.775) |
+| --- | --- | --- |
+| ISR entries / claims | 446135 / 680 | 12749 / 3979 |
+| `ISR_GATE` | mask=0x94 gated=439504 | mask=0x0c gated=1 |
+| presents | 1/1, completions=0 | 100/100, completions=100 |
+| flip queue | gen 0x04, dequeued 0x01 | gen 0x64 = dequeued = completed |
+| TDR / firmware | attempts=1, DOWN=5, poisoned | attempts=0, DOWN=0, clean |
+| display seeds | 0 | 1, pages=1450 |
+
+`swap_start` 5.15 us avg, `PresentScanout` 7.74 us avg -- 0.1.770's pushed-A407
+numbers intact.
+
+### The bug
+
+Vector 46 is the AGX ASC doorbell, LEVEL triggered, asserted while the I2A FIFO
+is non-empty. Failed in-place TDR recovery stops the ASC CPU with the FIFO still
+non-empty. `AgxwMailboxReceiveRaw` refuses to read a stopped ASC, so the ISR
+drained nothing, claimed nothing, and the line stayed asserted at ~22k/s
+forever. The drain site's own comment asserted that such a state "asserts
+nothing". That premise was false and it cost the machine.
+
+`AscCpuStarted` is a liveness claim about the FIRMWARE, not about power or
+mapping. `PowerDomainsAcquired` and `GpuPower.active` are what make an MMIO read
+unsafe, and both are still checked. `AgxwMailboxReceiveForSilence` drops only
+the liveness check and discards what it reads.
+
+The submit timeout that fired the TDR was a CONSEQUENCE, not a separate bug: the
+DIRQL storm starved the completion DPC. With the drain fixed, `TDR_RECOVERY
+attempts=0`.
+
+### Four wrong fixes, and what each cost
+
+Every one shipped with a counter that then proved the code never executed. That
+is the only reason the search converged at all.
+
+- 0.1.771, stranded-present synthesis. `SWAP_START_FAIL count=0`. Real latent
+  bug, kept; not this one.
+- 0.1.772, ISR ring-full drain. `isr_ring_backpressure=0`. The ring never
+  filled.
+- 0.1.773, gate bounded by ENTRY COUNT. **Bugchecked the machine at boot.** The
+  boot handshake holds the gate while the line is asserted, so the ISR is
+  re-entered tens of thousands of times per second and blew a 4096 bound in
+  under a second, then ate the handshake's own replies.
+- 0.1.774, same valve bounded by WALL CLOCK. Correct, and dormant:
+  `DISPLAY_ISR_GATE gated=0`.
+
+Two dead ends worth recording so they are not re-run: the ASL's five-vector DCP
+block is superseded -- the live node grants only 935, confirmed on the guest as
+exactly {46, 935} -- and the failure reproduced after a full VDM power cycle, so
+it was never stale coprocessor state.
+
+### The lesson
+
+`ISR_GATE mask=0x94` named the cause exactly, and it was in every capture from
+the first one. It went unread for four builds because the probe line was not
+printed. Diagnosis was blocked on output formatting, not on evidence.
+
+
 ## 0.1.770 -- A407 swap_start pushed; the present path is fully asynchronous
 
 `SWAP_PHASE start=11318/99/563`, `PRESENT_SCANOUT ticks=16220 count=97 max=654`.

@@ -809,6 +809,18 @@ paging_diagnostics:
                        diagnostics.display_swap_submit_ticks,
                        diagnostics.display_swap_submit_count,
                        diagnostics.display_swap_submit_max_ticks);
+                printf("SWAP_START_FAIL count=%" PRIu64 " reason=%" PRIu32
+                       " (1=reply 2=validate 3=reserve)"
+                       " isr_ring_backpressure=%" PRIu32 "\n",
+                       diagnostics.display_swap_start_failures,
+                       diagnostics.display_swap_start_fail_reason,
+                       diagnostics.display_isr_ring_backpressure);
+                printf("DISPLAY_ISR_GATE reason=%" PRIu32
+                       " (1=not_ready 2=no_regs 3=ring_unarmed)"
+                       " gated=%" PRIu32 " discards=%" PRIu32 "\n",
+                       diagnostics.display_isr_gate_reason,
+                       diagnostics.display_isr_gated_entries,
+                       diagnostics.display_isr_gate_discards);
                 printf("DISPLAY_SEED policy=%" PRIu32 " seeds=%" PRIu64
                        " pages=%" PRIu64 " failures=%" PRIu64 "\n",
                        diagnostics.display_seed_policy,

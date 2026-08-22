@@ -5183,7 +5183,11 @@ static NTSTATUS AppleDisplayDispatchIoRequest(
 /* File scope rather than an APPLE_DISPLAY_DEVICE field: that struct is
  * embedded in AGXW_ADAPTER ahead of every crash-decoder anchor, and one more
  * ULONG moves all of them. One DCP complex, one counter. */
-static volatile LONG AppleDisplayIsrRingBackpressure;
+volatile LONG AppleDisplayIsrRingBackpressure;
+volatile LONG AppleDisplayIsrGatedEntries;
+volatile LONG AppleDisplayIsrGateDiscards;
+volatile LONG AppleDisplayIsrGateReason;
+volatile LONG64 AppleDisplayIsrGateSinceTime;
 
 static BOOLEAN AppleDisplayInterruptRoutine(_In_ const PVOID MiniportDeviceContext,
                                             _In_ ULONG MessageNumber)
@@ -5192,23 +5196,92 @@ static BOOLEAN AppleDisplayInterruptRoutine(_In_ const PVOID MiniportDeviceConte
         AppleDisplayFromContext((PVOID)MiniportDeviceContext);
     PAPPLE_DISPLAY_RTKIT_PLATFORM Rtkit;
     uint32_t Drained = 0;
+    uint32_t Gate = 0;
     BOOLEAN MorePending;
     enum asi_disp_isr_action Action;
 
     UNREFERENCED_PARAMETER(MessageNumber);
-    if (Device == NULL || !Device->DcpPlatform.InterruptsReady) {
+    if (Device == NULL) {
         return FALSE;
     }
     Rtkit = &Device->DcpPlatform.Rtkit;
-    if (Rtkit->MailboxRegisters == NULL) {
-        return FALSE;
+
+    /* Why a declined DCP interrupt cannot simply return FALSE.
+     *
+     * Vector 935 is dcp0's ASC recv-not-empty line and it is LEVEL triggered:
+     * it stays asserted for exactly as long as the I2A FIFO is non-empty. This
+     * routine is the only consumer of that FIFO -- the AGX half skips its own
+     * drain entirely when MessageNumber is non-zero -- so a gate that declines
+     * the interrupt leaves a line nothing on the machine will ever deassert.
+     *
+     * Measured on 0.1.772, dead adapter and frozen desktop: ISR entries went
+     * 670369 -> 1560505 in 40 s (~22k/s) with claims, mailbox_messages and
+     * display_claims all frozen, isr_ring_backpressure=0, and two CPUs parked
+     * in HalExtAppleInterruptController.dll right after its AIC_EVENT read.
+     * presents=1/1 completions=0: the very first present's A407 reply was
+     * sitting in that FIFO the whole time.
+     *
+     * The gates themselves are legitimate. Until the DCPEP ring is armed the
+     * PASSIVE reader owns the FIFO -- that is how the firmware boot handshake
+     * runs -- and draining underneath it would eat its replies. What was
+     * missing is that nothing BOUNDED them. A gate is only ever correct while
+     * its owner is making progress; once the line has been declined tens of
+     * thousands of times, the owner is not coming back and the machine is
+     * being killed by the refusal. So the gate is honoured, then overridden. */
+    if (!Device->DcpPlatform.InterruptsReady) {
+        Gate = APPLE_DISPLAY_ISR_GATE_NOT_READY;
+    } else if (Rtkit->MailboxRegisters == NULL) {
+        Gate = APPLE_DISPLAY_ISR_GATE_NO_REGISTERS;
+    } else if (!AppleDisplayDcpepRingIsArmed()) {
+        Gate = APPLE_DISPLAY_ISR_GATE_RING_UNARMED;
     }
-    /* The same switch the PASSIVE reader obeys, read from the other side. Until
-     * it is armed the reader still owns the FIFO -- that is how the firmware
-     * boot handshake runs -- and draining here would eat its replies. */
-    if (!AppleDisplayDcpepRingIsArmed()) {
-        return FALSE;
+    if (Gate != 0u) {
+        ULONG64 Now = KeQueryInterruptTime();
+        ULONG64 Since;
+
+        (VOID)InterlockedExchange(&AppleDisplayIsrGateReason, (LONG)Gate);
+        (VOID)InterlockedIncrement(&AppleDisplayIsrGatedEntries);
+        /* WALL CLOCK, not a count. 0.1.773 bounded this at 4096 consecutive
+         * declines and that broke boot: while the PASSIVE reader legitimately
+         * owns the FIFO the line is asserted the whole time, so the ISR is
+         * re-entered at tens of thousands per second and blows any count
+         * bound in well under a second -- then eats the handshake's own
+         * replies and bring-up never finishes.
+         *
+         * A handshake completes in milliseconds. Only a gate still up seconds
+         * later is a livelock. Time is the property that actually separates
+         * them; entry count does not. KeQueryInterruptTime is safe at DIRQL
+         * and does not depend on the very interrupt that is storming. */
+        Since = InterlockedCompareExchange64(
+            (volatile LONG64 *)&AppleDisplayIsrGateSinceTime, 0, 0);
+        if (Since == 0u) {
+            (VOID)InterlockedCompareExchange64(
+                (volatile LONG64 *)&AppleDisplayIsrGateSinceTime,
+                (LONG64)Now, 0);
+            return FALSE;
+        }
+        if (Rtkit->MailboxRegisters == NULL ||
+            Now - Since < APPLE_DISPLAY_ISR_GATE_DRAIN_DELAY_100NS) {
+            return FALSE;
+        }
+        /* Past the threshold the gate has stopped being a handshake and
+         * started being a livelock. Drain and discard so the line drops. A
+         * discarded reply costs one swap, which the tracker abandons on its
+         * deadline; a line nobody deasserts costs the machine. */
+        while (Drained < ASI_DISP_ISR_DRAIN_BUDGET &&
+               AppleDisplayRtkitPlatformIsrPeek(Rtkit)) {
+            uint64_t Payload;
+            uint32_t Endpoint;
+
+            AppleDisplayRtkitPlatformIsrReceive(Rtkit, &Payload, &Endpoint);
+            (VOID)InterlockedIncrement(&AppleDisplayIsrGateDiscards);
+            Drained++;
+        }
+        return Drained != 0u ? TRUE : FALSE;
     }
+    (VOID)InterlockedExchange(&AppleDisplayIsrGatedEntries, 0);
+    (VOID)InterlockedExchange64(
+        (volatile LONG64 *)&AppleDisplayIsrGateSinceTime, 0);
     Device->IsrEntries++;
 
     while (Drained < ASI_DISP_ISR_DRAIN_BUDGET) {
@@ -5218,15 +5291,33 @@ static BOOLEAN AppleDisplayInterruptRoutine(_In_ const PVOID MiniportDeviceConte
         if (!AppleDisplayRtkitPlatformIsrPeek(Rtkit)) {
             break;
         }
-        /* Check for room BEFORE popping the FIFO. A captured message that
-         * does not fit would be dropped, and a dropped D589 is a present that
-         * can never retire. Leaving it in the FIFO keeps the level line
-         * asserted so the HAL re-enters after the consumer catches up. */
+        AppleDisplayRtkitPlatformIsrReceive(Rtkit, &Payload, &Endpoint);
+        /* Pop FIRST, then find room. The reverse -- check for room and leave a
+         * message in the FIFO when the ring is full -- deadlocks the machine.
+         *
+         * The old comment reasoned that the level line would keep re-entering
+         * "after the consumer catches up". The consumer is
+         * AppleDisplayRingWorker, a PASSIVE work item. An asserted level line
+         * re-enters this routine at DIRQL, and DIRQL starves PASSIVE work, so
+         * the consumer never runs, the ring never drains, and the line stays
+         * asserted. Once the ring fills, it cannot recover by construction.
+         *
+         * Measured on 0.1.771: ISR entries=1091373 against claims=777 and
+         * display_claims frozen at 31, with mailbox_messages=1115 draining
+         * normally on the doorbell path. The DCP line screamed 1.09 million
+         * times, the adapter died and the desktop froze. A non-zero
+         * MessageNumber also skips the AGX FIFO drain entirely, so this
+         * routine is the ONLY thing that can deassert that line.
+         *
+         * Dropping a message costs at most one lost completion, and the swap
+         * tracker already abandons an overdue swap on its deadline
+         * (ASI_DISP_SWAP_ABANDON_DEADLINE). A livelocked machine costs
+         * everything, and it cannot be measured from inside itself. */
         if (asi_disp_isr_ring_full(&Device->IsrRing)) {
             (VOID)InterlockedIncrement(&AppleDisplayIsrRingBackpressure);
-            break;
+            Drained++;
+            continue;
         }
-        AppleDisplayRtkitPlatformIsrReceive(Rtkit, &Payload, &Endpoint);
         /* The slot must be visible before the index that publishes it. */
         (VOID)asi_disp_isr_ring_push(&Device->IsrRing, Payload, Endpoint);
         KeMemoryBarrier();

@@ -1950,12 +1950,21 @@ static BOOLEAN AgxwInterruptRoutine(const PVOID MiniportDeviceContext,
     if (MessageNumber == 0u && adapter->MailboxRing != NULL) {
         /* A poisoned stream has no consumer left; drain to silence the line
          * and discard, exactly as the dead-firmware path used to. */
+        BOOLEAN silence = !adapter->AscCpuStarted;
+
         discard = InterlockedCompareExchange(
                       &adapter->MailboxPoisoned, 0, 0) != 0;
+        /* A stopped ASC still asserts vector 46 while its FIFO is non-empty,
+         * and AgxwMailboxReceiveRaw will not read a stopped ASC -- so without
+         * this the line screams until the machine is unusable. Anything read
+         * in that state is discarded: there is no firmware to answer it. */
+        if (silence)
+            discard = TRUE;
         for (count = 0; count < AGXW_MAILBOX_DRAIN_LIMIT; count++) {
             struct ntasi_asc_message message;
 
-            if (!AgxwMailboxReceiveRaw(adapter, &message)) {
+            if (!(silence ? AgxwMailboxReceiveForSilence(adapter, &message)
+                          : AgxwMailboxReceiveRaw(adapter, &message))) {
                 break;
             }
             claimed = TRUE;

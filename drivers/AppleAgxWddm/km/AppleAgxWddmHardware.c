@@ -1344,6 +1344,59 @@ static const struct ntasi_asc_ops AgxwAscOps = {
 };
 
 _Use_decl_annotations_
+/* Drain the I2A FIFO for the sole purpose of DEASSERTING THE LINE.
+ *
+ * AgxwMailboxReceiveRaw refuses when AscCpuStarted is clear, and the ISR's own
+ * comment used to reason that such a state "drains nothing and claims nothing
+ * -- and asserts nothing". The last clause is false, and it costs the machine.
+ *
+ * Vector 46 is the AGX ASC doorbell and it is LEVEL triggered: it stays
+ * asserted while the I2A FIFO is non-empty, and this driver cannot mask it at
+ * the mailbox (apple_mbox_asc_hw has no irq controls, which is why Linux masks
+ * the equivalent line at the interrupt controller instead). Failed in-place TDR
+ * recovery leaves the ASC CPU stopped with the FIFO still non-empty. Refusing
+ * to read it then means nothing on the machine can ever deassert 46.
+ *
+ * Measured on 0.1.774 after a full VDM power cycle: ISR_GATE mask=0x94
+ * (!fw_booted | !asc_cpu | quiescing), ISR_SOURCE unclaimed=445454 of 446135
+ * entries, all msg0, mailbox_messages frozen at 1060 -- about 22k interrupts a
+ * second, forever, with two CPUs parked in the AIC HAL extension's event read.
+ *
+ * AscCpuStarted is a software liveness claim about the FIRMWARE, not a
+ * statement about power or mapping. The conditions that make an MMIO read
+ * unsafe are PowerDomainsAcquired and GpuPower.active, and those are still
+ * checked. A stopped-but-powered ASC is safe to read, so read it and throw the
+ * bytes away: there is no consumer left, and silence is the entire point. */
+BOOLEAN AgxwMailboxReceiveForSilence(PAGXW_ADAPTER Adapter,
+                                     struct ntasi_asc_message *Message)
+{
+    volatile ULONG *control;
+    volatile ULONG64 *receive0;
+    volatile ULONG64 *receive1;
+
+    if (Adapter == NULL || Message == NULL ||
+        !Adapter->PowerDomainsAcquired || !Adapter->GpuPower.active ||
+        Adapter->AscTransport.hw != &ntasi_asc_hw_v4) {
+        return FALSE;
+    }
+    control = (volatile ULONG *)AgxwAscMailboxAddress(
+        Adapter, ntasi_asc_hw_v4.i2a_control, sizeof(*control));
+    receive0 = (volatile ULONG64 *)AgxwAscMailboxAddress(
+        Adapter, ntasi_asc_hw_v4.i2a_recv0, sizeof(*receive0));
+    receive1 = (volatile ULONG64 *)AgxwAscMailboxAddress(
+        Adapter, ntasi_asc_hw_v4.i2a_recv1, sizeof(*receive1));
+    if (control == NULL || receive0 == NULL || receive1 == NULL) {
+        return FALSE;
+    }
+    if ((READ_REGISTER_ULONG(control) & NTASI_ASC_MBOX_CONTROL_EMPTY) != 0u) {
+        return FALSE;
+    }
+    Message->payload = READ_REGISTER_ULONG64(receive0);
+    Message->endpoint = (uint32_t)READ_REGISTER_ULONG64(receive1);
+    KeMemoryBarrier();
+    return TRUE;
+}
+
 BOOLEAN AgxwMailboxReceiveRaw(PAGXW_ADAPTER Adapter,
                               struct ntasi_asc_message *Message)
 {

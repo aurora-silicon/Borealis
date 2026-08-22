@@ -153,7 +153,7 @@ _Static_assert(sizeof(struct agxw_adapter_identity) == 48, "sizeof adapter_ident
  * public paging failure actionable without logging or registry I/O from the
  * paging callback. */
 #define AGXW_PAGING_DIAGNOSTICS_MAGIC   0x44504741u /* 'AGPD' */
-#define AGXW_PAGING_DIAGNOSTICS_VERSION 114u
+#define AGXW_PAGING_DIAGNOSTICS_VERSION 116u
 
 /* v96: small crash-resilient event rings for the first desktop frames.  A
  * compositor can fill several full-screen buffers before its first flip is
@@ -2254,6 +2254,28 @@ struct agxw_paging_diagnostics {
     uint64_t display_present_drain_ticks;
     uint64_t display_present_drain_count;
     uint64_t display_present_drain_max_ticks;
+
+    /* v115: why a pushed A407 gave up, and how often.
+     *
+     * All three of swap_start's failure paths used to return silently after
+     * clearing the token, which stranded the present PresentScanout had already
+     * accepted and wedged the single outstanding-present slot. A frozen desktop
+     * therefore carried no counter naming its own cause. Reason values are
+     * APPLE_DISPLAY_SWAP_START_FAIL_* and the field is last-wins. */
+    uint64_t display_swap_start_failures;
+    uint32_t display_swap_start_fail_reason;
+    /* DCP messages the ISR dropped because the software ring was full. */
+    uint32_t display_isr_ring_backpressure;
+
+    /* v116: why the display ISR declined vector 935, and how badly.
+     * gate_reason is APPLE_DISPLAY_ISR_GATE_*; gated_entries is the current
+     * consecutive run; gate_discards counts FIFO entries drained after the
+     * bound was exceeded. A non-zero discard count means a gate livelocked
+     * and the safety valve saved the machine. */
+    uint32_t display_isr_gate_reason;
+    uint32_t display_isr_gated_entries;
+    uint32_t display_isr_gate_discards;
+    uint32_t display_isr_gate_reserved;
 };
 
 /* Why AgxwCreateAllocation refused at stage AGXW_CREATE_ALLOCATION_FAILURE_ENTRY
@@ -2275,7 +2297,7 @@ struct agxw_paging_diagnostics {
 #define AGXW_SUBMIT_WALK_SITE_RETAIN_WRITE   2u
 #define AGXW_SUBMIT_WALK_SITE_RETAIN_READ    3u
 
-_Static_assert(sizeof(struct agxw_paging_diagnostics) == 10328,
+_Static_assert(sizeof(struct agxw_paging_diagnostics) == 10360,
                "sizeof paging_diagnostics");
 
 /* Why an AGXW_ALLOC_ADOPT_EXISTING CreateAllocation was refused (v51

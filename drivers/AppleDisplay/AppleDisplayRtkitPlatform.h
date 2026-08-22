@@ -389,6 +389,40 @@ VOID AppleDisplayDcpepRingObserveDelivery(VOID);
 /* Swap-phase timing, file scope in AppleDisplayRtkitPlatform.c so the embedded
  * platform struct does not grow and no crash-decoder anchor moves. Read by the
  * miniport when it fills the paging diagnostics. */
+/* Why a pushed A407 gave up. Zero is "never failed"; every value below names a
+ * path that used to return silently and strand the present it belonged to. */
+#define APPLE_DISPLAY_SWAP_START_FAIL_REPLY    1u
+#define APPLE_DISPLAY_SWAP_START_FAIL_VALIDATE 2u
+#define APPLE_DISPLAY_SWAP_START_FAIL_RESERVE  3u
+
+/* How many DCP messages the ISR had to drop because the software ring was
+ * full. Non-zero means the PASSIVE ring consumer is not keeping up; it used to
+ * mean the machine was about to livelock. */
+/* Why the display ISR declined a DCP interrupt. Vector 935 is level
+ * triggered and this routine is its only consumer, so a gate that never
+ * clears is fatal; the gate is bounded and these name it. */
+#define APPLE_DISPLAY_ISR_GATE_NOT_READY     1u
+#define APPLE_DISPLAY_ISR_GATE_NO_REGISTERS  2u
+#define APPLE_DISPLAY_ISR_GATE_RING_UNARMED  3u
+/* How long a gate may stay continuously up before the FIFO is drained anyway,
+ * in 100 ns units. Five seconds.
+ *
+ * This is deliberately wall clock and not an entry count. The boot handshake
+ * holds the gate while the line is asserted, so the ISR is re-entered at tens
+ * of thousands per second and any count bound is crossed almost immediately --
+ * 0.1.773 used 4096 and ate the handshake's replies, so the machine never
+ * finished booting. Duration is what distinguishes a handshake from a
+ * livelock. */
+#define APPLE_DISPLAY_ISR_GATE_DRAIN_DELAY_100NS (5ULL * 10ULL * 1000ULL * 1000ULL)
+
+extern volatile LONG64 AppleDisplayIsrGateSinceTime;
+
+extern volatile LONG AppleDisplayIsrGatedEntries;
+extern volatile LONG AppleDisplayIsrGateDiscards;
+extern volatile LONG AppleDisplayIsrGateReason;
+extern volatile LONG AppleDisplayIsrRingBackpressure;
+extern volatile LONG64 AppleDisplaySwapStartFailures;
+extern volatile LONG AppleDisplaySwapStartFailReason;
 extern volatile LONG64 AppleDisplaySwapStartTicks;
 extern volatile LONG64 AppleDisplaySwapStartCount;
 extern volatile LONG64 AppleDisplaySwapStartMax;
