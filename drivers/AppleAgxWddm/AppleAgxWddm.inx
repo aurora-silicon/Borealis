@@ -1966,77 +1966,22 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
-; 0.1.743 publishes the submit-scoped cache maintenance BEFORE the firmware is
-; kicked, which 0.1.742 got wrong and which cost the flip path.
+; 0.1.744 reverts the four submit-path memory optimisations, because they cost
+; the flip path and the desktop, which matter more than submit cost.
 ;
-; The declared read set already states the rule: no GPU work may start between
-; staging a clean and publishing it. 0.1.742 scoped one staged run to the whole
-; submit but published it at the unlock label, which runs AFTER the command is
-; published and the firmware kicked. The GPU could therefore read pages whose
-; cache maintenance had not landed.
+; 0.1.739 through 0.1.743 added a UAT walk cache, removed a staging bounce from
+; the shadow copy, batched the shadow copy and the direct-page cleans, then
+; fixed the publish ordering of that batching. Submit cost fell 21.73 ms to
+; 11.48 ms. But by 0.1.742 the adapter was taking TDR (TDR_RECOVERY attempts=1
+; status=0xC0000483), PAGING_DIAG poison=1, FIRMWARE_DOWN count=5, and DWM was
+; back on D3D10Warp.dll after 0.1.738 had it on AuroraD3D11Triton. Fixing the
+; publish ordering in 0.1.743 did not restore it, so the fault is in one of the
+; earlier three and guessing which has already cost several boots.
 ;
-; Measured on 0.1.742: PAGING_DIAG poison=1, FIRMWARE_DOWN count=5 arriving
-; through the TDR in-place recovery path, adapter lost, and DWM back on
-; D3D10Warp.dll after 0.1.738 had it on AuroraD3D11Triton. Allocations were
-; fine (CREATE_ALLOCATION_FAILURE count=0, allocations=80, shadow_bound=4356)
-; and the idle-drain fix held (DRAIN_NOT_READY streak=0), so this was purely
-; the ordering.
-;
-; The run is published as soon as the plan pass returns, still inside
-; DeviceLock and still before anything can kick firmware, on the failure path
-; too, because pages already staged were cleaned for the device by contract.
-;
-; 0.1.742 takes the TLB shootdown storm off the submit path. Three fixes, all
-; of them the same shape: work that was already batched somewhere was still
-; being done one 16 KiB page at a time somewhere else.
-;
-; MmUnmapReservedMapping is a multi-CPU TLB shootdown. Measured live during a
-; boot that took minutes: one CPU in KxFlushMultipleTb <- MiFlushTbList <-
-; MmUnmapReservedMapping, every other processor parked in HalProcessorIdle,
-; starved by the shootdown traffic.
-;
-; 1. The declared read set synced ~2,237 shadow pages a submit one page at a
-;    time, at a map and a shootdown-unmap each. The 512-page batch window
-;    already existed and the shadow WRITEBACK direction already used it; only
-;    this read direction did not. Consecutive pages of one allocation are
-;    grouped and copied through a single mapping, which turns those ~2,237
-;    pairs into about five. Pages that need no copy break the run rather than
-;    being copied needlessly, and a run the batch declines falls back to the
-;    per-page path, so no page is skipped.
-;
-; 2. The plan and attachment passes run in the SAME submit as the declared read
-;    set, under the same DeviceLock, over pages the read set has already
-;    cleaned -- and passed no flush run, so every one of them took a
-;    map/clean/unmap. A single 3024x1964 render target is ~1,450 pages. One
-;    staged run is now scoped to the whole submit and published once at the
-;    end, on the failure path too, because pages already staged were cleaned
-;    for the device by contract.
-;
-; 3. The retain pass re-walked every page of the declared set with the UNCACHED
-;    walker, at four physical reads per page, immediately after the sync pass
-;    had translated the very same pages. It uses the L3 walk cache now.
-;
-; 0.1.741 stops copying every shadow page twice.
-;
-; The per-submit shadow sync routed each page through one adapter-wide staging
-; buffer: source -> staging, unmap, staging -> backing. The bounce bought
-; nothing. backing->CpuAddress is a persistent kernel mapping valid for the
-; life of the allocation, so both ends can be live at once and one copy does
-; the job.
-;
-; Measured on a live desktop: 2,237 shadow pages per submit at 16 KiB each is
-; about 36 MB of real copying, and the bounce made it 72 MB. The single
-; adapter-wide staging buffer also serialised every shadow copy in the driver
-; against every other one, which this removes as a side effect.
-;
-; Cache discipline is unchanged and still ordered the same way: the alias is
-; cleaned before the read, the native 16 KiB shadow MDL is cleaned after the
-; write, and the page is marked only after the copy returns success, so nothing
-; publishes earlier than it did.
-;
-; The page-table transaction path keeps the staged gather, because it genuinely
-; needs the bytes held somewhere it can still abandon: it stages, then decides
-; whether to publish.
+; So all four come out together and go back in one at a time, each on its own
+; hardware result. The firmware-lifecycle fixes of 0.1.735 through 0.1.738 and
+; the never-written park of 0.1.740 are untouched: those are what made the
+; desktop work, and none of them is a memory optimisation.
 ;
 ; 0.1.740 makes the never-written primary hold a REAL PARK, which is the
 ; app-open blank.
@@ -2358,7 +2303,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/21/2026,0.1.743.0
+DriverVer   = 08/21/2026,0.1.744.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

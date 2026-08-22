@@ -2637,13 +2637,6 @@ static VOID AgxwMemorySourceAliasAdoptCommitted(
 /* Gather is deliberately separate from publication.  The paging path uses
  * the adapter-owned staging page to prove every source read before it changes
  * the live alias, shadow identity, shadow bytes, or accounting. */
-/* Stage one source page into the adapter staging buffer.
- *
- * Kept for the page-table transaction path only, which needs the bytes held
- * somewhere it can still abandon: it stages, then decides whether to publish.
- * The per-submit shadow sync does NOT come through here, because for it the
- * staging round trip was a second full copy of every page for nothing. See
- * AgxwMemoryCopySourceIntoShadowLocked. */
 static NTSTATUS AgxwMemoryGatherSourcePageLocked(
     PAGXW_ADAPTER Adapter,
     const AGXW_ALLOCATION_SOURCE_ALIAS *Alias,
@@ -2656,54 +2649,14 @@ static NTSTATUS AgxwMemoryGatherSourcePageLocked(
         !AgxwMemorySourceAliasMatches(Alias, SourcePa)) {
         return STATUS_INVALID_PARAMETER;
     }
-    KeFlushIoBuffers(Alias->Mdl, FALSE, TRUE);
-    KeMemoryBarrier();
-    source_mapping = AgxwMemorySourceAliasMapLocked(Adapter, Alias, 0u);
-    if (source_mapping == NULL)
-        return STATUS_INSUFFICIENT_RESOURCES;
-    RtlCopyMemory(
-        Adapter->AllocationShadowStaging, source_mapping,
-        NTASI_AGX_BO_UAT_PAGE_SIZE);
-    KeMemoryBarrier();
-    AgxwMemorySourceAliasUnmapLocked(Adapter, Alias, source_mapping, 0u);
-    return STATUS_SUCCESS;
-}
 
-/* Copy one source page straight into its shadow backing.
- *
- * This used to route through Adapter->AllocationShadowStaging: source ->
- * staging, unmap, staging -> backing. That bounce copied every page TWICE and
- * bought nothing. The destination is backing->CpuAddress, a persistent kernel
- * mapping that is valid for the whole life of the allocation, so both ends can
- * be live at once and one copy does the job.
- *
- * Measured on a live desktop: 2,237 shadow pages per submit at 16 KiB each is
- * about 36 MB of real work and was 72 MB with the bounce. The single
- * adapter-wide staging buffer also serialised every shadow copy in the driver
- * against every other one, which this removes as a side effect.
- *
- * The cache discipline is unchanged and still ordered the same way. The source
- * pages are CPU-authored through VidMm mappings, and on Apple Silicon reading
- * those PFNs through a raw physical path can bypass dirty CPU lines and gather
- * stale DRAM (the measured first BG/EOT meta-shader page came back all zero),
- * so the alias is cleaned before the read and the native 16 KiB shadow MDL is
- * cleaned after the write. Nothing is published earlier than before: the
- * caller still marks the page only after this returns success. */
-static NTSTATUS AgxwMemoryCopySourceIntoShadowLocked(
-    PAGXW_ADAPTER Adapter,
-    const AGXW_ALLOCATION_SOURCE_ALIAS *Alias,
-    const uint64_t SourcePa[NTASI_AGX_BO_SHADOW_MAX_SUBPAGES],
-    PAGXW_KERNEL_ALLOCATION Backing)
-{
-    PVOID source_mapping;
-
-    if (Adapter == NULL || Alias == NULL || SourcePa == NULL ||
-        Alias->Mdl == NULL || Backing == NULL ||
-        Backing->CpuAddress == NULL || Backing->Mdl == NULL ||
-        !AgxwMemorySourceAliasMatches(Alias, SourcePa)) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
+    /* The source pages are CPU-authored through VidMm mappings.  On Apple
+     * Silicon, reading those PFNs again through a raw physical-memory path can
+     * bypass dirty CPU cache lines and gather stale DRAM (the measured first
+     * BG/EOT meta-shader page was all zero).  The durable alias is the exact
+     * cache-compatible mapping of the four source PFNs.  Clean it first, then
+     * copy through that mapping; publication separately cleans the native
+     * 16-KiB shadow MDL for AGX. */
     KeFlushIoBuffers(Alias->Mdl, FALSE, TRUE);
     KeMemoryBarrier();
     source_mapping = AgxwMemorySourceAliasMapLocked(
@@ -2711,16 +2664,31 @@ static NTSTATUS AgxwMemoryCopySourceIntoShadowLocked(
     if (source_mapping == NULL)
         return STATUS_INSUFFICIENT_RESOURCES;
     RtlCopyMemory(
-        Backing->CpuAddress, source_mapping, NTASI_AGX_BO_UAT_PAGE_SIZE);
+        Adapter->AllocationShadowStaging, source_mapping,
+        NTASI_AGX_BO_UAT_PAGE_SIZE);
     KeMemoryBarrier();
     AgxwMemorySourceAliasUnmapLocked(
         Adapter, Alias, source_mapping, 0u);
-    KeFlushIoBuffers(Backing->Mdl, FALSE, TRUE);
+    return STATUS_SUCCESS;
+}
+
+static VOID AgxwMemoryPublishStagedShadowPageLocked(
+    PAGXW_ADAPTER Adapter, AGXW_ALLOCATION *Allocation,
+    SIZE_T PageIndex)
+{
+    PAGXW_KERNEL_ALLOCATION backing =
+        AgxwMemoryShadowBackingAt(Allocation, PageIndex);
+    NT_ASSERT(backing != NULL && backing->CpuAddress != NULL &&
+              backing->Mdl != NULL);
+    RtlCopyMemory(
+        backing->CpuAddress,
+        Adapter->AllocationShadowStaging,
+        NTASI_AGX_BO_UAT_PAGE_SIZE);
+    KeFlushIoBuffers(backing->Mdl, FALSE, TRUE);
     KeMemoryBarrier();
     (VOID)InterlockedExchangeAdd64(
         &Adapter->AllocationShadowCopyInBytes,
         (LONG64)NTASI_AGX_BO_UAT_PAGE_SIZE);
-    return STATUS_SUCCESS;
 }
 
 static NTSTATUS AgxwMemoryCopySourceToShadowPageLocked(
@@ -2754,12 +2722,13 @@ static NTSTATUS AgxwMemoryCopySourceToShadowPageLocked(
     }
     if (AgxwAllocationOwnsCanonicalBacking(Allocation))
         return STATUS_SUCCESS;
-    status = AgxwMemoryCopySourceIntoShadowLocked(
-        Adapter, &record->Alias, page->source_pa,
-        AgxwMemoryShadowBackingAt(Allocation, PageIndex));
+    status = AgxwMemoryGatherSourcePageLocked(
+        Adapter, &record->Alias, page->source_pa);
     if (!NT_SUCCESS(status)) {
         return status;
     }
+    AgxwMemoryPublishStagedShadowPageLocked(
+        Adapter, Allocation, PageIndex);
     return STATUS_SUCCESS;
 }
 
@@ -4748,138 +4717,6 @@ static NTSTATUS AgxwFindAllocationShadowPhysicalLocked(
     }
     *AllocationOut = entry->Allocation;
     *PageIndexOut = entry->PageIndex;
-    return STATUS_SUCCESS;
-}
-
-/* Resolve a physical page to its owning shadow allocation WITHOUT copying.
- *
- * The per-submit read set walks pages in VA order, which is also allocation
- * page order, so the caller can use this to group consecutive pages of one
- * allocation into a single batched copy instead of paying a map and a
- * TLB-shootdown unmap for each of them. STATUS_NOT_FOUND still means "this is
- * a direct leaf", exactly as the copying path reports it. */
-NTSTATUS AgxwLookupAllocationShadowPhysicalLocked(
-    PAGXW_ADAPTER Adapter, uint64_t PhysicalAddress,
-    AGXW_ALLOCATION **AllocationOut, SIZE_T *PageIndexOut)
-{
-    if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
-        return STATUS_INVALID_PARAMETER;
-    return AgxwFindAllocationShadowPhysicalLocked(
-        Adapter, PhysicalAddress, AllocationOut, PageIndexOut);
-}
-
-/* Does this page need a source->shadow copy right now?
- *
- * Split out of the per-page sync so a caller can group consecutive pages that
- * all need one and copy them through a single mapping. The predicate is
- * exactly the set of early-outs the per-page path already had, in the same
- * order, so a page this declines is a page that path would have declined. */
-static BOOLEAN AgxwAllocationShadowPageNeedsGpuCopyLocked(
-    AGXW_ALLOCATION *Allocation, SIZE_T PageIndex)
-{
-    PAGXW_ALLOCATION_FALLBACK_RECORD record =
-        AgxwMemoryFallbackAtLocked(Allocation, PageIndex);
-    PAGXW_KERNEL_ALLOCATION backing;
-
-    if (record == NULL || record->Page.bound == 0u ||
-        record->Page.source_count != NTASI_AGX_BO_SHADOW_MAX_SUBPAGES)
-        return FALSE;
-    if (record->Page.gpu_dirty != 0u)
-        return FALSE;
-    if (AgxwAllocationOwnsCanonicalBacking(Allocation))
-        return FALSE;
-    if (!AgxwMemorySourceAliasMatches(&record->Alias, record->Page.source_pa))
-        return FALSE;
-    backing = AgxwMemoryShadowBackingAt(Allocation, PageIndex);
-    return backing != NULL && backing->CpuAddress != NULL &&
-           backing->Mdl != NULL;
-}
-
-/* Copy a run of consecutive shadow pages through ONE mapping.
- *
- * The per-page path costs a map and an unmap for every 16 KiB, and
- * MmUnmapReservedMapping is a multi-CPU TLB shootdown: measured live, one CPU
- * sat in KxFlushMultipleTb <- MiFlushTbList <- MmUnmapReservedMapping while
- * every other processor idled, starved by the shootdown traffic. The declared
- * read set syncs about 2,237 shadow pages per submit, so that was 2,237
- * shootdowns per submit.
- *
- * The batched window already existed and the shadow WRITEBACK path already
- * used it; only this read direction was still per page. A 512-page batch turns
- * those 2,237 pairs into about five.
- *
- * Pages that do not need a copy break the run rather than being copied
- * needlessly, and a run the batch declines falls back to the per-page path, so
- * no page is ever skipped. Cache ordering is unchanged: clean the source
- * aliases before the read, clean the native shadow after the write. */
-NTSTATUS AgxwSyncAllocationShadowRunForGpuLocked(
-    PAGXW_ADAPTER Adapter, AGXW_ALLOCATION *Allocation,
-    SIZE_T FirstPage, SIZE_T PageCount)
-{
-    SIZE_T limit;
-    SIZE_T index;
-
-    if (Adapter == NULL || Allocation == NULL || PageCount == 0u ||
-        KeGetCurrentIrql() != PASSIVE_LEVEL)
-        return STATUS_INVALID_PARAMETER;
-    if (FirstPage >= Allocation->ShadowPageCount ||
-        PageCount > Allocation->ShadowPageCount - FirstPage)
-        return STATUS_INVALID_PARAMETER;
-    limit = FirstPage + PageCount;
-
-    for (index = FirstPage; index < limit;) {
-        AGXW_SOURCE_ALIAS_BATCH batch;
-        BOOLEAN usable = TRUE;
-        SIZE_T run_end;
-        SIZE_T run;
-        SIZE_T byte_count;
-
-        if (!AgxwAllocationShadowPageNeedsGpuCopyLocked(Allocation, index)) {
-            index++;
-            continue;
-        }
-        run_end = index + 1u;
-        while (run_end < limit &&
-               AgxwAllocationShadowPageNeedsGpuCopyLocked(Allocation, run_end))
-            run_end++;
-        if (run_end - index < 2u) {
-            NTSTATUS status = AgxwMemoryCopySourceToShadowPageLocked(
-                Adapter, Allocation, index);
-
-            if (!NT_SUCCESS(status))
-                return status;
-            index = run_end;
-            continue;
-        }
-        run = AgxwMemorySourceAliasBatchMapLocked(
-            Adapter, Allocation->FallbackRecords, index, run_end,
-            &batch, &usable);
-        if (run < 2u) {
-            NTSTATUS status;
-
-            if (run != 0u)
-                AgxwMemorySourceAliasBatchUnmapLocked(&batch);
-            /* The batch refused this page's shape; the single-page window
-             * still handles it. */
-            status = AgxwMemoryCopySourceToShadowPageLocked(
-                Adapter, Allocation, index);
-            if (!NT_SUCCESS(status))
-                return status;
-            index++;
-            continue;
-        }
-        byte_count = run * (SIZE_T)NTASI_AGX_BO_UAT_PAGE_SIZE;
-        KeFlushIoBuffers(batch.Alias.Mdl, FALSE, TRUE);
-        KeMemoryBarrier();
-        RtlCopyMemory(batch.BackingMapping, batch.Mapping, byte_count);
-        KeMemoryBarrier();
-        KeFlushIoBuffers(batch.BackingMdl, FALSE, TRUE);
-        KeMemoryBarrier();
-        AgxwMemorySourceAliasBatchUnmapLocked(&batch);
-        (VOID)InterlockedExchangeAdd64(
-            &Adapter->AllocationShadowCopyInBytes, (LONG64)byte_count);
-        index += run;
-    }
     return STATUS_SUCCESS;
 }
 
