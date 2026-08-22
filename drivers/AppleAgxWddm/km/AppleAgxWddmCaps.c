@@ -2865,6 +2865,187 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
             AgxwDiagRead32(&Adapter->IsrDisplayClaims);
         diagnostics.isr_mailbox_messages =
             AgxwDiagRead32(&Adapter->IsrMailboxMessages);
+        /* v118: display lifecycle only. Callback and worker producers are
+         * gated scalars. SetAddress piggybacks its existing unconditional
+         * trace. This query performs bounded queue/ring snapshots off the hot
+         * path. */
+        diagnostics.display_callback_entry_count =
+            AgxwDiagRead32(&Adapter->DisplayCallbackEntryCount);
+        diagnostics.display_callback_entry_pending_count =
+            AgxwDiagRead32(&Adapter->DisplayCallbackEntryPendingCount);
+        diagnostics.display_callback_entry_no_pending_count =
+            AgxwDiagRead32(&Adapter->DisplayCallbackEntryNoPendingCount);
+        diagnostics.display_callback_drop_count =
+            AgxwDiagRead32(&Adapter->DisplayCallbackDropCount);
+        diagnostics.display_callback_enqueue_sequence =
+            (uint64_t)InterlockedCompareExchange64(
+                &Adapter->DisplayCompletionEnqueueSequence, 0, 0);
+        diagnostics.display_callback_dequeue_sequence =
+            (uint64_t)InterlockedCompareExchange64(
+                &Adapter->DisplayCompletionDequeueSequence, 0, 0);
+        diagnostics.display_completion_match_count =
+            AgxwDiagRead32(&Adapter->DisplayCompletionMatchCount);
+        diagnostics.display_completion_no_pending_count =
+            AgxwDiagRead32(&Adapter->DisplayCompletionNoPendingCount);
+        diagnostics.display_completion_token_mismatch_count =
+            AgxwDiagRead32(&Adapter->DisplayCompletionTokenMismatchCount);
+        diagnostics.display_completion_mismatch_count =
+            diagnostics.display_completion_no_pending_count +
+            diagnostics.display_completion_token_mismatch_count;
+        diagnostics.display_completion_uncorrelated_count =
+            AgxwDiagRead32(&Adapter->DisplayUncorrelatedCompletions);
+        diagnostics.display_completion_overflow =
+            AgxwDiagRead32(&Adapter->DisplayCompletionOverflow);
+        diagnostics.display_completion_first_mismatch_reason =
+            AgxwDiagRead32(
+                &Adapter->DisplayCompletionFirstMismatchReason);
+        diagnostics.display_completion_first_expected_token =
+            AgxwDiagRead32(
+                &Adapter->DisplayCompletionFirstExpectedToken);
+        diagnostics.display_completion_first_received_token =
+            AgxwDiagRead32(
+                &Adapter->DisplayCompletionFirstReceivedToken);
+        diagnostics.display_completion_first_pending_flip_generation =
+            (uint64_t)InterlockedCompareExchange64(
+                &Adapter->DisplayCompletionFirstPendingFlipGeneration, 0, 0);
+        diagnostics.display_completion_first_received_completion_generation =
+            (uint64_t)InterlockedCompareExchange64(
+                &Adapter->DisplayCompletionFirstReceivedCompletionGeneration,
+                0, 0);
+        {
+            LONG pending = InterlockedCompareExchange(
+                &Adapter->DisplayPendingPresent.InUse, 0, 0);
+
+            diagnostics.display_pending_present_in_use =
+                pending != 0 ? 1u : 0u;
+            if (pending != 0) {
+                LONG64 generation = InterlockedCompareExchange64(
+                    &Adapter->DisplayPendingDiagGeneration, 0, 0);
+                LONG64 start = InterlockedCompareExchange64(
+                    &Adapter->DisplayPendingDiagStartQpc, 0, 0);
+                LONG64 now = KeQueryPerformanceCounter(NULL).QuadPart;
+
+                diagnostics.display_pending_present_token =
+                    AgxwDiagRead32(&Adapter->DisplayPendingDiagToken);
+                diagnostics.display_pending_present_generation =
+                    (uint64_t)generation;
+                if (start > 0 && now > start) {
+                    diagnostics.display_pending_present_age_ticks =
+                        (uint64_t)(now - start);
+                }
+            }
+        }
+        {
+            ULONG index;
+
+            for (index = 0u;
+                 index < AGXW_DISPLAY_FLIP_SLOT_COUNT; index++) {
+                PAGXW_DISPLAY_FLIP_SLOT slot =
+                    &Adapter->DisplayFlipSlots[index];
+                LONG busy = InterlockedCompareExchange(&slot->Busy, 0, 0);
+                LONG ready = InterlockedCompareExchange(&slot->Ready, 0, 0);
+
+                if (busy != 0) {
+                    diagnostics.display_flip_slot_busy_bitmap |=
+                        UINT32_C(1) << index;
+                    diagnostics.display_flip_slot_generation[index] =
+                        (uint64_t)InterlockedCompareExchange64(
+                            (volatile LONG64 *)&slot->Generation, 0, 0);
+                    if (ready == AGXW_DISPLAY_FLIP_READY) {
+                        diagnostics.display_flip_slot_ready_bitmap |=
+                            UINT32_C(1) << index;
+                    } else if (ready ==
+                               AGXW_DISPLAY_FLIP_DEFERRED_OCCLUDED) {
+                        diagnostics.display_flip_slot_deferred_bitmap |=
+                            UINT32_C(1) << index;
+                    }
+                }
+            }
+        }
+        diagnostics.display_worker_last_break_reason =
+            AgxwDiagRead32(&Adapter->DisplayWorkerLastBreakReason);
+        {
+            ULONG index;
+
+            for (index = 0u;
+                 index < AGXW_DISPLAY_WORKER_BREAK_REASON_COUNT; index++) {
+                diagnostics.display_worker_break_count[index] =
+                    AgxwDiagRead32(
+                        &Adapter->DisplayWorkerBreakCount[index]);
+            }
+        }
+        diagnostics.display_set_address_calls =
+            AgxwDiagRead32(&Adapter->SetAddressTrace.SetAddressCalls);
+        diagnostics.display_set_address_last_context_count =
+            (int32_t)AgxwDiagRead32(
+                &Adapter->SetAddressTrace.SetAddressContextCount);
+        diagnostics.display_set_address_last_flags =
+            AgxwDiagRead32(&Adapter->SetAddressTrace.SetAddressFlags);
+        diagnostics.display_set_address_accepted_count =
+            AgxwDiagRead32(&Adapter->DisplaySetAddressAcceptedCount);
+        diagnostics.display_set_address_rejected_count =
+            AgxwDiagRead32(&Adapter->DisplaySetAddressRejectedCount);
+        diagnostics.display_set_address_last_reject_reason =
+            AgxwDiagRead32(
+                &Adapter->SetAddressTrace.SetAddressRejectReason);
+        diagnostics.display_set_address_last_status =
+            (int32_t)AgxwDiagRead32(
+                &Adapter->SetAddressTrace.SetAddressStatus);
+        diagnostics.display_set_address_last_accepted_generation =
+            (uint64_t)InterlockedCompareExchange64(
+                &Adapter->DisplaySetAddressAcceptedGeneration, 0, 0);
+        diagnostics.vidpn_visibility_transition_count =
+            AgxwDiagRead32(&Adapter->VidPnVisibilityTransitionCount);
+        diagnostics.vidpn_visibility_duplicate_count =
+            AgxwDiagRead32(&Adapter->VidPnVisibilityDuplicateCount);
+        diagnostics.vidpn_visibility_event_count =
+            AgxwDiagRead32(&Adapter->VidPnVisibilityEventCount);
+        {
+            ULONG index;
+
+            for (index = 0u;
+                 index < AGXW_VISIBILITY_EVENT_RING_COUNT; index++) {
+                struct agxw_visibility_event *source =
+                    &Adapter->VidPnVisibilityEvents[index];
+                struct agxw_visibility_event *destination =
+                    &diagnostics.vidpn_visibility_events[index];
+                LONG serialBefore = InterlockedCompareExchange(
+                    (volatile LONG *)&source->serial, 0, 0);
+                LONG serialAfter;
+
+                if (serialBefore <= 0)
+                    continue;
+                KeMemoryBarrier();
+                RtlCopyMemory(destination, source, sizeof(*destination));
+                KeMemoryBarrier();
+                serialAfter = InterlockedCompareExchange(
+                    (volatile LONG *)&source->serial, 0, 0);
+                if (serialAfter != serialBefore ||
+                    destination->serial != (uint32_t)serialBefore) {
+                    RtlZeroMemory(destination, sizeof(*destination));
+                }
+            }
+        }
+        _Static_assert(
+            sizeof(struct apple_display_direct_v3_diagnostics_v1) ==
+                AGXW_DISPLAY_DIRECT_V3_DIAGNOSTICS_BYTES,
+            "AppleDisplay DV3D snapshot size drift");
+        _Static_assert(
+            FIELD_OFFSET(
+                struct agxw_paging_diagnostics,
+                display_direct_v3_diagnostics) %
+                    __alignof(
+                        struct apple_display_direct_v3_diagnostics_v1) ==
+                0u,
+            "AppleDisplay DV3D snapshot alignment drift");
+        {
+            struct apple_display_direct_v3_diagnostics_v1 displayDiagnostics;
+
+            AppleDisplayDirectV3Snapshot(&displayDiagnostics);
+            RtlCopyMemory(
+                diagnostics.display_direct_v3_diagnostics,
+                &displayDiagnostics, sizeof(displayDiagnostics));
+        }
         /* v52: exact AGBP bitmap census and last CreateAllocation failure. */
         AgxwFillMemoryDiagnostics(Adapter, diagnosticsOutput);
         /* v51: adoption counters + the on-demand read of the latched

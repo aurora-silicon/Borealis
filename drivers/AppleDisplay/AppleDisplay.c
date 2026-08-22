@@ -266,9 +266,13 @@ static VOID AppleDisplayRtkitSwapEvent(
     struct apple_display_present_completion Completion;
     KIRQL OldIrql;
 
-    if (Device == NULL || Event == NULL ||
-        InterlockedCompareExchangePointer(
+    if (Device == NULL || Event == NULL) {
+        return;
+    }
+    if (InterlockedCompareExchangePointer(
             (PVOID volatile *)&Device->PresentCallback, NULL, NULL) == NULL) {
+        AppleDisplayDirectV3RecordPresentEventDrop(
+            APPLE_DISPLAY_PRESENT_EVENT_DROP_NO_CALLBACK);
         return;
     }
     RtlZeroMemory(&Completion, sizeof(Completion));
@@ -292,8 +296,13 @@ static VOID AppleDisplayRtkitSwapEvent(
         Device->PresentEventTail =
             (Device->PresentEventTail + 1u) % ASI_DISP_SWAP_MAX_TRACKED;
         Device->PresentEventCount++;
+        KeReleaseSpinLock(&Device->PresentEventLock, OldIrql);
+        AppleDisplayDirectV3RecordPresentEventEnqueue();
+        return;
     }
     KeReleaseSpinLock(&Device->PresentEventLock, OldIrql);
+    AppleDisplayDirectV3RecordPresentEventDrop(
+        APPLE_DISPLAY_PRESENT_EVENT_DROP_QUEUE_FULL);
 }
 
 static VOID AppleDisplayDrainPresentCallbacks(
@@ -1187,7 +1196,7 @@ static NTSTATUS AppleDisplaySetSourceVisibilityLocked(
             !Device->DcpPlatform.InheritedFramebufferReady) {
             return STATUS_DEVICE_NOT_READY;
         }
-        Status = AppleDisplayRtkitPlatformPublishSurface(
+        Status = AppleDisplayRtkitPlatformPublishVisibilitySurface(
             &Device->DcpPlatform.Rtkit,
             Device->DcpPlatform.InheritedFramebufferDva,
             Device->FrameBuffer.stride, Device->FrameBuffer.width,
@@ -6736,7 +6745,7 @@ static VOID AppleDisplayProbeSwapCompletion(
         ExReleaseFastMutex(&Device->DcpRuntimeLock);
         return;
     }
-    status = AppleDisplayRtkitPlatformPublishSurfaceV3(
+    status = AppleDisplayRtkitPlatformPublishProbeSurfaceV3(
         &Device->DcpPlatform.Rtkit,
         Device->DcpPlatform.InheritedFramebufferDva,
         Device->FrameBuffer.stride, Device->FrameBuffer.width,

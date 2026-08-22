@@ -759,6 +759,12 @@ typedef struct _AGXW_DISPLAY_ALLOCATION_VIEW {
 #define AGXW_DISPLAY_FLIP_SLOT_COUNT 8u
 #define AGXW_DISPLAY_COMPLETION_SLOT_COUNT 8u
 #define AGXW_DISPLAY_SCANOUT_SURFACE_COUNT 8u
+#define AGXW_DISPLAY_FLIP_READY 1
+#define AGXW_DISPLAY_FLIP_DEFERRED_OCCLUDED 2
+
+_Static_assert(
+    AGXW_DISPLAY_FLIP_SLOT_COUNT == AGXW_DISPLAY_DIAG_FLIP_SLOT_COUNT,
+    "display flip diagnostics slot count drift");
 
 enum agxw_display_scanout_mode {
     AGXW_DISPLAY_SCANOUT_OFFLINE = 0,
@@ -3215,6 +3221,36 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG DisplayOccludedRetryReferenceValidationReleasedCount;
     volatile LONG DisplayOccludedRetryReferenceAcquiredTransferredCount;
 
+    /* Append-only v118 display lifecycle census.  These are observation-only
+     * fields below every frozen crash-decoder anchor. */
+    volatile LONG DisplayCallbackEntryCount;
+    volatile LONG DisplayCallbackEntryPendingCount;
+    volatile LONG DisplayCallbackEntryNoPendingCount;
+    volatile LONG DisplayCallbackDropCount;
+    volatile LONG DisplayCompletionMatchCount;
+    volatile LONG DisplayCompletionNoPendingCount;
+    volatile LONG DisplayCompletionTokenMismatchCount;
+    volatile LONG DisplayCompletionFirstMismatchReason;
+    volatile LONG DisplayCompletionFirstExpectedToken;
+    volatile LONG DisplayCompletionFirstReceivedToken;
+    volatile LONG64 DisplayCompletionFirstPendingFlipGeneration;
+    volatile LONG64 DisplayCompletionFirstReceivedCompletionGeneration;
+    volatile LONG DisplayPendingDiagToken;
+    volatile LONG DisplayWorkerLastBreakReason;
+    volatile LONG64 DisplayPendingDiagGeneration;
+    volatile LONG64 DisplayPendingDiagStartQpc;
+    volatile LONG DisplayWorkerBreakCount[
+        AGXW_DISPLAY_WORKER_BREAK_REASON_COUNT];
+    volatile LONG DisplaySetAddressAcceptedCount;
+    volatile LONG DisplaySetAddressRejectedCount;
+    volatile LONG64 DisplaySetAddressAcceptedGeneration;
+    volatile LONG VidPnVisibilityTransitionCount;
+    volatile LONG VidPnVisibilityDuplicateCount;
+    volatile LONG VidPnVisibilityEventCount;
+    volatile LONG VidPnVisibilityStateValid;
+    struct agxw_visibility_event VidPnVisibilityEvents[
+        AGXW_VISIBILITY_EVENT_RING_COUNT];
+
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Take the firmware down and record where. Use INSTEAD OF assigning
@@ -3335,8 +3371,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsCountersEnabled(
  * -> 0x582b8 for the flip cookie validity flag;
  * -> 0x582c0 for the submit-scoped direct flush run;
  * -> 0x582d0 for the pending set-address flags and the zero-cookie refusals;
- * -> 0x582f0 for the v117 occluded-ownership census. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x582f0u,
+ * -> 0x582f0 for the v117 occluded-ownership census;
+ * -> 0x58440 for the v118 display lifecycle census and visibility ring. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x58440u,
                 "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, CreateAllocationFailureCount) == 0x57338u,

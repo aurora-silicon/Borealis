@@ -5,6 +5,50 @@ on hardware. Each entry identifies the tested artifact, the bounded test, and
 the observed result. A failed experiment remains here when the next version
 supersedes its implementation.
 
+## 0.1.782 - rejected: passive boot proves shared DCP transaction corruption
+
+- Date: 2026-08-22
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole ranked package `oem348.inf`; running driver
+  `0.1.782.0`; diagnostics v118, 11352 bytes
+- KMD SHA-256:
+  `9017C95E1AE7A827046D469EDABFFE8E686CA3DC65CB5BD218804AA2E22FD019`
+- Userspace isolation: Triton, DXVK D3D11/DXGI, Honeykrisp, and the Vulkan ICD
+  JSON match the preserved 0.1.778 package byte-for-byte.
+- Change: observation only. v118 traces raw D589 receipt, SwapCore tracking,
+  platform notification, token translation, the AppleDisplay event boundary,
+  KMD completion correlation, pending presents, flip slots, worker stops,
+  SetAddress acceptance, and ordered visibility. It changes no timeout, queue
+  depth, ownership rule, capability, or presentation policy.
+- Passive control: no Start, Search, Control Center, Edge, or other interactive
+  workload was launched. The first matched diagnostic query found scanout
+  already stopped at 11 submitted presents and 10 completions. Pending token 13
+  held generation 11, and all eight later flip slots were busy and ready.
+- Root-cause evidence: AppleDisplay had submitted 15 A407 transactions from one
+  probe, three brightness operations, and eleven V3 presents. Three independent
+  top-level transactions overlapped, all three overwrote the shared submission
+  context and token pair, and one overwrite occurred while SwapCore still
+  reported the prior swap pending. The first exact collision was brightness
+  serial 12 followed by V3 serial 13 at command depth 1, with prior host token
+  12 mapped to DCP id 26. Both pushes returned success.
+- Delivery evidence: every raw D589 that arrived was intact and delivered:
+  `raw=11`, all at the 0x6f0 m1n1 length, `tracker=11/0`,
+  `notify=11/11/0`, `token_map=11/0`, and `event_enqueue=11` with no drop.
+  The gap is earlier. A407 shows 15 successful pushes but only 13 callbacks;
+  A408 shows 13 pushes but only 11 accepted replies.
+- Stability result: a later no-input query still read 11 presents and 10
+  completions with the same pending generation and eight queued slots. During
+  that passive interval the driver poisoned, completion poison latched, one TDR
+  recovery failed at stage 21 with `0xc0000483`, `FIRMWARE_DOWN` reached five,
+  and DWM faulted once with `0xc00001ad` in `udwm.dll` before restarting.
+- Verdict: reject 0.1.782 as a release, but accept its diagnosis. The next
+  isolated version must serialize independent top-level DCP transactions before
+  any shared context or token write and preserve per-swap identity until exact
+  D589 retirement. Do not mix visibility behavior or memory architecture work
+  into that fix.
+- Preserved evidence: `build/gputriage/completion-782/boot1/` and
+  `build/gputriage/logs-20260822-085857-completion-782-boot1/`.
+
 ## 0.1.781 - rejected: Search poisoned the GPU after branch proof
 
 - Date: 2026-08-22

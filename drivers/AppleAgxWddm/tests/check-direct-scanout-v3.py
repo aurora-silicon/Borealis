@@ -15,11 +15,17 @@ ENTRY = (ROOT / "km" / "AppleAgxWddm.c").read_text(encoding="utf-8")
 CAPS = (ROOT / "km" / "AppleAgxWddmCaps.c").read_text(encoding="utf-8")
 CONTRACT = (ROOT / "core" / "agxw_contract.h").read_text(encoding="utf-8")
 PROBE = (ROOT / "tools" / "agxw-memory-probe.c").read_text(encoding="utf-8")
+DIAG_DELTA = (
+    ROOT.parents[1] / "tools" / "gputriage" / "diag-delta.py"
+).read_text(encoding="utf-8")
 APPLE_DISPLAY = (ROOT.parent / "AppleDisplay" / "AppleDisplay.c").read_text(
     encoding="utf-8"
 )
 RTKIT_PLATFORM = (
     ROOT.parent / "AppleDisplay" / "AppleDisplayRtkitPlatform.c"
+).read_text(encoding="utf-8")
+RTKIT_HEADER = (
+    ROOT.parent / "AppleDisplay" / "AppleDisplayRtkitPlatform.h"
 ).read_text(encoding="utf-8")
 
 
@@ -42,7 +48,7 @@ require("Device->FullscreenPresentPending = TRUE;" in show and
         "visibility ON does not require a full repaint after a hidden source")
 checks += 1
 for token in (
-    "AppleDisplayRtkitPlatformPublishSurface(",
+    "AppleDisplayRtkitPlatformPublishVisibilitySurface(",
     "Device->DcpPlatform.InheritedFramebufferDva",
     "asi_disp_scanout_state_restore_inherited(&Device->ScanoutState)",
     "Device->SourceVisible = FALSE;",
@@ -50,7 +56,7 @@ for token in (
     require(token in hide, f"visibility OFF omits {token}")
     checks += 1
 require("AppleDisplayBlackInheritedFrameBuffer(Device)" not in hide and
-        hide.index("AppleDisplayRtkitPlatformPublishSurface(") <
+        hide.index("AppleDisplayRtkitPlatformPublishVisibilitySurface(") <
         hide.index("asi_disp_scanout_state_restore_inherited(") <
         hide.index("Device->SourceVisible = FALSE;"),
         "visibility OFF does not preserve pixels through inherited publish and retirement")
@@ -720,9 +726,16 @@ for token in (
     require(f"diagnostics.{token}" in CAPS,
             f"QueryAdapterInfo does not export {token}")
     checks += 2
-require("#define AGXW_PAGING_DIAGNOSTICS_VERSION 117u" in CONTRACT and
-        "sizeof(struct agxw_paging_diagnostics) == 10392" in CONTRACT,
+require("#define AGXW_PAGING_DIAGNOSTICS_VERSION 118u" in CONTRACT and
+        "sizeof(struct agxw_paging_diagnostics) == 11352" in CONTRACT,
         "direct-scanout bridge diagnostics do not match the current ABI")
+checks += 1
+require("sizeof(AGXW_ADAPTER) == 0x58440u" in HEADER,
+        "display lifecycle fields are not covered by the adapter size anchor")
+checks += 1
+require("AGXW_DISPLAY_DIRECT_V3_DIAGNOSTICS_BYTES 488u" in CONTRACT and
+        "display_direct_v3_diagnostics[" in CONTRACT,
+        "paging diagnostics omit the opaque AppleDisplay DV3D tail")
 checks += 1
 require('printf("DISPLAY_FLIP generation=%"' in PROBE and
         '" get_or_map=%"' in PROBE and
@@ -730,6 +743,299 @@ require('printf("DISPLAY_FLIP generation=%"' in PROBE and
         'printf("DISPLAY_OCCLUDED seen=%"' in PROBE and
         'printf("DISPLAY_COMPAT_COPY attempts=%"' in PROBE,
         "memory probe does not decode the v41/v42 display bridge")
+checks += 1
+
+for token in (
+    "display_callback_entry_count",
+    "display_callback_entry_pending_count",
+    "display_callback_entry_no_pending_count",
+    "display_callback_drop_count",
+    "display_callback_enqueue_sequence",
+    "display_callback_dequeue_sequence",
+    "display_completion_match_count",
+    "display_completion_mismatch_count",
+    "display_completion_uncorrelated_count",
+    "display_completion_no_pending_count",
+    "display_completion_token_mismatch_count",
+    "display_completion_overflow",
+    "display_completion_first_mismatch_reason",
+    "display_completion_first_expected_token",
+    "display_completion_first_received_token",
+    "display_completion_first_pending_flip_generation",
+    "display_completion_first_received_completion_generation",
+    "display_pending_present_in_use",
+    "display_pending_present_token",
+    "display_pending_present_generation",
+    "display_pending_present_age_ticks",
+    "display_flip_slot_busy_bitmap",
+    "display_flip_slot_ready_bitmap",
+    "display_flip_slot_deferred_bitmap",
+    "display_flip_slot_generation",
+    "display_worker_last_break_reason",
+    "display_worker_break_count",
+    "display_set_address_calls",
+    "display_set_address_last_context_count",
+    "display_set_address_last_flags",
+    "display_set_address_accepted_count",
+    "display_set_address_rejected_count",
+    "display_set_address_last_reject_reason",
+    "display_set_address_last_status",
+    "display_set_address_last_accepted_generation",
+    "vidpn_visibility_transition_count",
+    "vidpn_visibility_duplicate_count",
+    "vidpn_visibility_event_count",
+    "vidpn_visibility_events",
+):
+    require(token in CONTRACT, f"public v118 diagnostics omit {token}")
+    require(f"diagnostics.{token}" in CAPS,
+            f"QueryAdapterInfo does not export v118 field {token}")
+    checks += 2
+
+callback = DISPLAY[
+    DISPLAY.index(
+        "static VOID AgxwDisplayPresentCompletion(",
+        DISPLAY.index("static BOOLEAN AgxwDisplayHasReadyCompletion"),
+    ):
+    DISPLAY.index("static NTSTATUS AgxwDisplayEvictRetiredSurface")
+]
+require(callback.index("DisplayPendingPresent.InUse") <
+        callback.index("DisplayCallbackEntryCount") <
+        callback.index("if (Completion == NULL)") <
+        callback.index("AgxwDisplayReserveCompletionSlot"),
+        "callback entry does not sample pending state before either drop path")
+checks += 1
+require("DisplayCallbackEntryPendingCount" in callback and
+        "DisplayCallbackEntryNoPendingCount" in callback and
+        callback.count("DisplayCallbackDropCount") == 2,
+        "callback telemetry does not split pending entry or both drop paths")
+checks += 1
+require(callback.index("DisplayCompletionEnqueueSequence") <
+        callback.index("slot->Completion = *Completion") <
+        callback.index("&slot->Ready, AGXW_DISPLAY_FLIP_READY"),
+        "callback enqueue telemetry changes completion publication order")
+checks += 1
+
+mismatch_helper = DISPLAY[
+    DISPLAY.index("static VOID AgxwDisplayRecordCompletionMismatch"):
+    DISPLAY.index("static BOOLEAN AgxwDisplayDrainOneCompletion")
+]
+for token in (
+    "AGXW_DISPLAY_COMPLETION_MISMATCH_NO_PENDING",
+    "DisplayCompletionNoPendingCount",
+    "AGXW_DISPLAY_COMPLETION_MISMATCH_TOKEN",
+    "DisplayCompletionTokenMismatchCount",
+    "DisplayCompletionFirstExpectedToken",
+    "DisplayCompletionFirstReceivedToken",
+    "DisplayCompletionFirstPendingFlipGeneration",
+    "DisplayCompletionFirstReceivedCompletionGeneration",
+):
+    require(token in mismatch_helper,
+            f"completion mismatch latch omits {token}")
+    checks += 1
+require(mismatch_helper.index("DisplayCompletionFirstExpectedToken") <
+        mismatch_helper.index("KeMemoryBarrier();") <
+        mismatch_helper.rindex("DisplayCompletionFirstMismatchReason"),
+        "first mismatch reason is not published after its payload")
+checks += 1
+
+drain = DISPLAY[
+    DISPLAY.index("static BOOLEAN AgxwDisplayDrainOneCompletion"):
+    DISPLAY.index("static VOID AgxwDisplayCoalescePowerWake")
+]
+require("pendingInUse == 0" in drain and
+        "AGXW_DISPLAY_COMPLETION_MISMATCH_NO_PENDING" in drain and
+        "AGXW_DISPLAY_COMPLETION_MISMATCH_TOKEN" in drain and
+        drain.index("AgxwDisplayRecordCompletionMismatch") <
+        drain.index("DisplayUncorrelatedCompletions"),
+        "completion drain does not separate absent pending state from token mismatch")
+checks += 1
+require("DisplayCompletionMatchCount" in drain and
+        "diagnostics.display_completion_mismatch_count" in CAPS and
+        "diagnostics.display_completion_uncorrelated_count" in CAPS and
+        "Adapter->DisplayUncorrelatedCompletions" in CAPS,
+        "exact and existing uncorrelated completion counts are not exported")
+checks += 1
+require("diagnostics.display_completion_no_pending_count +" in CAPS and
+        "diagnostics.display_completion_token_mismatch_count" in CAPS,
+        "session mismatch count is not derived from its two reason counters")
+checks += 1
+
+worker = DISPLAY[
+    DISPLAY.index(
+        "static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)",
+        DISPLAY.index(
+            "static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)") + 1,
+    ):
+    DISPLAY.index("VOID AgxwQueueDisplayFlipWorker")
+]
+for token in (
+    "AGXW_DISPLAY_WORKER_BREAK_POISONED",
+    "AGXW_DISPLAY_WORKER_BREAK_POWER_WAKE",
+    "AGXW_DISPLAY_WORKER_BREAK_COMPLETION_OVERFLOW",
+    "AGXW_DISPLAY_WORKER_BREAK_PENDING_PRESENT",
+    "AGXW_DISPLAY_WORKER_BREAK_MPO_COMPLETION",
+    "AGXW_DISPLAY_WORKER_BREAK_NO_READY_SLOT",
+    "AGXW_DISPLAY_WORKER_BREAK_GPU_WRITE_PENDING",
+):
+    require(token in worker, f"display worker break telemetry omits {token}")
+    checks += 1
+poison_break = worker[
+    worker.index("&adapter->DisplayFlipPoisoned"):
+    worker.index("&adapter->DisplayPowerWakeTransition")
+]
+require("DisplayCompletionOverflow" in poison_break and
+        poison_break.index("AGXW_DISPLAY_WORKER_BREAK_COMPLETION_OVERFLOW") <
+        poison_break.index("AGXW_DISPLAY_WORKER_BREAK_POISONED"),
+        "completion overflow is hidden behind the poison break reason")
+checks += 1
+no_slot = worker[
+    worker.index("slot = AgxwDisplayTakeNextFlip(adapter);"):
+    worker.index("view = slot->View;")
+]
+require("AGXW_DISPLAY_WORKER_BREAK_NO_READY_SLOT" in no_slot and
+        no_slot.index("AgxwDisplayRecordWorkerBreak") <
+        no_slot.index("break;"),
+        "no-slot worker exit is not counted before break")
+checks += 1
+arm = worker[
+    worker.index("&adapter->DisplayPendingDiagToken"):
+    worker.index("&adapter->DisplayPendingPresent.InUse, 1)") +
+    len("&adapter->DisplayPendingPresent.InUse, 1")
+]
+require(arm.index("DisplayPendingDiagToken") <
+        arm.index("DisplayPendingDiagGeneration") <
+        arm.index("DisplayPendingDiagStartQpc") <
+        arm.index("KeMemoryBarrier();") <
+        arm.index("DisplayPendingPresent.InUse"),
+        "pending-present diagnostic sidecar is not complete before arm")
+checks += 1
+
+set_address_result = DISPLAY[
+    DISPLAY.index("static NTSTATUS AgxwTraceSetAddressResult"):
+    DISPLAY.index("_Use_decl_annotations_", DISPLAY.index(
+        "static NTSTATUS AgxwTraceSetAddressResult"))
+]
+require("DisplaySetAddressAcceptedCount" in set_address_result and
+        "DisplaySetAddressRejectedCount" in set_address_result,
+        "SetAddress result helper does not count both outcomes")
+checks += 1
+set_address = DISPLAY[
+    DISPLAY.index("static NTSTATUS AgxwSetVidPnSourceAddressInternal(",
+                  DISPLAY.index("static NTSTATUS AgxwSetVidPnSourceAddressInternal(") + 1):
+    DISPLAY.index("NTSTATUS AgxwSetVidPnSourceAddress(",
+                  DISPLAY.index("static NTSTATUS AgxwSetVidPnSourceAddressInternal(") + 1)
+]
+require(set_address.index("&slot->Ready, 1") <
+        set_address.index("DisplaySetAddressAcceptedGeneration") <
+        set_address.index("AGXW_SET_ADDRESS_ACCEPTED"),
+        "accepted SetAddress generation is not latched on the success path")
+checks += 1
+for token in (
+    "SetAddressTrace.SetAddressCalls",
+    "SetAddressTrace.SetAddressContextCount",
+    "SetAddressTrace.SetAddressFlags",
+    "DisplaySetAddressAcceptedCount",
+    "DisplaySetAddressRejectedCount",
+    "DisplaySetAddressAcceptedGeneration",
+):
+    require(token in CAPS, f"SetAddress lifecycle export omits {token}")
+    checks += 1
+
+visibility_event = ENTRY[
+    ENTRY.index("static VOID AgxwRecordVidPnVisibilityEvent"):
+    ENTRY.index("static NTSTATUS AgxwSetVidPnSourceVisibility")
+]
+for token in (
+    "VidPnVisibilityDuplicateCount",
+    "VidPnVisibilityTransitionCount",
+    "VidPnVisibilityEventCount",
+    "KeQueryPerformanceCounter(NULL)",
+    "event->source_id",
+    "event->visible",
+    "event->duplicate",
+    "event->qpc",
+):
+    require(token in visibility_event,
+            f"ordered visibility telemetry omits {token}")
+    checks += 1
+require(visibility_event.index("event->qpc") <
+        visibility_event.index("KeMemoryBarrier();") <
+        visibility_event.rindex("event->serial"),
+        "visibility event serial is not published after the event payload")
+checks += 1
+require("InterlockedExchange((volatile LONG *)&event->serial, 0)" in
+        visibility_event,
+        "visibility producer does not invalidate the old serial atomically")
+checks += 1
+visibility_snapshot = CAPS[
+    CAPS.index("diagnostics.vidpn_visibility_event_count"):
+    CAPS.index("/* v52: exact AGBP bitmap census")
+]
+require("serialBefore" in visibility_snapshot and
+        "serialAfter" in visibility_snapshot and
+        "serialAfter != serialBefore" in visibility_snapshot and
+        "RtlZeroMemory(destination" in visibility_snapshot,
+        "visibility snapshot does not reject a concurrent modulo overwrite")
+checks += 1
+
+require("VOID AppleDisplayDirectV3Snapshot(" in RTKIT_HEADER and
+        "VOID AppleDisplayDirectV3Snapshot(" in RTKIT_PLATFORM,
+        "AppleDisplay does not expose a bounded DV3D snapshot API")
+checks += 1
+require("AppleDisplayDirectV3Snapshot(" in CAPS and
+        "diagnostics.display_direct_v3_diagnostics" in CAPS and
+        "struct apple_display_direct_v3_diagnostics_v1 displayDiagnostics" in
+            CAPS and
+        "RtlCopyMemory(" in CAPS and
+        "AppleDisplayDirectV3Diagnostics" not in
+            CAPS[CAPS.index("AppleDisplayDirectV3Snapshot(") - 200:
+                 CAPS.index("AppleDisplayDirectV3Snapshot(")],
+        "QueryAdapterInfo does not use the DV3D snapshot API")
+checks += 1
+visibility_wrapper = ENTRY[
+    ENTRY.index("static NTSTATUS AgxwSetVidPnSourceVisibility"):
+    ENTRY.index("static NTSTATUS AgxwCommitVidPn")
+]
+require(visibility_wrapper.index("AgxwRecordVidPnVisibilityEvent") <
+        visibility_wrapper.index("&adapter->VidPnVisibilityLast") <
+        visibility_wrapper.index("&adapter->VidPnVisibilityLastSource"),
+        "visibility event does not preserve the previous state for classification")
+checks += 1
+
+for token in (
+    'printf("DISPLAY_CALLBACK entry=%"',
+    'printf("DISPLAY_COMPLETION exact=%"',
+    'printf("DISPLAY_COMPLETION_FIRST reason=%"',
+    'printf("DISPLAY_PENDING in_use=%"',
+    'printf("DISPLAY_FLIP_SLOTS busy=0x%08"',
+    'printf("DISPLAY_WORKER_BREAK last=%"',
+    'printf("SET_ADDRESS_LIFECYCLE calls=%"',
+    'printf("VIDPN_VISIBILITY_ORDER transitions=%"',
+    'printf("VIDPN_VISIBILITY_EVENT serial=%"',
+    'printf("DISPLAY_DCP_DIAGNOSTICS signature=0x%08"',
+    'printf("DISPLAY_DCP_TX serial=%"',
+    'printf("DISPLAY_DCP_FIRST_OVERLAP valid=%"',
+    'printf("DISPLAY_DCP_FIRST_TOKEN_OVERWRITE valid=%"',
+    'printf("DISPLAY_DCP_A407 push=%"',
+    'printf("DISPLAY_DCP_A408 push=%"',
+    'printf("DISPLAY_DCP_D589 raw=%"',
+    'printf("DISPLAY_DCP_TOKEN map=%"',
+    'printf("DISPLAY_DCP_EVENT enqueue=%"',
+):
+    require(token in PROBE, f"memory probe omits v118 record {token}")
+    checks += 1
+require('" uncorrelated=%"' in PROBE and
+        '" pending_flip_generation=%"' in PROBE and
+        '" received_completion_generation=%"' in PROBE,
+        "memory probe does not distinguish completion count and generation domains")
+checks += 1
+require('"VIDPN_VISIBILITY_EVENT"' in DIAG_DELTA and
+        '"DISPLAY_CALLBACK"' in DIAG_DELTA and
+        '"DISPLAY_WORKER_BREAK"' in DIAG_DELTA and
+        '"SET_ADDRESS_LIFECYCLE"' in DIAG_DELTA and
+        '"DISPLAY_DCP_TX"' in DIAG_DELTA and
+        '"DISPLAY_DCP_D589"' in DIAG_DELTA,
+        "diagnostic delta tool does not handle the v118 records")
 checks += 1
 
 print(f"direct-scanout-v3: OK ({checks} checks)")

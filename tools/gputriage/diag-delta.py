@@ -19,7 +19,14 @@ import sys
 # the rest".  Everything else is available behind --all.
 FOCUS = (
     "DISPLAY_SCANOUT", "DISPLAY_OCCLUDED", "DISPLAY_FLIP",
+    "DISPLAY_CALLBACK", "DISPLAY_COMPLETION", "DISPLAY_COMPLETION_FIRST",
+    "DISPLAY_PENDING", "DISPLAY_FLIP_SLOTS", "DISPLAY_WORKER_BREAK",
+    "DISPLAY_DCP_DIAGNOSTICS", "DISPLAY_DCP_TX",
+    "DISPLAY_DCP_FIRST_OVERLAP", "DISPLAY_DCP_FIRST_TOKEN_OVERWRITE",
+    "DISPLAY_DCP_A407", "DISPLAY_DCP_A408", "DISPLAY_DCP_D589",
+    "DISPLAY_DCP_TOKEN", "DISPLAY_DCP_EVENT",
     "DISPLAY_REFRESH", "FLIP_PRESENT",
+    "SET_ADDRESS_LIFECYCLE", "VIDPN_VISIBILITY_ORDER",
     "CDD_PRESENT", "MPO", "MPO_POLICY", "FLIP_GATE21", "BLT_FLIP",
     "SUBMIT_PERF", "SUBMIT_PERF_READ", "SUBMIT_PERF_WRITE",
     "SUBMIT_PERF_WRITE_BATCH", "SUBMIT_PERF_WRITE_AUTHORITY",
@@ -41,8 +48,10 @@ def parse(path):
         section, _, rest = line.partition(" ")
         if not re.fullmatch(r"[A-Z0-9_]+", section):
             continue
-        # SCANOUT_EVENT is a ring of samples, not a counter; skip it.
-        if section == "SCANOUT_EVENT":
+        # Event records are ring samples, not counters. Their fields cannot be
+        # subtracted across captures because the modulo slot may hold another
+        # logical event.
+        if section in ("SCANOUT_EVENT", "VIDPN_VISIBILITY_EVENT"):
             continue
         # A single record can print the same key twice with different
         # meanings -- SUBMIT_PERF_READ carries one `ticks=` for the read-set

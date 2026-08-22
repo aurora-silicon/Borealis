@@ -1,4 +1,4 @@
-# GPU handoff - AppleAgxWddm, as of 0.1.781 (2026-08-22)
+# GPU handoff - AppleAgxWddm, as of 0.1.782 (2026-08-22)
 
 Target: J414s (M2 Pro MacBook Pro), profile `internal-storage`, driver
 `AppleAgxWddm` on `ACPI\NTAS0024`. Unified GPU + display miniport, WDDM 2.1.
@@ -6,6 +6,45 @@ Target: J414s (M2 Pro MacBook Pro), profile `internal-storage`, driver
 Everything below is measured on hardware unless it says otherwise. Tick values
 are the ARM generic timer at **24 MHz**, so 1 tick = 41.67 ns. Every number in
 this file has been converted for you.
+
+### 0.1.782 hardware result: shared DCP transaction corruption proved
+
+0.1.782 is an observation-only build. Its KMD SHA-256 is
+`9017C95E1AE7A827046D469EDABFFE8E686CA3DC65CB5BD218804AA2E22FD019`,
+and every userspace artifact matches the preserved 0.1.778 package
+byte-for-byte. Diagnostics are v118 and 11352 bytes. The package changed no
+timeout, queue depth, ownership rule, capability, or presentation policy.
+
+The cold boot reproduced the scanout freeze before any UI workload. The first
+probe read 11 submitted presents, 10 completions, pending token 13 at generation
+11, and all eight later flip slots busy and ready. AppleDisplay had started 15
+A407 transactions: one probe, three brightness operations, and eleven V3
+presents. Three independent top-level transactions overlapped, with three
+shared-context overwrites and three live token-pair overwrites. The first exact
+collision was a brightness transaction followed by a V3 present at command
+depth 1 while host token 12 and DCP id 26 were still live and SwapCore still
+reported the swap pending. Both top-level pushes succeeded.
+
+The completion delivery path after DCP is clean. All 11 raw D589 messages had
+the expected 0x6f0 length, all 11 matched SwapCore, all 11 reached the platform
+notifier, all 11 mapped to a host token, and all 11 entered the AppleDisplay
+event queue without a drop. The loss is earlier: A407 recorded 15 successful
+pushes but only 13 callbacks, and A408 recorded 13 pushes but only 11 accepted
+replies. The shared singleton context and token pair are being overwritten by
+independent asynchronous transactions.
+
+A later no-input query still read 11 presents and 10 completions with the same
+pending generation and full flip queue. During that passive interval one TDR
+failed at stage 21 with `0xc0000483`, poison and completion poison latched,
+`FIRMWARE_DOWN` reached five, and DWM faulted with `0xc00001ad` in `udwm.dll`.
+0.1.782 is rejected as a release and accepted as a conclusive diagnostic build.
+
+The next isolated fix is narrow: serialize independent top-level DCP
+transactions before any shared context or token write, and keep per-swap host
+identity until exact D589 retirement. Do not combine that change with physical
+visibility, memory-architecture, queue-depth, timeout, or capability work.
+Evidence is under `build/gputriage/completion-782/boot1/` and
+`build/gputriage/logs-20260822-085857-completion-782-boot1/`.
 
 ### 0.1.781 hardware result: ownership branch proved, build rejected
 
@@ -456,12 +495,12 @@ Lines that actually earned their keep:
 | `SUBMIT_PERF` / `SUBMIT_PERF_READ_FLUSH` | submit cost and the flush share |
 | `CDD_COPY_SOURCE byte_or=` | 0x00 means the blt copied nothing |
 
-Contract is at **v117, 10392 bytes**. Adding a field means bumping
+Contract is at **v118, 11352 bytes**. Adding a field means bumping
 `AGXW_PAGING_DIAGNOSTICS_VERSION`, the `_Static_assert` size, `AgxwContractTests.c`,
 and the `.py` pins under `drivers/AppleAgxWddm/tests/`.
 
 **`AGXW_ADAPTER` growth:** append at the TAIL only, and update the size assert
-(`0x582f0` now). Do **not** grow embedded structs like
+(`0x58440` now). Do **not** grow embedded structs like
 `AGXW_DISPLAY_PENDING_PRESENT` — that shifts every crash-decoder offset after it
 and breaks `CreateAllocationFailureCount`, `TdrInPlaceRecoveryStage` and
 `Identity` at once. Use adapter-tail or file-scope state instead.

@@ -4,6 +4,7 @@
 
 #include <ntddk.h>
 
+#include "AppleDisplayDirectV3Diagnostics.h"
 #include "AppleDisplayDartPlatform.h"
 #include "AppleDisplaySwapCore.h"
 #include "../AppleDcp/AppleDcpDcpepRuntimeCore.h"
@@ -285,12 +286,27 @@ NTSTATUS AppleDisplayRtkitPlatformPublishSurface(
     _In_ uint64_t DeviceAddress, _In_ uint32_t Stride,
     _In_ uint32_t Width, _In_ uint32_t Height);
 
+/* Same v2 publication path, named separately only so diagnostics can identify
+ * a SetVidPnSourceVisibility ownership handoff. */
+NTSTATUS AppleDisplayRtkitPlatformPublishVisibilitySurface(
+    _Inout_ PAPPLE_DISPLAY_RTKIT_PLATFORM Platform,
+    _In_ uint64_t DeviceAddress, _In_ uint32_t Stride,
+    _In_ uint32_t Width, _In_ uint32_t Height);
+
 /* v3 dcpep present.  A407 is issued for every call.  The exact transaction is
  * reserved and OutSwapId is written before entering A408, because D589 may be
  * delivered reentrantly from inside that call.  On timeout/parse uncertainty
  * OutSwapId remains valid and both surfaces remain owned until a late exact
  * verdict or AppleDisplayRtkitPlatformQuiesce. */
 NTSTATUS AppleDisplayRtkitPlatformPublishSurfaceV3(
+    _Inout_ PAPPLE_DISPLAY_RTKIT_PLATFORM Platform,
+    _In_ uint64_t DeviceAddress, _In_ uint32_t Stride,
+    _In_ uint32_t Width, _In_ uint32_t Height,
+    _In_ uint64_t SurfaceToken, _Out_ uint32_t *OutSwapId);
+
+/* Behavior-identical v3 publication entry used only by the one-shot startup
+ * completion probe so its transaction origin remains distinguishable. */
+NTSTATUS AppleDisplayRtkitPlatformPublishProbeSurfaceV3(
     _Inout_ PAPPLE_DISPLAY_RTKIT_PLATFORM Platform,
     _In_ uint64_t DeviceAddress, _In_ uint32_t Stride,
     _In_ uint32_t Width, _In_ uint32_t Height,
@@ -451,6 +467,13 @@ VOID AppleDisplayAccountSwapPhase(
     volatile LONG64 *Ticks, volatile LONG64 *Count, volatile LONG64 *Max,
     LONG64 Start);
 
+/* Atomically samples each scalar in the private DV3D producer. First-event
+ * validity is published into Snapshot only after its immutable payload has
+ * been sampled. Independently changing current_* fields are approximate by
+ * design and must not be interpreted as one transaction record. */
+VOID AppleDisplayDirectV3Snapshot(
+    _Out_ struct apple_display_direct_v3_diagnostics_v1 *Snapshot);
+
 /* Swap identity translation for the pushed A407.
  *
  * A407's REPLY carries DCP's swap id, so once it is pushed the id does not
@@ -459,6 +482,10 @@ VOID AppleDisplayAccountSwapPhase(
  * back when a completion is reported. The interface contract is unchanged:
  * swap_id in a completion is still "the value present_scanout returned".
  *
- * One pair is enough. The runtime permits one outstanding call and the
- * miniport arms one pending present, so two swaps can never be in flight. */
+ * The current implementation retains one pair. DV3D records any outstanding
+ * transaction that makes overwriting it unsafe. */
 uint32_t AppleDisplaySwapTokenForDcpId(uint32_t DcpSwapId);
+
+VOID AppleDisplayDirectV3RecordPresentEventEnqueue(VOID);
+VOID AppleDisplayDirectV3RecordPresentEventDrop(
+    enum apple_display_present_event_drop_reason Reason);

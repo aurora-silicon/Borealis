@@ -2186,6 +2186,55 @@ static NTSTATUS AgxwEnumVidPnCofuncModality(
         &adapter->Display, Args);
 }
 
+static VOID AgxwRecordVidPnVisibilityEvent(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ const DXGKARG_SETVIDPNSOURCEVISIBILITY *Args)
+{
+    struct agxw_visibility_event *event;
+    LARGE_INTEGER qpc;
+    LONG previousValid;
+    LONG previousVisible;
+    LONG previousSource;
+    LONG serial;
+    BOOLEAN duplicate;
+
+    if (!AgxwDiagnosticsCountersEnabled(Adapter))
+        return;
+
+    previousVisible = InterlockedCompareExchange(
+        &Adapter->VidPnVisibilityLast, 0, 0);
+    previousSource = InterlockedCompareExchange(
+        &Adapter->VidPnVisibilityLastSource, 0, 0);
+    previousValid = InterlockedExchange(
+        &Adapter->VidPnVisibilityStateValid, 1);
+    duplicate = previousValid != 0 &&
+        previousVisible == (Args->Visible ? 1 : 0) &&
+        previousSource == (LONG)Args->VidPnSourceId;
+    if (duplicate) {
+        (VOID)InterlockedIncrement(
+            &Adapter->VidPnVisibilityDuplicateCount);
+    } else if (previousValid != 0) {
+        (VOID)InterlockedIncrement(
+            &Adapter->VidPnVisibilityTransitionCount);
+    }
+
+    serial = InterlockedIncrement(&Adapter->VidPnVisibilityEventCount);
+    if (serial <= 0) {
+        (VOID)InterlockedExchange(&Adapter->VidPnVisibilityEventCount, 1);
+        serial = 1;
+    }
+    qpc = KeQueryPerformanceCounter(NULL);
+    event = &Adapter->VidPnVisibilityEvents[
+        ((uint32_t)serial - 1u) % AGXW_VISIBILITY_EVENT_RING_COUNT];
+    (VOID)InterlockedExchange((volatile LONG *)&event->serial, 0);
+    event->source_id = Args->VidPnSourceId;
+    event->visible = Args->Visible ? 1u : 0u;
+    event->duplicate = duplicate ? 1u : 0u;
+    event->qpc = (uint64_t)qpc.QuadPart;
+    KeMemoryBarrier();
+    (VOID)InterlockedExchange((volatile LONG *)&event->serial, serial);
+}
+
 static NTSTATUS AgxwSetVidPnSourceVisibility(
     const HANDLE hAdapter,
     const DXGKARG_SETVIDPNSOURCEVISIBILITY *Args)
@@ -2208,6 +2257,7 @@ static NTSTATUS AgxwSetVidPnSourceVisibility(
         } else {
             (void)InterlockedIncrement(&adapter->VidPnVisibilityOffCount);
         }
+        AgxwRecordVidPnVisibilityEvent(adapter, Args);
         (void)InterlockedExchange(
             &adapter->VidPnVisibilityLast, Args->Visible ? 1 : 0);
         (void)InterlockedExchange(

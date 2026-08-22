@@ -20,6 +20,7 @@ build_and_run() {
 compiler=${CC:-cc}
 python3 "$root/tests/check-brightness-v1.py"
 python3 "$root/tests/check-dcpep-polling-swap-contract.py"
+python3 "$root/tests/check-direct-v3-diagnostics.py"
 python3 "$root/tests/check-refresh-contract.py"
 python3 "$root/tests/check-rtkit-platform-irql-contract.py"
 python3 "$root/tests/check-vidpn-cofunc-contract.py"
@@ -31,6 +32,8 @@ build_and_run "$compiler" cursor \
     "$root/tests/AppleDisplayCursorCoreTests.c"
 build_and_run "$compiler" gpu-interface \
     "$root/tests/AppleDisplayGpuInterfaceTests.c"
+build_and_run "$compiler" direct-v3-diagnostics \
+    "$root/tests/AppleDisplayDirectV3DiagnosticsTests.c"
 build_and_run "$compiler" start-telemetry \
     "$root/tests/AppleDisplayStartTelemetryTests.c"
 build_and_run "$compiler" mode-set-rebuild \
@@ -74,6 +77,9 @@ if command -v clang >/dev/null 2>&1; then
         -fsanitize=address,undefined
     build_and_run clang gpu-interface-sanitize \
         "$root/tests/AppleDisplayGpuInterfaceTests.c" \
+        -fsanitize=address,undefined
+    build_and_run clang direct-v3-diagnostics-sanitize \
+        "$root/tests/AppleDisplayDirectV3DiagnosticsTests.c" \
         -fsanitize=address,undefined
     build_and_run clang start-telemetry-sanitize \
         "$root/tests/AppleDisplayStartTelemetryTests.c" \

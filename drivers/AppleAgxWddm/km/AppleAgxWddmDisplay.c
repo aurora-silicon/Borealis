@@ -96,8 +96,6 @@
 #define AGXW_DISPLAY_FIRST_FRAME_HOLD_TICKS 8u
 
 #define AGXW_DISPLAY_MAX_OUTSTANDING_PRESENTS 1u
-#define AGXW_DISPLAY_FLIP_READY 1
-#define AGXW_DISPLAY_FLIP_DEFERRED_OCCLUDED 2
 
 static const GUID AgxwDisplayGpuInterfaceV3Guid =
     APPLE_DISPLAY_GPU_INTERFACE_V3_GUID_INITIALIZER;
@@ -364,6 +362,48 @@ VOID AgxwInitializeDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
         &Adapter->DisplayCompletionEnqueueSequence, 0);
     (VOID)InterlockedExchange64(
         &Adapter->DisplayCompletionDequeueSequence, 0);
+    (VOID)InterlockedExchange(&Adapter->DisplayCallbackEntryCount, 0);
+    (VOID)InterlockedExchange(
+        &Adapter->DisplayCallbackEntryPendingCount, 0);
+    (VOID)InterlockedExchange(
+        &Adapter->DisplayCallbackEntryNoPendingCount, 0);
+    (VOID)InterlockedExchange(&Adapter->DisplayCallbackDropCount, 0);
+    (VOID)InterlockedExchange(&Adapter->DisplayCompletionMatchCount, 0);
+    (VOID)InterlockedExchange(
+        &Adapter->DisplayCompletionNoPendingCount, 0);
+    (VOID)InterlockedExchange(
+        &Adapter->DisplayCompletionTokenMismatchCount, 0);
+    (VOID)InterlockedExchange(
+        &Adapter->DisplayCompletionFirstMismatchReason, 0);
+    (VOID)InterlockedExchange(
+        &Adapter->DisplayCompletionFirstExpectedToken, 0);
+    (VOID)InterlockedExchange(
+        &Adapter->DisplayCompletionFirstReceivedToken, 0);
+    (VOID)InterlockedExchange64(
+        &Adapter->DisplayCompletionFirstPendingFlipGeneration, 0);
+    (VOID)InterlockedExchange64(
+        &Adapter->DisplayCompletionFirstReceivedCompletionGeneration, 0);
+    (VOID)InterlockedExchange(&Adapter->DisplayPendingDiagToken, 0);
+    (VOID)InterlockedExchange64(
+        &Adapter->DisplayPendingDiagGeneration, 0);
+    (VOID)InterlockedExchange64(&Adapter->DisplayPendingDiagStartQpc, 0);
+    (VOID)InterlockedExchange(
+        &Adapter->DisplayWorkerLastBreakReason,
+        AGXW_DISPLAY_WORKER_BREAK_NONE);
+    RtlZeroMemory(
+        (PVOID)Adapter->DisplayWorkerBreakCount,
+        sizeof(Adapter->DisplayWorkerBreakCount));
+    (VOID)InterlockedExchange64(
+        &Adapter->DisplaySetAddressAcceptedGeneration, 0);
+    (VOID)InterlockedExchange(
+        &Adapter->VidPnVisibilityTransitionCount, 0);
+    (VOID)InterlockedExchange(
+        &Adapter->VidPnVisibilityDuplicateCount, 0);
+    (VOID)InterlockedExchange(&Adapter->VidPnVisibilityEventCount, 0);
+    (VOID)InterlockedExchange(&Adapter->VidPnVisibilityStateValid, 0);
+    RtlZeroMemory(
+        Adapter->VidPnVisibilityEvents,
+        sizeof(Adapter->VidPnVisibilityEvents));
     (VOID)InterlockedExchange64(
         &Adapter->DisplayFlipDisplayedAddress, 0);
     (VOID)InterlockedExchange(
@@ -1624,12 +1664,36 @@ static VOID AgxwDisplayPresentCompletion(
 {
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
     PAGXW_DISPLAY_COMPLETION_SLOT slot;
+    BOOLEAN diagnosticsEnabled;
+    LONG pendingAtEntry = 0;
 
-    if (adapter == NULL || Completion == NULL) {
+    if (adapter == NULL) {
+        return;
+    }
+    diagnosticsEnabled = AgxwDiagnosticsCountersEnabled(adapter);
+    if (diagnosticsEnabled) {
+        pendingAtEntry = InterlockedCompareExchange(
+            &adapter->DisplayPendingPresent.InUse, 0, 0);
+        (VOID)InterlockedIncrement(&adapter->DisplayCallbackEntryCount);
+        if (pendingAtEntry != 0) {
+            (VOID)InterlockedIncrement(
+                &adapter->DisplayCallbackEntryPendingCount);
+        } else {
+            (VOID)InterlockedIncrement(
+                &adapter->DisplayCallbackEntryNoPendingCount);
+        }
+    }
+    if (Completion == NULL) {
+        if (diagnosticsEnabled) {
+            (VOID)InterlockedIncrement(&adapter->DisplayCallbackDropCount);
+        }
         return;
     }
     slot = AgxwDisplayReserveCompletionSlot(adapter);
     if (slot == NULL) {
+        if (diagnosticsEnabled) {
+            (VOID)InterlockedIncrement(&adapter->DisplayCallbackDropCount);
+        }
         (VOID)InterlockedExchange(&adapter->DisplayCompletionOverflow, 1);
         (VOID)InterlockedExchange(&adapter->DisplayFlipPoisoned, 1);
         (VOID)InterlockedExchange(&adapter->DisplayFlipPoisonReason,
@@ -2001,18 +2065,76 @@ static NTSTATUS AgxwDisplayGetOrMapSurface(
         Adapter, STATUS_SUCCESS, AGXW_DISPLAY_GET_OR_MAP_STAGE_COMPLETE);
 }
 
+static VOID AgxwDisplayRecordCompletionMismatch(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ enum agxw_display_completion_mismatch_reason Reason,
+    _In_ uint32_t ExpectedToken,
+    _In_ ULONG64 ExpectedGeneration,
+    _In_ const struct apple_display_present_completion *Completion)
+{
+    if (!AgxwDiagnosticsCountersEnabled(Adapter) || Completion == NULL)
+        return;
+
+    if (Reason == AGXW_DISPLAY_COMPLETION_MISMATCH_NO_PENDING) {
+        (VOID)InterlockedIncrement(
+            &Adapter->DisplayCompletionNoPendingCount);
+    } else if (Reason == AGXW_DISPLAY_COMPLETION_MISMATCH_TOKEN) {
+        (VOID)InterlockedIncrement(
+            &Adapter->DisplayCompletionTokenMismatchCount);
+    }
+
+    /* The PASSIVE display worker is the sole drain owner.  Publish reason
+     * last so a concurrent QueryAdapterInfo either sees no first mismatch or
+     * the complete expected/received record, never a half-written one. */
+    if (InterlockedCompareExchange(
+            &Adapter->DisplayCompletionFirstMismatchReason, 0, 0) ==
+        AGXW_DISPLAY_COMPLETION_MISMATCH_NONE) {
+        (VOID)InterlockedExchange(
+            &Adapter->DisplayCompletionFirstExpectedToken,
+            (LONG)ExpectedToken);
+        (VOID)InterlockedExchange(
+            &Adapter->DisplayCompletionFirstReceivedToken,
+            (LONG)Completion->swap_id);
+        (VOID)InterlockedExchange64(
+            &Adapter->DisplayCompletionFirstPendingFlipGeneration,
+            (LONG64)ExpectedGeneration);
+        (VOID)InterlockedExchange64(
+            &Adapter->DisplayCompletionFirstReceivedCompletionGeneration,
+            (LONG64)Completion->completion_generation);
+        KeMemoryBarrier();
+        (VOID)InterlockedCompareExchange(
+            &Adapter->DisplayCompletionFirstMismatchReason,
+            (LONG)Reason,
+            AGXW_DISPLAY_COMPLETION_MISMATCH_NONE);
+    }
+}
+
 static BOOLEAN AgxwDisplayDrainOneCompletion(_Inout_ PAGXW_ADAPTER Adapter)
 {
     PAGXW_DISPLAY_COMPLETION_SLOT slot =
         AgxwDisplayTakeNextCompletion(Adapter);
+    LONG pendingInUse;
+    uint32_t expectedToken = 0u;
+    ULONG64 expectedGeneration = 0u;
 
     if (slot == NULL) {
         return FALSE;
     }
-    if (InterlockedCompareExchange(
-            &Adapter->DisplayPendingPresent.InUse, 0, 0) == 0 ||
-        Adapter->DisplayPendingPresent.SwapId !=
-            slot->Completion.swap_id) {
+    pendingInUse = InterlockedCompareExchange(
+        &Adapter->DisplayPendingPresent.InUse, 0, 0);
+    if (pendingInUse != 0) {
+        expectedToken = Adapter->DisplayPendingPresent.SwapId;
+        expectedGeneration = Adapter->DisplayPendingPresent.Generation;
+    }
+    if (pendingInUse == 0 || expectedToken != slot->Completion.swap_id) {
+        enum agxw_display_completion_mismatch_reason mismatchReason =
+            pendingInUse == 0
+                ? AGXW_DISPLAY_COMPLETION_MISMATCH_NO_PENDING
+                : AGXW_DISPLAY_COMPLETION_MISMATCH_TOKEN;
+
+        AgxwDisplayRecordCompletionMismatch(
+            Adapter, mismatchReason, expectedToken, expectedGeneration,
+            &slot->Completion);
         /* An uncorrelated terminal event must never release any surface --
          * but it must not kill the display either.
          *
@@ -2035,6 +2157,10 @@ static BOOLEAN AgxwDisplayDrainOneCompletion(_Inout_ PAGXW_ADAPTER Adapter)
         LONG64 completedGeneration = InterlockedCompareExchange64(
             &Adapter->DisplayFlipCompletedGeneration, 0, 0);
 
+        if (AgxwDiagnosticsCountersEnabled(Adapter)) {
+            (VOID)InterlockedIncrement(
+                &Adapter->DisplayCompletionMatchCount);
+        }
         (VOID)InterlockedIncrement(
             &Adapter->DisplayScanoutCompletionCount);
         (VOID)InterlockedIncrement(
@@ -2091,6 +2217,10 @@ static BOOLEAN AgxwDisplayDrainOneCompletion(_Inout_ PAGXW_ADAPTER Adapter)
                       sizeof(Adapter->DisplayPendingMpoState));
     } else if (slot->Completion.status ==
                APPLE_DISPLAY_PRESENT_ABANDONED) {
+        if (AgxwDiagnosticsCountersEnabled(Adapter)) {
+            (VOID)InterlockedIncrement(
+                &Adapter->DisplayCompletionMatchCount);
+        }
         (VOID)InterlockedIncrement(
             &Adapter->DisplayScanoutCompletionCount);
         (VOID)InterlockedIncrement(
@@ -2114,6 +2244,10 @@ static BOOLEAN AgxwDisplayDrainOneCompletion(_Inout_ PAGXW_ADAPTER Adapter)
         RtlZeroMemory(&Adapter->DisplayPendingMpoState,
                       sizeof(Adapter->DisplayPendingMpoState));
     } else {
+        if (AgxwDiagnosticsCountersEnabled(Adapter)) {
+            (VOID)InterlockedIncrement(
+                &Adapter->DisplayCompletionMatchCount);
+        }
         (VOID)InterlockedExchange(&Adapter->DisplayFlipPoisoned, 1);
         (VOID)InterlockedExchange(&Adapter->DisplayFlipPoisonReason,
                                   (LONG)AGXW_FLIP_POISON_NOT_COMPLETED);
@@ -2253,6 +2387,20 @@ static BOOLEAN AgxwDisplayDeferOccludedFlip(
     return TRUE;
 }
 
+static VOID AgxwDisplayRecordWorkerBreak(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ enum agxw_display_worker_break_reason Reason)
+{
+    if (!AgxwDiagnosticsCountersEnabled(Adapter) ||
+        Reason <= AGXW_DISPLAY_WORKER_BREAK_NONE ||
+        Reason >= AGXW_DISPLAY_WORKER_BREAK_REASON_COUNT) {
+        return;
+    }
+    (VOID)InterlockedExchange(
+        &Adapter->DisplayWorkerLastBreakReason, (LONG)Reason);
+    (VOID)InterlockedIncrement(&Adapter->DisplayWorkerBreakCount[Reason]);
+}
+
 static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
 {
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
@@ -2271,7 +2419,10 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
         BOOLEAN seed_candidate = FALSE;
         ULONG64 generation;
         BOOLEAN deferred = FALSE;
+        LONG64 presentReturnQpc = 0;
         NTSTATUS status;
+        enum agxw_display_worker_break_reason breakReason =
+            AGXW_DISPLAY_WORKER_BREAK_NONE;
 
         while (AgxwDisplayDrainOneCompletion(adapter)) {
             /* Drain exact terminal events before starting another present. */
@@ -2280,13 +2431,23 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
             &adapter->DisplayRetirementReapRequested, 0);
         AgxwDisplayReapDestroyedRetiredSurfaces(adapter);
         if (InterlockedCompareExchange(
-                &adapter->DisplayFlipPoisoned, 0, 0) != 0 ||
-            InterlockedCompareExchange(
-                &adapter->DisplayPowerWakeTransition, 0, 0) != 0 ||
-            InterlockedCompareExchange(
-                &adapter->DisplayCompletionOverflow, 0, 0) != 0 ||
-            InterlockedCompareExchange(
-                &adapter->DisplayPendingPresent.InUse, 0, 0) != 0) {
+                &adapter->DisplayFlipPoisoned, 0, 0) != 0) {
+            breakReason = InterlockedCompareExchange(
+                              &adapter->DisplayCompletionOverflow, 0, 0) != 0
+                              ? AGXW_DISPLAY_WORKER_BREAK_COMPLETION_OVERFLOW
+                              : AGXW_DISPLAY_WORKER_BREAK_POISONED;
+        } else if (InterlockedCompareExchange(
+                       &adapter->DisplayPowerWakeTransition, 0, 0) != 0) {
+            breakReason = AGXW_DISPLAY_WORKER_BREAK_POWER_WAKE;
+        } else if (InterlockedCompareExchange(
+                       &adapter->DisplayCompletionOverflow, 0, 0) != 0) {
+            breakReason = AGXW_DISPLAY_WORKER_BREAK_COMPLETION_OVERFLOW;
+        } else if (InterlockedCompareExchange(
+                       &adapter->DisplayPendingPresent.InUse, 0, 0) != 0) {
+            breakReason = AGXW_DISPLAY_WORKER_BREAK_PENDING_PRESENT;
+        }
+        if (breakReason != AGXW_DISPLAY_WORKER_BREAK_NONE) {
+            AgxwDisplayRecordWorkerBreak(adapter, breakReason);
             break;
         }
         /* There is only one retained MPO3 completion slot.  Do not consume
@@ -2295,10 +2456,14 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
          * failure could silently overwrite the retirement dependency. */
         if (InterlockedCompareExchange(
                 &adapter->DisplayMpo3CompletionPending, 0, 0) != 0) {
+            AgxwDisplayRecordWorkerBreak(
+                adapter, AGXW_DISPLAY_WORKER_BREAK_MPO_COMPLETION);
             break;
         }
         slot = AgxwDisplayTakeNextFlip(adapter);
         if (slot == NULL) {
+            AgxwDisplayRecordWorkerBreak(
+                adapter, AGXW_DISPLAY_WORKER_BREAK_NO_READY_SLOT);
             break;
         }
         view = slot->View;
@@ -2424,8 +2589,11 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
             ExReleasePushLockExclusive(&adapter->DeviceLock);
             KeLeaveCriticalRegion();
         }
-        if (gpu_write_blocked_allocation != NULL)
+        if (gpu_write_blocked_allocation != NULL) {
+            AgxwDisplayRecordWorkerBreak(
+                adapter, AGXW_DISPLAY_WORKER_BREAK_GPU_WRITE_PENDING);
             break;
+        }
 
         (VOID)InterlockedExchange64(
             &adapter->DisplayFlipDequeuedGeneration, (LONG64)generation);
@@ -2553,6 +2721,7 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
                                 : surface->Handle,
                             &swap_id);
                     present_end = KeQueryPerformanceCounter(NULL);
+                    presentReturnQpc = present_end.QuadPart;
                     present_delta =
                         present_end.QuadPart - present_start.QuadPart;
                     if (present_delta > 0) {
@@ -2599,6 +2768,17 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
                             : 0u;
                     adapter->DisplayPendingPresent.Generation = generation;
                     adapter->DisplayPendingMpoState = mpo_state;
+                    if (AgxwDiagnosticsCountersEnabled(adapter)) {
+                        (VOID)InterlockedExchange(
+                            &adapter->DisplayPendingDiagToken,
+                            (LONG)swap_id);
+                        (VOID)InterlockedExchange64(
+                            &adapter->DisplayPendingDiagGeneration,
+                            (LONG64)generation);
+                        (VOID)InterlockedExchange64(
+                            &adapter->DisplayPendingDiagStartQpc,
+                            presentReturnQpc);
+                    }
                     KeMemoryBarrier();
                     (VOID)InterlockedExchange(
                         &adapter->DisplayPendingPresent.InUse, 1);
@@ -3136,6 +3316,13 @@ static NTSTATUS AgxwTraceSetAddressResult(
     _In_ enum agxw_set_address_reject_reason Reason)
 {
     if (Adapter != NULL) {
+        if (Reason == AGXW_SET_ADDRESS_ACCEPTED) {
+            (VOID)InterlockedIncrement(
+                &Adapter->DisplaySetAddressAcceptedCount);
+        } else {
+            (VOID)InterlockedIncrement(
+                &Adapter->DisplaySetAddressRejectedCount);
+        }
         (VOID)InterlockedExchange(
             &Adapter->SetAddressTrace.SetAddressStatus, (LONG)Status);
         (VOID)InterlockedExchange(
@@ -3905,6 +4092,8 @@ static NTSTATUS AgxwSetVidPnSourceAddressInternal(
         AGXW_DISPLAY_REFERENCE_APERTURE);
     KeMemoryBarrier();
     (VOID)InterlockedExchange(&slot->Ready, 1);
+    (VOID)InterlockedExchange64(
+        &adapter->DisplaySetAddressAcceptedGeneration, generation);
     AgxwDisplayPublicationLeave(adapter);
     (void)AgxwCompletionQueueDpc(adapter);
     return AgxwTraceSetAddressResult(

@@ -42,10 +42,12 @@ static void test_layout(void)
     check(sizeof(struct agxw_sync) == 16, "agxw_sync is 16 bytes");
     check(sizeof(struct agxw_submit_private) == 24, "submit_private is 24 bytes");
     check(sizeof(struct agxw_escape_header) == 24, "escape_header is 24 bytes");
-    check(sizeof(struct agxw_paging_diagnostics) == 10392,
-          "paging diagnostics v117 is 10392 bytes");
-    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 117,
-          "paging diagnostics version 117");
+    check(sizeof(struct agxw_paging_diagnostics) == 11352,
+          "paging diagnostics v118 is 11352 bytes");
+    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 118,
+          "paging diagnostics version 118");
+    check(sizeof(struct agxw_visibility_event) == 24,
+          "visibility event is 24 bytes");
     check(offsetof(struct agxw_paging_diagnostics,
                    display_occluded_status_count) == 10360,
           "display_occluded_status_count appends v117 at +10360");
@@ -53,6 +55,44 @@ static void test_layout(void)
                    display_occluded_retry_reference_acquired_transferred_count) ==
               10388,
           "occluded retry-reference census ends v117 at +10388");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   display_callback_entry_count) == 10392,
+          "display callback census appends v118 at +10392");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   display_completion_uncorrelated_count) == 10432,
+          "legacy uncorrelated count is at +10432");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   display_flip_slot_generation) == 10520,
+          "flip-slot generations begin at +10520");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   display_worker_last_break_reason) == 10584,
+          "worker break census begins at +10584");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   display_set_address_calls) == 10620,
+          "SetAddress lifecycle begins at +10620");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   display_set_address_last_accepted_generation) == 10648,
+          "accepted SetAddress generation is at +10648");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   vidpn_visibility_events) == 10672,
+          "visibility event ring begins at +10672");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   vidpn_visibility_events) +
+              sizeof(((struct agxw_paging_diagnostics *)0)
+                         ->vidpn_visibility_events) ==
+              10864,
+          "visibility event ring ends at +10864");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   display_direct_v3_diagnostics) == 10864,
+          "AppleDisplay DV3D snapshot appends v118 at +10864");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   display_direct_v3_diagnostics) +
+              sizeof(((struct agxw_paging_diagnostics *)0)
+                         ->display_direct_v3_diagnostics) ==
+              11352,
+          "AppleDisplay DV3D snapshot ends v118 at +11352");
+    check(AGXW_DISPLAY_DIRECT_V3_DIAGNOSTICS_BYTES == 488u,
+          "AppleDisplay DV3D snapshot is 488 bytes");
     /* v108 appended the first-frame publication gate census. */
     check(offsetof(struct agxw_paging_diagnostics,
                    display_first_frame_held_count) == 10104,

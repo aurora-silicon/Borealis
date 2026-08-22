@@ -1480,6 +1480,238 @@ static VOID AppleDisplayIomfbClientTeardown(
     Platform->IomfbMappingCount = 0;
 }
 
+static struct apple_display_direct_v3_diagnostics_v1
+    AppleDisplayDirectV3Diagnostics = {0};
+
+static volatile LONG AppleDisplayFirstOverlapClaimed;
+static volatile LONG AppleDisplayFirstTokenOverwriteClaimed;
+
+static uint64_t AppleDisplayDirectV3Increment64(uint64_t *Counter)
+{
+    volatile LONG64 *Target = (volatile LONG64 *)Counter;
+    LONG64 Current;
+
+    for (;;) {
+        Current = InterlockedCompareExchange64(Target, 0, 0);
+        if (Current == INT64_MAX)
+            return (uint64_t)Current;
+        if (InterlockedCompareExchange64(Target, Current + 1, Current) ==
+            Current) {
+            return (uint64_t)(Current + 1);
+        }
+    }
+}
+
+static uint32_t AppleDisplayDirectV3Read32(uint32_t *Value)
+{
+    return (uint32_t)InterlockedCompareExchange(
+        (volatile LONG *)Value, 0, 0);
+}
+
+static uint64_t AppleDisplayDirectV3Read64(uint64_t *Value)
+{
+    return (uint64_t)InterlockedCompareExchange64(
+        (volatile LONG64 *)Value, 0, 0);
+}
+
+VOID AppleDisplayDirectV3Snapshot(
+    struct apple_display_direct_v3_diagnostics_v1 *Snapshot)
+{
+    uint32_t valid;
+
+    if (Snapshot == NULL)
+        return;
+
+    RtlZeroMemory(Snapshot, sizeof(*Snapshot));
+    Snapshot->signature = APPLE_DISPLAY_DIRECT_V3_DIAGNOSTICS_SIGNATURE;
+    Snapshot->version = APPLE_DISPLAY_DIRECT_V3_DIAGNOSTICS_VERSION;
+    Snapshot->size = (uint32_t)sizeof(*Snapshot);
+
+#define APPLE_DISPLAY_DV3_SNAPSHOT64(Field)                         \
+    Snapshot->Field = AppleDisplayDirectV3Read64(                   \
+        &AppleDisplayDirectV3Diagnostics.Field)
+#define APPLE_DISPLAY_DV3_SNAPSHOT32(Field)                         \
+    Snapshot->Field = AppleDisplayDirectV3Read32(                   \
+        &AppleDisplayDirectV3Diagnostics.Field)
+
+    APPLE_DISPLAY_DV3_SNAPSHOT64(transaction_serial);
+    APPLE_DISPLAY_DV3_SNAPSHOT64(transaction_probe_count);
+    APPLE_DISPLAY_DV3_SNAPSHOT64(transaction_brightness_count);
+    APPLE_DISPLAY_DV3_SNAPSHOT64(transaction_cursor_count);
+    APPLE_DISPLAY_DV3_SNAPSHOT64(transaction_legacy_count);
+    APPLE_DISPLAY_DV3_SNAPSHOT64(transaction_visibility_count);
+    APPLE_DISPLAY_DV3_SNAPSHOT64(transaction_v3_count);
+    APPLE_DISPLAY_DV3_SNAPSHOT64(independent_top_level_overlap_count);
+    APPLE_DISPLAY_DV3_SNAPSHOT64(submission_context_overwrite_count);
+    APPLE_DISPLAY_DV3_SNAPSHOT64(token_pair_overwrite_count);
+    APPLE_DISPLAY_DV3_SNAPSHOT64(raw_d589_count);
+    APPLE_DISPLAY_DV3_SNAPSHOT64(tracker_match_count);
+    APPLE_DISPLAY_DV3_SNAPSHOT64(tracker_miss_count);
+    APPLE_DISPLAY_DV3_SNAPSHOT64(token_map_hit_count);
+    APPLE_DISPLAY_DV3_SNAPSHOT64(token_map_miss_count);
+    APPLE_DISPLAY_DV3_SNAPSHOT64(event_enqueue_count);
+    APPLE_DISPLAY_DV3_SNAPSHOT64(event_drop_count);
+    APPLE_DISPLAY_DV3_SNAPSHOT64(event_drop_no_callback_count);
+    APPLE_DISPLAY_DV3_SNAPSHOT64(event_drop_queue_full_count);
+    APPLE_DISPLAY_DV3_SNAPSHOT32(transaction_last_origin);
+    APPLE_DISPLAY_DV3_SNAPSHOT32(outstanding_depth_before_push);
+    APPLE_DISPLAY_DV3_SNAPSHOT32(outstanding_depth_max);
+    APPLE_DISPLAY_DV3_SNAPSHOT32(raw_d589_last_wire_id);
+    APPLE_DISPLAY_DV3_SNAPSHOT32(token_map_last_input_id);
+    APPLE_DISPLAY_DV3_SNAPSHOT32(current_token);
+    APPLE_DISPLAY_DV3_SNAPSHOT32(current_dcp_id);
+    APPLE_DISPLAY_DV3_SNAPSHOT32(event_last_drop_reason);
+    APPLE_DISPLAY_DV3_SNAPSHOT64(a407_push_success_count);
+    APPLE_DISPLAY_DV3_SNAPSHOT64(a407_push_failure_count);
+    Snapshot->a407_last_core_status = (int32_t)
+        AppleDisplayDirectV3Read32(
+            (uint32_t *)&AppleDisplayDirectV3Diagnostics
+                .a407_last_core_status);
+    APPLE_DISPLAY_DV3_SNAPSHOT64(raw_d589_m1n1_length_count);
+    APPLE_DISPLAY_DV3_SNAPSHOT64(raw_d589_asahi_length_count);
+    APPLE_DISPLAY_DV3_SNAPSHOT64(raw_d589_other_prefix_count);
+    APPLE_DISPLAY_DV3_SNAPSHOT64(raw_d589_short_parse_failure_count);
+    APPLE_DISPLAY_DV3_SNAPSHOT32(raw_d589_last_input_length);
+    APPLE_DISPLAY_DV3_SNAPSHOT64(tracker_notify_attempt_count);
+    APPLE_DISPLAY_DV3_SNAPSHOT64(tracker_notify_delivery_count);
+    APPLE_DISPLAY_DV3_SNAPSHOT64(tracker_notify_drop_null_count);
+    APPLE_DISPLAY_DV3_SNAPSHOT64(token_pair_overwrite_cmd_busy_count);
+    APPLE_DISPLAY_DV3_SNAPSHOT64(token_pair_overwrite_swap_pending_count);
+    APPLE_DISPLAY_DV3_SNAPSHOT32(current_origin);
+    APPLE_DISPLAY_DV3_SNAPSHOT32(token_map_last_origin);
+    APPLE_DISPLAY_DV3_SNAPSHOT64(a407_done_success_count);
+    APPLE_DISPLAY_DV3_SNAPSHOT64(a407_done_failure_count);
+    APPLE_DISPLAY_DV3_SNAPSHOT64(a408_push_success_count);
+    APPLE_DISPLAY_DV3_SNAPSHOT64(a408_push_failure_count);
+    APPLE_DISPLAY_DV3_SNAPSHOT64(a408_reply_accepted_count);
+    APPLE_DISPLAY_DV3_SNAPSHOT64(a408_reply_rejected_count);
+    APPLE_DISPLAY_DV3_SNAPSHOT64(a408_reply_malformed_count);
+    APPLE_DISPLAY_DV3_SNAPSHOT32(a407_done_last_dcp_id);
+    Snapshot->a408_push_last_status = (int32_t)
+        AppleDisplayDirectV3Read32(
+            (uint32_t *)&AppleDisplayDirectV3Diagnostics
+                .a408_push_last_status);
+
+    valid = AppleDisplayDirectV3Read32(
+        &AppleDisplayDirectV3Diagnostics.first_overlap_valid);
+    if (valid != 0u) {
+        APPLE_DISPLAY_DV3_SNAPSHOT64(first_overlap_prior_serial);
+        APPLE_DISPLAY_DV3_SNAPSHOT64(first_overlap_new_serial);
+        APPLE_DISPLAY_DV3_SNAPSHOT32(first_overlap_prior_origin);
+        APPLE_DISPLAY_DV3_SNAPSHOT32(first_overlap_new_origin);
+        APPLE_DISPLAY_DV3_SNAPSHOT32(first_overlap_depth_before_push);
+        APPLE_DISPLAY_DV3_SNAPSHOT32(first_overlap_prior_token);
+        APPLE_DISPLAY_DV3_SNAPSHOT32(first_overlap_prior_dcp_id);
+        Snapshot->first_overlap_valid = 1u;
+    }
+    valid = AppleDisplayDirectV3Read32(
+        &AppleDisplayDirectV3Diagnostics.first_overlap_push_result_valid);
+    if (Snapshot->first_overlap_valid != 0u && valid != 0u) {
+        Snapshot->first_overlap_push_status = (int32_t)
+            AppleDisplayDirectV3Read32(
+                (uint32_t *)&AppleDisplayDirectV3Diagnostics
+                    .first_overlap_push_status);
+        Snapshot->first_overlap_push_result_valid = 1u;
+    }
+
+    valid = AppleDisplayDirectV3Read32(
+        &AppleDisplayDirectV3Diagnostics.first_token_overwrite_valid);
+    if (valid != 0u) {
+        APPLE_DISPLAY_DV3_SNAPSHOT64(first_token_overwrite_prior_serial);
+        APPLE_DISPLAY_DV3_SNAPSHOT64(first_token_overwrite_new_serial);
+        APPLE_DISPLAY_DV3_SNAPSHOT32(first_token_overwrite_prior_origin);
+        APPLE_DISPLAY_DV3_SNAPSHOT32(first_token_overwrite_new_origin);
+        APPLE_DISPLAY_DV3_SNAPSHOT32(
+            first_token_overwrite_depth_before_push);
+        APPLE_DISPLAY_DV3_SNAPSHOT32(first_token_overwrite_prior_token);
+        APPLE_DISPLAY_DV3_SNAPSHOT32(first_token_overwrite_prior_dcp_id);
+        APPLE_DISPLAY_DV3_SNAPSHOT32(first_token_overwrite_prior_outcome);
+        Snapshot->first_token_overwrite_valid = 1u;
+    }
+    valid = AppleDisplayDirectV3Read32(
+        &AppleDisplayDirectV3Diagnostics
+             .first_token_overwrite_push_result_valid);
+    if (Snapshot->first_token_overwrite_valid != 0u && valid != 0u) {
+        Snapshot->first_token_overwrite_push_status = (int32_t)
+            AppleDisplayDirectV3Read32(
+                (uint32_t *)&AppleDisplayDirectV3Diagnostics
+                    .first_token_overwrite_push_status);
+        Snapshot->first_token_overwrite_push_result_valid = 1u;
+    }
+
+    valid = AppleDisplayDirectV3Read32(
+        &AppleDisplayDirectV3Diagnostics.a408_reply_last_ret_valid);
+    if (valid != 0u) {
+        uint32_t ret = AppleDisplayDirectV3Read32(
+            &AppleDisplayDirectV3Diagnostics.a408_reply_last_ret);
+
+        if (AppleDisplayDirectV3Read32(
+                &AppleDisplayDirectV3Diagnostics
+                     .a408_reply_last_ret_valid) != 0u) {
+            Snapshot->a408_reply_last_ret = ret;
+            Snapshot->a408_reply_last_ret_valid = 1u;
+        }
+    }
+
+#undef APPLE_DISPLAY_DV3_SNAPSHOT32
+#undef APPLE_DISPLAY_DV3_SNAPSHOT64
+}
+
+static VOID AppleDisplayDirectV3Write32(uint32_t *Value, uint32_t NewValue)
+{
+    (VOID)InterlockedExchange((volatile LONG *)Value, (LONG)NewValue);
+}
+
+static VOID AppleDisplayDirectV3WriteI32(int32_t *Value, int32_t NewValue)
+{
+    (VOID)InterlockedExchange((volatile LONG *)Value, (LONG)NewValue);
+}
+
+static VOID AppleDisplayDirectV3Write64(uint64_t *Value, uint64_t NewValue)
+{
+    (VOID)InterlockedExchange64(
+        (volatile LONG64 *)Value, (LONG64)NewValue);
+}
+
+static VOID AppleDisplayDirectV3UpdateMax32(
+    uint32_t *Maximum, uint32_t Candidate)
+{
+    volatile LONG *Target = (volatile LONG *)Maximum;
+    LONG Current;
+
+    for (;;) {
+        Current = InterlockedCompareExchange(Target, 0, 0);
+        if (Candidate <= (uint32_t)Current ||
+            InterlockedCompareExchange(
+                Target, (LONG)Candidate, Current) == Current) {
+            return;
+        }
+    }
+}
+
+VOID AppleDisplayDirectV3RecordPresentEventEnqueue(VOID)
+{
+    (VOID)AppleDisplayDirectV3Increment64(
+        &AppleDisplayDirectV3Diagnostics.event_enqueue_count);
+}
+
+VOID AppleDisplayDirectV3RecordPresentEventDrop(
+    enum apple_display_present_event_drop_reason Reason)
+{
+    (VOID)AppleDisplayDirectV3Increment64(
+        &AppleDisplayDirectV3Diagnostics.event_drop_count);
+    if (Reason == APPLE_DISPLAY_PRESENT_EVENT_DROP_NO_CALLBACK) {
+        (VOID)AppleDisplayDirectV3Increment64(
+            &AppleDisplayDirectV3Diagnostics.event_drop_no_callback_count);
+    } else if (Reason == APPLE_DISPLAY_PRESENT_EVENT_DROP_QUEUE_FULL) {
+        (VOID)AppleDisplayDirectV3Increment64(
+            &AppleDisplayDirectV3Diagnostics.event_drop_queue_full_count);
+    }
+    AppleDisplayDirectV3Write32(
+        &AppleDisplayDirectV3Diagnostics.event_last_drop_reason,
+        (uint32_t)Reason);
+}
+
 /*
  * The present-completion path. DCP raises these callbacks on endpoint 0x37
  * while the AP's own call is still outstanding, so this runs on the thread
@@ -1510,19 +1742,66 @@ static int AppleDisplayDcpepCallback(void *Opaque, const char Tag[4],
         return -1;
     }
     if (RtlCompareMemory(Tag, ASI_DCPEP_CB_SWAP_COMPLETE_TAG, 4) == 4) {
+        (VOID)AppleDisplayDirectV3Increment64(
+            &AppleDisplayDirectV3Diagnostics.raw_d589_count);
+        AppleDisplayDirectV3Write32(
+            &AppleDisplayDirectV3Diagnostics.raw_d589_last_input_length,
+            InputLength);
+        if (InputLength ==
+            ASI_DCPEP_SWAP_COMPLETE_M1N1_V13_5_INPUT_SIZE) {
+            (VOID)AppleDisplayDirectV3Increment64(
+                &AppleDisplayDirectV3Diagnostics
+                     .raw_d589_m1n1_length_count);
+        } else if (InputLength ==
+                   ASI_DCPEP_SWAP_COMPLETE_ASAHI_V13_3_INPUT_SIZE) {
+            (VOID)AppleDisplayDirectV3Increment64(
+                &AppleDisplayDirectV3Diagnostics
+                     .raw_d589_asahi_length_count);
+        } else if (InputLength >=
+                   ASI_DCPEP_SWAP_COMPLETE_COMMON_PREFIX_SIZE) {
+            (VOID)AppleDisplayDirectV3Increment64(
+                &AppleDisplayDirectV3Diagnostics
+                     .raw_d589_other_prefix_count);
+        } else {
+            (VOID)AppleDisplayDirectV3Increment64(
+                &AppleDisplayDirectV3Diagnostics
+                     .raw_d589_short_parse_failure_count);
+        }
         if (asi_dcpep_swap_complete_parse(Input, InputLength, &Complete) !=
             ASI_DCPEP_OK) {
             return -1;
         }
+        AppleDisplayDirectV3Write32(
+            &AppleDisplayDirectV3Diagnostics.raw_d589_last_wire_id,
+            Complete.swap_id);
         /* Record what the wire actually carried before acting on it: this is
          * the evidence that settles the layout conflict. */
         Platform->SwapCompleteInputSize = Complete.input_size;
         Platform->SwapCompleteLayout = Complete.layout;
         SwapStatus = asi_disp_swap_completed_event(
             &Platform->Swap, Complete.swap_id, AppleDisplayNowNs(), &Event);
-        if (SwapStatus == ASI_DISP_SWAP_OK &&
-            Platform->SwapEventCallback != NULL) {
-            Platform->SwapEventCallback(Platform->SwapEventContext, &Event);
+        if (SwapStatus == ASI_DISP_SWAP_OK) {
+            (VOID)AppleDisplayDirectV3Increment64(
+                &AppleDisplayDirectV3Diagnostics.tracker_match_count);
+        } else {
+            (VOID)AppleDisplayDirectV3Increment64(
+                &AppleDisplayDirectV3Diagnostics.tracker_miss_count);
+        }
+        if (SwapStatus == ASI_DISP_SWAP_OK) {
+            (VOID)AppleDisplayDirectV3Increment64(
+                &AppleDisplayDirectV3Diagnostics
+                     .tracker_notify_attempt_count);
+            if (Platform->SwapEventCallback != NULL) {
+                (VOID)AppleDisplayDirectV3Increment64(
+                    &AppleDisplayDirectV3Diagnostics
+                         .tracker_notify_delivery_count);
+                Platform->SwapEventCallback(
+                    Platform->SwapEventContext, &Event);
+            } else {
+                (VOID)AppleDisplayDirectV3Increment64(
+                    &AppleDisplayDirectV3Diagnostics
+                         .tracker_notify_drop_null_count);
+            }
         }
         return 0;
     }
@@ -1685,17 +1964,33 @@ static void AppleDisplaySwapSubmitDone(void *cookie, int status,
  * monotonic token, returns that, and translates back at the single point where
  * a completion is reported. Nothing outside this file sees DCP's id.
  *
- * One pair suffices: the runtime permits a single outstanding call and the
- * miniport arms a single pending present, so two swaps cannot be in flight. */
+ * The implementation has one pair because it assumes only one swap can be in
+ * flight. DV3D records any pre-write overlap that violates that assumption. */
 static volatile LONG AppleDisplaySwapTokenNext;
 static uint32_t AppleDisplaySwapTokenActive;
 static uint32_t AppleDisplaySwapTokenDcpId;
 
 uint32_t AppleDisplaySwapTokenForDcpId(uint32_t DcpSwapId)
 {
-    if (AppleDisplaySwapTokenActive != 0u &&
-        AppleDisplaySwapTokenDcpId == DcpSwapId)
-        return AppleDisplaySwapTokenActive;
+    uint32_t ActiveToken;
+    uint32_t ActiveDcpId;
+    uint32_t ActiveOrigin;
+
+    AppleDisplayDirectV3Write32(
+        &AppleDisplayDirectV3Diagnostics.token_map_last_input_id, DcpSwapId);
+    ActiveOrigin = AppleDisplayDirectV3Read32(
+        &AppleDisplayDirectV3Diagnostics.current_origin);
+    ActiveToken = AppleDisplaySwapTokenActive;
+    ActiveDcpId = AppleDisplaySwapTokenDcpId;
+    AppleDisplayDirectV3Write32(
+        &AppleDisplayDirectV3Diagnostics.token_map_last_origin, ActiveOrigin);
+    if (ActiveToken != 0u && ActiveDcpId == DcpSwapId) {
+        (VOID)AppleDisplayDirectV3Increment64(
+            &AppleDisplayDirectV3Diagnostics.token_map_hit_count);
+        return ActiveToken;
+    }
+    (VOID)AppleDisplayDirectV3Increment64(
+        &AppleDisplayDirectV3Diagnostics.token_map_miss_count);
     return DcpSwapId;
 }
 
@@ -1712,17 +2007,20 @@ uint32_t AppleDisplaySwapTokenForDcpId(uint32_t DcpSwapId)
  * exactly Asahi's shape -- dcp_swap_submit takes a callback and the callback
  * decides, rather than the submitter waiting to find out.
  *
- * One context is enough: the runtime permits a single outstanding call, so
- * there can never be two swaps in submit at once. File scope because the
- * platform is embedded in AGXW_ADAPTER ahead of every crash-decoder anchor. */
+ * The implementation has one context because it assumes only one swap can be
+ * in flight. DV3D records a context overwrite before it happens so hardware
+ * can test that assumption. File scope keeps the platform embedded in
+ * AGXW_ADAPTER from moving any crash-decoder anchor. */
 struct AppleDisplaySwapSubmitContext {
     PAPPLE_DISPLAY_RTKIT_PLATFORM Platform;
     uint64_t SurfaceToken;
     uint64_t DeviceAddress;
+    uint64_t DiagnosticSerial;
     uint32_t SwapId;
     uint32_t Stride;
     uint32_t Width;
     uint32_t Height;
+    uint32_t Origin;
     /* Carried across the A407 completion so it can build and push A408
      * without the caller, which has already returned. */
     uint32_t EffectiveRefreshHz;
@@ -1732,6 +2030,231 @@ struct AppleDisplaySwapSubmitContext {
 };
 
 static struct AppleDisplaySwapSubmitContext AppleDisplaySwapSubmitCtx;
+
+static VOID AppleDisplayDirectV3IncrementOrigin(
+    enum apple_display_transaction_origin Origin)
+{
+    uint64_t *Counter;
+
+    switch (Origin) {
+    case APPLE_DISPLAY_TRANSACTION_ORIGIN_PROBE:
+        Counter = &AppleDisplayDirectV3Diagnostics.transaction_probe_count;
+        break;
+    case APPLE_DISPLAY_TRANSACTION_ORIGIN_BRIGHTNESS:
+        Counter =
+            &AppleDisplayDirectV3Diagnostics.transaction_brightness_count;
+        break;
+    case APPLE_DISPLAY_TRANSACTION_ORIGIN_CURSOR:
+        Counter = &AppleDisplayDirectV3Diagnostics.transaction_cursor_count;
+        break;
+    case APPLE_DISPLAY_TRANSACTION_ORIGIN_LEGACY:
+        Counter = &AppleDisplayDirectV3Diagnostics.transaction_legacy_count;
+        break;
+    case APPLE_DISPLAY_TRANSACTION_ORIGIN_VISIBILITY:
+        Counter =
+            &AppleDisplayDirectV3Diagnostics.transaction_visibility_count;
+        break;
+    case APPLE_DISPLAY_TRANSACTION_ORIGIN_V3:
+        Counter = &AppleDisplayDirectV3Diagnostics.transaction_v3_count;
+        break;
+    case APPLE_DISPLAY_TRANSACTION_ORIGIN_NONE:
+    default:
+        return;
+    }
+    (VOID)AppleDisplayDirectV3Increment64(Counter);
+}
+
+/*
+ * Observe the A407 transaction before touching its shared context or token
+ * pair. A depth above zero at this top-level call is the exact unsafe overlap
+ * the runtime's LIFO wire model cannot make independent.
+ */
+static uint64_t AppleDisplayDirectV3ObserveTransaction(
+    PAPPLE_DISPLAY_RTKIT_PLATFORM Platform,
+    enum apple_display_transaction_origin Origin,
+    BOOLEAN *FirstOverlapOwner,
+    BOOLEAN *FirstTokenOverwriteOwner)
+{
+    enum asi_disp_swap_outcome PriorOutcome = ASI_DISP_SWAP_OUTCOME_PENDING;
+    uint32_t DepthBeforePush;
+    uint32_t PriorOrigin;
+    uint32_t PriorToken;
+    uint32_t PriorDcpId;
+    uint32_t PriorOutcomeValue;
+    uint64_t PriorSerial;
+    uint64_t NewSerial;
+    BOOLEAN PairPresent;
+    BOOLEAN CommandBusyOverwrite;
+    BOOLEAN SwapPendingOverwrite;
+
+    *FirstOverlapOwner = FALSE;
+    *FirstTokenOverwriteOwner = FALSE;
+    DepthBeforePush =
+        asi_dcp_dcpep_runtime_outstanding(&Platform->Dcpep);
+    PriorOrigin = AppleDisplaySwapSubmitCtx.Origin;
+    PriorSerial = AppleDisplaySwapSubmitCtx.DiagnosticSerial;
+    PriorToken = AppleDisplaySwapTokenActive;
+    PriorDcpId = AppleDisplaySwapTokenDcpId;
+    PriorOutcomeValue = APPLE_DISPLAY_TRANSACTION_OUTCOME_UNAVAILABLE;
+    if (PriorDcpId != 0u &&
+        asi_disp_swap_outcome(
+            &Platform->Swap, PriorDcpId, &PriorOutcome, NULL) ==
+            ASI_DISP_SWAP_OK) {
+        PriorOutcomeValue = (uint32_t)PriorOutcome;
+    }
+    PairPresent = PriorToken != 0u || PriorDcpId != 0u;
+    CommandBusyOverwrite = PairPresent && DepthBeforePush != 0u;
+    SwapPendingOverwrite =
+        PairPresent &&
+        (PriorOutcomeValue == ASI_DISP_SWAP_OUTCOME_PENDING ||
+         PriorOutcomeValue == ASI_DISP_SWAP_OUTCOME_UNCERTAIN);
+
+    NewSerial = AppleDisplayDirectV3Increment64(
+        &AppleDisplayDirectV3Diagnostics.transaction_serial);
+    AppleDisplayDirectV3IncrementOrigin(Origin);
+    AppleDisplayDirectV3Write32(
+        &AppleDisplayDirectV3Diagnostics.transaction_last_origin,
+        (uint32_t)Origin);
+    AppleDisplayDirectV3Write32(
+        &AppleDisplayDirectV3Diagnostics.outstanding_depth_before_push,
+        DepthBeforePush);
+    AppleDisplayDirectV3UpdateMax32(
+        &AppleDisplayDirectV3Diagnostics.outstanding_depth_max,
+        DepthBeforePush);
+
+    if (CommandBusyOverwrite) {
+        (VOID)AppleDisplayDirectV3Increment64(
+            &AppleDisplayDirectV3Diagnostics
+                 .token_pair_overwrite_cmd_busy_count);
+    }
+    if (SwapPendingOverwrite) {
+        (VOID)AppleDisplayDirectV3Increment64(
+            &AppleDisplayDirectV3Diagnostics
+                 .token_pair_overwrite_swap_pending_count);
+    }
+    if (CommandBusyOverwrite || SwapPendingOverwrite) {
+        (VOID)AppleDisplayDirectV3Increment64(
+            &AppleDisplayDirectV3Diagnostics.token_pair_overwrite_count);
+        if (InterlockedCompareExchange(
+                &AppleDisplayFirstTokenOverwriteClaimed, 1, 0) == 0) {
+            *FirstTokenOverwriteOwner = TRUE;
+            AppleDisplayDirectV3Write64(
+                &AppleDisplayDirectV3Diagnostics
+                     .first_token_overwrite_prior_serial,
+                PriorSerial);
+            AppleDisplayDirectV3Write64(
+                &AppleDisplayDirectV3Diagnostics
+                     .first_token_overwrite_new_serial,
+                NewSerial);
+            AppleDisplayDirectV3Write32(
+                &AppleDisplayDirectV3Diagnostics
+                     .first_token_overwrite_prior_origin,
+                PriorOrigin);
+            AppleDisplayDirectV3Write32(
+                &AppleDisplayDirectV3Diagnostics
+                     .first_token_overwrite_new_origin,
+                (uint32_t)Origin);
+            AppleDisplayDirectV3Write32(
+                &AppleDisplayDirectV3Diagnostics
+                     .first_token_overwrite_depth_before_push,
+                DepthBeforePush);
+            AppleDisplayDirectV3Write32(
+                &AppleDisplayDirectV3Diagnostics
+                     .first_token_overwrite_prior_token,
+                PriorToken);
+            AppleDisplayDirectV3Write32(
+                &AppleDisplayDirectV3Diagnostics
+                     .first_token_overwrite_prior_dcp_id,
+                PriorDcpId);
+            AppleDisplayDirectV3Write32(
+                &AppleDisplayDirectV3Diagnostics
+                     .first_token_overwrite_prior_outcome,
+                PriorOutcomeValue);
+            KeMemoryBarrier();
+            AppleDisplayDirectV3Write32(
+                &AppleDisplayDirectV3Diagnostics
+                     .first_token_overwrite_valid,
+                1u);
+        }
+    }
+
+    if (DepthBeforePush == 0u || Platform->Dcpep.in_callback != 0)
+        return NewSerial;
+
+    (VOID)AppleDisplayDirectV3Increment64(
+        &AppleDisplayDirectV3Diagnostics.independent_top_level_overlap_count);
+    if (PriorSerial != 0u) {
+        (VOID)AppleDisplayDirectV3Increment64(
+            &AppleDisplayDirectV3Diagnostics
+                 .submission_context_overwrite_count);
+    }
+    if (InterlockedCompareExchange(
+            &AppleDisplayFirstOverlapClaimed, 1, 0) == 0) {
+        *FirstOverlapOwner = TRUE;
+        AppleDisplayDirectV3Write64(
+            &AppleDisplayDirectV3Diagnostics.first_overlap_prior_serial,
+            PriorSerial);
+        AppleDisplayDirectV3Write64(
+            &AppleDisplayDirectV3Diagnostics.first_overlap_new_serial,
+            NewSerial);
+        AppleDisplayDirectV3Write32(
+            &AppleDisplayDirectV3Diagnostics.first_overlap_prior_origin,
+            PriorOrigin);
+        AppleDisplayDirectV3Write32(
+            &AppleDisplayDirectV3Diagnostics.first_overlap_new_origin,
+            (uint32_t)Origin);
+        AppleDisplayDirectV3Write32(
+            &AppleDisplayDirectV3Diagnostics
+                 .first_overlap_depth_before_push,
+            DepthBeforePush);
+        AppleDisplayDirectV3Write32(
+            &AppleDisplayDirectV3Diagnostics.first_overlap_prior_token,
+            PriorToken);
+        AppleDisplayDirectV3Write32(
+            &AppleDisplayDirectV3Diagnostics.first_overlap_prior_dcp_id,
+            PriorDcpId);
+        KeMemoryBarrier();
+        AppleDisplayDirectV3Write32(
+            &AppleDisplayDirectV3Diagnostics.first_overlap_valid, 1u);
+    }
+    return NewSerial;
+}
+
+static VOID AppleDisplayDirectV3RecordA407PushResult(
+    int CoreStatus, BOOLEAN FirstOverlapOwner,
+    BOOLEAN FirstTokenOverwriteOwner)
+{
+    AppleDisplayDirectV3WriteI32(
+        &AppleDisplayDirectV3Diagnostics.a407_last_core_status,
+        (int32_t)CoreStatus);
+    if (CoreStatus == ASI_DCP_DCPEP_RUNTIME_OK) {
+        (VOID)AppleDisplayDirectV3Increment64(
+            &AppleDisplayDirectV3Diagnostics.a407_push_success_count);
+    } else {
+        (VOID)AppleDisplayDirectV3Increment64(
+            &AppleDisplayDirectV3Diagnostics.a407_push_failure_count);
+    }
+    if (FirstOverlapOwner) {
+        AppleDisplayDirectV3WriteI32(
+            &AppleDisplayDirectV3Diagnostics.first_overlap_push_status,
+            (int32_t)CoreStatus);
+        KeMemoryBarrier();
+        AppleDisplayDirectV3Write32(
+            &AppleDisplayDirectV3Diagnostics.first_overlap_push_result_valid,
+            1u);
+    }
+    if (FirstTokenOverwriteOwner) {
+        AppleDisplayDirectV3WriteI32(
+            &AppleDisplayDirectV3Diagnostics
+                 .first_token_overwrite_push_status,
+            (int32_t)CoreStatus);
+        KeMemoryBarrier();
+        AppleDisplayDirectV3Write32(
+            &AppleDisplayDirectV3Diagnostics
+                 .first_token_overwrite_push_result_valid,
+            1u);
+    }
+}
 
 /* A407 swap_start completion: everything the caller used to do after it.
  *
@@ -1774,6 +2297,10 @@ static void AppleDisplaySwapStartFailed(
     (void)InterlockedExchange(&AppleDisplaySwapStartFailReason, (LONG)Reason);
     AppleDisplaySwapTokenActive = 0u;
     AppleDisplaySwapTokenDcpId = 0u;
+    AppleDisplayDirectV3Write32(
+        &AppleDisplayDirectV3Diagnostics.current_token, 0u);
+    AppleDisplayDirectV3Write32(
+        &AppleDisplayDirectV3Diagnostics.current_dcp_id, 0u);
     if (Platform == NULL || Token == 0u)
         return;
     RtlZeroMemory(&Event, sizeof(Event));
@@ -1793,16 +2320,24 @@ static void AppleDisplaySwapStartDone(void *cookie, int status,
     uint32_t Ret = 0;
     int SwapStatus;
     int CoreStatus;
+    BOOLEAN ReplyParsed;
 
     if (ctx == NULL || ctx->Platform == NULL)
         return;
     Platform = ctx->Platform;
 
-    if (status != ASI_DCP_DCPEP_RUNTIME_OK || output == NULL ||
-        output_len < ASI_DCPEP_SWAP_START_V13_5_OUTPUT_SIZE ||
+    ReplyParsed =
+        status == ASI_DCP_DCPEP_RUNTIME_OK && output != NULL &&
+        output_len >= ASI_DCPEP_SWAP_START_V13_5_OUTPUT_SIZE &&
         asi_dcpep_swap_start_v13_5_response_parse(
-            output, output_len, &SwapId, &Ret) != ASI_DCPEP_OK ||
-        Ret != 0) {
+            output, output_len, &SwapId, &Ret) == ASI_DCPEP_OK;
+    if (ReplyParsed) {
+        AppleDisplayDirectV3Write32(
+            &AppleDisplayDirectV3Diagnostics.a407_done_last_dcp_id, SwapId);
+    }
+    if (!ReplyParsed || Ret != 0u) {
+        (VOID)AppleDisplayDirectV3Increment64(
+            &AppleDisplayDirectV3Diagnostics.a407_done_failure_count);
         /* No swap was started, so there is nothing to reserve, submit or
          * complete. The token stays unmapped and the present it belongs to is
          * retired by the miniport's own deadline rather than waiting forever
@@ -1811,11 +2346,15 @@ static void AppleDisplaySwapStartDone(void *cookie, int status,
                                     APPLE_DISPLAY_SWAP_START_FAIL_REPLY);
         return;
     }
+    (VOID)AppleDisplayDirectV3Increment64(
+        &AppleDisplayDirectV3Diagnostics.a407_done_success_count);
     Platform->SwapId = SwapId;
     ctx->SwapId = SwapId;
     /* Bind DCP's id to the token PresentScanout already returned, so the
      * completion the miniport eventually sees names the swap it asked for. */
     AppleDisplaySwapTokenDcpId = SwapId;
+    AppleDisplayDirectV3Write32(
+        &AppleDisplayDirectV3Diagnostics.current_dcp_id, SwapId);
 
     ctx->Config.swap_id = SwapId;
     if (asi_dcpep_swap_submit_v13_5_validate(&ctx->Config) != ASI_DCPEP_OK) {
@@ -1836,6 +2375,16 @@ static void AppleDisplaySwapStartDone(void *cookie, int status,
         ctx->A408Response, sizeof(ctx->A408Response),
         AppleDisplayRtkitPlatformBuildSwapSubmit, &ctx->Config,
         AppleDisplaySwapSubmitDone, ctx);
+    AppleDisplayDirectV3WriteI32(
+        &AppleDisplayDirectV3Diagnostics.a408_push_last_status,
+        (int32_t)CoreStatus);
+    if (CoreStatus == ASI_DCP_DCPEP_RUNTIME_OK) {
+        (VOID)AppleDisplayDirectV3Increment64(
+            &AppleDisplayDirectV3Diagnostics.a408_push_success_count);
+    } else {
+        (VOID)AppleDisplayDirectV3Increment64(
+            &AppleDisplayDirectV3Diagnostics.a408_push_failure_count);
+    }
     if (CoreStatus != ASI_DCP_DCPEP_RUNTIME_OK) {
         /* Nothing reached the wire, so AppleDisplaySwapSubmitDone will never
          * run; drive the reserved swap terminal here instead. */
@@ -1855,6 +2404,7 @@ static void AppleDisplaySwapSubmitDone(void *cookie, int status,
     uint32_t OpaqueOut = 0;
     uint32_t Ret = 0;
     int SwapStatus;
+    BOOLEAN ReplyParsed;
 
     if (ctx == NULL || ctx->Platform == NULL)
         return;
@@ -1863,10 +2413,16 @@ static void AppleDisplaySwapSubmitDone(void *cookie, int status,
     /* A transport failure and a malformed reply are the same verdict: the swap
      * has no future, so drive it to a terminal state rather than leaving a
      * present waiting for a completion that will never come. */
-    if (status != ASI_DCP_DCPEP_RUNTIME_OK || output == NULL ||
-        output_len < ASI_DCPEP_SWAP_SUBMIT_V13_5_OUTPUT_SIZE ||
+    AppleDisplayDirectV3Write32(
+        &AppleDisplayDirectV3Diagnostics.a408_reply_last_ret_valid, 0u);
+    ReplyParsed =
+        status == ASI_DCP_DCPEP_RUNTIME_OK && output != NULL &&
+        output_len >= ASI_DCPEP_SWAP_SUBMIT_V13_5_OUTPUT_SIZE &&
         asi_dcpep_swap_submit_v13_5_response_parse(
-            output, output_len, &OutBool, &OpaqueOut, &Ret) != ASI_DCPEP_OK) {
+            output, output_len, &OutBool, &OpaqueOut, &Ret) == ASI_DCPEP_OK;
+    if (!ReplyParsed) {
+        (VOID)AppleDisplayDirectV3Increment64(
+            &AppleDisplayDirectV3Diagnostics.a408_reply_malformed_count);
         SwapStatus = asi_disp_swap_uncertain(
             &Platform->Swap, ctx->SwapId, ASI_DISP_SWAP_ABANDON_DEADLINE);
         /* ERR_STATE means D589 for this exact swap already landed. The
@@ -1879,6 +2435,11 @@ static void AppleDisplaySwapSubmitDone(void *cookie, int status,
         }
         return;
     }
+    AppleDisplayDirectV3Write32(
+        &AppleDisplayDirectV3Diagnostics.a408_reply_last_ret, Ret);
+    KeMemoryBarrier();
+    AppleDisplayDirectV3Write32(
+        &AppleDisplayDirectV3Diagnostics.a408_reply_last_ret_valid, 1u);
     UNREFERENCED_PARAMETER(OutBool);
     UNREFERENCED_PARAMETER(OpaqueOut);
 
@@ -1886,6 +2447,8 @@ static void AppleDisplaySwapSubmitDone(void *cookie, int status,
     Platform->SurfacesCleared = TRUE;
 
     if (Ret != 0) {
+        (VOID)AppleDisplayDirectV3Increment64(
+            &AppleDisplayDirectV3Diagnostics.a408_reply_rejected_count);
         /* Asahi: a non-zero A408 return means "we will never get a swap
          * complete event" (iomfb_template.c:1133-1143). Reaching a terminal
          * state here is what stops a present waiting forever. */
@@ -1902,6 +2465,8 @@ static void AppleDisplaySwapSubmitDone(void *cookie, int status,
         }
         return;
     }
+    (VOID)AppleDisplayDirectV3Increment64(
+        &AppleDisplayDirectV3Diagnostics.a408_reply_accepted_count);
     if (asi_disp_swap_accept(&Platform->Swap, ctx->SwapId) !=
         ASI_DISP_SWAP_OK)
         return;
@@ -2217,9 +2782,11 @@ static int AppleDisplayRtkitPlatformBuildSwapSubmit(
 static NTSTATUS AppleDisplayRtkitPlatformPublishSurfaceTransaction(
     PAPPLE_DISPLAY_RTKIT_PLATFORM Platform, uint64_t DeviceAddress,
     uint32_t Stride, uint32_t Width, uint32_t Height,
-    uint64_t SurfaceToken, BOOLEAN TrackTransaction, uint32_t *OutSwapId)
+    uint64_t SurfaceToken, BOOLEAN TrackTransaction,
+    enum apple_display_transaction_origin Origin, uint32_t *OutSwapId)
 {
     NTSTATUS Status;
+    uint64_t DiagnosticSerial;
     uint32_t SwapId;
     int SwapStatus;
 
@@ -2243,6 +2810,8 @@ static NTSTATUS AppleDisplayRtkitPlatformPublishSurfaceTransaction(
          * completions would parse dead memory. */
         uint32_t EffectiveRefreshHz;
         PAPPLE_DISPLAY_PLATFORM_CURSOR_CONTEXT Cursor;
+        BOOLEAN FirstOverlapOwner;
+        BOOLEAN FirstTokenOverwriteOwner;
         int CoreStatus;
 
         if (asi_disp_j414s_refresh_from_selected_fps(
@@ -2264,12 +2833,21 @@ static NTSTATUS AppleDisplayRtkitPlatformPublishSurfaceTransaction(
          * gets a monotonic token instead. AppleDisplaySwapTokenForDcpId
          * translates back when a completion is reported, keeping the interface
          * contract that swap_id is "the value present_scanout returned". */
+        /* This observer must stay before every shared-context and token-pair
+         * write. Its pre-write sample is the evidence this iteration exists
+         * to collect. */
+        DiagnosticSerial =
+            AppleDisplayDirectV3ObserveTransaction(
+                Platform, Origin, &FirstOverlapOwner,
+                &FirstTokenOverwriteOwner);
         AppleDisplaySwapSubmitCtx.Platform = Platform;
         AppleDisplaySwapSubmitCtx.SurfaceToken = SurfaceToken;
         AppleDisplaySwapSubmitCtx.DeviceAddress = DeviceAddress;
+        AppleDisplaySwapSubmitCtx.DiagnosticSerial = DiagnosticSerial;
         AppleDisplaySwapSubmitCtx.Stride = Stride;
         AppleDisplaySwapSubmitCtx.Width = Width;
         AppleDisplaySwapSubmitCtx.Height = Height;
+        AppleDisplaySwapSubmitCtx.Origin = (uint32_t)Origin;
         AppleDisplaySwapSubmitCtx.EffectiveRefreshHz = EffectiveRefreshHz;
         RtlZeroMemory(&AppleDisplaySwapSubmitCtx.Config,
                       sizeof(AppleDisplaySwapSubmitCtx.Config));
@@ -2320,6 +2898,13 @@ static NTSTATUS AppleDisplayRtkitPlatformPublishSurfaceTransaction(
         SwapId = (uint32_t)InterlockedIncrement(&AppleDisplaySwapTokenNext);
         AppleDisplaySwapTokenActive = SwapId;
         AppleDisplaySwapTokenDcpId = 0u;
+        AppleDisplayDirectV3Write32(
+            &AppleDisplayDirectV3Diagnostics.current_origin,
+            (uint32_t)Origin);
+        AppleDisplayDirectV3Write32(
+            &AppleDisplayDirectV3Diagnostics.current_token, SwapId);
+        AppleDisplayDirectV3Write32(
+            &AppleDisplayDirectV3Diagnostics.current_dcp_id, 0u);
         *OutSwapId = SwapId;
         {
             LONG64 phase_start = KeQueryPerformanceCounter(NULL).QuadPart;
@@ -2335,9 +2920,13 @@ static NTSTATUS AppleDisplayRtkitPlatformPublishSurfaceTransaction(
             AppleDisplayAccountSwapPhase(
                 &AppleDisplaySwapStartTicks, &AppleDisplaySwapStartCount,
                 &AppleDisplaySwapStartMax, phase_start);
+            AppleDisplayDirectV3RecordA407PushResult(
+                CoreStatus, FirstOverlapOwner, FirstTokenOverwriteOwner);
         }
         if (CoreStatus != ASI_DCP_DCPEP_RUNTIME_OK) {
             AppleDisplaySwapTokenActive = 0u;
+            AppleDisplayDirectV3Write32(
+                &AppleDisplayDirectV3Diagnostics.current_token, 0u);
             return STATUS_DEVICE_PROTOCOL_ERROR;
         }
         return STATUS_SUCCESS;
@@ -2404,7 +2993,21 @@ NTSTATUS AppleDisplayRtkitPlatformPublishSurface(
      * v3 client. */
     return AppleDisplayRtkitPlatformPublishSurfaceTransaction(
         Platform, DeviceAddress, Stride, Width, Height, 0,
-        Platform->DcpepReady, &SwapId);
+        Platform->DcpepReady, APPLE_DISPLAY_TRANSACTION_ORIGIN_LEGACY,
+        &SwapId);
+}
+
+NTSTATUS AppleDisplayRtkitPlatformPublishVisibilitySurface(
+    _Inout_ PAPPLE_DISPLAY_RTKIT_PLATFORM Platform,
+    _In_ uint64_t DeviceAddress, _In_ uint32_t Stride,
+    _In_ uint32_t Width, _In_ uint32_t Height)
+{
+    uint32_t SwapId;
+
+    return AppleDisplayRtkitPlatformPublishSurfaceTransaction(
+        Platform, DeviceAddress, Stride, Width, Height, 0,
+        Platform->DcpepReady, APPLE_DISPLAY_TRANSACTION_ORIGIN_VISIBILITY,
+        &SwapId);
 }
 
 NTSTATUS AppleDisplayRtkitPlatformPublishSurfaceV3(
@@ -2415,7 +3018,18 @@ NTSTATUS AppleDisplayRtkitPlatformPublishSurfaceV3(
 {
     return AppleDisplayRtkitPlatformPublishSurfaceTransaction(
         Platform, DeviceAddress, Stride, Width, Height, SurfaceToken,
-        TRUE, OutSwapId);
+        TRUE, APPLE_DISPLAY_TRANSACTION_ORIGIN_V3, OutSwapId);
+}
+
+NTSTATUS AppleDisplayRtkitPlatformPublishProbeSurfaceV3(
+    _Inout_ PAPPLE_DISPLAY_RTKIT_PLATFORM Platform,
+    _In_ uint64_t DeviceAddress, _In_ uint32_t Stride,
+    _In_ uint32_t Width, _In_ uint32_t Height,
+    _In_ uint64_t SurfaceToken, _Out_ uint32_t *OutSwapId)
+{
+    return AppleDisplayRtkitPlatformPublishSurfaceTransaction(
+        Platform, DeviceAddress, Stride, Width, Height, SurfaceToken,
+        TRUE, APPLE_DISPLAY_TRANSACTION_ORIGIN_PROBE, OutSwapId);
 }
 
 NTSTATUS AppleDisplayRtkitPlatformPublishCursor(
@@ -2490,7 +3104,7 @@ NTSTATUS AppleDisplayRtkitPlatformPublishCursor(
         Platform, Platform->CurrentSurfaceDva,
         Platform->CurrentSurfaceStride, Platform->CurrentSurfaceWidth,
         Platform->CurrentSurfaceHeight, Platform->CurrentSurfaceToken, TRUE,
-        &swap_id);
+        APPLE_DISPLAY_TRANSACTION_ORIGIN_CURSOR, &swap_id);
     if (!NT_SUCCESS(status)) {
         Cursor->Visible = old_visible;
         Cursor->Dva = old_dva;
@@ -2524,7 +3138,7 @@ NTSTATUS AppleDisplayRtkitPlatformApplyBrightness(
         Platform, Platform->CurrentSurfaceDva,
         Platform->CurrentSurfaceStride, Platform->CurrentSurfaceWidth,
         Platform->CurrentSurfaceHeight, Platform->CurrentSurfaceToken, TRUE,
-        &SwapId);
+        APPLE_DISPLAY_TRANSACTION_ORIGIN_BRIGHTNESS, &SwapId);
 }
 
 VOID AppleDisplayRtkitPlatformSetSwapEventCallback(

@@ -1966,6 +1966,13 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
+; 0.1.782 changes observation only. It traces D589 receipt and length class,
+; SwapCore correlation, platform notification, token translation, the
+; AppleDisplay event boundary, KMD completion correlation, pending presents,
+; flip-slot state, worker stops, SetAddress acceptance and ordered visibility.
+; The AppleDisplay record is private behind an atomic snapshot API, and every
+; control decision remains on the original state. No timeout, queue depth,
+; ownership, capability or presentation policy changes in this version.
 ; 0.1.781 adds exact occluded-branch and retry-reference counters to the
 ; ownership fix below. 0.1.780 booted and survived 120 flyout cycles, but its
 ; result was rejected as proof: scanout had already stopped before the first
@@ -3190,7 +3197,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/22/2026,0.1.781.0
+DriverVer   = 08/22/2026,0.1.782.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

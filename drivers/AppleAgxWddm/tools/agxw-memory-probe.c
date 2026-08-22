@@ -24,6 +24,7 @@
 #include <string.h>
 
 #include "agxw_contract.h"
+#include "../../AppleDisplay/AppleDisplayDirectV3Diagnostics.h"
 
 #define PROBE_BYTES UINT64_C(0x10000)
 #define PROBE_GPU_VA UINT64_C(0x0000000100000000)
@@ -1113,6 +1114,288 @@ paging_diagnostics:
                    .display_occluded_retry_reference_validation_released_count,
                diagnostics
                    .display_occluded_retry_reference_acquired_transferred_count);
+        if (diagnostics.version >= 118u) {
+            struct apple_display_direct_v3_diagnostics_v1 display_dcp;
+            uint32_t first;
+            uint32_t serial;
+
+            printf("DISPLAY_CALLBACK entry=%" PRIu32
+                   " entry_pending=%" PRIu32
+                   " entry_no_pending=%" PRIu32
+                   " drops=%" PRIu32
+                   " enqueue=%" PRIu64 " dequeue=%" PRIu64 "\n",
+                   diagnostics.display_callback_entry_count,
+                   diagnostics.display_callback_entry_pending_count,
+                   diagnostics.display_callback_entry_no_pending_count,
+                   diagnostics.display_callback_drop_count,
+                   diagnostics.display_callback_enqueue_sequence,
+                   diagnostics.display_callback_dequeue_sequence);
+            printf("DISPLAY_COMPLETION exact=%" PRIu32
+                   " mismatch=%" PRIu32
+                   " uncorrelated=%" PRIu32
+                   " no_pending=%" PRIu32
+                   " token_mismatch=%" PRIu32
+                   " overflow=%" PRIu32 "\n",
+                   diagnostics.display_completion_match_count,
+                   diagnostics.display_completion_mismatch_count,
+                   diagnostics.display_completion_uncorrelated_count,
+                   diagnostics.display_completion_no_pending_count,
+                   diagnostics.display_completion_token_mismatch_count,
+                   diagnostics.display_completion_overflow);
+            printf("DISPLAY_COMPLETION_FIRST reason=%" PRIu32
+                   " expected_token=%" PRIu32
+                   " received_token=%" PRIu32
+                   " pending_flip_generation=%" PRIu64
+                   " received_completion_generation=%" PRIu64 "\n",
+                   diagnostics.display_completion_first_mismatch_reason,
+                   diagnostics.display_completion_first_expected_token,
+                   diagnostics.display_completion_first_received_token,
+                   diagnostics
+                       .display_completion_first_pending_flip_generation,
+                   diagnostics
+                       .display_completion_first_received_completion_generation);
+            printf("DISPLAY_PENDING in_use=%" PRIu32
+                   " token=%" PRIu32
+                   " generation=%" PRIu64
+                   " age_ticks=%" PRIu64 "\n",
+                   diagnostics.display_pending_present_in_use,
+                   diagnostics.display_pending_present_token,
+                   diagnostics.display_pending_present_generation,
+                   diagnostics.display_pending_present_age_ticks);
+            printf("DISPLAY_FLIP_SLOTS busy=0x%08" PRIx32
+                   " ready=0x%08" PRIx32
+                   " deferred=0x%08" PRIx32
+                   " generations=%" PRIu64 "/%" PRIu64 "/%" PRIu64
+                   "/%" PRIu64 "/%" PRIu64 "/%" PRIu64 "/%" PRIu64
+                   "/%" PRIu64 "\n",
+                   diagnostics.display_flip_slot_busy_bitmap,
+                   diagnostics.display_flip_slot_ready_bitmap,
+                   diagnostics.display_flip_slot_deferred_bitmap,
+                   diagnostics.display_flip_slot_generation[0],
+                   diagnostics.display_flip_slot_generation[1],
+                   diagnostics.display_flip_slot_generation[2],
+                   diagnostics.display_flip_slot_generation[3],
+                   diagnostics.display_flip_slot_generation[4],
+                   diagnostics.display_flip_slot_generation[5],
+                   diagnostics.display_flip_slot_generation[6],
+                   diagnostics.display_flip_slot_generation[7]);
+            printf("DISPLAY_WORKER_BREAK last=%" PRIu32
+                   " poisoned=%" PRIu32
+                   " power_wake=%" PRIu32
+                   " overflow=%" PRIu32
+                   " pending_present=%" PRIu32
+                   " mpo_completion=%" PRIu32
+                   " no_slot=%" PRIu32
+                   " gpu_write=%" PRIu32 "\n",
+                   diagnostics.display_worker_last_break_reason,
+                   diagnostics.display_worker_break_count[
+                       AGXW_DISPLAY_WORKER_BREAK_POISONED],
+                   diagnostics.display_worker_break_count[
+                       AGXW_DISPLAY_WORKER_BREAK_POWER_WAKE],
+                   diagnostics.display_worker_break_count[
+                       AGXW_DISPLAY_WORKER_BREAK_COMPLETION_OVERFLOW],
+                   diagnostics.display_worker_break_count[
+                       AGXW_DISPLAY_WORKER_BREAK_PENDING_PRESENT],
+                   diagnostics.display_worker_break_count[
+                       AGXW_DISPLAY_WORKER_BREAK_MPO_COMPLETION],
+                   diagnostics.display_worker_break_count[
+                       AGXW_DISPLAY_WORKER_BREAK_NO_READY_SLOT],
+                   diagnostics.display_worker_break_count[
+                       AGXW_DISPLAY_WORKER_BREAK_GPU_WRITE_PENDING]);
+            printf("SET_ADDRESS_LIFECYCLE calls=%" PRIu32
+                   " context_count=%" PRId32
+                   " flags=0x%08" PRIx32
+                   " accepted=%" PRIu32
+                   " rejected=%" PRIu32
+                   " reject_reason=%" PRIu32
+                   " status=0x%08" PRIx32
+                   " accepted_generation=%" PRIu64 "\n",
+                   diagnostics.display_set_address_calls,
+                   diagnostics.display_set_address_last_context_count,
+                   diagnostics.display_set_address_last_flags,
+                   diagnostics.display_set_address_accepted_count,
+                   diagnostics.display_set_address_rejected_count,
+                   diagnostics.display_set_address_last_reject_reason,
+                   (uint32_t)diagnostics.display_set_address_last_status,
+                   diagnostics.display_set_address_last_accepted_generation);
+            printf("VIDPN_VISIBILITY_ORDER transitions=%" PRIu32
+                   " duplicates=%" PRIu32
+                   " events=%" PRIu32 "\n",
+                   diagnostics.vidpn_visibility_transition_count,
+                   diagnostics.vidpn_visibility_duplicate_count,
+                   diagnostics.vidpn_visibility_event_count);
+
+            first = diagnostics.vidpn_visibility_event_count >
+                            AGXW_VISIBILITY_EVENT_RING_COUNT
+                        ? diagnostics.vidpn_visibility_event_count -
+                              AGXW_VISIBILITY_EVENT_RING_COUNT + 1u
+                        : 1u;
+            for (serial = first;
+                 serial <= diagnostics.vidpn_visibility_event_count;
+                 serial++) {
+                const struct agxw_visibility_event *event =
+                    &diagnostics.vidpn_visibility_events[
+                        (serial - 1u) % AGXW_VISIBILITY_EVENT_RING_COUNT];
+
+                if (event->serial != serial)
+                    continue;
+                printf("VIDPN_VISIBILITY_EVENT serial=%" PRIu32
+                       " source=%" PRIu32
+                       " visible=%" PRIu32
+                       " duplicate=%" PRIu32
+                       " qpc=%" PRIu64 "\n",
+                       event->serial, event->source_id, event->visible,
+                       event->duplicate, event->qpc);
+            }
+
+            memcpy(&display_dcp,
+                   diagnostics.display_direct_v3_diagnostics,
+                   sizeof(display_dcp));
+            printf("DISPLAY_DCP_DIAGNOSTICS signature=0x%08" PRIx32
+                   " version=%" PRIu32 " size=%" PRIu32
+                   " valid=%" PRIu32 "\n",
+                   display_dcp.signature, display_dcp.version,
+                   display_dcp.size,
+                   display_dcp.signature ==
+                               APPLE_DISPLAY_DIRECT_V3_DIAGNOSTICS_SIGNATURE &&
+                           display_dcp.version ==
+                               APPLE_DISPLAY_DIRECT_V3_DIAGNOSTICS_VERSION &&
+                           display_dcp.size == sizeof(display_dcp)
+                       ? 1u
+                       : 0u);
+            if (display_dcp.signature ==
+                    APPLE_DISPLAY_DIRECT_V3_DIAGNOSTICS_SIGNATURE &&
+                display_dcp.version ==
+                    APPLE_DISPLAY_DIRECT_V3_DIAGNOSTICS_VERSION &&
+                display_dcp.size == sizeof(display_dcp)) {
+                printf("DISPLAY_DCP_TX serial=%" PRIu64
+                       " last_origin=%" PRIu32
+                       " origins=%" PRIu64 "/%" PRIu64 "/%" PRIu64
+                       "/%" PRIu64 "/%" PRIu64 "/%" PRIu64
+                       " depth=%" PRIu32 "/%" PRIu32
+                       " overlap=%" PRIu64
+                       " context_overwrite=%" PRIu64
+                       " token_overwrite=%" PRIu64 "\n",
+                       display_dcp.transaction_serial,
+                       display_dcp.transaction_last_origin,
+                       display_dcp.transaction_probe_count,
+                       display_dcp.transaction_brightness_count,
+                       display_dcp.transaction_cursor_count,
+                       display_dcp.transaction_legacy_count,
+                       display_dcp.transaction_visibility_count,
+                       display_dcp.transaction_v3_count,
+                       display_dcp.outstanding_depth_before_push,
+                       display_dcp.outstanding_depth_max,
+                       display_dcp.independent_top_level_overlap_count,
+                       display_dcp.submission_context_overwrite_count,
+                       display_dcp.token_pair_overwrite_count);
+                printf("DISPLAY_DCP_FIRST_OVERLAP valid=%" PRIu32
+                       " serial=%" PRIu64 "/%" PRIu64
+                       " origin=%" PRIu32 "/%" PRIu32
+                       " depth=%" PRIu32
+                       " token=%" PRIu32 " dcp_id=%" PRIu32
+                       " push_valid=%" PRIu32
+                       " push_status=%" PRId32 "\n",
+                       display_dcp.first_overlap_valid,
+                       display_dcp.first_overlap_prior_serial,
+                       display_dcp.first_overlap_new_serial,
+                       display_dcp.first_overlap_prior_origin,
+                       display_dcp.first_overlap_new_origin,
+                       display_dcp.first_overlap_depth_before_push,
+                       display_dcp.first_overlap_prior_token,
+                       display_dcp.first_overlap_prior_dcp_id,
+                       display_dcp.first_overlap_push_result_valid,
+                       display_dcp.first_overlap_push_status);
+                printf("DISPLAY_DCP_FIRST_TOKEN_OVERWRITE valid=%" PRIu32
+                       " serial=%" PRIu64 "/%" PRIu64
+                       " origin=%" PRIu32 "/%" PRIu32
+                       " depth=%" PRIu32
+                       " token=%" PRIu32 " dcp_id=%" PRIu32
+                       " outcome=%" PRIu32
+                       " cmd_busy=%" PRIu64
+                       " swap_pending=%" PRIu64
+                       " push_valid=%" PRIu32
+                       " push_status=%" PRId32 "\n",
+                       display_dcp.first_token_overwrite_valid,
+                       display_dcp.first_token_overwrite_prior_serial,
+                       display_dcp.first_token_overwrite_new_serial,
+                       display_dcp.first_token_overwrite_prior_origin,
+                       display_dcp.first_token_overwrite_new_origin,
+                       display_dcp
+                           .first_token_overwrite_depth_before_push,
+                       display_dcp.first_token_overwrite_prior_token,
+                       display_dcp.first_token_overwrite_prior_dcp_id,
+                       display_dcp.first_token_overwrite_prior_outcome,
+                       display_dcp.token_pair_overwrite_cmd_busy_count,
+                       display_dcp.token_pair_overwrite_swap_pending_count,
+                       display_dcp
+                           .first_token_overwrite_push_result_valid,
+                       display_dcp.first_token_overwrite_push_status);
+                printf("DISPLAY_DCP_A407 push=%" PRIu64 "/%" PRIu64
+                       " push_status=%" PRId32
+                       " done=%" PRIu64 "/%" PRIu64
+                       " dcp_id=%" PRIu32 "\n",
+                       display_dcp.a407_push_success_count,
+                       display_dcp.a407_push_failure_count,
+                       display_dcp.a407_last_core_status,
+                       display_dcp.a407_done_success_count,
+                       display_dcp.a407_done_failure_count,
+                       display_dcp.a407_done_last_dcp_id);
+                printf("DISPLAY_DCP_A408 push=%" PRIu64 "/%" PRIu64
+                       " push_status=%" PRId32
+                       " reply=%" PRIu64 "/%" PRIu64 "/%" PRIu64
+                       " ret_valid=%" PRIu32 " ret=%" PRIu32 "\n",
+                       display_dcp.a408_push_success_count,
+                       display_dcp.a408_push_failure_count,
+                       display_dcp.a408_push_last_status,
+                       display_dcp.a408_reply_accepted_count,
+                       display_dcp.a408_reply_rejected_count,
+                       display_dcp.a408_reply_malformed_count,
+                       display_dcp.a408_reply_last_ret_valid,
+                       display_dcp.a408_reply_last_ret);
+                printf("DISPLAY_DCP_D589 raw=%" PRIu64
+                       " lengths=%" PRIu64 "/%" PRIu64 "/%" PRIu64
+                       "/%" PRIu64
+                       " last_length=%" PRIu32
+                       " last_id=%" PRIu32
+                       " tracker=%" PRIu64 "/%" PRIu64
+                       " notify=%" PRIu64 "/%" PRIu64 "/%" PRIu64
+                       "\n",
+                       display_dcp.raw_d589_count,
+                       display_dcp.raw_d589_m1n1_length_count,
+                       display_dcp.raw_d589_asahi_length_count,
+                       display_dcp.raw_d589_other_prefix_count,
+                       display_dcp.raw_d589_short_parse_failure_count,
+                       display_dcp.raw_d589_last_input_length,
+                       display_dcp.raw_d589_last_wire_id,
+                       display_dcp.tracker_match_count,
+                       display_dcp.tracker_miss_count,
+                       display_dcp.tracker_notify_attempt_count,
+                       display_dcp.tracker_notify_delivery_count,
+                       display_dcp.tracker_notify_drop_null_count);
+                printf("DISPLAY_DCP_TOKEN map=%" PRIu64 "/%" PRIu64
+                       " last_input=%" PRIu32
+                       " current=%" PRIu32 "/%" PRIu32
+                       " origin=%" PRIu32 "/%" PRIu32 "\n",
+                       display_dcp.token_map_hit_count,
+                       display_dcp.token_map_miss_count,
+                       display_dcp.token_map_last_input_id,
+                       display_dcp.current_token,
+                       display_dcp.current_dcp_id,
+                       display_dcp.current_origin,
+                       display_dcp.token_map_last_origin);
+                printf("DISPLAY_DCP_EVENT enqueue=%" PRIu64
+                       " drops=%" PRIu64
+                       " no_callback=%" PRIu64
+                       " queue_full=%" PRIu64
+                       " last_reason=%" PRIu32 "\n",
+                       display_dcp.event_enqueue_count,
+                       display_dcp.event_drop_count,
+                       display_dcp.event_drop_no_callback_count,
+                       display_dcp.event_drop_queue_full_count,
+                       display_dcp.event_last_drop_reason);
+            }
+        }
         printf("DISPLAY_FLIP generation=%" PRIu32 ":%08" PRIx32
                " dequeued=%" PRIu32 ":%08" PRIx32
                " completed=%" PRIu32 ":%08" PRIx32

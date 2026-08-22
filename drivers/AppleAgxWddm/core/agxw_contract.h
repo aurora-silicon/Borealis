@@ -153,7 +153,7 @@ _Static_assert(sizeof(struct agxw_adapter_identity) == 48, "sizeof adapter_ident
  * public paging failure actionable without logging or registry I/O from the
  * paging callback. */
 #define AGXW_PAGING_DIAGNOSTICS_MAGIC   0x44504741u /* 'AGPD' */
-#define AGXW_PAGING_DIAGNOSTICS_VERSION 117u
+#define AGXW_PAGING_DIAGNOSTICS_VERSION 118u
 
 /* v96: small crash-resilient event rings for the first desktop frames.  A
  * compositor can fill several full-screen buffers before its first flip is
@@ -161,6 +161,46 @@ _Static_assert(sizeof(struct agxw_adapter_identity) == 48, "sizeof adapter_ident
  * from presenting an unrelated allocation.  Writers publish serial last;
  * readers ignore a slot whose serial does not match its logical event. */
 #define AGXW_SCANOUT_EVENT_RING_COUNT 8u
+
+/* v118: bounded display-lifecycle snapshots.  These counts deliberately
+ * match the KMD's fixed completion/flip queues; they are diagnostics ABI
+ * constants, not a promise that the implementation grows dynamically. */
+#define AGXW_DISPLAY_DIAG_FLIP_SLOT_COUNT 8u
+#define AGXW_VISIBILITY_EVENT_RING_COUNT 8u
+#define AGXW_DISPLAY_DIRECT_V3_DIAGNOSTICS_BYTES 488u
+
+enum agxw_display_completion_mismatch_reason {
+    AGXW_DISPLAY_COMPLETION_MISMATCH_NONE = 0u,
+    AGXW_DISPLAY_COMPLETION_MISMATCH_NO_PENDING = 1u,
+    AGXW_DISPLAY_COMPLETION_MISMATCH_TOKEN = 2u,
+};
+
+enum agxw_display_worker_break_reason {
+    AGXW_DISPLAY_WORKER_BREAK_NONE = 0u,
+    AGXW_DISPLAY_WORKER_BREAK_POISONED = 1u,
+    AGXW_DISPLAY_WORKER_BREAK_POWER_WAKE = 2u,
+    AGXW_DISPLAY_WORKER_BREAK_COMPLETION_OVERFLOW = 3u,
+    AGXW_DISPLAY_WORKER_BREAK_PENDING_PRESENT = 4u,
+    AGXW_DISPLAY_WORKER_BREAK_MPO_COMPLETION = 5u,
+    AGXW_DISPLAY_WORKER_BREAK_NO_READY_SLOT = 6u,
+    AGXW_DISPLAY_WORKER_BREAK_GPU_WRITE_PENDING = 7u,
+    AGXW_DISPLAY_WORKER_BREAK_REASON_COUNT = 8u,
+};
+
+/* serial is published last.  Readers ignore a slot unless serial matches the
+ * logical event whose modulo-8 index selected it.  qpc is the KMD entry-time
+ * KeQueryPerformanceCounter sample; duplicate means source and visibility
+ * both matched the immediately preceding valid call. */
+struct agxw_visibility_event {
+    uint32_t serial;
+    uint32_t source_id;
+    uint32_t visible;
+    uint32_t duplicate;
+    uint64_t qpc;
+};
+
+_Static_assert(sizeof(struct agxw_visibility_event) == 24,
+               "sizeof visibility_event");
 
 struct agxw_fullscreen_render_event {
     uint32_t serial;
@@ -2289,6 +2329,84 @@ struct agxw_paging_diagnostics {
     uint32_t display_occluded_retry_reference_acquired_count;
     uint32_t display_occluded_retry_reference_validation_released_count;
     uint32_t display_occluded_retry_reference_acquired_transferred_count;
+
+    /* v118: completion, pending-present, flip-queue, worker, SetAddress and
+     * visibility lifecycle evidence.  All state is sampled or count-only;
+     * this ABI adds no wait, allocation, log write or control decision.
+     *
+     * A callback can run before PresentScanout returns and before the KMD arms
+     * DisplayPendingPresent.  entry_pending/entry_no_pending capture that edge
+     * at callback entry.  Drain-side no_pending and token counts then separate
+     * a return-to-arm race from an actual token mismatch. */
+    uint32_t display_callback_entry_count;
+    uint32_t display_callback_entry_pending_count;
+    uint32_t display_callback_entry_no_pending_count;
+    uint32_t display_callback_drop_count;
+    uint64_t display_callback_enqueue_sequence;
+    uint64_t display_callback_dequeue_sequence;
+    uint32_t display_completion_match_count;
+    /* mismatch is the current display session's reason-counter sum.
+     * uncorrelated exposes the older adapter-lifetime counter unchanged. */
+    uint32_t display_completion_mismatch_count;
+    uint32_t display_completion_uncorrelated_count;
+    uint32_t display_completion_no_pending_count;
+    uint32_t display_completion_token_mismatch_count;
+    uint32_t display_completion_overflow;
+    uint32_t display_completion_first_mismatch_reason;
+    uint32_t display_completion_first_expected_token;
+    uint32_t display_completion_first_received_token;
+    /* These generations are intentionally named by domain.  The pending flip
+     * generation belongs to the KMD queue; the received completion generation
+     * is AppleDisplay's independent transport diagnostic counter. */
+    uint64_t display_completion_first_pending_flip_generation;
+    uint64_t display_completion_first_received_completion_generation;
+
+    /* Current pending transaction. age_ticks is zero when nothing is armed
+     * or the publication timestamp was unavailable.  The existing
+     * submit_perf_qpc_frequency converts it to time. */
+    uint32_t display_pending_present_in_use;
+    uint32_t display_pending_present_token;
+    uint64_t display_pending_present_generation;
+    uint64_t display_pending_present_age_ticks;
+
+    /* Queue census taken by QueryAdapterInfo. READY and DEFERRED are disjoint
+     * subsets of BUSY.  Generation zero means the sampled slot carried none. */
+    uint32_t display_flip_slot_busy_bitmap;
+    uint32_t display_flip_slot_ready_bitmap;
+    uint32_t display_flip_slot_deferred_bitmap;
+    uint32_t display_flip_slot_reserved;
+    uint64_t display_flip_slot_generation[
+        AGXW_DISPLAY_DIAG_FLIP_SLOT_COUNT];
+
+    uint32_t display_worker_last_break_reason;
+    uint32_t display_worker_break_count[
+        AGXW_DISPLAY_WORKER_BREAK_REASON_COUNT];
+
+    /* Calls and outcomes share the adapter lifetime. The accepted generation
+     * belongs to the current display queue and resets when that queue starts. */
+    uint32_t display_set_address_calls;
+    int32_t display_set_address_last_context_count;
+    uint32_t display_set_address_last_flags;
+    uint32_t display_set_address_accepted_count;
+    uint32_t display_set_address_rejected_count;
+    uint32_t display_set_address_last_reject_reason;
+    int32_t display_set_address_last_status;
+    uint64_t display_set_address_last_accepted_generation;
+
+    uint32_t vidpn_visibility_transition_count;
+    uint32_t vidpn_visibility_duplicate_count;
+    uint32_t vidpn_visibility_event_count;
+    uint32_t vidpn_visibility_event_reserved;
+    struct agxw_visibility_event vidpn_visibility_events[
+        AGXW_VISIBILITY_EVENT_RING_COUNT];
+
+    /* v118: opaque AppleDisplay transport snapshot. Its independent DV3D
+     * signature, version and size are defined by
+     * AppleDisplayDirectV3Diagnostics.h. Keeping the bytes opaque here avoids
+     * making the KMD/userspace contract depend on AppleDisplay's field names
+     * while preserving this structure's append-only layout. */
+    uint8_t display_direct_v3_diagnostics[
+        AGXW_DISPLAY_DIRECT_V3_DIAGNOSTICS_BYTES];
 };
 
 /* Why AgxwCreateAllocation refused at stage AGXW_CREATE_ALLOCATION_FAILURE_ENTRY
@@ -2310,7 +2428,7 @@ struct agxw_paging_diagnostics {
 #define AGXW_SUBMIT_WALK_SITE_RETAIN_WRITE   2u
 #define AGXW_SUBMIT_WALK_SITE_RETAIN_READ    3u
 
-_Static_assert(sizeof(struct agxw_paging_diagnostics) == 10392,
+_Static_assert(sizeof(struct agxw_paging_diagnostics) == 11352,
                "sizeof paging_diagnostics");
 
 /* Why an AGXW_ALLOC_ADOPT_EXISTING CreateAllocation was refused (v51
