@@ -1966,6 +1966,34 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
+; 0.1.737 stops the adapter killing its own firmware for being idle, which is
+; what took D3D11 device creation down and pushed DWM onto WARP.
+;
+; A completion drain that finds no published event channel returns a
+; queue-backend "not ready". With no D3D client there IS no channel, so that is
+; the ordinary idle state of a GPU nobody is using. It was retried against a
+; 256-tick bound and then treated as a dead adapter: MailboxPoisoned,
+; FirmwareBooted down, and from there every DxgkDdiCreateAllocation refused on
+; the no-firmware arm. No client could then be created, so the channel could
+; never publish. The adapter killed itself for being idle and made the
+; condition permanent.
+;
+; The site's own comment predicted every piece of that collateral but reasoned
+; that "a channel that never publishes still poisons, just not on the first
+; tick". A channel that never publishes is precisely an adapter with no client,
+; so the bound was guaranteed to expire on an idle desktop.
+;
+; Measured on 0.1.736: DRAIN_NOT_READY streak=257 against a limit of 256,
+; mailbox_drain_fail_status=0xE0A10008 (arm bit 8, state->Events == NULL, with
+; Enabled set and Poisoned clear), FIRMWARE_DOWN count=1, mailbox_poisoned=1,
+; D3D11CreateDevice E_FAIL at feature level 0, Vulkan enumerating 0 physical
+; devices, and DWM running on D3D10Warp.dll.
+;
+; The idle families now retry without a bound. That costs nothing: the message
+; stays in the ring, the hardware poll is re-armed, and the drain resumes the
+; moment a client publishes a channel. A genuine transport fault does not come
+; through those families and still poisons on the old bound.
+;
 ; 0.1.736 arms the ISR mailbox handoff on EVIDENCE rather than on the grant.
 ;
 ; The vector is published, the arbiter allocates it, the resource contract
@@ -2187,7 +2215,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/21/2026,0.1.736.0
+DriverVer   = 08/21/2026,0.1.737.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

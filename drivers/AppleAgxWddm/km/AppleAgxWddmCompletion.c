@@ -1676,6 +1676,21 @@ static NTSTATUS AgxwCompletionDrainEventChannelOwned(
  */
 #define AGXW_COMPLETION_NOT_READY_LIMIT 256u
 
+/* Is this "not ready" the absence of a consumer rather than a failure?
+ *
+ * The queue-backend and event-latch families say the event channel is not
+ * published on this adapter right now. With no D3D client there IS no channel
+ * and there never will be until one arrives, so this is the ordinary idle
+ * state of a GPU nobody is using yet -- not a symptom of anything wrong.
+ *
+ * Measured: 0xE0A10008, arm bit 8, state->Events == NULL, with Enabled set and
+ * Poisoned clear. */
+static BOOLEAN AgxwCompletionDrainNotReadyIsIdle(NTSTATUS Status)
+{
+    return AGXW_STATUS_IS_EVENT_LATCH(Status) ||
+           AGXW_STATUS_IS_QUEUE_BACKEND(Status);
+}
+
 static BOOLEAN AgxwCompletionDrainNotReadyIsRetryable(
     PAGXW_ADAPTER Adapter, NTSTATUS Status)
 {
@@ -1688,6 +1703,30 @@ static BOOLEAN AgxwCompletionDrainNotReadyIsRetryable(
         return FALSE;
     (VOID)InterlockedIncrement(&Adapter->CompletionDrainNotReadyCount);
     streak = InterlockedIncrement(&Adapter->CompletionDrainNotReadyStreak);
+    /* The streak bound must NEVER expire on the idle families, and this is the
+     * deadlock the comment above only half-anticipated. It reasoned that "a
+     * channel that never publishes still poisons, just not on the first tick".
+     * But a channel that never publishes is exactly what an adapter with no
+     * client looks like, so the bound is guaranteed to expire on an idle
+     * desktop -- and everything the comment lists as collateral then happens:
+     * MailboxPoisoned, FirmwareBooted down, every CreateAllocation refused on
+     * the no-firmware arm, no client can ever be created, and the channel can
+     * therefore never publish. The adapter kills itself for being idle and
+     * makes the condition permanent.
+     *
+     * Measured on 0.1.736: DRAIN_NOT_READY streak=257 against a limit of 256,
+     * mailbox_drain_fail_status=0xE0A10008 (Events == NULL), FIRMWARE_DOWN
+     * count=1, mailbox_poisoned=1, and D3D11CreateDevice returning E_FAIL with
+     * feature level 0 so DWM fell back to WARP and composed through CDD.
+     *
+     * Waiting forever is correct here and costs nothing: the message stays in
+     * the ring, the hardware poll is re-armed, and the drain resumes the
+     * moment a client publishes a channel. A genuine transport fault does not
+     * come through these families, so it still poisons on the old bound. */
+    if (AgxwCompletionDrainNotReadyIsIdle(Status)) {
+        (void)AgxwCompletionArmHardwarePoll(Adapter);
+        return TRUE;
+    }
     if ((uint32_t)streak > AGXW_COMPLETION_NOT_READY_LIMIT)
         return FALSE;
     (void)AgxwCompletionArmHardwarePoll(Adapter);
