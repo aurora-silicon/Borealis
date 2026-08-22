@@ -147,23 +147,60 @@ which means looking at the DWM side rather than at our present path:
   *acknowledged* in a way we never complete, since we hold it rather than
   publishing it.
 
-The last bullet is the most promising and connects to the unimplemented work
-below: we accept the ModeChange into a flip slot and then hold it. If dxgkrnl
-expects that transition to retire before it will issue further flips, holding it
-is itself the stall — and the correct behaviour would be to complete the
-ownership transition without ever putting its zeroed content on the panel.
+#### DECISIVE MEASUREMENT: DWM IS presenting during the freeze, and we complete it
 
-**Still not done, and documented in-tree as the real answer:** an address-set
-with no content promise should hold the previous surface **indefinitely** rather
-than for a pass budget. DWM is damage-driven and will not compose into a freshly
-zeroed chain member — the operator confirmed "DWM won't submit while idle
-either" — so any budget only chooses how long until the bad frame. This needs a
-**real park**: holding currently just breaks the dequeue loop and the scheduler
-DPC re-invokes the worker immediately, so whatever bounds the hold also bounds
-the spin (0.1.715 measured held=90121, 0.1.717 held=1138296, both starved
-completion). Park on `DisplayFlipCompletedGeneration` and return O(1) until it
-moves. The reason this was historically fatal — starvation poisoning paging and
-gating the ISR — is the storm that 0.1.775 fixed, so it is now affordable.
+Captured on 0.1.778 with the operator holding the Start menu open, sampling both
+the flip queue and DWM's CPU time:
+
+```
+            SET_ADDRESS   DISPLAY_FLIP generation/dequeued/completed   FLIP_PRESENT  dwm CPU
+ fz1        flags=0x01    0x12a / 0x12a / 0x12a                        200           22.9
+ fz2        flags=0x01    0x136 / 0x136 / 0x136                        200           29.5
+ fz3        flags=0x01    0x162 / 0x162 / 0x162                        238           33.2
+ fz4        flags=0x04    0x170 / 0x170 / 0x170                        243           38.1
+ fz5        flags=0x04    0x1b7 / 0x1b7 / 0x1b7                        309           40.5
+```
+
+`generation` climbs steadily THROUGH the freeze (298 → 310 → 354), and
+`dequeued` and `completed` track it exactly. DWM's CPU time rises the whole
+time. So during the freeze:
+
+- DWM **is** compositing and presenting.
+- dxgkrnl **is** calling `SetVidPnSourceAddress`.
+- We **are** dequeuing and completing every one, with nothing outstanding.
+
+Nothing in the present path is stalled. **Every "DWM is blocked" hypothesis is
+dead**, including the four bullets above and the earlier `FLIP_PRESENT frozen at
+255` reading from 0.1.776 (that capture caught a different, transient state; on
+0.1.778 `FLIP_PRESENT` advances during the flyout).
+
+#### The freeze is FIRST-OPEN-ONLY
+
+Operator, after the first flyout on a fresh boot: *"weirdly, all subsequent
+opens for start menu just fine without freeze?"*
+
+That reframes the whole problem. This is a **one-time transition cost on the
+first flyout after boot**, not a steady-state stall. Frames are being produced
+and consumed correctly; they are simply not reaching the panel for the duration
+of that first transition.
+
+Where to look next, in order:
+
+1. **First-time scanout surface mapping.** `maps` climbs steadily during the
+   flyout (measured 5 → 8 → 11 → 15 → 19 across one flyout) — every one of those
+   is an `AgxwDisplayGetOrMapSurface` creating a NEW scanout surface rather than
+   hitting the cache. Check the `get_or_map=hits/misses/status` triple during a
+   first flyout versus a later one. If the first open is all misses and later
+   opens hit the cache, that is the entire story and the fix is pre-warming or
+   widening the surface cache.
+2. **What the panel actually shows during it.** We complete presents, so DCP is
+   being handed surfaces. Either DCP is being handed the same surface repeatedly
+   (content stale) or the swap is accepted but not scanned out. Compare
+   `DISPLAY_SCANOUT presents`/`completions` against `SET_ADDRESS primary` churn.
+3. **Cost, not correctness.** Since it self-resolves and later opens are clean,
+   measure how long the first transition takes rather than hunting for a stuck
+   flag. `PRESENT_SCANOUT max` and `SWAP_PHASE start max` during the first
+   flyout will show whether one operation is pathologically slow.
 
 ### 3.2 Intermittent boot wedge — ~4 of 8 boots, UNDIAGNOSED
 
