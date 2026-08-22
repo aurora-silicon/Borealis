@@ -3026,6 +3026,15 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG64 DisplayPresentScanoutCount;
     volatile LONG64 DisplayPresentScanoutMaxTicks;
 
+    /* --- flip retirement cookie validity, appended at the TAIL -----------
+     * DisplayFlipDisplayedAddress carries the cookie dxgkrnl retires a legacy
+     * flip against, and that cookie lives in dxgkrnl's address space: it is
+     * the PrimaryAddress handed to DxgkDdiSetVidPnSourceAddress, which for an
+     * APERTURE segment is a segment OFFSET. Measured on this panel the first
+     * one is literally 0, so 0 cannot double as "nothing displayed yet".
+     * Hence an explicit flag rather than a sentinel value. */
+    volatile LONG DisplayFlipDisplayedAddressValid;
+
 
     /* --- prior-event retirement wake, appended at the TAIL ---------------
      * Signalled when a completion commit releases a queue event slot, which is
@@ -3265,8 +3274,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsCountersEnabled(
  * -> 0x58220 for the per-slot address-set flags;
  * -> 0x58250 for the scanout seed window, census and policy knob;
  * -> 0x58298 for the preallocated per-submission scratch;
- * -> 0x582b0 for PresentScanout wall time. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x582b0u,
+ * -> 0x582b0 for PresentScanout wall time;
+ * -> 0x582b8 for the flip cookie validity flag. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x582b8u,
                 "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, CreateAllocationFailureCount) == 0x57338u,

@@ -477,7 +477,7 @@ tail = HEADER[HEADER.index("struct agxw_lifecycle_state Lifecycle;") :
 for counter in counters:
     require(f"volatile LONG {counter};" in tail,
             f"{counter} is absent from the append-only adapter tail")
-require("sizeof(AGXW_ADAPTER) == 0x582b0u" in HEADER,
+require("sizeof(AGXW_ADAPTER) == 0x582b8u" in HEADER,
         "adapter size gate was not updated for append-only diagnostics")
 
 require("#define AGXW_PAGING_DIAGNOSTICS_VERSION 112u" in CONTRACT and

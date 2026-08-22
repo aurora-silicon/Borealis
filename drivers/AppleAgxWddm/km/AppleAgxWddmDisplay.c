@@ -351,6 +351,8 @@ VOID AgxwInitializeDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
         &Adapter->DisplayCompletionDequeueSequence, 0);
     (VOID)InterlockedExchange64(
         &Adapter->DisplayFlipDisplayedAddress, 0);
+    (VOID)InterlockedExchange(
+        &Adapter->DisplayFlipDisplayedAddressValid, 0);
     (VOID)InterlockedExchange64(&Adapter->DisplayFlipGeneration, 0);
     (VOID)InterlockedExchange64(
         &Adapter->DisplayFlipDequeuedGeneration, 0);
@@ -562,12 +564,24 @@ NTSTATUS AgxwStartDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
         &Adapter->DisplayScanoutMode, AGXW_DISPLAY_SCANOUT_DIRECT_V3);
 
 OpenPublication:
-    (VOID)InterlockedExchange64(
-        &Adapter->DisplayFlipDisplayedAddress,
-        Adapter->Display.PostDisplayInfo.PhysicAddress.QuadPart);
-    /* Before the first managed flip, the inherited POST framebuffer address
-     * is the only displayed address available.  Managed completions replace
-     * this with the exact PrimaryAddress supplied by VidMm. */
+    /* The flip cookie is NOT seeded from the POST framebuffer.
+     *
+     * Those are two different address spaces and mixing them is the whole bug.
+     * PostDisplayInfo.PhysicAddress is a CPU physical address; the cookie
+     * dxgkrnl retires a legacy flip against is the PrimaryAddress it handed to
+     * DxgkDdiSetVidPnSourceAddress, which for our aperture segment is a
+     * segment offset. Seeding the CPU PA meant every vsync before the first
+     * managed completion reported an address dxgkrnl had never issued, so the
+     * flip it was waiting on could not retire and it gave up on vsync
+     * entirely: measured 568 CRTC_VSYNC disables against 0 retirements.
+     *
+     * Until dxgkrnl supplies one there IS no cookie, and saying so is the
+     * honest answer. DisplayFlipReportedScanoutPa keeps the POST address,
+     * because that one really is a physical address and the resync path wants
+     * it. */
+    (VOID)InterlockedExchange64(&Adapter->DisplayFlipDisplayedAddress, 0);
+    (VOID)InterlockedExchange(
+        &Adapter->DisplayFlipDisplayedAddressValid, 0);
     (VOID)InterlockedExchange64(
         &Adapter->DisplayFlipReportedScanoutPa,
         Adapter->Display.PostDisplayInfo.PhysicAddress.QuadPart);
@@ -1072,6 +1086,12 @@ static LONG64 AgxwDisplayResyncAddress(_In_ PAGXW_ADAPTER Adapter)
         &Adapter->DisplayResyncAddress, 0, 0);
     if (address != 0)
         return address;
+    /* Gate on the flag, not on the value. The first primary sits at aperture
+     * offset 0, so "== 0" means "displayed at offset 0" just as often as it
+     * means "nothing displayed". */
+    if (InterlockedCompareExchange(
+            &Adapter->DisplayFlipDisplayedAddressValid, 0, 0) == 0)
+        return 0;
     return InterlockedCompareExchange64(
         &Adapter->DisplayFlipDisplayedAddress, 0, 0);
 }
@@ -2012,6 +2032,8 @@ static BOOLEAN AgxwDisplayDrainOneCompletion(_Inout_ PAGXW_ADAPTER Adapter)
             (VOID)InterlockedExchange64(
                 &Adapter->DisplayFlipDisplayedAddress,
                 Adapter->DisplayPendingPresent.PrimaryAddress.QuadPart);
+            (VOID)InterlockedExchange(
+                &Adapter->DisplayFlipDisplayedAddressValid, 1);
             (VOID)InterlockedExchange64(
                 &Adapter->DisplayFlipReportedScanoutPa,
                 Adapter->DisplayPendingPresent.PrimaryAddress.QuadPart);
@@ -2519,6 +2541,8 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
                         (VOID)InterlockedExchange64(
                             &adapter->DisplayFlipDisplayedAddress,
                             address.QuadPart);
+                        (VOID)InterlockedExchange(
+                            &adapter->DisplayFlipDisplayedAddressValid, 1);
                         (VOID)InterlockedExchange64(
                             &adapter->DisplayFlipReportedScanoutPa,
                             address.QuadPart);

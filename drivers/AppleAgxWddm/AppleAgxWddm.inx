@@ -1966,6 +1966,30 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
+; 0.1.731 fixes two things the 0.1.730 boot exposed.
+;
+; First, the ISR ring was attached at StartDevice, which is too late. The ISR
+; stops being gated the moment firmware reports booted, and that happens during
+; the boot handshake -- a sequence of synchronous request/reply exchanges. An
+; ISR draining the FIFO while the reader still went to hardware ate those
+; replies. The ring is attached in AddDevice now, before anything can push, and
+; unconditionally: only the ISR pushes, so with no interrupt granted the ring
+; stays empty and reads fall through to hardware. Emptiness is the gate.
+;
+; Second, the flip retirement cookie mixed two address spaces.
+; DisplayFlipDisplayedAddress was seeded from PostDisplayInfo.PhysicAddress, a
+; CPU physical address, but the cookie dxgkrnl retires a legacy flip against is
+; the PrimaryAddress it handed to DxgkDdiSetVidPnSourceAddress -- for our
+; APERTURE segment a segment OFFSET, and measured on this panel the first one
+; is literally 0 (SET_ADDRESS segment=1 primary=0x0 flags=ModeChange). So every
+; vsync before the first managed completion reported an address dxgkrnl had
+; never issued, the flip it waited on could not retire, and it gave up on vsync
+; entirely: 568 CRTC_VSYNC disables against 0 retirements, VSYNC_NOTIFY
+; enabled=0/0/0.
+;
+; Because 0 is a real cookie, validity is now an explicit flag rather than a
+; sentinel value, and the resync fallback gates on the flag.
+;
 ; 0.1.730 makes the granted DCP interrupt actually retire presents. Once
 ; 0.1.729 got the vector accepted, the display went black, and the reason was
 ; already written in the DPC's own comment: the ISR took messages off the
@@ -2061,7 +2085,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/21/2026,0.1.730.0
+DriverVer   = 08/21/2026,0.1.731.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

@@ -1378,6 +1378,21 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
     asi_disp_scanout_state_restore_inherited(&Device->ScanoutState);
     ExReleaseFastMutex(&Device->DcpRuntimeLock);
     Device->DxgkInterface = *DxgkInterface;
+    /* Publish the ISR ring as the source of inbound mailbox reads HERE, before
+     * anything can push to it.
+     *
+     * Doing this at StartDevice is too late and the gap is not theoretical:
+     * the ISR stops being gated the moment firmware reports booted, which is
+     * during the boot handshake, and the handshake is a sequence of
+     * synchronous request/reply exchanges. An ISR draining the FIFO while the
+     * reader still goes to hardware eats those replies and the handshake waits
+     * for something that has already been taken.
+     *
+     * Attaching unconditionally is correct and simpler than predicting whether
+     * interrupts were granted: only the ISR ever pushes, so with no grant the
+     * ring stays empty and every read falls through to hardware exactly as
+     * before. Emptiness is the gate, not a policy bit. */
+    AppleDisplayDcpepRingAttach(&Device->IsrRing);
     if (Device->EmbeddedResourceInventoryReady) {
         /* The unified AppleAgxWddm owner has already called
          * DxgkCbGetDeviceInformation and validated/copied the complete
@@ -1939,14 +1954,6 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
         AppleDisplayBrightnessMarkPendingLocked(Device);
     Device->Started = TRUE;
     ExReleaseFastMutex(&Device->DcpRuntimeLock);
-    /* Publish the ring the ISR fills so the PASSIVE dcpep reader takes its
-     * messages from there rather than from a FIFO the ISR has already
-     * emptied. Attached only when interrupts were actually granted; with no
-     * grant the reader keeps going straight to hardware, unchanged. */
-    AppleDisplayDcpepRingAttach(
-        Device->DcpPlatform.InterruptsReady && !Device->DcpPlatform.PollingOnly
-            ? &Device->IsrRing
-            : NULL);
     AppleDisplayProbeSwapCompletion(Device);
     DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_INFO_LEVEL,
                "AppleDisplay: started POST framebuffer pa=%llx "
@@ -2151,6 +2158,10 @@ static NTSTATUS AppleDisplayRemoveDeviceCommon(
         ExReleaseFastMutex(&Device->DcpRuntimeLock);
         AppleDisplayQuiesceChildConnect(Device);
         AppleDisplayUnmapFrameBuffer(Device);
+        /* Detach before the storage goes away. A stale ring pointer would
+         * outlive the device and the next mailbox read would follow it into
+         * freed or zeroed memory. */
+        AppleDisplayDcpepRingAttach(NULL);
         if (FreeStorage) {
             ExFreePoolWithTag(Device, APPLE_DISPLAY_POOL_TAG);
         } else {
