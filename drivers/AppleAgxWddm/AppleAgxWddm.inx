@@ -1966,6 +1966,32 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
+; 0.1.761 PUSHES A408 swap_submit instead of blocking on it -- the first user
+; of Asahi's transport model in the swap path.
+;
+; A408's ACK carries nothing the caller needs before the swap completes: the
+; swap id came from swap_start and the outcome arrives later on D589. Blocking
+; on it therefore buys nothing and costs a frame. Measured: A408 took 15.2 ms of
+; a 40.2 ms present, and the D589 wait that follows took another 15.4 ms.
+; Pushing A408 lets its ACK land DURING the D589 wait that was already
+; happening, so the two overlap instead of stacking.
+;
+; The D589 await loop now calls service() while a pushed call is outstanding
+; rather than poll(): poll() only handles the callback direction and would leave
+; the ACK outstanding forever. That loop is also the containment -- it does not
+; return until the swap reaches a terminal state, so a pushed call cannot
+; outlive the present that made it.
+;
+; Deliberately the smallest possible first conversion. Pushing swap_start, and
+; returning from the present before D589, both change WHO owns completion and
+; need the miniport to move with them; they are separate changes.
+;
+; 0.1.760 is confirmed on hardware and this builds on it: FIRMWARE_DOWN went
+; 5 -> 0, mailbox_poisoned 1 -> 0, TDR_RECOVERY attempts 1 -> 0, with the flip
+; queue fully drained (generation = dequeued = completed = 0xb2) across 13
+; visibility hides. That confirms the firmware deaths were a CONSEQUENCE of the
+; flip stall, not a cause.
+;
 ; 0.1.760 fixes the loop 0.1.759 introduced: a retired occluded flip must LEAVE
 ; the queue.
 ;
@@ -2699,7 +2725,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/22/2026,0.1.760.0
+DriverVer   = 08/22/2026,0.1.761.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
