@@ -174,33 +174,72 @@ dead**, including the four bullets above and the earlier `FLIP_PRESENT frozen at
 255` reading from 0.1.776 (that capture caught a different, transient state; on
 0.1.778 `FLIP_PRESENT` advances during the flyout).
 
-#### The freeze is FIRST-OPEN-ONLY
+#### The freeze pattern: it is a COLD-SURFACE cost, not a first-open cost
 
-Operator, after the first flyout on a fresh boot: *"weirdly, all subsequent
-opens for start menu just fine without freeze?"*
+Operator's full observation, which is more specific than "first open":
 
-That reframes the whole problem. This is a **one-time transition cost on the
-first flyout after boot**, not a steady-state stall. Frames are being produced
-and consumed correctly; they are simply not reaching the panel for the duration
-of that first transition.
+> "search never shows though, frozen throughout in all triggers, and next start
+> menu trigger also after search always freezes like initial again but
+> subsequent work fine with few flakes in between."
 
-Where to look next, in order:
+So:
 
-1. **First-time scanout surface mapping.** `maps` climbs steadily during the
-   flyout (measured 5 → 8 → 11 → 15 → 19 across one flyout) — every one of those
-   is an `AgxwDisplayGetOrMapSurface` creating a NEW scanout surface rather than
-   hitting the cache. Check the `get_or_map=hits/misses/status` triple during a
-   first flyout versus a later one. If the first open is all misses and later
-   opens hit the cache, that is the entire story and the fix is pre-warming or
-   widening the surface cache.
-2. **What the panel actually shows during it.** We complete presents, so DCP is
-   being handed surfaces. Either DCP is being handed the same surface repeatedly
-   (content stale) or the swap is accepted but not scanned out. Compare
-   `DISPLAY_SCANOUT presents`/`completions` against `SET_ADDRESS primary` churn.
-3. **Cost, not correctness.** Since it self-resolves and later opens are clean,
-   measure how long the first transition takes rather than hunting for a stuck
-   flag. `PRESENT_SCANOUT max` and `SWAP_PHASE start max` during the first
-   flyout will show whether one operation is pathologically slow.
+| trigger | behaviour |
+| --- | --- |
+| Start menu, first after boot | freezes |
+| Start menu, repeated | fine (occasional flake) |
+| **Search, any trigger** | **never shows at all, frozen throughout** |
+| Start menu immediately after Search | freezes again, like the first time |
+
+That last row is the tell. A flyout that worked a moment ago goes cold again
+*after a different flyout ran*. Something is being displaced.
+
+#### Leading hypothesis: the scanout surface cache is thrashing
+
+```c
+#define AGXW_DISPLAY_SCANOUT_SURFACE_COUNT 8u      /* AppleAgxWddm.h:761 */
+AGXW_DISPLAY_SCANOUT_SURFACE DisplayScanoutSurfaces[
+    AGXW_DISPLAY_SCANOUT_SURFACE_COUNT];           /* AppleAgxWddm.h:1073 */
+```
+
+Eight slots. Measured on 0.1.778 across ~30 s of ordinary desktop use:
+
+```
+ fz3:  maps=40  get_or_map=354/3/0x0  map_scanout=40
+ fz5:  maps=51  get_or_map=439/3/0x0  map_scanout=51
+```
+
+`map_scanout` climbs **linearly** — 11 new scanout mappings in 30 seconds. A
+working cache over a DWM flip chain plus a couple of flyouts should plateau in
+the single digits and then hit. It does not plateau at all.
+
+This explains every row of the table above: DWM's flip chain already occupies
+most of the eight slots, so each new flyout surface evicts a live one. Search
+apparently needs more or larger surfaces than remain, so it never lands at all;
+running Search evicts the Start menu's entry, so the next Start menu is cold
+again; and steady-state repeats hit because nothing displaced them.
+
+**Verify before fixing** (cheap, no code):
+- Capture `map_scanout` and `get_or_map` immediately before and after a single
+  Search trigger. If Search alone burns several slots, the hypothesis holds.
+- A miss/eviction counter in `AgxwDisplayGetOrMapSurface` would settle it
+  outright and is a tail-appended `LONG64` — see the growth constraint below.
+
+**The fix is NOT simply raising the constant.** `DisplayScanoutSurfaces` is an
+embedded array at `AppleAgxWddm.h:1073`, near the FRONT of `AGXW_ADAPTER`.
+Growing it shifts every pinned crash-decoder offset after it
+(`CreateAllocationFailureCount`, `TdrInPlaceRecoveryStage`, `Identity`) exactly
+as growing `AGXW_DISPLAY_PENDING_PRESENT` did during this session. Either:
+
+1. move the array to a separately allocated block referenced by pointer (the
+   adapter then grows by a pointer, at the tail), or
+2. raise the count and update the pinned offsets *and* whatever decodes crash
+   snapshots — do not do this without checking what consumes those offsets.
+
+Option 1 is the safer shape and also removes the cap as a hard limit.
+
+Counters that would confirm it, all tail-appendable: cache hits, misses, and
+evictions in `AgxwDisplayGetOrMapSurface`.
 
 ### 3.2 Intermittent boot wedge — ~4 of 8 boots, UNDIAGNOSED
 
