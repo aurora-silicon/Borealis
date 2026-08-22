@@ -1676,6 +1676,8 @@ static NTSTATUS AgxwCompletionDrainEventChannelOwned(
  */
 #define AGXW_COMPLETION_NOT_READY_LIMIT 256u
 
+static BOOLEAN AgxwCompletionDrainNotReadyIsIdle(NTSTATUS Status);
+
 /* Is this "not ready" the absence of a consumer rather than a failure?
  *
  * The queue-backend and event-latch families say the event channel is not
@@ -1763,6 +1765,29 @@ static NTSTATUS AgxwCompletionDrainApplicationRingOwned(
         status = AgxwCompletionDrainEventChannelOwned(Adapter);
         if (status == STATUS_RETRY)
             return status;
+        if (AgxwCompletionDrainNotReadyIsIdle(status)) {
+            /* No event channel is published, so RETAINING this doorbell is
+             * meaningless and eventually fatal. A doorbell says "the firmware
+             * advanced event stamps, go look"; with no channel there are no
+             * stamps we track and nothing to look at. Holding it only fills
+             * the ring, and 0.1.737 measured exactly that: the streak fix
+             * stopped the 256-tick poison and the ring overflowed instead,
+             * mailbox_overflow=1 with streak=2910, which poisoned the mailbox
+             * and took firmware down all the same.
+             *
+             * Consume it. The ring drains, the adapter stays alive while
+             * nothing is using it, and the first doorbell after a client
+             * publishes a channel drains normally. This is the same
+             * ignorable-and-logged discipline the dcpep runtime already
+             * applies to foreign endpoints. */
+            (VOID)InterlockedIncrement(
+                &Adapter->CompletionDrainNotReadyCount);
+            if (!AgxwApplicationRingCommit(Adapter, &message))
+                return AgxwCompletionPoisonAcceptedWorkSite(
+                    Adapter, STATUS_DEVICE_PROTOCOL_ERROR,
+                    AGXW_POISON_SITE_COMMIT_FAILED);
+            continue;
+        }
         if (AgxwCompletionDrainNotReadyIsRetryable(Adapter, status))
             return STATUS_RETRY;
         if (!NT_SUCCESS(status))

@@ -1966,6 +1966,22 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
+; 0.1.738 consumes doorbells that have no event channel to route to, instead
+; of retaining them until the ring overflows.
+;
+; 0.1.737 stopped the 256-tick poison and the adapter died the other way:
+; mailbox_overflow=1 with DRAIN_NOT_READY streak=2910. Retrying forever
+; without consuming just fills an 8193-entry ring, and overflow poisons the
+; mailbox and takes firmware down exactly as the streak used to.
+;
+; A doorbell means "the firmware advanced event stamps, go look". With no
+; published channel there are no stamps we track and nothing to look at, so
+; retaining it is meaningless. Consume it: the ring drains, the adapter stays
+; alive while nothing is using it, and the first doorbell after a client
+; publishes a channel drains normally. This is the same
+; ignorable-and-logged discipline the dcpep runtime already applies to foreign
+; endpoints.
+;
 ; 0.1.737 stops the adapter killing its own firmware for being idle, which is
 ; what took D3D11 device creation down and pushed DWM onto WARP.
 ;
@@ -2215,7 +2231,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/21/2026,0.1.737.0
+DriverVer   = 08/21/2026,0.1.738.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
