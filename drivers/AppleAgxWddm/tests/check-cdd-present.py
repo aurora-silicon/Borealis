@@ -480,8 +480,8 @@ for counter in counters:
 require("sizeof(AGXW_ADAPTER) == 0x582b8u" in HEADER,
         "adapter size gate was not updated for append-only diagnostics")
 
-require("#define AGXW_PAGING_DIAGNOSTICS_VERSION 112u" in CONTRACT and
-        "sizeof(struct agxw_paging_diagnostics) == 10224" in CONTRACT,
+require("#define AGXW_PAGING_DIAGNOSTICS_VERSION 113u" in CONTRACT and
+        "sizeof(struct agxw_paging_diagnostics) == 10280" in CONTRACT,
         "CDD execution telemetry did not advance the append-only contract")
 require(CONTRACT.index("cdd_present_last_multipass_offset") <
         CONTRACT.index("reserved_v39_tail") <

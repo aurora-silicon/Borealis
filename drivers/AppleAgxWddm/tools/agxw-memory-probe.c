@@ -791,6 +791,15 @@ paging_diagnostics:
                        diagnostics.allocation_shadow_gate_high_water);
             }
             if (diagnostics.version >= 110u) {
+                printf("SWAP_PHASE start=%" PRIu64 "/%" PRIu64
+                       "/%" PRIu64 " submit=%" PRIu64 "/%" PRIu64
+                       "/%" PRIu64 "\n",
+                       diagnostics.display_swap_start_ticks,
+                       diagnostics.display_swap_start_count,
+                       diagnostics.display_swap_start_max_ticks,
+                       diagnostics.display_swap_submit_ticks,
+                       diagnostics.display_swap_submit_count,
+                       diagnostics.display_swap_submit_max_ticks);
                 printf("DISPLAY_SEED policy=%" PRIu32 " seeds=%" PRIu64
                        " pages=%" PRIu64 " failures=%" PRIu64 "\n",
                        diagnostics.display_seed_policy,

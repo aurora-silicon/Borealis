@@ -175,9 +175,9 @@ checks += len(trace_order)
 # RECV register or invoke synchronized draining.
 for required in (
     "#define AGXW_FIRMWARE_BOOT_TRACE_VERSION 1u",
-    "_Static_assert(sizeof(struct agxw_firmware_boot_trace) == 112u",
+    "_Static_assert(sizeof(struct agxw_firmware_boot_trace) == 113u",
     "#define AGXW_ASC_BOOT_TRACE_VERSION 1u",
-    "_Static_assert(sizeof(struct agxw_asc_boot_trace) == 112u",
+    "_Static_assert(sizeof(struct agxw_asc_boot_trace) == 113u",
 ):
     assert required in HEADER, f"versioned boot trace ABI omits {required}"
     checks += 1

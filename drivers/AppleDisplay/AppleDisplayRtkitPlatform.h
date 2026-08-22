@@ -385,3 +385,13 @@ BOOLEAN AppleDisplayDcpepRingIsArmed(VOID);
  * this, because a granted vector that never fires is not a working interrupt
  * and must not be given ownership of the mailbox. */
 VOID AppleDisplayDcpepRingObserveDelivery(VOID);
+
+/* Swap-phase timing, file scope in AppleDisplayRtkitPlatform.c so the embedded
+ * platform struct does not grow and no crash-decoder anchor moves. Read by the
+ * miniport when it fills the paging diagnostics. */
+extern volatile LONG64 AppleDisplaySwapStartTicks;
+extern volatile LONG64 AppleDisplaySwapStartCount;
+extern volatile LONG64 AppleDisplaySwapStartMax;
+extern volatile LONG64 AppleDisplaySwapSubmitTicks;
+extern volatile LONG64 AppleDisplaySwapSubmitCount;
+extern volatile LONG64 AppleDisplaySwapSubmitMax;

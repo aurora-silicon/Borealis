@@ -1966,6 +1966,32 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
+; 0.1.752 splits the present cost in two, because guessing at it has already
+; cost several boots.
+;
+; PresentScanout measures 39.37 ms mean over 105 presents, max 75.38 ms. That
+; alone caps the desktop at 25 fps, and it is the cursor lag too: there is no
+; hardware cursor plane (SetPointerShape returns STATUS_NOT_SUPPORTED), so
+; Windows composes the cursor into the frame and every cursor move costs a full
+; present. The user's own reading was right -- the cursor is slow BECAUSE the
+; desktop is slow, same root.
+;
+; It is not CPU contention. Measured on the guest while slow: 0 percent busy,
+; 0 percent DPC, 0 percent interrupt. Nothing is spinning; it is pure latency.
+;
+; A present is two synchronous DCPEP round trips, swap_start then the A408
+; swap_submit, so ~20 ms each. That is implausible for a mailbox RPC when macOS
+; drives 120 Hz through the same coprocessor, so either DCP really is that slow
+; to answer or our wait is adding the time. Those have opposite fixes: the first
+; means pipelining more outstanding swaps, the second means fixing the wait.
+; This build measures which, and changes nothing else.
+;
+; Also recorded here because it is a negative result worth keeping: 0.1.751's
+; seeding does NOT fire on app open. seeds stayed at 1 and
+; DISPLAY_FIRST_FRAME held=16 forced=2 never moved across repeated window
+; opens, so the never-written-primary path is not what blanks the panel and
+; seeding, while harmless and correct, does not fix the reported blank.
+;
 ; 0.1.751 fixes the app-open blank by SEEDING the new primary instead of
 ; holding the flip. Fifth attempt, and the first that needs no timing at all.
 ;
@@ -2444,7 +2470,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/21/2026,0.1.751.0
+DriverVer   = 08/21/2026,0.1.752.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

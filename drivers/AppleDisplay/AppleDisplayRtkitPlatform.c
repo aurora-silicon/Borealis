@@ -1605,6 +1605,48 @@ static NTSTATUS AppleDisplayDcpepRuntimeStatus(int CoreStatus)
     }
 }
 
+/* Where a present's 39 ms actually goes.
+ *
+ * PresentScanout measures 39.37 ms mean over 105 presents, max 75.38 ms, which
+ * alone caps the desktop at 25 fps -- and because the cursor has no hardware
+ * plane (SetPointerShape returns STATUS_NOT_SUPPORTED) every cursor move needs
+ * a full present too, so this is the cursor lag as well.
+ *
+ * A present is two synchronous DCPEP round trips, swap_start then the A408
+ * swap_submit, and ~20 ms each is implausible for a mailbox RPC: macOS drives
+ * 120 Hz through this same coprocessor. Either DCP really is that slow to
+ * answer, or our wait is adding the time. Those have completely different
+ * fixes, and guessing between them has already cost several boots tonight.
+ *
+ * File scope rather than platform fields: APPLE_DISPLAY_RTKIT_PLATFORM is
+ * embedded in AGXW_ADAPTER ahead of every crash-decoder anchor, so growing it
+ * moves all of them. One DCP complex, one set of counters. */
+volatile LONG64 AppleDisplaySwapStartTicks;
+volatile LONG64 AppleDisplaySwapStartCount;
+volatile LONG64 AppleDisplaySwapStartMax;
+volatile LONG64 AppleDisplaySwapSubmitTicks;
+volatile LONG64 AppleDisplaySwapSubmitCount;
+volatile LONG64 AppleDisplaySwapSubmitMax;
+
+static VOID AppleDisplayAccountSwapPhase(
+    volatile LONG64 *Ticks, volatile LONG64 *Count, volatile LONG64 *Max,
+    LONG64 Start)
+{
+    LONG64 elapsed = KeQueryPerformanceCounter(NULL).QuadPart - Start;
+
+    if (elapsed < 0)
+        return;
+    (VOID)InterlockedExchangeAdd64(Ticks, elapsed);
+    (VOID)InterlockedIncrement64(Count);
+    for (;;) {
+        LONG64 seen = InterlockedCompareExchange64(Max, 0, 0);
+
+        if (elapsed <= seen ||
+            InterlockedCompareExchange64(Max, elapsed, seen) == seen)
+            break;
+    }
+}
+
 static NTSTATUS AppleDisplayDcpepSwapStart(
     PAPPLE_DISPLAY_RTKIT_PLATFORM Platform, uint32_t *OutSwapId)
 {
@@ -1941,7 +1983,14 @@ static NTSTATUS AppleDisplayRtkitPlatformPublishSurfaceTransaction(
         }
         /* A407 is per present.  Reusing the boot-time id makes a late verdict
          * indistinguishable from a new transaction. */
-        Status = AppleDisplayDcpepSwapStart(Platform, &SwapId);
+        {
+            LONG64 phase_start = KeQueryPerformanceCounter(NULL).QuadPart;
+
+            Status = AppleDisplayDcpepSwapStart(Platform, &SwapId);
+            AppleDisplayAccountSwapPhase(
+                &AppleDisplaySwapStartTicks, &AppleDisplaySwapStartCount,
+                &AppleDisplaySwapStartMax, phase_start);
+        }
         if (!NT_SUCCESS(Status))
             return Status;
         RtlZeroMemory(&Config, sizeof(Config));
@@ -1974,11 +2023,18 @@ static NTSTATUS AppleDisplayRtkitPlatformPublishSurfaceTransaction(
         /* This store is deliberately before A408.  The runtime may dispatch
          * D589 reentrantly from the call below. */
         *OutSwapId = SwapId;
-        CoreStatus = asi_dcp_dcpep_runtime_call_build(
-            &Platform->Dcpep, "A408",
-            ASI_DCPEP_SWAP_SUBMIT_V13_5_INPUT_SIZE, sizeof(Response),
-            Response, sizeof(Response),
-            AppleDisplayRtkitPlatformBuildSwapSubmit, &Config);
+        {
+            LONG64 phase_start = KeQueryPerformanceCounter(NULL).QuadPart;
+
+            CoreStatus = asi_dcp_dcpep_runtime_call_build(
+                &Platform->Dcpep, "A408",
+                ASI_DCPEP_SWAP_SUBMIT_V13_5_INPUT_SIZE, sizeof(Response),
+                Response, sizeof(Response),
+                AppleDisplayRtkitPlatformBuildSwapSubmit, &Config);
+            AppleDisplayAccountSwapPhase(
+                &AppleDisplaySwapSubmitTicks, &AppleDisplaySwapSubmitCount,
+                &AppleDisplaySwapSubmitMax, phase_start);
+        }
         if (CoreStatus == ASI_DCP_DCPEP_RUNTIME_ERR_TIMEOUT) {
             SwapStatus = asi_disp_swap_uncertain(
                 &Platform->Swap, SwapId, ASI_DISP_SWAP_ABANDON_DEADLINE);
