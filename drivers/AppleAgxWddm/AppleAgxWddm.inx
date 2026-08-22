@@ -1966,6 +1966,33 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
+; 0.1.747 fixes the app-open blank with a park the VSYNC TICK paces.
+;
+; A primary created for a new swapchain is zero-filled, because every backing
+; pool lease is zeroed, and DWM is damage driven so it will not compose into it
+; until the next damage event. Publishing it puts a black frame on the panel.
+; That is the blank, and it ends the moment the user touches anything.
+;
+; Three earlier attempts each failed on the same structural point, that holding
+; breaks the dequeue loop and the worker re-arms itself immediately:
+;   0.1.715  two-second deadline   held=90121    spun, starved completion
+;   0.1.717  no bound at all       held=1138296  spun, poisoned paging
+;   0.1.740  park, no bound        held=346      dxgkrnl timed out, TDR'd us
+; and the surviving eight-pass budget only chose how long the panel kept the
+; old frame before showing black anyway -- eight passes expire in microseconds.
+;
+; The fix needs both halves at once. The worker PARKS, so it never re-arms
+; itself and cannot spin. The VSYNC worker owns the clock: while a park is
+; outstanding it bumps a tick and re-queues the flip worker once per frame.
+; That is 60 paced re-evaluations a second instead of a spin, and the bound is
+; four frames, about 66 ms at 60 Hz -- long enough for DWM to compose real
+; pixels, far short of dxgkrnl's patience. The completion finalizer and
+; DestroyAllocation still wake it early when real pixels land first.
+;
+; An address-set that DOES promise content (FlipImmediate or FlipOnNextVSync)
+; is a different claim, since dxgkrnl says a present happened, so that case
+; keeps the bounded pass budget exactly as it was.
+;
 ; 0.1.746 re-lands ONE of the four reverted optimisations: the UAT walk cache.
 ; It goes back alone, on its own hardware result, because bundling four changes
 ; is what made the last fault impossible to attribute.
@@ -2344,7 +2371,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/21/2026,0.1.746.0
+DriverVer   = 08/21/2026,0.1.747.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

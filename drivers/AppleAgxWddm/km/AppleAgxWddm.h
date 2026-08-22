@@ -3035,6 +3035,15 @@ typedef struct _AGXW_ADAPTER {
      * Hence an explicit flag rather than a sentinel value. */
     volatile LONG DisplayFlipDisplayedAddressValid;
 
+    /* --- first-frame park pacing, appended at the TAIL ------------------
+     * Parked means the flip worker is holding a never-written primary and has
+     * deliberately NOT re-armed itself. The vsync worker owns the clock: it
+     * bumps the tick once per frame and re-queues the flip worker, so the hold
+     * is bounded in frames rather than in worker passes that expire in
+     * microseconds. */
+    volatile LONG DisplayFirstFrameParked;
+    volatile LONG DisplayFirstFrameParkTicks;
+
 
     /* --- prior-event retirement wake, appended at the TAIL ---------------
      * Signalled when a completion commit releases a queue event slot, which is
@@ -3275,8 +3284,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsCountersEnabled(
  * -> 0x58250 for the scanout seed window, census and policy knob;
  * -> 0x58298 for the preallocated per-submission scratch;
  * -> 0x582b0 for PresentScanout wall time;
- * -> 0x582b8 for the flip cookie validity flag. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x582b8u,
+ * -> 0x582b8 for the flip cookie validity flag;
+ * -> 0x582c0 for the first-frame park pacing. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x582c0u,
                 "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, CreateAllocationFailureCount) == 0x57338u,
