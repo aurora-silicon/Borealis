@@ -2215,6 +2215,34 @@ paging_diagnostics:
                diagnostics.mailbox_worker_rerun_request_count,
                diagnostics.mailbox_worker_retry_park_count,
                diagnostics.mailbox_worker_retry_arm_failure_count);
+        if (diagnostics.version >= 120u) {
+            printf("SUBMIT_READSET_REUSE samples=%" PRIu64
+                   " primed=%" PRIu64
+                   " logical=%" PRIu64 "/%" PRIu64
+                   " repeated=%" PRIu64 "/%" PRIu64 "/%" PRIu64
+                   " direct=%" PRIu64 " shadow=%" PRIu64
+                   " max_streak=%" PRIu64 "\n",
+                   diagnostics.submit_read_set_reuse_samples,
+                   diagnostics.submit_read_set_reuse_primed,
+                   diagnostics.submit_read_set_logical_matches,
+                   diagnostics.submit_read_set_logical_changes,
+                   diagnostics.submit_read_set_repeated_ranges,
+                   diagnostics.submit_read_set_repeated_pages,
+                   diagnostics.submit_read_set_repeated_bytes,
+                   diagnostics.submit_read_set_repeated_direct_pages,
+                   diagnostics.submit_read_set_repeated_shadow_pages,
+                   diagnostics.submit_read_set_max_logical_streak);
+            printf("SUBMIT_BACKING_REUSE logical_matches=%" PRIu64
+                   " backing=%" PRIu64 "/%" PRIu64
+                   " stable_pages=%" PRIu64
+                   " direct=%" PRIu64 " shadow=%" PRIu64 "\n",
+                   diagnostics.submit_read_set_logical_matches,
+                   diagnostics.submit_read_set_backing_matches,
+                   diagnostics.submit_read_set_backing_changes,
+                   diagnostics.submit_read_set_stable_backing_pages,
+                   diagnostics.submit_read_set_stable_backing_direct_pages,
+                   diagnostics.submit_read_set_stable_backing_shadow_pages);
+        }
         printf("CREATE_ALLOC_ENTRY_REASON 0x%02" PRIx32
                " (1=null_args 2=stopping 4=not_started 8=no_hardware"
                " 16=no_firmware 32=no_uat 64=no_pool 128=bad_flags)\n",

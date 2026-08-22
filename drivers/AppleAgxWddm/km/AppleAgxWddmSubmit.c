@@ -117,7 +117,49 @@ struct agxw_submit_shadow_perf {
     uint64_t shadow_pages;
     uint64_t direct_pages;
     uint64_t unmapped_pages;
+    uint64_t backing_signature_a;
+    uint64_t backing_signature_b;
 };
+
+/* Observation-only signatures. Two independent accumulators make an
+ * accidental match vanishingly unlikely without storing 256 ranges and every
+ * resolved page for each of 64 VMs in the adapter. No correctness or cache
+ * decision consumes these values. */
+static __forceinline uint64_t AgxwSubmitSignatureMix(uint64_t Value)
+{
+    Value ^= Value >> 30;
+    Value *= UINT64_C(0xbf58476d1ce4e5b9);
+    Value ^= Value >> 27;
+    Value *= UINT64_C(0x94d049bb133111eb);
+    return Value ^ (Value >> 31);
+}
+
+static __forceinline VOID AgxwSubmitSignatureAdd(
+    uint64_t *SignatureA, uint64_t *SignatureB,
+    uint64_t First, uint64_t Second)
+{
+    *SignatureA = AgxwSubmitSignatureMix(
+        *SignatureA ^ First ^ UINT64_C(0x9e3779b97f4a7c15));
+    *SignatureB = AgxwSubmitSignatureMix(
+        *SignatureB + Second + UINT64_C(0xd1b54a32d192ed03));
+}
+
+static VOID AgxwSubmitPerfMaximum64(
+    _Inout_ volatile LONG64 *Target, uint64_t Value)
+{
+    LONG64 previous;
+
+    if (Target == NULL || Value > (uint64_t)MAXLONGLONG)
+        return;
+    for (;;) {
+        previous = InterlockedCompareExchange64(Target, 0, 0);
+        if ((uint64_t)previous >= Value ||
+            InterlockedCompareExchange64(
+                Target, (LONG64)Value, previous) == previous) {
+            return;
+        }
+    }
+}
 
 /*
  * VidMm can back one logical 64-KiB allocation with fragmented 4-KiB pages.
@@ -1811,6 +1853,10 @@ static NTSTATUS AgxwSubmitApplyShadowRangePolicyLocked(
             if (Perf != NULL) {
                 Perf->pages++;
                 Perf->unmapped_pages++;
+                AgxwSubmitSignatureAdd(
+                    &Perf->backing_signature_a,
+                    &Perf->backing_signature_b,
+                    current, UINT64_MAX);
             }
             if (AgxwDiagnosticsCountersEnabled(Adapter)) {
                 (VOID)InterlockedIncrement(
@@ -1828,8 +1874,13 @@ static NTSTATUS AgxwSubmitApplyShadowRangePolicyLocked(
         }
         if ((ntasi_agx_uat_perm_gpu(leaf) & NTASI_AGX_UAT_PERM_R) == 0u)
             return STATUS_ACCESS_DENIED;
-        if (Perf != NULL)
+        if (Perf != NULL) {
             Perf->pages++;
+            AgxwSubmitSignatureAdd(
+                &Perf->backing_signature_a,
+                &Perf->backing_signature_b,
+                current ^ leaf, physical & ~page_mask);
+        }
         if (Action == AGXW_SUBMIT_SHADOW_SYNC_TO_GPU) {
             AGXW_ALLOCATION *owner = NULL;
             SIZE_T owner_page = 0u;
@@ -2590,6 +2641,82 @@ finish:
     return result;
 }
 
+static VOID AgxwSubmitObserveReadSetReuseLocked(
+    _Inout_ PAGXW_ADAPTER Adapter, uint32_t VmId,
+    uint64_t LogicalSignatureA, uint64_t LogicalSignatureB,
+    uint32_t RangeCount, uint64_t Bytes,
+    _In_ const struct agxw_submit_shadow_perf *Perf)
+{
+    uint64_t bit;
+    BOOLEAN primed;
+
+    if (Adapter == NULL || Perf == NULL || VmId >= AGXW_VM_CONTEXT_COUNT)
+        return;
+    bit = UINT64_C(1) << VmId;
+    primed = (Adapter->SubmitReadSetValidVmMask & bit) != 0u;
+    (void)InterlockedIncrement64(&Adapter->SubmitReadSetReuseSamples);
+    if (!primed) {
+        (void)InterlockedIncrement64(&Adapter->SubmitReadSetReusePrimed);
+        Adapter->SubmitReadSetLogicalStreak[VmId] = 0u;
+    } else if (
+        Adapter->SubmitReadSetLastLogicalSignatureA[VmId] ==
+                LogicalSignatureA &&
+        Adapter->SubmitReadSetLastLogicalSignatureB[VmId] ==
+                LogicalSignatureB) {
+        uint32_t streak = Adapter->SubmitReadSetLogicalStreak[VmId];
+
+        if (streak != UINT32_MAX)
+            streak++;
+        Adapter->SubmitReadSetLogicalStreak[VmId] = streak;
+        (void)InterlockedIncrement64(&Adapter->SubmitReadSetLogicalMatches);
+        (void)InterlockedExchangeAdd64(
+            &Adapter->SubmitReadSetRepeatedRanges, (LONG64)RangeCount);
+        (void)InterlockedExchangeAdd64(
+            &Adapter->SubmitReadSetRepeatedPages, (LONG64)Perf->pages);
+        (void)InterlockedExchangeAdd64(
+            &Adapter->SubmitReadSetRepeatedDirectPages,
+            (LONG64)Perf->direct_pages);
+        (void)InterlockedExchangeAdd64(
+            &Adapter->SubmitReadSetRepeatedShadowPages,
+            (LONG64)Perf->shadow_pages);
+        (void)InterlockedExchangeAdd64(
+            &Adapter->SubmitReadSetRepeatedBytes, (LONG64)Bytes);
+        AgxwSubmitPerfMaximum64(
+            &Adapter->SubmitReadSetMaxLogicalStreak, streak);
+
+        if (Adapter->SubmitReadSetLastBackingSignatureA[VmId] ==
+                    Perf->backing_signature_a &&
+            Adapter->SubmitReadSetLastBackingSignatureB[VmId] ==
+                    Perf->backing_signature_b) {
+            (void)InterlockedIncrement64(
+                &Adapter->SubmitReadSetBackingMatches);
+            (void)InterlockedExchangeAdd64(
+                &Adapter->SubmitReadSetStableBackingPages,
+                (LONG64)Perf->pages);
+            (void)InterlockedExchangeAdd64(
+                &Adapter->SubmitReadSetStableBackingDirectPages,
+                (LONG64)Perf->direct_pages);
+            (void)InterlockedExchangeAdd64(
+                &Adapter->SubmitReadSetStableBackingShadowPages,
+                (LONG64)Perf->shadow_pages);
+        } else {
+            (void)InterlockedIncrement64(
+                &Adapter->SubmitReadSetBackingChanges);
+        }
+    } else {
+        (void)InterlockedIncrement64(&Adapter->SubmitReadSetLogicalChanges);
+        Adapter->SubmitReadSetLogicalStreak[VmId] = 0u;
+    }
+
+    Adapter->SubmitReadSetLastLogicalSignatureA[VmId] = LogicalSignatureA;
+    Adapter->SubmitReadSetLastLogicalSignatureB[VmId] = LogicalSignatureB;
+    Adapter->SubmitReadSetLastBackingSignatureA[VmId] =
+        Perf->backing_signature_a;
+    Adapter->SubmitReadSetLastBackingSignatureB[VmId] =
+        Perf->backing_signature_b;
+    Adapter->SubmitReadSetValidVmMask |= bit;
+}
+
 static NTSTATUS AgxwSubmitSyncDeclaredReadSetLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ const struct agxw_dma_copy_source *Source,
@@ -2601,6 +2728,8 @@ static NTSTATUS AgxwSubmitSyncDeclaredReadSetLocked(
     LARGE_INTEGER start;
     BOOLEAN measure;
     uint64_t bytes = 0u;
+    uint64_t logical_signature_a;
+    uint64_t logical_signature_b;
     uint32_t read_range_count;
     uint32_t index;
     NTSTATUS result = STATUS_SUCCESS;
@@ -2618,6 +2747,14 @@ static NTSTATUS AgxwSubmitSyncDeclaredReadSetLocked(
         return STATUS_INVALID_PARAMETER;
     measure = AgxwDiagnosticsCountersEnabled(Adapter);
     RtlZeroMemory(&perf, sizeof(perf));
+    logical_signature_a = UINT64_C(0x243f6a8885a308d3) ^
+        ((uint64_t)Source->vm_id << 32) ^ read_range_count;
+    logical_signature_b = UINT64_C(0x13198a2e03707344) ^
+        ((uint64_t)read_range_count << 32) ^ Source->vm_id;
+    perf.backing_signature_a = UINT64_C(0xa4093822299f31d0) ^
+        ((uint64_t)Source->vm_id << 32);
+    perf.backing_signature_b = UINT64_C(0x082efa98ec4e6c89) ^
+        Source->vm_id;
     /* One staged run for the WHOLE declared set, not one per range.  The set
      * is the entire live BO table, so per-range runs would still take one
      * mapping per ~66 pages; one run takes one per 512. */
@@ -2626,6 +2763,11 @@ static NTSTATUS AgxwSubmitSyncDeclaredReadSetLocked(
     for (index = 0u; index < read_range_count; index++) {
         NTSTATUS status;
 
+        if (measure) {
+            AgxwSubmitSignatureAdd(
+                &logical_signature_a, &logical_signature_b,
+                ranges[index].gpu_va, ranges[index].length);
+        }
         if ((uint64_t)MAXLONGLONG - bytes < ranges[index].length)
             bytes = (uint64_t)MAXLONGLONG;
         else
@@ -2673,6 +2815,12 @@ static NTSTATUS AgxwSubmitSyncDeclaredReadSetLocked(
             (void)InterlockedExchangeAdd64(
                 &Adapter->SubmitPerfReadSetTicks,
                 end.QuadPart - start.QuadPart);
+        }
+        if (NT_SUCCESS(result)) {
+            AgxwSubmitObserveReadSetReuseLocked(
+                Adapter, Source->vm_id,
+                logical_signature_a, logical_signature_b,
+                read_range_count, bytes, &perf);
         }
     }
     return result;

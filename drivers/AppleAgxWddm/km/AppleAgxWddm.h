@@ -3269,6 +3269,32 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG MailboxWorkerRetryParkCount;
     volatile LONG MailboxWorkerRetryArmFailureCount;
 
+    /* Append-only v120 read-set reuse measurement. DeviceLock owns the
+     * per-VM signatures and streaks. The cumulative counters are copied with
+     * interlocked reads by QueryAdapterInfo. Nothing here participates in a
+     * cache, residency or submission decision. */
+    volatile LONG64 SubmitReadSetReuseSamples;
+    volatile LONG64 SubmitReadSetReusePrimed;
+    volatile LONG64 SubmitReadSetLogicalMatches;
+    volatile LONG64 SubmitReadSetLogicalChanges;
+    volatile LONG64 SubmitReadSetBackingMatches;
+    volatile LONG64 SubmitReadSetBackingChanges;
+    volatile LONG64 SubmitReadSetRepeatedRanges;
+    volatile LONG64 SubmitReadSetRepeatedPages;
+    volatile LONG64 SubmitReadSetRepeatedDirectPages;
+    volatile LONG64 SubmitReadSetRepeatedShadowPages;
+    volatile LONG64 SubmitReadSetRepeatedBytes;
+    volatile LONG64 SubmitReadSetStableBackingPages;
+    volatile LONG64 SubmitReadSetStableBackingDirectPages;
+    volatile LONG64 SubmitReadSetStableBackingShadowPages;
+    volatile LONG64 SubmitReadSetMaxLogicalStreak;
+    uint64_t SubmitReadSetLastLogicalSignatureA[AGXW_VM_CONTEXT_COUNT];
+    uint64_t SubmitReadSetLastLogicalSignatureB[AGXW_VM_CONTEXT_COUNT];
+    uint64_t SubmitReadSetLastBackingSignatureA[AGXW_VM_CONTEXT_COUNT];
+    uint64_t SubmitReadSetLastBackingSignatureB[AGXW_VM_CONTEXT_COUNT];
+    uint32_t SubmitReadSetLogicalStreak[AGXW_VM_CONTEXT_COUNT];
+    uint64_t SubmitReadSetValidVmMask;
+
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Take the firmware down and record where. Use INSTEAD OF assigning
@@ -3391,8 +3417,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsCountersEnabled(
  * -> 0x582d0 for the pending set-address flags and the zero-cookie refusals;
  * -> 0x582f0 for the v117 occluded-ownership census;
  * -> 0x58440 for the v118 display lifecycle census and visibility ring;
- * -> 0x58460 for the v119 mailbox-flow proof. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x58460u,
+ * -> 0x58460 for the v119 mailbox-flow proof;
+ * -> 0x58de0 for the v120 read-set reuse census and per-VM signatures. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x58de0u,
                 "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, CreateAllocationFailureCount) == 0x57338u,
@@ -3418,6 +3445,12 @@ _Static_assert(
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, MailboxWorkerRetryArmFailureCount) == 0x5845cu,
     "AGXW_ADAPTER v119 mailbox tail end");
+_Static_assert(
+    FIELD_OFFSET(AGXW_ADAPTER, SubmitReadSetReuseSamples) == 0x58460u,
+    "AGXW_ADAPTER v120 read-set tail offset");
+_Static_assert(
+    FIELD_OFFSET(AGXW_ADAPTER, SubmitReadSetValidVmMask) == 0x58dd8u,
+    "AGXW_ADAPTER v120 read-set tail end");
 
 #define AGXW_DEVICE_MAGIC 0x44565847u /* 'GXVD' */
 #define AGXW_CONTEXT_MAGIC 0x54584347u /* 'GCXT' */

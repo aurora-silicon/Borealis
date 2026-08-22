@@ -42,10 +42,10 @@ static void test_layout(void)
     check(sizeof(struct agxw_sync) == 16, "agxw_sync is 16 bytes");
     check(sizeof(struct agxw_submit_private) == 24, "submit_private is 24 bytes");
     check(sizeof(struct agxw_escape_header) == 24, "escape_header is 24 bytes");
-    check(sizeof(struct agxw_paging_diagnostics) == 11384,
-          "paging diagnostics v119 is 11384 bytes");
-    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 119,
-          "paging diagnostics version 119");
+    check(sizeof(struct agxw_paging_diagnostics) == 11504,
+          "paging diagnostics v120 is 11504 bytes");
+    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 120,
+          "paging diagnostics version 120");
     check(sizeof(struct agxw_visibility_event) == 24,
           "visibility event is 24 bytes");
     check(offsetof(struct agxw_paging_diagnostics,
@@ -97,6 +97,12 @@ static void test_layout(void)
     check(offsetof(struct agxw_paging_diagnostics,
                    mailbox_worker_retry_arm_failure_count) == 11380,
           "mailbox flow diagnostics end v119 at +11384");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   submit_read_set_reuse_samples) == 11384,
+          "read-set reuse diagnostics append v120 at +11384");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   submit_read_set_max_logical_streak) == 11496,
+          "read-set reuse diagnostics end v120 at +11504");
     check(AGXW_DISPLAY_DIRECT_V3_DIAGNOSTICS_BYTES == 488u,
           "AppleDisplay DV3D snapshot is 488 bytes");
     /* v108 appended the first-frame publication gate census. */

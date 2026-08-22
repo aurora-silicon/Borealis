@@ -477,11 +477,11 @@ tail = HEADER[HEADER.index("struct agxw_lifecycle_state Lifecycle;") :
 for counter in counters:
     require(f"volatile LONG {counter};" in tail,
             f"{counter} is absent from the append-only adapter tail")
-require("sizeof(AGXW_ADAPTER) == 0x58460u" in HEADER,
+require("sizeof(AGXW_ADAPTER) == 0x58de0u" in HEADER,
         "adapter size gate was not updated for append-only diagnostics")
 
-require("#define AGXW_PAGING_DIAGNOSTICS_VERSION 119u" in CONTRACT and
-        "sizeof(struct agxw_paging_diagnostics) == 11384" in CONTRACT,
+require("#define AGXW_PAGING_DIAGNOSTICS_VERSION 120u" in CONTRACT and
+        "sizeof(struct agxw_paging_diagnostics) == 11504" in CONTRACT,
         "CDD execution telemetry did not advance the append-only contract")
 require(CONTRACT.index("cdd_present_last_multipass_offset") <
         CONTRACT.index("reserved_v39_tail") <

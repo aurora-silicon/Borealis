@@ -1966,6 +1966,20 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
+; 0.1.785 adds observation-only diagnostics v120 for the submit bottleneck.
+; Per-VM consecutive signatures count complete declared read sets that repeat,
+; then independently count whether the live UAT walk resolved the same physical
+; backing. The record totals repeated ranges, bytes, all pages, direct pages,
+; shadow pages and the longest unchanged streak. No clean, cache policy,
+; mapping, residency, allocation, submission or display decision consumes the
+; signatures. Hardware result: accepted as a diagnostic iteration on J414s.
+; A 60-second idle window spent 426.65 ms in 28 submits, including 237.56 ms
+; in direct read flushing; 448,046 of 523,767 synchronized pages were exact
+; consecutive repeats. Thirty Start cycles repeated 92.6% of synchronized
+; pages and 30 Search cycles repeated 94.9%, totaling 77.14 GB and 197.18 GB
+; respectively. TDR, GPU fault, mailbox poison and retry-arm failure stayed
+; zero. The shell remained visually frozen, which is still a separate release
+; failure rather than a result attributed to these observation-only counters.
 ; 0.1.784 fixes the GPU mailbox overflow isolated by 0.1.783. The worker now
 ; drains each retained application doorbell before consuming the next raw
 ; RTKit message, matching Asahi's per-doorbell channel service order. A
@@ -3243,7 +3257,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/22/2026,0.1.784.0
+DriverVer   = 08/22/2026,0.1.785.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

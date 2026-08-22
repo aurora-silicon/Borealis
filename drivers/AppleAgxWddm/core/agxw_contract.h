@@ -153,7 +153,7 @@ _Static_assert(sizeof(struct agxw_adapter_identity) == 48, "sizeof adapter_ident
  * public paging failure actionable without logging or registry I/O from the
  * paging callback. */
 #define AGXW_PAGING_DIAGNOSTICS_MAGIC   0x44504741u /* 'AGPD' */
-#define AGXW_PAGING_DIAGNOSTICS_VERSION 119u
+#define AGXW_PAGING_DIAGNOSTICS_VERSION 120u
 
 /* v96: small crash-resilient event rings for the first desktop frames.  A
  * compositor can fill several full-screen buffers before its first flip is
@@ -2420,6 +2420,27 @@ struct agxw_paging_diagnostics {
     uint32_t mailbox_worker_rerun_request_count;
     uint32_t mailbox_worker_retry_park_count;
     uint32_t mailbox_worker_retry_arm_failure_count;
+
+    /* v120: observation-only read-set reuse census. Two independent 64-bit
+     * signatures compare each VM's consecutive complete declared read sets
+     * and the physical pages resolved by the live UAT walk. These fields do
+     * not suppress cache maintenance. A match is evidence that the named set
+     * or its backing repeated, not evidence that the CPU left it clean. */
+    uint64_t submit_read_set_reuse_samples;
+    uint64_t submit_read_set_reuse_primed;
+    uint64_t submit_read_set_logical_matches;
+    uint64_t submit_read_set_logical_changes;
+    uint64_t submit_read_set_backing_matches;
+    uint64_t submit_read_set_backing_changes;
+    uint64_t submit_read_set_repeated_ranges;
+    uint64_t submit_read_set_repeated_pages;
+    uint64_t submit_read_set_repeated_direct_pages;
+    uint64_t submit_read_set_repeated_shadow_pages;
+    uint64_t submit_read_set_repeated_bytes;
+    uint64_t submit_read_set_stable_backing_pages;
+    uint64_t submit_read_set_stable_backing_direct_pages;
+    uint64_t submit_read_set_stable_backing_shadow_pages;
+    uint64_t submit_read_set_max_logical_streak;
 };
 
 /* Why AgxwCreateAllocation refused at stage AGXW_CREATE_ALLOCATION_FAILURE_ENTRY
@@ -2441,7 +2462,7 @@ struct agxw_paging_diagnostics {
 #define AGXW_SUBMIT_WALK_SITE_RETAIN_WRITE   2u
 #define AGXW_SUBMIT_WALK_SITE_RETAIN_READ    3u
 
-_Static_assert(sizeof(struct agxw_paging_diagnostics) == 11384,
+_Static_assert(sizeof(struct agxw_paging_diagnostics) == 11504,
                "sizeof paging_diagnostics");
 
 /* Why an AGXW_ALLOC_ADOPT_EXISTING CreateAllocation was refused (v51

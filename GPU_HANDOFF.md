@@ -1,4 +1,4 @@
-# GPU handoff - AppleAgxWddm, as of 0.1.784 (2026-08-22)
+# GPU handoff - AppleAgxWddm, as of 0.1.785 (2026-08-22)
 
 Target: J414s (M2 Pro MacBook Pro), profile `internal-storage`, driver
 `AppleAgxWddm` on `ACPI\NTAS0024`. Unified GPU + display miniport, WDDM 2.1.
@@ -7,58 +7,56 @@ Everything below is measured on hardware unless it says otherwise. Tick values
 are the ARM generic timer at **24 MHz**, so 1 tick = 41.67 ns. Every number in
 this file has been converted for you.
 
-### Current operator state: 0.1.784 mailbox fix is hardware-tested
+### Current operator state: 0.1.785 submit reuse census is hardware-tested
 
-0.1.784 is installed on the target. The package is built, signed, locally
-verified, and accepted for its mailbox fix. The KMD SHA-256 is
-`91799DA9569F8FC388462D169E49A822D9DE25F773E04605E97528DFDBAB9AE1`.
-Diagnostics are v119 and 11384 bytes. Triton, DXVK D3D11/DXGI, Honeykrisp,
-the Vulkan ICD, and its JSON remain byte-for-byte identical to the preserved
-0.1.778 userspace package.
+0.1.785 is installed on the target. The package is built, signed, locally
+verified, and accepted as an observation-only diagnostic iteration. The KMD
+SHA-256 is
+`D433F3E2EEC416215A2FD32A8187306D9081C60358B8B52B88878A2AA13571FF`.
+Diagnostics are v120 and 11504 bytes. Triton, DXVK D3D11/DXGI, Honeykrisp,
+the Vulkan ICD, and its JSON remain byte-for-byte identical to 0.1.784.
 
-The isolated change replaces the overflowing secondary application mailbox
-queue with a lossless fixed-point drain. One atomic state word now owns mailbox
-admission, active drain ownership, wakeups, closure, and a retained application
-head. The worker services the application ring before consuming more raw
-messages, closes the lost-wake window, and retains ownership across a bounded
-retry if the timer cannot be armed. The same ownership rules now cover
-preemption, legacy scheduling, PnP quiesce, and RTKit power-state replies.
-Asahi's continuous receive-channel drain is the reference behavior.
+The isolated change gives each VM two independent signatures for the complete
+declared read set and two for the backing pages resolved by the live UAT walk.
+It counts consecutive logical matches, physical matches, repeated ranges,
+bytes, direct pages, shadow pages, and maximum unchanged streak. No clean,
+cache policy, mapping, residency, allocation, submission, or display decision
+consumes these values.
 
-The first GPU-enabled cold boot reached the desktop normally. Its clean
-baseline reported:
+The first GPU-enabled cold boot loaded driver 0.1.785.0 with live DWM and
+Explorer. A bracketed 60-second idle window measured:
 
-- driver 0.1.784.0 at 3024x1964;
-- live DWM and Explorer;
-- paging fallback capacity 41084, in use 4836, high-water 4892, exhaustion 0;
-- direct scanout mode 2 with four mappings;
-- presents 68/68, 68 completions, 68 completed, no uncertain or abandoned
-  present;
-- submit generation 303 and 303 successful completion notifications;
-- no mailbox poison, GPU fault, or visible corruption in that baseline.
+- 28 submits consuming 426.65 ms, or 15.24 ms per submit;
+- 237.56 ms in direct read flushing, or 8.48 ms per submit and 55.7% of total
+  submit CPU time;
+- 27 exact consecutive matches among 33 comparable read sets;
+- 448,046 of 523,767 synchronized pages repeated unchanged, or 85.5%;
+- 7.34 GB of repeated synchronization traffic;
+- 6 completed presents, or 0.10 presents per second.
 
-The second GPU-enabled cold boot ran 30 Start cycles, 30 Search cycles, and 30
-Control Center cycles. Across those 90 cycles:
+Three 30-cycle shell windows reproduced the low throughput and proved that the
+same memory is repeatedly synchronized:
 
-- all 156 new presents completed and retired;
-- all 1,555 new GPU submissions completed;
-- the mailbox handled 45,783 drain attempts at application-ring high-water 1,
-  with zero hard drain failure or retry-arm failure;
-- mailbox overflow, mailbox poison, TDR attempts, GPU fault reports, compositor
-  faults, and new dumps remained zero;
-- DWM stayed responsive in the same process for the full test.
+| Workload | Submits | Presents | Avg submit | Exact read-set reuse | Repeated pages | Repeated bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Start | 664 | 51 | 5.25 ms | 372/408, 91.2% | 4,708,457/5,082,106, 92.6% | 77.14 GB |
+| Search | 480 | 42 | 13.58 ms | 585/623, 93.9% | 12,034,632/12,685,075, 94.9% | 197.18 GB |
+| Control Center | 65 | 28 | 3.99 ms | 39/49, 79.6% | 45,337/57,517, 78.8% | 0.74 GB |
 
-The local WDDM suite also passed, including 329 contract checks, 653 completion
-checks, 363 hardware-backend checks, lifecycle tests, and TDR gates. The RTKit
-mailbox and runtime suites passed. This proves that 0.1.783's boot-time
-application-ring overflow is fixed under the shell workloads that previously
-triggered failure.
+Every logical reuse match except one over the whole boot resolved the same
+physical backing. Direct read flushing consumed 1.67 seconds in Start and 3.72
+seconds in Search. Start completed 1.54 presents per second, Search 1.27, and
+Control Center 0.84. The operator observed Start appear only once and remain
+half-open, while Search and Control Center stayed visually frozen. Those are
+separate correctness symptoms until proven otherwise; this iteration uses the
+workloads only to profile the memory bottleneck.
 
-It does not claim that desktop performance is fixed. The same run measured
-only 1.20 to 2.27 completed presents per second. A clean baseline averaged
-16.93 ms per GPU submit, including 9.83 ms of read flushing. The Start and
-Control Center windows also copied 0.86 GB and 0.71 GB through shadow backing
-in 30 seconds. Those numbers set the baseline for the memory work below.
+TDR attempts, GPU fault reports, mailbox poison, mailbox overflow, hard
+application drain failures, and retry-arm failures remained zero. Application
+mailbox high-water stayed at one. The local suite passed 331 contract checks,
+653 completion checks, 363 hardware-backend checks, lifecycle tests, TDR gates,
+and the RTKit mailbox and runtime suites. Evidence is under
+`build/gputriage/readset-785/boot1/`.
 
 #### Invalid hang: debugger break-in, not driver evidence
 
@@ -85,15 +83,21 @@ Normal SSH/serial telemetry must not enter the hypervisor shell.
 
 #### Exact next work
 
-Continue from the tested 0.1.784 baseline without debugger break-ins. The next
-version is observation-only. It must count repeated unchanged read ranges,
-range and page reuse, backing leases, shadow bytes, map and unmap work, and the
-time spent in each submit phase under the same bounded shell workloads. Change
-one proven bottleneck per later version and ship a counter that proves the
-changed path executed. Compare the current design with `../GPU_MEM_PLAN.md` and
-Asahi's BO and VM lifecycle before deciding whether to repair or replace it. Do
-not combine memory work with display policy, 120 Hz, brightness, VRR, HDR,
-capability advertising, or WDDM-version changes.
+Continue from the tested 0.1.785 census without debugger break-ins. The first
+performance change must remove repeated read synchronization while preserving
+the direct clean on the first dirty use. The submit path remains authoritative;
+new, mapped, or otherwise unproved CPU-writable storage defaults to dirty. The
+iteration needs counters for skipped ranges, pages, and bytes and must compare
+idle, Start, and Search against the exact windows above. Do not infer CPU
+cleanliness from a stable UAT mapping alone. Use Honeykrisp's CPU-write
+authority, with a conservative default-dirty fallback, or retain the clean.
+
+After precise dirty-state synchronization is proved, audit CPU reads before
+moving write-only pools to write-combined memory, following Asahi's default WC
+GEM policy. The larger local-memory segment architecture in
+`../GPU_MEM_PLAN.md` remains the next option if the current shadow design still
+dominates. Do not combine this work with scanout correctness, display policy,
+120 Hz, brightness, VRR, HDR, capability advertising, or WDDM-version changes.
 
 Two static follow-ups remain outside this hardware iteration. The powered-off
 completion-abandon path must not read ASC `CPU_CONTROL` after both PMGR domains

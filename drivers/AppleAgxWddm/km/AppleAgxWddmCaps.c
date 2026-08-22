@@ -3070,6 +3070,46 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
         diagnostics.mailbox_worker_retry_arm_failure_count =
             (uint32_t)InterlockedCompareExchange(
                 &Adapter->MailboxWorkerRetryArmFailureCount, 0, 0);
+#define AGXW_COPY_READSET_REUSE(Field, Member)                          \
+        diagnostics.Field = (uint64_t)InterlockedCompareExchange64(     \
+            &Adapter->Member, 0, 0)
+        AGXW_COPY_READSET_REUSE(
+            submit_read_set_reuse_samples, SubmitReadSetReuseSamples);
+        AGXW_COPY_READSET_REUSE(
+            submit_read_set_reuse_primed, SubmitReadSetReusePrimed);
+        AGXW_COPY_READSET_REUSE(
+            submit_read_set_logical_matches, SubmitReadSetLogicalMatches);
+        AGXW_COPY_READSET_REUSE(
+            submit_read_set_logical_changes, SubmitReadSetLogicalChanges);
+        AGXW_COPY_READSET_REUSE(
+            submit_read_set_backing_matches, SubmitReadSetBackingMatches);
+        AGXW_COPY_READSET_REUSE(
+            submit_read_set_backing_changes, SubmitReadSetBackingChanges);
+        AGXW_COPY_READSET_REUSE(
+            submit_read_set_repeated_ranges, SubmitReadSetRepeatedRanges);
+        AGXW_COPY_READSET_REUSE(
+            submit_read_set_repeated_pages, SubmitReadSetRepeatedPages);
+        AGXW_COPY_READSET_REUSE(
+            submit_read_set_repeated_direct_pages,
+            SubmitReadSetRepeatedDirectPages);
+        AGXW_COPY_READSET_REUSE(
+            submit_read_set_repeated_shadow_pages,
+            SubmitReadSetRepeatedShadowPages);
+        AGXW_COPY_READSET_REUSE(
+            submit_read_set_repeated_bytes, SubmitReadSetRepeatedBytes);
+        AGXW_COPY_READSET_REUSE(
+            submit_read_set_stable_backing_pages,
+            SubmitReadSetStableBackingPages);
+        AGXW_COPY_READSET_REUSE(
+            submit_read_set_stable_backing_direct_pages,
+            SubmitReadSetStableBackingDirectPages);
+        AGXW_COPY_READSET_REUSE(
+            submit_read_set_stable_backing_shadow_pages,
+            SubmitReadSetStableBackingShadowPages);
+        AGXW_COPY_READSET_REUSE(
+            submit_read_set_max_logical_streak,
+            SubmitReadSetMaxLogicalStreak);
+#undef AGXW_COPY_READSET_REUSE
         /* v52: exact AGBP bitmap census and last CreateAllocation failure. */
         AgxwFillMemoryDiagnostics(Adapter, diagnosticsOutput);
         /* v51: adoption counters + the on-demand read of the latched
