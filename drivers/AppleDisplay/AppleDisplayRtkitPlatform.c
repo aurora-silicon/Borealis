@@ -104,11 +104,27 @@ VOID AppleDisplayDcpepRingObserveDelivery(VOID)
 
 BOOLEAN AppleDisplayDcpepRingIsArmed(VOID)
 {
-    return AppleDisplayDcpepRing != NULL &&
-                   InterlockedCompareExchange(
-                       &AppleDisplayDcpepRingDelivered, 0, 0) != 0
-               ? TRUE
-               : FALSE;
+    /* Armed whenever the ring exists. It must NOT wait to observe a delivery
+     * on a distinct message number.
+     *
+     * 0.1.736 gated arming on seeing an interrupt with MessageNumber != 0, on
+     * the theory that msg1=0 across 141,771 interrupts proved the DCP line
+     * never fired. That reading was wrong. MessageNumber only distinguishes
+     * MSI vectors; for LINE-based interrupts dxgkrnl reports 0 for every line,
+     * so msg1=0 says nothing about whether the DCP line fires -- it says
+     * dxgkrnl cannot tell us which line did. The gate could therefore never
+     * open, and the interrupt path has been dead ever since.
+     *
+     * Nothing needed enabling on the hardware side either: Asahi's ASC mailbox
+     * descriptor sets has_irq_controls = false, meaning this mailbox has no
+     * mailbox-level interrupt enable at all and the line is controlled purely
+     * at the AIC, which dxgkrnl already connected from the granted resource.
+     *
+     * Draining is safe regardless of which line woke the ISR, because the ISR
+     * checks the FIFO before taking anything: an interrupt that was not ours
+     * finds it empty and claims nothing. That is exactly Asahi's shape -- the
+     * IRQ handler drains the mailbox and hands the messages to a worker. */
+    return AppleDisplayDcpepRing != NULL ? TRUE : FALSE;
 }
 
 static uint32_t AppleDisplayAscMailboxRead32(void *Opaque, uint32_t Offset)

@@ -1966,6 +1966,34 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
+; 0.1.766 turns the DCP interrupt path back ON. This is the parity step.
+;
+; 0.1.736 disarmed it on a misreading I should have caught immediately. It gated
+; arming on observing an interrupt with MessageNumber != 0, reasoning that
+; msg1=0 across 141,771 interrupts proved the DCP line never fired. That is
+; wrong: MessageNumber only distinguishes MSI vectors, and for LINE-based
+; interrupts dxgkrnl reports 0 for every line. msg1=0 never said the DCP line
+; is silent, it said dxgkrnl cannot tell us which line rang. The gate could
+; therefore never open, and the interrupt path has been dead since -- while the
+; same boot recorded ISR entries=141771, claims=14689, display_claims=65, which
+; is the display ISR successfully claiming DCP messages.
+;
+; Nothing needed enabling on the hardware either. Asahi's ASC mailbox descriptor
+; sets has_irq_controls = false: this mailbox has no mailbox-level interrupt
+; enable at all, the line is controlled purely at the AIC, and dxgkrnl already
+; connected it from the granted resource. There was never a missing write.
+;
+; With the ring armed the driver has Asahi's shape: the ISR drains the mailbox
+; into a ring, and the PASSIVE reader consumes from the ring instead of racing
+; the ISR for the FIFO. Draining is safe whichever line woke the ISR because it
+; checks the FIFO before taking anything, so an interrupt that was not ours
+; finds it empty and claims nothing -- exactly what apple_mbox's handler does.
+;
+; This is also what every drain I built in 0.1.763 and 0.1.764 was working
+; around. Polling at 60 Hz on a borrowed worker starved the AGX completion path
+; and overflowed its ring; an interrupt-driven drain does not compete for a
+; worker at all, because it runs at DIRQL on the line that already fired.
+;
 ; 0.1.765 resets the swap path to 0.1.760, the last build measured clean.
 ;
 ; 0.1.761 through 0.1.764 all failed the same way and I kept building on top of
@@ -2814,7 +2842,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/22/2026,0.1.765.0
+DriverVer   = 08/22/2026,0.1.766.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
