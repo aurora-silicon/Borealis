@@ -2188,10 +2188,6 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
 {
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
     HANDLE gpu_write_blocked_allocation = NULL;
-    /* Set when the hold is "this primary has never held a completed GPU write
-     * and nothing promised it content". That is a PARK, not a retry: there is
-     * no write in flight to wait for, so re-arming just spins. See the exit. */
-    BOOLEAN never_written_park = FALSE;
 
     if (adapter == NULL) {
         return;
@@ -2333,37 +2329,9 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
                  * flags are recorded and carried for that work; until it
                  * exists, both cases share the pass budget. */
                 seed_candidate = TRUE;
-                if ((set_address_flags &
-                     AGXW_DISPLAY_FLIP_FLAG_CONTENT_PROMISED) == 0u) {
-                    /* Nothing promised content, so hold indefinitely -- and do
-                     * it by PARKING, which is what the note above says this
-                     * case always needed.
-                     *
-                     * The pass budget was never a policy, it was the only
-                     * thing bounding a spin: holding breaks the dequeue loop
-                     * and the scheduler DPC re-invokes the worker at once.
-                     * 0.1.715 (2 s deadline, held=90121) and 0.1.717 (no
-                     * bound, held=1138296) both starved completion until
-                     * paging poisoned. With the budget, the panel simply went
-                     * black after 8 passes, which is the app-open blank.
-                     *
-                     * Parking removes the spin instead of bounding it: the
-                     * worker does not re-arm, and the wakes that matter all
-                     * already exist. A completed GPU write wakes it from the
-                     * completion finalizer, allocation destroy wakes it from
-                     * DestroyAllocation, and a new address-set wakes it from
-                     * the SetAddress path. So the panel keeps the previous,
-                     * correct frame until real pixels exist, with no timer and
-                     * no spin. */
-                    gpu_write_blocked_allocation = view.Allocation;
-                    never_written_park = TRUE;
-                    (VOID)InterlockedIncrement64(
-                        &adapter->DisplayFirstFrameHeldCount);
-                } else if (InterlockedIncrement(
+                if (InterlockedIncrement(
                         &adapter->DisplayFirstFrameHoldPasses) <=
                     (LONG)AGXW_DISPLAY_FIRST_FRAME_HOLD_TICKS) {
-                    /* dxgkrnl says a present happened, so content is expected.
-                     * A driver-side disagreement stays bounded. */
                     gpu_write_blocked_allocation = view.Allocation;
                     (VOID)InterlockedIncrement64(
                         &adapter->DisplayFirstFrameHeldCount);
@@ -2681,13 +2649,6 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
     KeMemoryBarrier();
     /* Close the producer race around WorkQueued: a SetAddress/DPC that
      * published while this worker was active could not queue another item. */
-    if (never_written_park) {
-        /* Parked. Re-arming here is exactly the spin this fixes, and the
-         * allocation has no write in flight to recheck: the wake comes from
-         * the completion finalizer, DestroyAllocation, or the next
-         * address-set. */
-        return;
-    }
     if (gpu_write_blocked_allocation != NULL) {
         BOOLEAN still_pending;
 

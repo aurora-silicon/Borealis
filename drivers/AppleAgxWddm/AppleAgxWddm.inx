@@ -1966,6 +1966,24 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
+; 0.1.745 also reverts the never-written PARK, returning the driver to exactly
+; the 0.1.738 shape that had DirectFlip live and firmware healthy.
+;
+; The park was wrong in a way 0.1.740's own reasoning missed. Holding
+; indefinitely is correct as a driver-side policy, but dxgkrnl does not wait
+; indefinitely: an outstanding present that never retires trips its timeout and
+; it TDRs the adapter. Measured on 0.1.744 with every memory optimisation
+; already reverted: DISPLAY_FIRST_FRAME held=346 forced=0, FLIP_PRESENT entry=2,
+; FIRMWARE_DOWN count=5 from the TDR in-place recovery path, PAGING_DIAG
+; poison=1, and CDD carrying 83 presents. So the TDR was never the memory work
+; at all, and the bounded 8-pass budget goes back in.
+;
+; The blank the park was meant to fix is real and still unfixed. The right
+; shape is a park WITH a deadline: hold without re-arming, but have the vsync
+; tick force publication after a couple of frames, so it neither spins nor
+; outlives dxgkrnl's patience. That needs its own build and its own hardware
+; result.
+;
 ; 0.1.744 reverts the four submit-path memory optimisations, because they cost
 ; the flip path and the desktop, which matter more than submit cost.
 ;
@@ -2303,7 +2321,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/21/2026,0.1.744.0
+DriverVer   = 08/21/2026,0.1.745.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
