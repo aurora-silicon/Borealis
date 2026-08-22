@@ -5,6 +5,48 @@ on hardware. Each entry identifies the tested artifact, the bounded test, and
 the observed result. A failed experiment remains here when the next version
 supersedes its implementation.
 
+## 0.1.787 - rejected: cached BO reuse lost CPU-dirty ownership
+
+- Date: 2026-08-22
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole ranked package `oem306.inf`; running driver
+  `0.1.787.0`; devnode `CM_PROB_NONE`; service running after cold boot
+- KMD SHA-256:
+  `16D0B9E0C184900FECF68FE62BEDB9AD6AA755AEBED574167850EB465C041FF2`
+- Honeykrisp UMD SHA-256:
+  `0F563A4DB9897D02CEDA507E094F9934382F6DDCE3ED1F8F4FF13104696C8CF3`
+- Change: submit-private v5 separates the complete GPU-VA lifetime-retention
+  vector from the CPU-dirty clean vector. Dirty intervals detach atomically,
+  restore when `SubmitCommand` is rejected, and commit when dxgkrnl accepts
+  the command. Raw application mappings and external sharing stay whole-BO
+  conservative.
+- Hardware result: the logon spinner advanced briefly and then the physical
+  display froze. DWM faulted once with `0xc00001ad` in `udwm.dll` and restarted.
+  The first diagnostics capture had already latched paging poison, completion
+  poison, mailbox poison, one failed TDR recovery at stage 21 with
+  `0xc0000483`, and five firmware-down transitions. A bracketed 30-second idle
+  window changed no counter, confirming that the displayed freeze represented
+  a stopped rendering pipeline rather than merely low cadence.
+- Memory result before the freeze: 31 measured submits declared 7,038,124,032
+  clean bytes and copied 1,379,762,176 shadow bytes. This did not demonstrate a
+  performance win and remained far too conservative.
+- Root cause in this exact build: `agx_bo_unreference` discarded dirty and
+  conservative state when a BO entered Honeykrisp's cache. Reuse established a
+  new identity but retained the existing CPU mapping. Because the map path only
+  marks a BO dirty when it creates a mapping, legal writes through that reused
+  persistent pointer were omitted from the v5 clean set. Stale command,
+  descriptor, or upload data could therefore reach the GPU.
+- Additional defect found before the next build: the every-live-VA retention
+  census has a hard 256-range ceiling while the allocator intentionally leaves
+  guard gaps, so the 257th live BO would fail every later submit. This boot had
+  111 live allocations and did not hit that ceiling, but the contract is not
+  scalable enough to keep.
+- Verdict: reject 0.1.787 as a working optimization, preserve and publish the
+  negative result, and build 0.1.788 on top. Re-mark cached persistent mappings
+  conservative on every logical BO reuse and replace the fixed retention
+  vector with a bounded representation that cannot fail at 257 live BOs.
+- Preserved evidence: `build/gputriage/precise-787/boot1/`.
+
 ## 0.1.786 - accepted optimization: Windows command batching is default
 
 - Date: 2026-08-22

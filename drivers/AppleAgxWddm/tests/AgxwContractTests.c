@@ -1087,6 +1087,11 @@ static void test_submit_private(void)
         struct agxw_submit_read_range ranges[2];
         struct agxw_submit_fence_dependency dependencies[2];
     } v4;
+    struct {
+        struct agxw_submit_private_v5 header;
+        struct agxw_submit_read_range read_ranges[2];
+        struct agxw_submit_read_range clean_ranges[2];
+    } v5;
 
     memset(&s, 0, sizeof(s));
     s.version = AGXW_SUBMIT_PRIVATE_VERSION_V2;
@@ -1138,7 +1143,7 @@ static void test_submit_private(void)
           "a sync count that would overflow 32-bit arithmetic is rejected");
 
     memset(&v3, 0, sizeof(v3));
-    v3.header.base.version = AGXW_SUBMIT_PRIVATE_VERSION;
+    v3.header.base.version = AGXW_SUBMIT_PRIVATE_VERSION_V3;
     v3.header.base.struct_size = (uint32_t)sizeof(v3.header);
     v3.header.base.flags = AGXW_SUBMIT_READ_SET_COMPLETE;
     v3.header.read_range_count = 2u;
@@ -1228,6 +1233,53 @@ static void test_submit_private(void)
     check(agxw_submit_private_validate(
               &v4.header.base, (uint32_t)sizeof(v4)) == -1,
           "version 4 dependency count is bounded");
+
+    memset(&v5, 0, sizeof(v5));
+    v5.header.base.version = AGXW_SUBMIT_PRIVATE_VERSION_V5;
+    v5.header.base.struct_size = (uint32_t)sizeof(v5.header);
+    v5.header.base.flags = AGXW_SUBMIT_READ_SET_COMPLETE |
+                           AGXW_SUBMIT_CLEAN_SET_COMPLETE;
+    v5.header.read_range_count = 2u;
+    v5.header.clean_range_count = 2u;
+    v5.read_ranges[0].gpu_va = UINT64_C(0x1500000000);
+    v5.read_ranges[0].length = UINT64_C(0x10000);
+    v5.read_ranges[1].gpu_va = UINT64_C(0x1500020000);
+    v5.read_ranges[1].length = UINT64_C(0x10000);
+    v5.clean_ranges[0].gpu_va = UINT64_C(0x1500004000);
+    v5.clean_ranges[0].length = UINT64_C(0x4000);
+    v5.clean_ranges[1].gpu_va = UINT64_C(0x1500028000);
+    v5.clean_ranges[1].length = UINT64_C(0x4000);
+    check(agxw_submit_private_validate(
+              &v5.header.base, (uint32_t)sizeof(v5)) == 0,
+          "version 5 independent canonical read and clean sets accepted");
+    check(agxw_submit_private_read_ranges(&v5.header.base) ==
+              &v5.read_ranges[0] &&
+          agxw_submit_private_clean_ranges(&v5.header.base) ==
+              &v5.clean_ranges[0],
+          "version 5 vector layout is read then clean");
+    v5.header.base.flags = AGXW_SUBMIT_READ_SET_COMPLETE;
+    check(agxw_submit_private_validate(
+              &v5.header.base, (uint32_t)sizeof(v5)) == -1,
+          "version 5 missing complete clean set fails closed");
+    v5.header.base.flags = AGXW_SUBMIT_READ_SET_COMPLETE |
+                           AGXW_SUBMIT_CLEAN_SET_COMPLETE;
+    v5.clean_ranges[1].gpu_va = v5.clean_ranges[0].gpu_va;
+    check(agxw_submit_private_validate(
+              &v5.header.base, (uint32_t)sizeof(v5)) == -1,
+          "version 5 overlapping clean ranges rejected");
+    v5.clean_ranges[1].gpu_va = UINT64_C(0x1500040000);
+    check(agxw_submit_private_validate(
+              &v5.header.base, (uint32_t)sizeof(v5)) == -1,
+          "version 5 clean range outside retained read set rejected");
+    v5.clean_ranges[1].gpu_va = UINT64_C(0x1500028000);
+    v5.header.clean_range_count = AGXW_MAX_READ_RANGES_PER_SUBMIT + 1u;
+    check(agxw_submit_private_validate(
+              &v5.header.base, (uint32_t)sizeof(v5)) == -1,
+          "version 5 clean range count is bounded");
+    v5.header.clean_range_count = 2u;
+    check(agxw_submit_private_validate(
+              &v5.header.base, (uint32_t)sizeof(v5) - 1u) == -1,
+          "version 5 truncated clean vector rejected");
 }
 
 static void test_escape(void)

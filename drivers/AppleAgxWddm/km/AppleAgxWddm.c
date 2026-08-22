@@ -764,7 +764,7 @@ static NTSTATUS AgxwAddDevice(const PDEVICE_OBJECT PhysicalDeviceObject,
     adapter->Identity.contract_version = AGXW_CONTRACT_VERSION;
     adapter->Identity.params_blob_size = AGXW_PARAMS_GLOBAL_SIZE;
     adapter->Identity.submit_private_max_version =
-        AGXW_SUBMIT_PRIVATE_VERSION_V4;
+        AGXW_SUBMIT_PRIVATE_VERSION_V5;
 
     *MiniportDeviceContext = adapter;
     return STATUS_SUCCESS;

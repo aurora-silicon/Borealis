@@ -2910,7 +2910,7 @@ NTSTATUS AgxwEnableQueueBackend(PAGXW_ADAPTER Adapter)
         AGXW_APERTURE_SEGMENT_SET;
     Adapter->ContextInfoTemplate.DmaBufferPrivateDataSize =
         (UINT)sizeof(struct agxw_submit_private_v4) +
-        AGXW_MAX_READ_RANGES_PER_SUBMIT *
+        2u * AGXW_MAX_READ_RANGES_PER_SUBMIT *
             (UINT)sizeof(struct agxw_submit_read_range) +
         AGXW_MAX_FENCE_DEPENDENCIES_PER_SUBMIT *
             (UINT)sizeof(struct agxw_submit_fence_dependency) +

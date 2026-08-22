@@ -2737,11 +2737,19 @@ static NTSTATUS AgxwSubmitSyncDeclaredReadSetLocked(
     if (Adapter == NULL || Source == NULL || Private == NULL)
         return STATUS_INVALID_PARAMETER;
     if (Private->version != AGXW_SUBMIT_PRIVATE_VERSION_V3 &&
-        Private->version != AGXW_SUBMIT_PRIVATE_VERSION_V4)
+        Private->version != AGXW_SUBMIT_PRIVATE_VERSION_V4 &&
+        Private->version != AGXW_SUBMIT_PRIVATE_VERSION_V5)
         return STATUS_SUCCESS;
-    read_range_count = agxw_submit_private_read_range_count(Private);
-    ranges = agxw_submit_private_read_ranges(Private);
+    if (Private->version == AGXW_SUBMIT_PRIVATE_VERSION_V5) {
+        read_range_count = agxw_submit_private_clean_range_count(Private);
+        ranges = agxw_submit_private_clean_ranges(Private);
+    } else {
+        read_range_count = agxw_submit_private_read_range_count(Private);
+        ranges = agxw_submit_private_read_ranges(Private);
+    }
     if ((Private->flags & AGXW_SUBMIT_READ_SET_COMPLETE) == 0u ||
+        (Private->version == AGXW_SUBMIT_PRIVATE_VERSION_V5 &&
+         (Private->flags & AGXW_SUBMIT_CLEAN_SET_COMPLETE) == 0u) ||
         read_range_count > AGXW_MAX_READ_RANGES_PER_SUBMIT ||
         (read_range_count != 0u && ranges == NULL))
         return STATUS_INVALID_PARAMETER;
@@ -2919,7 +2927,8 @@ static NTSTATUS AgxwSubmitRetainDeclaredReadSetLocked(
         Backing == NULL)
         return STATUS_INVALID_PARAMETER;
     if (Private->version != AGXW_SUBMIT_PRIVATE_VERSION_V3 &&
-        Private->version != AGXW_SUBMIT_PRIVATE_VERSION_V4)
+        Private->version != AGXW_SUBMIT_PRIVATE_VERSION_V4 &&
+        Private->version != AGXW_SUBMIT_PRIVATE_VERSION_V5)
         return STATUS_SUCCESS;
     read_range_count = agxw_submit_private_read_range_count(Private);
     ranges = agxw_submit_private_read_ranges(Private);
@@ -5006,7 +5015,8 @@ static BOOLEAN AgxwSubmitIsOrderedPacket(
     private_data = (const struct agxw_submit_private *)
         Submit->pDmaBufferPrivateData;
     return private_data->version == AGXW_SUBMIT_PRIVATE_VERSION_V3 ||
-           private_data->version == AGXW_SUBMIT_PRIVATE_VERSION_V4;
+           private_data->version == AGXW_SUBMIT_PRIVATE_VERSION_V4 ||
+           private_data->version == AGXW_SUBMIT_PRIVATE_VERSION_V5;
 }
 
 static NTSTATUS AgxwSubmitFenceDependencyResolveContext(
@@ -5709,9 +5719,13 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
         if (((submit_private->flags &
               AGXW_SUBMIT_WRITE_SET_COMPLETE) == 0u ||
              (submit_private->version != AGXW_SUBMIT_PRIVATE_VERSION_V3 &&
-              submit_private->version != AGXW_SUBMIT_PRIVATE_VERSION_V4) ||
+              submit_private->version != AGXW_SUBMIT_PRIVATE_VERSION_V4 &&
+              submit_private->version != AGXW_SUBMIT_PRIVATE_VERSION_V5) ||
              (submit_private->flags &
-              AGXW_SUBMIT_READ_SET_COMPLETE) == 0u) &&
+              AGXW_SUBMIT_READ_SET_COMPLETE) == 0u ||
+             (submit_private->version == AGXW_SUBMIT_PRIVATE_VERSION_V5 &&
+              (submit_private->flags &
+               AGXW_SUBMIT_CLEAN_SET_COMPLETE) == 0u)) &&
             InterlockedCompareExchange(
                 &adapter->AllocationFallbackInUse, 0, 0) != 0) {
             if (AgxwDiagnosticsCountersEnabled(adapter)) {

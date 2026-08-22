@@ -1,4 +1,4 @@
-# GPU handoff - AppleAgxWddm, as of 0.1.786 (2026-08-22)
+# GPU handoff - AppleAgxWddm, as of 0.1.787 (2026-08-22)
 
 Target: J414s (M2 Pro MacBook Pro), profile `internal-storage`, driver
 `AppleAgxWddm` on `ACPI\NTAS0024`. Unified GPU + display miniport, WDDM 2.1.
@@ -7,9 +7,34 @@ Everything below is measured on hardware unless it says otherwise. Tick values
 are the ARM generic timer at **24 MHz**, so 1 tick = 41.67 ns. Every number in
 this file has been converted for you.
 
-### Current operator state: 0.1.786 submission batching is hardware-tested
+### Current operator state: 0.1.787 is a preserved negative iteration
 
-0.1.786 is installed on the target as `oem348.inf`. Its KMD SHA-256 is
+0.1.787 is installed on the target as `oem306.inf`. Its KMD SHA-256 is
+`16D0B9E0C184900FECF68FE62BEDB9AD6AA755AEBED574167850EB465C041FF2`.
+The deployed Honeykrisp UMD SHA-256 is
+`0F563A4DB9897D02CEDA507E094F9934382F6DDCE3ED1F8F4FF13104696C8CF3`.
+The devnode reports `CM_PROB_NONE` and the service is running, but this build
+is rejected: the logon spinner moved briefly and then the physical display
+froze. DWM faulted once with `0xc00001ad` in `udwm.dll`; diagnostics latched
+paging, completion, and mailbox poison plus one stage-21 TDR recovery failure.
+A bracketed 30-second idle interval changed no counter.
+
+The v5 architecture remains the forward path. It correctly separates complete
+GPU-VA lifetime retention from CPU-dirty cache cleaning and restores detached
+dirty state on a rejected `SubmitCommand`. The defect is in cached BO reuse:
+the logical-lifetime reset clears dirty state while retaining the existing CPU
+mapping, and the map path therefore never republishes whole-BO dirty ownership.
+0.1.788 must re-mark every reused persistent mapping before any client can
+write it. It must also remove v5's independent 256-live-range availability
+ceiling; the guarded VA allocator prevents arbitrary BOs from coalescing.
+
+The failed boot still synchronized 7.04 GB and copied 1.38 GB into shadow
+backing over only 31 measured submits. No performance claim is valid for this
+iteration. Evidence is under `build/gputriage/precise-787/boot1/`.
+
+### Last accepted performance change: 0.1.786 submission batching
+
+0.1.786 was installed on the target as `oem348.inf`. Its KMD SHA-256 is
 `27429D558D37F7D89C8E26580DC667A14439C4796B688F3BF60307C26F9ED81D`.
 The deployed Honeykrisp UMD SHA-256 is
 `2BB6DCE3B22ABC281F375973E59C99CDFB058885FE497093D579D0559A01DEC4`.

@@ -2986,17 +2986,20 @@ _Static_assert(sizeof(struct agxw_sync) == 16, "sizeof agxw_sync");
 #define AGXW_SUBMIT_PRIVATE_VERSION_V2 2u
 #define AGXW_SUBMIT_PRIVATE_VERSION_V3 3u
 #define AGXW_SUBMIT_PRIVATE_VERSION_V4 4u
-/* Version 3 remains the default for clients which do not need the D3D12
- * placement-fence extension. */
-#define AGXW_SUBMIT_PRIVATE_VERSION AGXW_SUBMIT_PRIVATE_VERSION_V3
+#define AGXW_SUBMIT_PRIVATE_VERSION_V5 5u
+/* Version 5 is the Vulkan default.  It keeps version 3's complete lifetime
+ * read set and adds a separate, precise CPU-dirty synchronization set. */
+#define AGXW_SUBMIT_PRIVATE_VERSION AGXW_SUBMIT_PRIVATE_VERSION_V5
 
 /* Version 2 turns the old MBZ word into a bounded capability declaration.
  * The UMD sets this bit only after enumerating every shader/fixed-function GPU
  * output into the command stream's attachment records. */
 #define AGXW_SUBMIT_WRITE_SET_COMPLETE 0x00000001u
 #define AGXW_SUBMIT_READ_SET_COMPLETE  0x00000002u
+#define AGXW_SUBMIT_CLEAN_SET_COMPLETE 0x00000004u
 #define AGXW_SUBMIT_FLAGS_ALL \
-    (AGXW_SUBMIT_WRITE_SET_COMPLETE | AGXW_SUBMIT_READ_SET_COMPLETE)
+    (AGXW_SUBMIT_WRITE_SET_COMPLETE | AGXW_SUBMIT_READ_SET_COMPLETE | \
+     AGXW_SUBMIT_CLEAN_SET_COMPLETE)
 
 /* A version-3 submit names a bounded, canonical superset of every CPU-writable
  * GPU range which firmware may read.  Publishing mapped BOs whole is legal and
@@ -3045,6 +3048,27 @@ struct agxw_submit_private_v3 {
     uint32_t read_range_count;
     uint32_t reserved;
     /* struct agxw_submit_read_range read_ranges[read_range_count]; */
+    /* struct agxw_sync syncs[base.in_sync_count + base.out_sync_count]; */
+};
+
+/* Version 5 separates two properties which version 3 conservatively folded
+ * together:
+ *
+ *   read_ranges  retain every possibly referenced backing page until the
+ *                submission retires;
+ *   clean_ranges name only CPU-dirty bytes which require the host-to-device
+ *                cache/shadow ownership handoff before this submission.
+ *
+ * Both vectors are independently canonical.  The complete read vector comes
+ * first, followed immediately by the complete clean vector and then any
+ * legacy agxw_sync records.  A producer which cannot prove a precise clean
+ * set publishes read_ranges again as clean_ranges. */
+struct agxw_submit_private_v5 {
+    struct agxw_submit_private base;
+    uint32_t read_range_count;
+    uint32_t clean_range_count;
+    /* struct agxw_submit_read_range read_ranges[read_range_count]; */
+    /* struct agxw_submit_read_range clean_ranges[clean_range_count]; */
     /* struct agxw_sync syncs[base.in_sync_count + base.out_sync_count]; */
 };
 
@@ -3103,6 +3127,12 @@ _Static_assert(offsetof(struct agxw_submit_private_v3, reserved) == 28,
                "submit_v3.reserved");
 _Static_assert(sizeof(struct agxw_submit_private_v3) == 32,
                "sizeof submit_private_v3");
+_Static_assert(offsetof(struct agxw_submit_private_v5, read_range_count) == 24,
+               "submit_v5.read_range_count");
+_Static_assert(offsetof(struct agxw_submit_private_v5, clean_range_count) == 28,
+               "submit_v5.clean_range_count");
+_Static_assert(sizeof(struct agxw_submit_private_v5) == 32,
+               "sizeof submit_private_v5");
 _Static_assert(offsetof(struct agxw_submit_fence_dependency,
                         current_gpu_va) == 0,
                "fence_dependency.current_gpu_va");
@@ -3263,7 +3293,8 @@ agxw_submit_private_read_ranges(const struct agxw_submit_private *submit)
 {
     if (submit == NULL ||
         (submit->version != AGXW_SUBMIT_PRIVATE_VERSION_V3 &&
-         submit->version != AGXW_SUBMIT_PRIVATE_VERSION_V4) ||
+         submit->version != AGXW_SUBMIT_PRIVATE_VERSION_V4 &&
+         submit->version != AGXW_SUBMIT_PRIVATE_VERSION_V5) ||
         submit->struct_size < sizeof(struct agxw_submit_private_v3))
         return NULL;
     return (const struct agxw_submit_read_range *)
@@ -3282,7 +3313,36 @@ agxw_submit_private_read_range_count(
     if (submit->version == AGXW_SUBMIT_PRIVATE_VERSION_V4 &&
         submit->struct_size == sizeof(struct agxw_submit_private_v4))
         return ((const struct agxw_submit_private_v4 *)submit)->read_range_count;
+    if (submit->version == AGXW_SUBMIT_PRIVATE_VERSION_V5 &&
+        submit->struct_size == sizeof(struct agxw_submit_private_v5))
+        return ((const struct agxw_submit_private_v5 *)submit)->read_range_count;
     return 0u;
+}
+
+static inline uint32_t
+agxw_submit_private_clean_range_count(
+    const struct agxw_submit_private *submit)
+{
+    if (submit == NULL ||
+        submit->version != AGXW_SUBMIT_PRIVATE_VERSION_V5 ||
+        submit->struct_size != sizeof(struct agxw_submit_private_v5))
+        return 0u;
+    return ((const struct agxw_submit_private_v5 *)submit)->clean_range_count;
+}
+
+static inline const struct agxw_submit_read_range *
+agxw_submit_private_clean_ranges(const struct agxw_submit_private *submit)
+{
+    const struct agxw_submit_read_range *ranges;
+
+    if (submit == NULL ||
+        submit->version != AGXW_SUBMIT_PRIVATE_VERSION_V5 ||
+        submit->struct_size != sizeof(struct agxw_submit_private_v5))
+        return NULL;
+    ranges = agxw_submit_private_read_ranges(submit);
+    if (ranges == NULL)
+        return NULL;
+    return ranges + agxw_submit_private_read_range_count(submit);
 }
 
 static inline const struct agxw_submit_fence_dependency *

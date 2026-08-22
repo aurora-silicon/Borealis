@@ -360,10 +360,12 @@ int agxw_submit_private_validate(const struct agxw_submit_private *submit,
 {
     uint64_t total_syncs;
     uint64_t read_range_bytes = 0;
+    uint64_t clean_range_bytes = 0;
     uint64_t fence_dependency_bytes = 0;
     uint64_t sync_bytes;
     uint64_t needed;
     uint32_t read_range_count = 0;
+    uint32_t clean_range_count = 0;
     uint32_t fence_dependency_count = 0;
 
     if (submit == NULL) {
@@ -375,7 +377,8 @@ int agxw_submit_private_validate(const struct agxw_submit_private *submit,
     if (submit->version != AGXW_SUBMIT_PRIVATE_VERSION_V1 &&
         submit->version != AGXW_SUBMIT_PRIVATE_VERSION_V2 &&
         submit->version != AGXW_SUBMIT_PRIVATE_VERSION_V3 &&
-        submit->version != AGXW_SUBMIT_PRIVATE_VERSION_V4) {
+        submit->version != AGXW_SUBMIT_PRIVATE_VERSION_V4 &&
+        submit->version != AGXW_SUBMIT_PRIVATE_VERSION_V5) {
         return -1;
     }
     if (submit->struct_size < sizeof(struct agxw_submit_private) ||
@@ -389,11 +392,19 @@ int agxw_submit_private_validate(const struct agxw_submit_private *submit,
         ((submit->version == AGXW_SUBMIT_PRIVATE_VERSION_V3 ||
           submit->version == AGXW_SUBMIT_PRIVATE_VERSION_V4) &&
          ((submit->flags & ~AGXW_SUBMIT_FLAGS_ALL) != 0 ||
-          (submit->flags & AGXW_SUBMIT_READ_SET_COMPLETE) == 0))) {
+          (submit->flags & AGXW_SUBMIT_READ_SET_COMPLETE) == 0 ||
+          (submit->flags & AGXW_SUBMIT_CLEAN_SET_COMPLETE) != 0)) ||
+        (submit->version == AGXW_SUBMIT_PRIVATE_VERSION_V5 &&
+         ((submit->flags & ~AGXW_SUBMIT_FLAGS_ALL) != 0 ||
+          (submit->flags & (AGXW_SUBMIT_READ_SET_COMPLETE |
+                            AGXW_SUBMIT_CLEAN_SET_COMPLETE)) !=
+              (AGXW_SUBMIT_READ_SET_COMPLETE |
+               AGXW_SUBMIT_CLEAN_SET_COMPLETE)))) {
         return -1;
     }
     if (submit->version == AGXW_SUBMIT_PRIVATE_VERSION_V3 ||
-        submit->version == AGXW_SUBMIT_PRIVATE_VERSION_V4) {
+        submit->version == AGXW_SUBMIT_PRIVATE_VERSION_V4 ||
+        submit->version == AGXW_SUBMIT_PRIVATE_VERSION_V5) {
         const struct agxw_submit_read_range *ranges;
         uint64_t previous_end = 0;
         uint32_t index;
@@ -407,7 +418,7 @@ int agxw_submit_private_validate(const struct agxw_submit_private *submit,
             if (v3->reserved != 0u)
                 return -1;
             read_range_count = v3->read_range_count;
-        } else {
+        } else if (submit->version == AGXW_SUBMIT_PRIVATE_VERSION_V4) {
             const struct agxw_submit_private_v4 *v4;
 
             if (submit->struct_size != sizeof(*v4))
@@ -417,8 +428,17 @@ int agxw_submit_private_validate(const struct agxw_submit_private *submit,
                 return -1;
             read_range_count = v4->read_range_count;
             fence_dependency_count = v4->fence_dependency_count;
+        } else {
+            const struct agxw_submit_private_v5 *v5;
+
+            if (submit->struct_size != sizeof(*v5))
+                return -1;
+            v5 = (const struct agxw_submit_private_v5 *)submit;
+            read_range_count = v5->read_range_count;
+            clean_range_count = v5->clean_range_count;
         }
         if (read_range_count > AGXW_MAX_READ_RANGES_PER_SUBMIT ||
+            clean_range_count > AGXW_MAX_READ_RANGES_PER_SUBMIT ||
             fence_dependency_count >
                 AGXW_MAX_FENCE_DEPENDENCIES_PER_SUBMIT)
             return -1;
@@ -441,6 +461,51 @@ int agxw_submit_private_validate(const struct agxw_submit_private *submit,
                 (index != 0u && ranges[index].gpu_va < previous_end))
                 return -1;
             previous_end = end;
+        }
+        if (submit->version == AGXW_SUBMIT_PRIVATE_VERSION_V5) {
+            const struct agxw_submit_read_range *clean_ranges =
+                agxw_submit_private_clean_ranges(submit);
+            uint32_t read_index = 0u;
+
+            clean_range_bytes =
+                (uint64_t)clean_range_count *
+                sizeof(struct agxw_submit_read_range);
+            if ((uint64_t)submit->struct_size + read_range_bytes +
+                    clean_range_bytes > blob_size ||
+                (clean_range_count != 0u && clean_ranges == NULL))
+                return -1;
+            previous_end = 0u;
+            for (index = 0u; index < clean_range_count; index++) {
+                uint64_t end;
+
+                if (clean_ranges[index].length == 0u ||
+                    clean_ranges[index].gpu_va >
+                        UINT64_MAX - clean_ranges[index].length)
+                    return -1;
+                end = clean_ranges[index].gpu_va +
+                      clean_ranges[index].length;
+                if (!agxw_va_range_is_user(
+                        clean_ranges[index].gpu_va,
+                        clean_ranges[index].length) ||
+                    (index != 0u &&
+                     clean_ranges[index].gpu_va < previous_end))
+                    return -1;
+                while (read_index < read_range_count &&
+                       ranges[read_index].gpu_va +
+                               ranges[read_index].length <=
+                           clean_ranges[index].gpu_va)
+                    read_index++;
+                /* A clean-only page has no submission lifetime owner.  Make
+                 * the optimization prove that every synchronized byte is
+                 * also in the complete retained read set. */
+                if (read_index == read_range_count ||
+                    clean_ranges[index].gpu_va <
+                        ranges[read_index].gpu_va ||
+                    end > ranges[read_index].gpu_va +
+                              ranges[read_index].length)
+                    return -1;
+                previous_end = end;
+            }
         }
         if (submit->version == AGXW_SUBMIT_PRIVATE_VERSION_V4) {
             const struct agxw_submit_fence_dependency *dependencies;
@@ -495,7 +560,7 @@ int agxw_submit_private_validate(const struct agxw_submit_private *submit,
     }
     sync_bytes = total_syncs * sizeof(struct agxw_sync);
     needed = (uint64_t)submit->struct_size + read_range_bytes +
-             fence_dependency_bytes + sync_bytes;
+             clean_range_bytes + fence_dependency_bytes + sync_bytes;
     if (needed > (uint64_t)blob_size) {
         return -1;
     }
