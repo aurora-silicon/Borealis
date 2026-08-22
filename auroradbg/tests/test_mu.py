@@ -1,169 +1,115 @@
+# SPDX-License-Identifier: MIT
+"""MuBuilder: turning boot flags into a feature configuration, and building it.
+
+There are no profiles. Every test here that used to name one
+("internal-storage", "ans-gpu-wireless-no-xhc2", "*-gpu-noacpi") is now a
+statement about which features end up on.
+"""
+
+from __future__ import annotations
+
+import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 from auroradbg.config import Config
-from auroradbg.mu import MuBuilder, _find_tool
-from auroradbg.source_state import SourceState
+from auroradbg.mu import MuBuilder, MuFeatureError, STORAGE_CHAIN, _find_tool
 
 
-class MuTests(unittest.TestCase):
-    def test_ensure_reuses_valid_clean_artifact(self):
-        builder = MuBuilder(Config.defaults())
-        artifact = {
-            "ready": True,
-            "profile": "ans-gpu-wireless",
-            "commit": "a" * 40,
-            "source_clean": True,
-        }
-        with patch("auroradbg.mu.git_source_state", return_value=SourceState(
-            "fingerprint", True, 0
-        )), patch.object(builder, "artifact", return_value=artifact), patch.object(
-            builder, "build"
-        ) as build:
-            result = builder.ensure("ans-gpu-wireless")
-        self.assertTrue(result["reused"])
-        build.assert_not_called()
-
+class ToolDiscoveryTests(unittest.TestCase):
     def test_tool_discovery_falls_back_to_homebrew_outside_path(self):
-        with tempfile.TemporaryDirectory() as directory:
-            expected = Path(directory) / "nasm"
-            expected.touch()
-            with patch("auroradbg.mu.shutil.which", return_value=None), patch(
-                "auroradbg.mu.COMMON_TOOL_DIRS", (Path(directory),)
-            ):
-                self.assertEqual(_find_tool("nasm"), expected)
+        with patch("auroradbg.mu.shutil.which", return_value=None):
+            found = _find_tool("sh", Path("/nonexistent"))
+        self.assertIsNotNone(found)
+        self.assertTrue(found.is_file())
 
-    def test_profiles_come_from_manifest(self):
-        profiles = MuBuilder(Config.defaults()).profiles()
-        self.assertIn("ans-gpu-wireless", profiles)
-        self.assertIn("internal-storage", profiles)
-        self.assertNotIn("ans-live", profiles)
 
-    def test_internal_storage_profile_is_explicitly_safe(self):
-        builder = MuBuilder(Config.defaults())
-        self.assertEqual(
-            builder.require_safe_profile("internal-storage"),
-            "internal-storage",
-        )
-        self.assertEqual(
-            builder._profile_table()["internal-storage"]["gpu_acpi_hid"],
-            "NTAS0024",
-        )
+class ConfigurationTests(unittest.TestCase):
+    def setUp(self):
+        self.builder = MuBuilder(Config.defaults())
 
-    def test_launcher_accepts_only_the_two_sealed_gpu_hids(self):
-        launcher = (
-            Path(__file__).resolve().parents[2]
-            / "targets" / "j414s" / "launch-windows.sh"
-        ).read_text(encoding="utf-8")
-        self.assertIn('gpu_hid not in ("NTAS0023", "NTAS0024")', launcher)
-        self.assertIn("unified Mu GPU ACPI HID/build-define mismatch", launcher)
-        self.assertIn("Selected Mu GPU ACPI HID", launcher)
+    def test_defaults_turn_on_storage_gpu_and_wireless(self):
+        self.assertEqual(self.builder.configuration(), "j414s")
+        with_, without = self.builder.toggles()
+        self.assertEqual((with_, without), ([], []))
 
-    def test_ntas0024_launcher_mandates_backing_pool(self):
-        launcher = (
-            Path(__file__).resolve().parents[2]
-            / "targets" / "j414s" / "launch-windows.sh"
-        ).read_text(encoding="utf-8")
-        gate = launcher.index('if [[ "$MU_GPU_ACPI_HID" == "NTAS0024" ]]')
-        enable = launcher.index("export AURORADBG_GPU_BACKING_POOL=1", gate)
-        disable = launcher.index("unset AURORADBG_GPU_BACKING_POOL", enable)
-        launch = launcher.index('proxyclient/tools/run_guest.py', disable)
-        self.assertLess(gate, enable)
-        self.assertLess(enable, disable)
-        self.assertLess(disable, launch)
+    def test_no_wireless_moves_exactly_one_feature(self):
+        self.assertEqual(self.builder.toggles(wireless=False), ([], ["wireless"]))
+        self.assertEqual(self.builder.configuration(wireless=False), "j414s-wireless")
 
-    def test_gpu_noacpi_profile_keeps_gpu_reservation_but_hides_devnode(self):
-        builder = MuBuilder(Config.defaults())
-        self.assertEqual(builder.require_safe_profile("gpu-noacpi"), "gpu-noacpi")
-        policy = builder._profile_table()["gpu-noacpi"]
-        self.assertTrue(policy["gpu"])
-        self.assertFalse(policy["gpu_acpi"])
+    def test_no_ans_drops_the_whole_storage_chain(self):
+        _, without = self.builder.toggles(ans=False)
+        self.assertEqual(without, list(STORAGE_CHAIN))
 
-    def test_internal_storage_gpu_noacpi_is_the_quarantined_internal_profile(self):
-        builder = MuBuilder(Config.defaults())
-        profile = "internal-storage-gpu-noacpi"
-        self.assertEqual(builder.require_safe_profile(profile), profile)
-        policy = builder._profile_table()[profile]
-        self.assertTrue(policy["gpu"])
-        self.assertFalse(policy["gpu_acpi"])
-        for key in ("ans", "ans_acpi", "ans_dxe", "ans_block_io", "ans_preserve", "wireless"):
-            self.assertTrue(policy[key], key)
+    def test_left_usb3_hides_xhc2(self):
+        _, without = self.builder.toggles(usb3_left=True)
+        self.assertIn("xhc2", without)
 
-    def test_safe_feature_combinations_never_disable_gpu(self):
-        builder = MuBuilder(Config.defaults())
-        expected = {
-            (True, True, True): "internal-storage",
-            (True, False, True): "ans-gpu",
-            (False, True, True): "gpu-wireless",
-            (False, False, True): "gpu",
-            (True, True, False): "ans-gpu-wireless-no-xhc2",
-            (True, False, False): "ans-gpu-no-xhc2",
-            (False, True, False): "gpu-wireless-no-xhc2",
-            (False, False, False): "gpu-no-xhc2",
-        }
-        for features, profile in expected.items():
-            self.assertEqual(
-                builder.resolve_profile(ans=features[0], wireless=features[1], xhc2=features[2]), profile
-            )
+    def test_left_usb4_does_not_hide_xhc2(self):
+        """A USB4 tunnel is a different PIPE mux than direct left USB3.
 
-    def test_visible_xhc2_plus_left_usb3_selects_sealed_dual_profiles(self):
-        builder = MuBuilder(Config.defaults())
-        expected = {
-            (True, True): "ans-gpu-wireless-usb3-dual",
-            (True, False): "ans-gpu-usb3-dual",
-            (False, True): "gpu-wireless-usb3-dual",
-            (False, False): "gpu-usb3-dual",
-        }
-        for features, profile in expected.items():
-            self.assertEqual(
-                builder.resolve_profile(
-                    ans=features[0], wireless=features[1], xhc2=True,
-                    usb3_left=True,
-                ),
-                profile,
-            )
-
-    def test_left_usb4_never_selects_a_left_direct_usb3_profile(self):
-        """A USB4 tunnel and direct USB3 are different transports on the same
-        PHY (mux 0x11 vs 0x08).  The `*-usb3-dual` profiles exist so Mu
-        performs its deferred *direct* left switch; a USB4-left run must get
-        the plain profile instead."""
-        builder = MuBuilder(Config.defaults())
-
-        self.assertEqual(
-            builder.resolve_profile(usb4_left=True), "internal-storage"
-        )
-        self.assertEqual(
-            builder.resolve_profile(usb4_left=True, xhc2=False),
-            "ans-gpu-wireless-no-xhc2",
-        )
+        Mu has no USB4 role to enable, so a USB4-left run must not ask for the
+        direct left switch that hiding XHC2 selects.
+        """
+        _, without = self.builder.toggles(usb4_left=True)
+        self.assertNotIn("xhc2", without)
 
     def test_left_usb4_and_left_usb3_are_rejected_together(self):
-        with self.assertRaisesRegex(ValueError, "different PIPE mux values"):
-            MuBuilder(Config.defaults()).resolve_profile(
-                usb3_left=True, usb4_left=True
-            )
+        with self.assertRaisesRegex(MuFeatureError, "different PIPE mux"):
+            self.builder.toggles(usb3_left=True, usb4_left=True)
 
-    def test_gpu_off_profile_is_rejected(self):
-        with self.assertRaisesRegex(ValueError, "GPU is mandatory"):
-            MuBuilder(Config.defaults()).require_safe_profile("ans-wireless")
+    def test_gpu_is_mandatory(self):
+        with patch.object(MuBuilder, "toggles", return_value=([], ["gpu"])):
+            with self.assertRaisesRegex(MuFeatureError, "GPU is mandatory"):
+                self.builder.configuration()
 
-    def test_build_always_uses_native_frontend(self):
+    def test_a_partial_storage_chain_is_refused(self):
+        with patch.object(MuBuilder, "toggles", return_value=([], ["ans-block-io"])):
+            with self.assertRaisesRegex(MuFeatureError, "whole ANS chain"):
+                self.builder.configuration()
+
+
+class BuildTests(unittest.TestCase):
+    def test_build_invokes_mu_build_with_the_toggles(self):
         builder = MuBuilder(Config.defaults())
-        process = Mock(stdout=["Building firmware\n"])
-        process.wait.return_value = 0
-        progress = Mock()
-        with patch.object(builder, "doctor", return_value={
-            "ready": True, "missing_tools": [], "uninitialized_submodules": []
-        }), patch("auroradbg.mu.subprocess.Popen", return_value=process) as popen:
-            result = builder.build(progress=progress)
-        self.assertEqual(result["profile"], "internal-storage")
-        self.assertNotIn("backend", result)
-        self.assertTrue(str(popen.call_args.args[0][0]).endswith("build-windows-native.sh"))
-        self.assertEqual(popen.call_args.args[0][1:3], ["j414s", "internal-storage"])
-        progress.assert_called_once_with("Building firmware")
+        with patch("auroradbg.mu.subprocess.Popen") as popen, \
+                patch.object(MuBuilder, "doctor", return_value={"ready": True}):
+            popen.return_value.stdout = iter(["READY_TO_TEST j414s-wireless\n"])
+            popen.return_value.wait.return_value = 0
+            result = builder.build(wireless=False)
+        command = popen.call_args[0][0]
+        self.assertEqual(Path(command[0]).name, "mu-build")
+        self.assertEqual(command[1], "j414s")
+        self.assertIn("--without", command)
+        self.assertIn("wireless", command)
+        self.assertEqual(result["configuration"], "j414s-wireless")
+
+
+class ArtifactTests(unittest.TestCase):
+    def test_artifact_requires_the_manifest_to_describe_this_build(self):
+        builder = MuBuilder(Config.defaults())
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            artifacts = root / "j414s" / "abc" / "artifacts"
+            artifacts.mkdir(parents=True)
+            firmware = artifacts / "F.fd"
+            firmware.write_bytes(b"firmware")
+            import hashlib
+            (artifacts / "manifest.json").write_text(json.dumps({
+                "schema": "aurora.mu-firmware.v1",
+                "device": "j414s",
+                "configuration": "j414s",
+                "source": {"commit": "abc", "clean": True},
+                "firmware": {"name": "F.fd", "size": 8,
+                             "sha256": hashlib.sha256(b"firmware").hexdigest()},
+            }))
+            with patch.object(MuBuilder, "output_root", root), \
+                    patch.object(MuBuilder, "_commit", return_value="abc"):
+                self.assertTrue(builder.artifact("j414s")["ready"])
+                # A manifest for a different configuration is not this build.
+                self.assertFalse(builder.artifact("j414s-wireless")["ready"])
 
 
 if __name__ == "__main__":

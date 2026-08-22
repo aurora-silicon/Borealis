@@ -14,7 +14,7 @@ class BootChainloadRetryTests(unittest.TestCase):
     @staticmethod
     def spec() -> BootStartSpec:
         return BootStartSpec(
-            profile="internal-storage",
+            configuration="internal-storage",
             usb3_right=True,
             usb3_left=False,
             usb4_left=False,
@@ -47,10 +47,10 @@ class BootChainloadRetryTests(unittest.TestCase):
         spec = self.spec()
 
         with self.assertRaises(FrozenInstanceError):
-            spec.profile = "different"
+            spec.configuration = "different"
 
         self.assertEqual(spec.public(), {
-            "profile": "internal-storage",
+            "configuration": "internal-storage",
             "usb3_right": True,
             "usb3_left": False,
             "usb4_left": False,

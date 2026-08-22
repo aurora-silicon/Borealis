@@ -568,7 +568,7 @@ class AuroraService:
             requested_m1n1, requested_mu = self._requested_boot_artifacts(params)
             winpe_image, winpe_image_sha256 = self._requested_winpe_image(params)
             active = self.boot.matching_active_start(
-                self._safe_profile(params),
+                self._configuration(params),
                 m1n1_artifacts=requested_m1n1,
                 mu_artifacts=requested_mu,
                 winpe_image=winpe_image,
@@ -754,10 +754,10 @@ class AuroraService:
         if method == "mu.profiles": return self.mu.profiles()
         if method == "mu.doctor": return self.mu.doctor()
         if method == "mu.build":
-            profile = self._safe_profile(params)
+            configuration = self._configuration(params)
             progress_id = params.get("progress_id")
             return self.mu.ensure(
-                profile,
+                configuration,
                 force=params.get("force_build", False),
                 progress=lambda message: self._build_progress(progress_id, "mu", message),
             )
@@ -766,7 +766,7 @@ class AuroraService:
             m1n1_artifacts, mu_artifacts = self._requested_boot_artifacts(params)
             winpe_image, winpe_image_sha256 = self._requested_winpe_image(params)
             return self.boot.validate(
-                self._safe_profile(params),
+                self._configuration(params),
                 m1n1_artifacts=m1n1_artifacts,
                 mu_artifacts=mu_artifacts,
                 winpe_image=winpe_image,
@@ -778,7 +778,7 @@ class AuroraService:
             )
         if method == "boot.prepare":
             return self._prepare_boot(
-                self._safe_profile(params), params.get("jobs"), params.get("progress_id"),
+                self._configuration(params), params.get("jobs"), params.get("progress_id"),
                 force=params.get("force_build", False),
                 usb3_right=params.get("usb3_right"),
                 usb3_left=params.get("usb3_left", False),
@@ -794,7 +794,7 @@ class AuroraService:
             self.serial.mark_guest_unavailable("boot-started")
             winpe_image, winpe_image_sha256 = self._requested_winpe_image(params)
             return self.boot.start(
-                self._safe_profile(params),
+                self._configuration(params),
                 m1n1_artifacts=m1n1_artifacts,
                 mu_artifacts=mu_artifacts,
                 winpe_image=winpe_image,
@@ -805,9 +805,9 @@ class AuroraService:
                 gpu_initdata=params.get("gpu_initdata", False),
             )
         if method == "boot.run":
-            profile = self._safe_profile(params)
+            configuration = self._configuration(params)
             prepared = self._prepare_boot(
-                profile, params.get("jobs"), params.get("progress_id"),
+                configuration, params.get("jobs"), params.get("progress_id"),
                 force=params.get("force_build", False),
                 usb3_right=params.get("usb3_right"),
                 usb3_left=params.get("usb3_left", False),
@@ -823,7 +823,7 @@ class AuroraService:
             return {
                 "prepare": prepared,
                 "boot": self.boot.start(
-                    profile,
+                    configuration,
                     usb3_right=params.get("usb3_right"),
                     usb3_left=params.get("usb3_left", False),
                     usb4_left=params.get("usb4_left", False),
@@ -933,7 +933,7 @@ class AuroraService:
                             {
                                 "host": endpoint.get("host"),
                                 "port": endpoint.get("port"),
-                                "profile": boot.get("profile"),
+                                "configuration": boot.get("configuration"),
                             },
                             level="info",
                         )
@@ -1652,10 +1652,17 @@ class AuroraService:
             "m1n1": reconnected,
         }
 
-    def _safe_profile(self, params: dict) -> str:
-        if params.get("profile") is not None:
-            return self.mu.require_safe_profile(params["profile"])
-        return self.mu.resolve_profile(
+    def _configuration(self, params: dict) -> str:
+        """The feature configuration this request asks for.
+
+        An explicit --configuration is taken as given; otherwise it is derived
+        from the port flags. usb4_left is forwarded because it is a real input:
+        a USB4 tunnel and direct left USB3 are different PIPE mux values, and
+        MuBuilder refuses the pair.
+        """
+        if params.get("configuration") is not None:
+            return params["configuration"]
+        return self.mu.configuration(
             ans=params.get("ans", True), wireless=params.get("wireless", True),
             xhc2=params.get("xhc2", True),
             usb3_left=params.get("usb3_left", False),
@@ -1670,7 +1677,7 @@ class AuroraService:
 
     def _prepare_boot(
         self,
-        profile: str,
+        configuration: str,
         jobs: int | None = None,
         progress_id: str | None = None,
         *,
@@ -1685,7 +1692,7 @@ class AuroraService:
         if requested_m1n1 is not None:
             self._build_progress(progress_id, "boot", "Validating exact pinned artifacts")
             validation = self.boot.validate(
-                profile,
+                configuration,
                 m1n1_artifacts=requested_m1n1,
                 mu_artifacts=requested_mu,
                 usb3_right=usb3_right,
@@ -1700,9 +1707,9 @@ class AuroraService:
                 "m1n1": {"reused": True, "artifact": {"path": str(requested_m1n1)}},
                 "validation": validation,
             }
-        self._build_progress(progress_id, "mu", f"Checking native Mu profile {profile}")
+        self._build_progress(progress_id, "mu", f"Checking native Mu configuration {configuration}")
         mu = self.mu.ensure(
-            profile,
+            configuration,
             force=force,
             progress=lambda message: self._build_progress(progress_id, "mu", message),
         )
@@ -1716,7 +1723,7 @@ class AuroraService:
         )
         self._build_progress(progress_id, "boot", "Validating boot artifact contract")
         validation = self.boot.validate(
-            profile,
+            configuration,
             m1n1_artifacts=Path(m1n1["artifact"]["path"]),
             mu_artifacts=Path(mu["artifact"]["path"]),
             usb3_right=usb3_right,

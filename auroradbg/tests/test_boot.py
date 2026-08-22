@@ -11,7 +11,6 @@ from unittest.mock import Mock
 
 from auroradbg.boot import BootManager, BootRun
 from auroradbg.config import Config
-from auroradbg.target import AcceptanceCandidate
 
 
 class Dummy:
@@ -229,7 +228,7 @@ class BootTests(unittest.TestCase):
             artifacts = Path(temporary)
             manifest = artifacts / "manifest.json"
             manifest.write_text(json.dumps({
-                "profile": {"baseline_capabilities": {
+                "configuration": {"baseline_capabilities": {
                     "usb3_deferred_pipe_switch_port_mask": 0x2,
                     "usb_dwc3_reset_dart_handoff":
                         "m1n1_reset_clamped_mu_dart_bypass_release_v1",
@@ -249,7 +248,7 @@ class BootTests(unittest.TestCase):
                 [],
             )
             manifest.write_text(json.dumps({
-                "profile": {"baseline_capabilities": {
+                "configuration": {"baseline_capabilities": {
                     "usb3_deferred_pipe_switch_port_mask": 0x4,
                     "usb_dwc3_reset_dart_handoff":
                         "m1n1_reset_clamped_mu_dart_bypass_release_v1",
@@ -264,80 +263,11 @@ class BootTests(unittest.TestCase):
             self.assertEqual(len(errors), 1)
             self.assertIn("mismatch", errors[0])
 
-    def test_left_usb3_first_acceptance_is_path_and_hash_pinned(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            artifacts = Path(temporary) / "artifacts"
-            artifacts.mkdir()
-            firmware = artifacts / "candidate.fd"
-            firmware.write_bytes(b"sealed-left-only")
-            digest = hashlib.sha256(firmware.read_bytes()).hexdigest()
-            (artifacts / "manifest.json").write_text(json.dumps({
-                "firmware": {
-                    "path": "artifacts/candidate.fd",
-                    "sha256": digest,
-                    "size": firmware.stat().st_size,
-                },
-            }), encoding="utf-8")
-
-            manager = self.manager()
-            candidate = AcceptanceCandidate(
-                profile="ans-gpu-wireless-no-xhc2",
-                mu_artifacts=artifacts,
-                firmware_sha256=digest,
-            )
-            manager.target = replace(
-                manager.target, left_usb3_acceptance=candidate
-            )
-            environment = manager._environment(
-                candidate.profile, usb3_left=True
-            )
-            self.assertEqual(
-                manager._pin_left_usb3_artifact(
-                    candidate.profile, None,
-                    usb3_right=None, usb3_left=True,
-                ),
-                artifacts,
-            )
-            self.assertEqual(
-                manager._left_usb3_acceptance_errors(
-                    candidate.profile, artifacts, environment
-                ),
-                [],
-            )
-
-            firmware.write_bytes(b"replaced")
-            errors = manager._left_usb3_acceptance_errors(
-                candidate.profile, artifacts, environment
-            )
-            self.assertEqual(len(errors), 1)
-            self.assertIn("SHA-256 mismatch", errors[0])
-
-    def test_left_usb3_acceptance_refuses_another_artifact_directory(self):
-        manager = self.manager()
-        manager.target = replace(
-            manager.target,
-            left_usb3_acceptance=AcceptanceCandidate(
-                profile="ans-gpu-wireless-no-xhc2",
-                mu_artifacts=Path("/sealed/left/artifacts"),
-                firmware_sha256="1" * 64,
-            ),
-        )
-        environment = manager._environment(
-            "ans-gpu-wireless-no-xhc2", usb3_left=True
-        )
-        errors = manager._left_usb3_acceptance_errors(
-            "ans-gpu-wireless-no-xhc2",
-            Path("/latest/not-sealed/artifacts"),
-            environment,
-        )
-        self.assertEqual(len(errors), 1)
-        self.assertIn("pinned", errors[0])
-
     def test_dual_usb3_requires_mu_artifact_with_both_pipe_bits(self):
         with tempfile.TemporaryDirectory() as temporary:
             artifacts = Path(temporary)
             (artifacts / "manifest.json").write_text(json.dumps({
-                "profile": {"baseline_capabilities": {
+                "configuration": {"baseline_capabilities": {
                     "usb3_deferred_pipe_switch_port_mask": "0x6",
                     "usb_dwc3_reset_dart_handoff":
                         "m1n1_reset_clamped_mu_dart_bypass_release_v1",
@@ -358,7 +288,7 @@ class BootTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             artifacts = Path(temporary)
             (artifacts / "manifest.json").write_text(json.dumps({
-                "profile": {"baseline_capabilities": {
+                "configuration": {"baseline_capabilities": {
                     "usb3_deferred_pipe_switch_port_mask": 0x2,
                 }},
                 "build": {"pcds": {

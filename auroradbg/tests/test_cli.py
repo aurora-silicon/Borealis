@@ -62,7 +62,7 @@ class CliDefaultsTests(unittest.TestCase):
 
     def test_explicit_internal_storage_profile_reaches_service(self):
         args = build_parser().parse_args([
-            "boot", "validate", "--profile", "internal-storage"
+            "boot", "validate", "--configuration", "internal-storage"
         ])
         client = Mock()
         client.request.return_value = {"valid": True}
@@ -70,7 +70,7 @@ class CliDefaultsTests(unittest.TestCase):
         execute(args, client)
 
         _, params = client.request.call_args.args
-        self.assertEqual(params["profile"], "internal-storage")
+        self.assertEqual(params["configuration"], "internal-storage")
 
     def test_boot_windows_rebuild_is_explicit(self):
         normal = build_parser().parse_args(["boot", "windows"])
@@ -106,7 +106,7 @@ class CliDefaultsTests(unittest.TestCase):
 
     def test_boot_gpu_initdata_opt_in_reaches_rpc(self):
         args = build_parser().parse_args([
-            "boot", "start", "--profile", "internal-storage",
+            "boot", "start", "--configuration", "internal-storage",
             "--gpu-initdata",
         ])
         client = Mock()
@@ -120,7 +120,7 @@ class CliDefaultsTests(unittest.TestCase):
 
     def test_boot_gpu_initdata_defaults_on(self):
         args = build_parser().parse_args([
-            "boot", "validate", "--profile", "internal-storage",
+            "boot", "validate", "--configuration", "internal-storage",
         ])
         client = Mock()
         client.request.return_value = {"valid": True}
@@ -173,7 +173,7 @@ class CliDefaultsTests(unittest.TestCase):
         client = Mock()
         client.request.return_value = {"valid": True}
         args = build_parser().parse_args([
-            "boot", "validate", "--profile", "internal-storage",
+            "boot", "validate", "--configuration", "internal-storage",
             "--m1n1-artifacts", "/sealed/m1n1/artifacts",
             "--mu-artifacts", "/sealed/mu/artifacts",
         ])

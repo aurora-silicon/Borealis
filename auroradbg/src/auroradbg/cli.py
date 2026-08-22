@@ -81,8 +81,8 @@ def _add_call_arguments(parser):
 
 def _add_feature_flags(parser, *, boot=False):
     parser.add_argument(
-        "--profile",
-        help="select an explicit ABG-approved sealed Mu profile",
+        "--configuration",
+        help="build an explicit feature configuration instead of deriving one",
     )
     parser.add_argument("--no-ans", action="store_true", help="disable ANS while keeping the mandatory GPU")
     parser.add_argument("--no-wireless", action="store_true", help="disable wireless while keeping the mandatory GPU")
@@ -672,7 +672,7 @@ def _boot_summary(launched: dict, status: dict) -> dict:
     return {
         "outcome": status.get("outcome"),
         "state": status.get("state"),
-        "profile": status.get("profile"),
+        "configuration": status.get("configuration"),
         "detail": status.get("detail"),
         "log": status.get("log"),
         "artifacts": {
@@ -923,7 +923,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     mu = commands.add_parser("mu")
     m = mu.add_subparsers(dest="mu_command", required=True)
-    m.add_parser("profiles"); m.add_parser("doctor")
+    m.add_parser("configurations"); m.add_parser("doctor")
     build = m.add_parser("build"); _add_feature_flags(build)
     build.add_argument(
         "--force-build", action="store_true",
@@ -932,7 +932,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     boot = commands.add_parser("boot")
     b = boot.add_subparsers(dest="boot_command", required=True)
-    b.add_parser("profiles"); b.add_parser("status")
+    b.add_parser("configurations"); b.add_parser("status")
     wait_boot = b.add_parser("wait"); wait_boot.add_argument("--timeout", type=float, default=600)
     validate = b.add_parser("validate"); _add_feature_flags(validate, boot=True); _add_artifact_flags(validate)
     prepare = b.add_parser("prepare"); _add_feature_flags(prepare, boot=True); _add_artifact_flags(prepare)
@@ -1109,11 +1109,11 @@ def execute(args, client: Client):
         if args.vdm_command == "probe": return client.request("vdm.request", {"command": "nop"})
         return client.request("vdm.request", {"command": "reboot"})
     if args.command == "mu":
-        if args.mu_command in ("profiles", "doctor"): return client.request(f"mu.{args.mu_command}")
+        if args.mu_command in ("configurations", "doctor"): return client.request(f"mu.{args.mu_command}")
         return _request_with_progress(
             client, "mu.build",
             {
-                "profile": args.profile,
+                "configuration": args.configuration,
                 "ans": not args.no_ans,
                 "wireless": not args.no_wireless,
                 "xhc2": not args.no_xhc2,
@@ -1122,13 +1122,13 @@ def execute(args, client: Client):
             timeout=7200,
         )
     if args.command == "boot":
-        if args.boot_command in ("profiles", "status"):
+        if args.boot_command in ("configurations", "status"):
             return client.request(f"boot.{args.boot_command}", timeout=3)
         if args.boot_command == "wait": return client.request("boot.wait", {"timeout": args.timeout}, timeout=args.timeout + 5)
         if args.boot_command == "tail":
             return client.request("boot.tail", {"lines": args.lines}, timeout=3)
         features = {
-            "profile": args.profile,
+            "configuration": args.configuration,
             "ans": not args.no_ans,
             "wireless": not args.no_wireless,
             "xhc2": not args.no_xhc2,

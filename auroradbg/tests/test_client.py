@@ -20,7 +20,7 @@ class ClientReloadTests(unittest.TestCase):
             ])
             client._wait_for_daemon_reload = Mock()
 
-            result = client.request("boot.run", {"profile": "test"})
+            result = client.request("boot.run", {"configuration": "test"})
 
             self.assertEqual(result, {"started": True})
             self.assertEqual(client._request_once.call_count, 2)

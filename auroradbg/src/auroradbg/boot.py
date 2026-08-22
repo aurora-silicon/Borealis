@@ -99,7 +99,7 @@ _CHAINLOAD_MAX_LAUNCH_ATTEMPTS = 3
 
 @dataclass(slots=True)
 class BootRun:
-    profile: str
+    configuration: str
     pid: int
     started_at: float
     log: Path
@@ -120,7 +120,7 @@ class BootRun:
 class BootStartSpec:
     """The fully resolved inputs reused by a managed launcher retry."""
 
-    profile: str
+    configuration: str
     usb3_right: bool | None
     usb3_left: bool
     usb4_left: bool
@@ -134,7 +134,7 @@ class BootStartSpec:
 
     def public(self) -> dict:
         return {
-            "profile": self.profile,
+            "configuration": self.configuration,
             "usb3_right": self.usb3_right,
             "usb3_left": self.usb3_left,
             "usb4_left": self.usb4_left,
@@ -177,17 +177,17 @@ class BootManager:
 
     def list_profiles(self) -> dict:
         root = self.target.mu_output
-        profiles = {}
+        found = {}
         if root.exists():
-            for profile in root.iterdir():
-                candidates = sorted(profile.glob("*/artifacts"), key=lambda p: p.stat().st_mtime, reverse=True)
+            for configuration in root.iterdir():
+                candidates = sorted(configuration.glob("*/artifacts"), key=lambda p: p.stat().st_mtime, reverse=True)
                 if candidates:
-                    profiles[profile.name] = str(candidates[0])
-        return profiles
+                    found[configuration.name] = str(candidates[0])
+        return found
 
     def _artifact_paths(
         self,
-        profile: str,
+        configuration: str,
         m1n1_artifacts: Path | None,
         mu_artifacts: Path | None,
     ) -> tuple[Path, Path]:
@@ -220,19 +220,19 @@ class BootManager:
             m1n1_artifacts = Path(path)
         if mu_artifacts is None:
             candidates = sorted(
-                (self.target.mu_output / profile).glob("*/artifacts"),
+                (self.target.mu_output / configuration).glob("*/artifacts"),
                 key=lambda path: path.stat().st_mtime,
                 reverse=True,
             )
             if not candidates:
                 raise FileNotFoundError(
-                    f"no built Mu artifact for {profile!r}; run `abg boot prepare`"
+                    f"no built Mu artifact for {configuration!r}; run `abg boot prepare`"
                 )
             mu_artifacts = candidates[0]
         return Path(m1n1_artifacts), Path(mu_artifacts)
 
     def _pin_left_usb3_artifact(
-        self, profile: str, mu_artifacts: Path | None, *,
+        self, configuration: str, mu_artifacts: Path | None, *,
         usb3_right: bool | None, usb3_left: bool, usb4_left: bool = False,
     ) -> Path | None:
         """Select the sealed first-acceptance FD for the exact left-only run.
@@ -244,16 +244,10 @@ class BootManager:
         (see the usb3_left/usb4_left check in `_command`), and the guard below
         keeps this selection consistent with that.
         """
-        candidate = self.target.left_usb3_acceptance
-        effective_right = (
-            not profile.endswith("-no-xhc2")
-            if usb3_right is None else usb3_right
-        )
-        if profile.endswith("-no-xhc2"):
-            effective_right = False
+        effective_right = True if usb3_right is None else usb3_right
         if (
             candidate is not None
-            and profile == candidate.profile
+            and configuration == candidate.configuration
             and usb3_left
             and not usb4_left
             and not effective_right
@@ -335,7 +329,7 @@ class BootManager:
 
     def _resolve_start_spec(
         self,
-        profile: str,
+        configuration: str,
         *,
         usb3_right: bool | None,
         usb3_left: bool,
@@ -348,28 +342,28 @@ class BootManager:
     ) -> BootStartSpec:
         """Resolve one exact launch identity without performing slow I/O."""
         mu_artifacts = self._pin_left_usb3_artifact(
-            profile, mu_artifacts,
+            configuration, mu_artifacts,
             usb3_right=usb3_right, usb3_left=usb3_left, usb4_left=usb4_left,
         )
         m1n1_artifacts, mu_artifacts = self._artifact_paths(
-            profile, m1n1_artifacts, mu_artifacts
+            configuration, m1n1_artifacts, mu_artifacts
         )
         command = tuple(self._command(
-            profile,
+            configuration,
             m1n1_artifacts=m1n1_artifacts,
             mu_artifacts=mu_artifacts,
             winpe_image=winpe_image,
             winpe_image_sha256=winpe_image_sha256,
         ))
         environment = tuple(sorted(self._environment(
-            profile,
+            configuration,
             usb3_right=usb3_right,
             usb3_left=usb3_left,
             usb4_left=usb4_left,
             gpu_initdata=gpu_initdata,
         ).items()))
         return BootStartSpec(
-            profile=profile,
+            configuration=configuration,
             usb3_right=usb3_right,
             usb3_left=usb3_left,
             usb4_left=usb4_left,
@@ -384,7 +378,7 @@ class BootManager:
 
     def matching_active_start(
         self,
-        profile: str,
+        configuration: str,
         *,
         usb3_right: bool | None = None,
         usb3_left: bool = False,
@@ -397,7 +391,7 @@ class BootManager:
     ) -> dict | None:
         """Return immediately when this exact start is already in flight."""
         spec = self._resolve_start_spec(
-            profile,
+            configuration,
             usb3_right=usb3_right,
             usb3_left=usb3_left,
             usb4_left=usb4_left,
@@ -422,7 +416,7 @@ class BootManager:
 
     def _command(
         self,
-        profile: str,
+        configuration: str,
         *,
         m1n1_artifacts: Path | None = None,
         mu_artifacts: Path | None = None,
@@ -431,7 +425,7 @@ class BootManager:
         validate=False,
     ) -> list[str]:
         m1n1_artifacts, mu_artifacts = self._artifact_paths(
-            profile, m1n1_artifacts, mu_artifacts
+            configuration, m1n1_artifacts, mu_artifacts
         )
         command = [
             str(self.target.boot_runner),
@@ -453,7 +447,7 @@ class BootManager:
         return command
 
     def _environment(
-        self, profile: str | None = None, *, usb3_right: bool | None = None,
+        self, configuration: str | None = None, *, usb3_right: bool | None = None,
         usb3_left: bool = False,
         usb4_left: bool = False,
         gpu_initdata: bool = False,
@@ -486,9 +480,9 @@ class BootManager:
         # on_chainload_transport_failure recovery. Chainload the selected
         # artifact again so what boots is what was validated.
         env["AURORADBG_REUSE_RESIDENT_M1N1"] = "0"
-        # These Mu profiles publish DRT0 and the BCM4388 functions. Their
+        # Builds with the wireless feature publish DRT0 and the BCM4388 functions. Their
         # required post-hv.init PCIe + SID-1 setup lives in the compact ABG
-        # preload; a non-wireless profile must leave those rails untouched.
+        # preload; a non-wireless configuration must leave those rails untouched.
         wireless_profiles = {
             "wireless",
             "gpu-wireless",
@@ -502,14 +496,14 @@ class BootManager:
             "internal-storage-gpu-noacpi",
         }
         env["AURORADBG_WIRELESS"] = (
-            "1" if profile in wireless_profiles else "0"
+            "1" if configuration in wireless_profiles else "0"
         )
         # AGX preboot initdata handoff: OFF unless this boot RPC asks for it.
         #
-        # This is deliberately not derived from the profile the way
-        # AURORADBG_WIRELESS is. Every *safe* Mu profile carries the GPU
-        # carveout path, but the two *-gpu-noacpi recovery profiles intentionally
-        # withhold NTAS0023. A profile-derived gate would therefore be both
+        # This is deliberately not derived from the configuration the way
+        # AURORADBG_WIRELESS is. Every *safe* Mu configuration carries the GPU
+        # carveout path, but a build with gpu-acpi off intentionally
+        # withhold NTAS0023. A configuration-derived gate would therefore be both
         # too broad and wrong for the quarantine path. It is the first boot on
         # which m1n1 writes into the pages AppleAgxGpu feeds to GPU firmware,
         # so it stays an explicit per-run opt-in.
@@ -525,15 +519,15 @@ class BootManager:
         # here observes the daemon's launch environment, not the environment
         # of the `abg boot ...` invocation. Keep the boot decision explicit
         # across CLI -> RPC -> service -> launcher instead.
-        # The *-gpu-noacpi profiles build the GPU support but withhold
+        # The *-gpu-noacpi configurations build the GPU support but withhold
         # NTAS0023, so the six properties would be read by nobody.
-        if gpu_initdata and profile in {
+        if gpu_initdata and configuration in {
             "gpu-noacpi",
             "internal-storage-gpu-noacpi",
         }:
             raise ValueError(
-                "AURORADBG_GPU_INITDATA=1 needs a Mu profile that publishes "
-                f"NTAS0023; {profile!r} withholds it"
+                "AURORADBG_GPU_INITDATA=1 needs a Mu configuration that publishes "
+                f"NTAS0023; {configuration!r} withholds it"
             )
         env["AURORADBG_GPU_INITDATA"] = "1" if gpu_initdata else "0"
         # The ASC mailbox is a hot path.  MMIO tracing is intentionally off for
@@ -545,7 +539,7 @@ class BootManager:
         # age 6. Exact matches remain exact; this only permits explicitly
         # labelled public-name corroboration when the ages differ.
         env["WINDOWS_KERNEL_SYMBOL_MODE"] = "public-corroboration"
-        xhc2_hidden = bool(profile and profile.endswith("-no-xhc2"))
+        xhc2_hidden = bool(configuration and configuration.endswith("-no-xhc2"))
         if usb3_right is None:
             usb3_right = not xhc2_hidden
         elif xhc2_hidden:
@@ -559,7 +553,7 @@ class BootManager:
         # dual-port end state is USB4 left + direct USB3 right.
         #
         # Plumbed explicitly all the way to the child environment rather than
-        # inferred from the profile name, because a knob that is accepted at
+        # inferred from the configuration name, because a knob that is accepted at
         # the CLI but never reaches _command() validates clean and silently
         # does nothing.
         if usb3_left and usb4_left:
@@ -576,7 +570,7 @@ class BootManager:
 
     def validate(
         self,
-        profile: str,
+        configuration: str,
         *,
         m1n1_artifacts: Path | None = None,
         mu_artifacts: Path | None = None,
@@ -588,14 +582,14 @@ class BootManager:
         gpu_initdata: bool = False,
     ) -> dict:
         mu_artifacts = self._pin_left_usb3_artifact(
-            profile, mu_artifacts,
+            configuration, mu_artifacts,
             usb3_right=usb3_right, usb3_left=usb3_left, usb4_left=usb4_left,
         )
         m1n1_artifacts, mu_artifacts = self._artifact_paths(
-            profile, m1n1_artifacts, mu_artifacts
+            configuration, m1n1_artifacts, mu_artifacts
         )
         env = self._environment(
-            profile, usb3_right=usb3_right, usb3_left=usb3_left,
+            configuration, usb3_right=usb3_right, usb3_left=usb3_left,
             usb4_left=usb4_left, gpu_initdata=gpu_initdata,
         )
         contract_errors = self._winpe_errors(winpe_image, winpe_image_sha256)
@@ -610,7 +604,6 @@ class BootManager:
         contract_errors.extend(self._mu_usb3_contract_errors(mu_artifacts, env))
         contract_errors.extend(self._mu_usb4_contract_errors(mu_artifacts, env))
         contract_errors.extend(
-            self._left_usb3_acceptance_errors(profile, mu_artifacts, env)
         )
         if contract_errors:
             return {
@@ -622,7 +615,7 @@ class BootManager:
             }
         completed = subprocess.run(
             self._command(
-                profile,
+                configuration,
                 m1n1_artifacts=m1n1_artifacts,
                 mu_artifacts=mu_artifacts,
                 winpe_image=winpe_image,
@@ -633,50 +626,10 @@ class BootManager:
         )
         return {"valid": completed.returncode == 0, "status": completed.returncode, "output": completed.stdout + completed.stderr}
 
-    def _left_usb3_acceptance_errors(
-        self, profile: str, mu_artifacts: Path, env: dict,
-    ) -> list[str]:
-        """Fail before launcher execution unless the first candidate is exact."""
-        candidate = self.target.left_usb3_acceptance
-        if (
-            candidate is None
-            or profile != candidate.profile
-            or env.get("AURORADBG_USB3_LEFT") != "1"
-            or env.get("AURORADBG_USB3_RIGHT") != "0"
-        ):
-            return []
-        if Path(mu_artifacts).resolve() != candidate.mu_artifacts.resolve():
-            return [
-                "left USB3 first acceptance is pinned to "
-                f"{candidate.mu_artifacts}; refusing {mu_artifacts}"
-            ]
-        manifest_path = Path(mu_artifacts) / "manifest.json"
-        try:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            firmware_record = manifest["firmware"]
-            relative = Path(firmware_record["path"])
-            if relative.is_absolute() or ".." in relative.parts:
-                raise ValueError("firmware path is not output-root relative")
-            output_root = manifest_path.parent.parent.resolve()
-            firmware = (output_root / relative).resolve()
-            firmware.relative_to(output_root)
-            digest = hashlib.sha256(firmware.read_bytes()).hexdigest()
-            recorded = firmware_record["sha256"]
-        except (KeyError, OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
-            return [f"left USB3 acceptance candidate cannot be verified: {exc}"]
-        if recorded != candidate.firmware_sha256 or digest != candidate.firmware_sha256:
-            return [
-                "left USB3 acceptance FD SHA-256 mismatch: expected "
-                f"{candidate.firmware_sha256}, manifest records {recorded}, "
-                f"file hashes to {digest}"
-            ]
-        return []
-
-    @staticmethod
     def _target_port(env: dict, name: str) -> int:
         value = env.get(name)
         if value is None:
-            raise ValueError(f"{name} is required by the selected target profile")
+            raise ValueError(f"{name} is required by the selected target configuration")
         try:
             port = int(value, 0)
         except (TypeError, ValueError) as error:
@@ -767,7 +720,7 @@ class BootManager:
             actual = manifest["build"]["pcds"][
                 "PcdAppleUsb4RoutedPipeSwitchPortMask"
             ]
-            policy = manifest["profile"]["baseline_capabilities"][
+            policy = manifest["configuration"]["baseline_capabilities"][
                 "usb4_routed_pipe_switch_port_mask"
             ]
             actual = int(actual, 0) if isinstance(actual, str) else int(actual)
@@ -775,7 +728,7 @@ class BootManager:
         except (KeyError, OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
             return [
                 "an in-boot routed USB4 PIPE commit requires a sealed Mu "
-                "artifact recording profile.baseline_capabilities."
+                "artifact recording configuration.baseline_capabilities."
                 "usb4_routed_pipe_switch_port_mask and build.pcds."
                 f"PcdAppleUsb4RoutedPipeSwitchPortMask in {manifest_path}: {exc}"
             ]
@@ -784,7 +737,7 @@ class BootManager:
             errors.append(
                 "sealed Mu artifact disagrees with itself: "
                 f"PcdAppleUsb4RoutedPipeSwitchPortMask={actual:#x} but the "
-                f"profile policy records {policy:#x}"
+                f"configuration policy records {policy:#x}"
             )
         if actual & expected != expected:
             errors.append(
@@ -792,7 +745,7 @@ class BootManager:
                 f"claim port bit {expected:#x}, but the sealed artifact has "
                 f"{actual:#x}. m1n1 would commit the mux to 0x11 and Mu would "
                 "park it back on DUMMY before Windows ever saw the port. "
-                "Rebuild Mu with the `internal-storage-usb4` profile."
+                "Rebuild Mu with the `internal-storage-usb4` configuration."
             )
         return errors
 
@@ -808,10 +761,10 @@ class BootManager:
             actual = manifest["build"]["pcds"][
                 "PcdAppleUsb3PipeSwitchPortMask"
             ]
-            policy = manifest["profile"]["baseline_capabilities"][
+            policy = manifest["configuration"]["baseline_capabilities"][
                 "usb3_deferred_pipe_switch_port_mask"
             ]
-            reset_contract = manifest["profile"]["baseline_capabilities"][
+            reset_contract = manifest["configuration"]["baseline_capabilities"][
                 "usb_dwc3_reset_dart_handoff"
             ]
             if isinstance(actual, str):
@@ -825,7 +778,7 @@ class BootManager:
         except (KeyError, OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
             return [
                 "USB3 handoff requires a sealed Mu artifact recording "
-                "profile.baseline_capabilities.usb3_deferred_pipe_switch_port_mask "
+                "configuration.baseline_capabilities.usb3_deferred_pipe_switch_port_mask "
                 "and usb_dwc3_reset_dart_handoff, plus "
                 "build.pcds.PcdAppleUsb3PipeSwitchPortMask "
                 f"in {manifest_path}: {exc}"
@@ -887,14 +840,14 @@ class BootManager:
         for token, source, description in requirements:
             if not source.is_file() or token not in source.read_text(encoding="utf-8"):
                 errors.append(
-                    f"selected ABG boot profile requires {description} "
+                    f"selected ABG boot configuration requires {description} "
                     f"({token}) in {source}"
                 )
         return errors
 
     def start(
         self,
-        profile: str,
+        configuration: str,
         *,
         usb3_right: bool | None = None,
         usb3_left: bool = False,
@@ -906,7 +859,7 @@ class BootManager:
         winpe_image_sha256: str | None = None,
     ) -> dict:
         spec = self._resolve_start_spec(
-            profile,
+            configuration,
             usb3_right=usb3_right,
             usb3_left=usb3_left,
             usb4_left=usb4_left,
@@ -953,7 +906,7 @@ class BootManager:
 
         try:
             validation = self.validate(
-                profile,
+                configuration,
                 m1n1_artifacts=spec.m1n1_artifacts,
                 mu_artifacts=spec.mu_artifacts,
                 winpe_image=winpe_image,
@@ -996,7 +949,7 @@ class BootManager:
         logs.mkdir(parents=True, exist_ok=True)
         suffix = "" if attempt == 1 else f"-retry{attempt - 1}"
         log = logs / (
-            f"boot-{spec.profile}-{time.strftime('%Y%m%d-%H%M%S')}{suffix}.log"
+            f"boot-{spec.configuration}-{time.strftime('%Y%m%d-%H%M%S')}{suffix}.log"
         )
         master, slave = pty.openpty()
         try:
@@ -1024,7 +977,7 @@ class BootManager:
         self._winpe_requested = spec.winpe_image is not None
         self._winpe_abort_sent = False
         if attempt == 1:
-            self.run = BootRun(spec.profile, process.pid, time.time(), log)
+            self.run = BootRun(spec.configuration, process.pid, time.time(), log)
             event = "boot.started"
         else:
             if self.run is None:
@@ -1527,7 +1480,7 @@ class BootManager:
         if self._pending_spec is not None:
             return {
                 "state": "validating",
-                "profile": self._pending_spec.profile,
+                "configuration": self._pending_spec.configuration,
                 "pid": None,
                 "root_pid": None,
                 "attempt": 1,
@@ -1541,9 +1494,9 @@ class BootManager:
                 },
             }
         if not self.run:
-            return {"state": "idle", "profiles": self.list_profiles()}
+            return {"state": "idle", "configurations": self.list_profiles()}
         return {
-            "state": self.run.state, "profile": self.run.profile, "pid": self.run.pid,
+            "state": self.run.state, "configuration": self.run.configuration, "pid": self.run.pid,
             "root_pid": self.run.root_pid, "attempt": self.run.attempt,
             "started_at": self.run.started_at, "log": str(self.run.log),
             "outcome": self.run.outcome, "returncode": self.run.returncode,

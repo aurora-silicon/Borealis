@@ -32,13 +32,13 @@ class ServiceRecoveryTests(unittest.TestCase):
         service.boot.matching_active_start.return_value = {
             "state": "booting", "pid": 42, "idempotent": True,
         }
-        service._safe_profile = Mock(return_value="internal-storage-gpu-noacpi")
+        service._configuration = Mock(return_value="internal-storage-gpu-noacpi")
         service._require_current_source = Mock()
         service._recover_paused_guest_for_boot = Mock()
         service._ensure_resident_proxy_for_boot = Mock()
 
         result = service.dispatch("boot.start", {
-            "profile": "internal-storage-gpu-noacpi",
+            "configuration": "internal-storage-gpu-noacpi",
         })
 
         self.assertTrue(result["idempotent"])
@@ -823,24 +823,25 @@ class ServiceRecoveryTests(unittest.TestCase):
             gpu_initdata=False,
         )
 
-    def test_the_default_boot_path_resolves_a_profile(self):
-        """Regression: `_safe_profile` forwards `usb4_left` to a real
+    def test_the_default_boot_path_resolves_a_configuration(self):
+        """Regression: `_configuration` forwards `usb4_left` to a real
         `MuBuilder`, so a signature that does not accept it makes every
         `boot.validate/prepare/start/run` and `mu.build` without an explicit
-        `--profile` raise TypeError -- at RPC time, not at import time."""
+        `--configuration` raise TypeError -- at RPC time, not at import time."""
         service = AuroraService.__new__(AuroraService)
         service.mu = MuBuilder(Config.defaults())
 
-        self.assertEqual(service._safe_profile({}), "internal-storage")
+        self.assertEqual(service._configuration({}), "j414s")
         self.assertEqual(
-            service._safe_profile({"usb4_left": True}), "internal-storage"
+            service._configuration({"usb4_left": True}), "j414s"
         )
+        # Direct left USB3 means Mu must perform the deferred left switch,
+        # which is what hiding XHC2 selects.
         self.assertEqual(
-            service._safe_profile({"usb3_left": True}),
-            "ans-gpu-wireless-usb3-dual",
+            service._configuration({"usb3_left": True}), "j414s-xhc2"
         )
 
-    def test_prepare_forwards_the_left_usb4_profile_to_validation(self):
+    def test_prepare_forwards_the_left_usb4_configuration_to_validation(self):
         service = AuroraService.__new__(AuroraService)
         service.mu = Mock()
         service.mu.ensure.return_value = {
