@@ -2394,10 +2394,27 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
                 InterlockedCompareExchange(
                     &adapter->TunableDisplaySeedPolicy, 0, 0) != 0) {
                 PAGXW_DISPLAY_SCANOUT_SURFACE displayed = NULL;
-                LONG64 displayed_address = InterlockedCompareExchange64(
-                    &adapter->DisplayFlipDisplayedAddress, 0, 0);
                 ULONG scan;
 
+                /* Pick the seed source by GENERATION, not by matching the
+                 * displayed ADDRESS.
+                 *
+                 * Matching the address is what made seeding dead code. An
+                 * APERTURE segment is addressed from zero, so dxgkrnl
+                 * legitimately flips the primary to offset 0x0 -- traced live
+                 * while the Start menu was open: SET_ADDRESS primary=0x0
+                 * flags=4 (FlipOnNextVSync). DisplayFlipDisplayedAddress then
+                 * holds 0, no cached surface carries PrimaryAddress 0, the
+                 * search finds nothing, and the never-written primary is
+                 * published zero-filled. That is the blank, and the counters
+                 * show it exactly: DISPLAY_FIRST_FRAME went held 80 -> 288 and
+                 * forced 10 -> 36 across one episode, twenty-six black frames,
+                 * while DISPLAY_SEED stayed at seeds=1 for the whole boot.
+                 *
+                 * The most recently completed surface is what the panel is
+                 * actually showing, and its generation says so without
+                 * reference to any address. Zero is a real offset here; it must
+                 * never be read as "nothing". */
                 for (scan = 0u;
                      scan < AGXW_DISPLAY_SCANOUT_SURFACE_COUNT; scan++) {
                     PAGXW_DISPLAY_SCANOUT_SURFACE candidate =
@@ -2408,10 +2425,10 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
                         candidate->PhysicalPages != NULL &&
                         candidate->PhysicalReferenceCount ==
                             surface->PhysicalReferenceCount &&
-                        candidate->PrimaryAddress.QuadPart ==
-                            displayed_address) {
+                        (displayed == NULL ||
+                         candidate->LastUseGeneration >
+                             displayed->LastUseGeneration)) {
                         displayed = candidate;
-                        break;
                     }
                 }
                 if (displayed != NULL &&

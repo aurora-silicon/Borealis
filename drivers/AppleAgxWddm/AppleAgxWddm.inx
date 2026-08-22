@@ -1966,6 +1966,32 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
+; 0.1.756 fixes the Start-menu blank. Traced live, not guessed.
+;
+; A 1 Hz counter trace across two user-triggered episodes:
+;     01:13:24  SET_ADDRESS primary=0x0 flags=1 (ModeChange)
+;               DISPLAY_FIRST_FRAME held 80 -> 288, forced 10 -> 36
+;     01:14:37  SET_ADDRESS primary=0x0 flags=4 (FlipOnNextVSync)
+;               presents frozen at 507, flips frozen at 413
+;     DISPLAY_SEED seeds=1 for the entire boot
+;
+; dxgkrnl flips the primary to aperture offset 0x0. That is legal -- an APERTURE
+; segment is addressed FROM zero -- but the seed source was selected by matching
+; DisplayFlipDisplayedAddress against a cached surface's PrimaryAddress. With
+; the displayed address 0, no cached surface matches, the search finds nothing,
+; and the never-written primary is published zero-filled. Twenty-six forced
+; publications in one episode is twenty-six black frames, which is exactly what
+; the user sees when a taskbar flyout opens.
+;
+; The seed source is chosen by LastUseGeneration now: the most recently used
+; surface is what the panel is actually showing, and its generation says so
+; without reference to any address. Zero is a real offset in this segment and
+; must never be read as "nothing" -- the same mistake the flip retirement cookie
+; made before 0.1.731.
+;
+; This is why seeding looked like dead code in the 0.1.752 note. It was never
+; dead; it could not find a source, and it could not say so.
+;
 ; 0.1.755 stops blanking the panel on StopDevice, and records the complete
 ; anatomy of a present's 40 ms.
 ;
@@ -2560,7 +2586,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/21/2026,0.1.755.0
+DriverVer   = 08/22/2026,0.1.756.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
