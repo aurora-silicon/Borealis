@@ -4751,6 +4751,138 @@ static NTSTATUS AgxwFindAllocationShadowPhysicalLocked(
     return STATUS_SUCCESS;
 }
 
+/* Resolve a physical page to its owning shadow allocation WITHOUT copying.
+ *
+ * The per-submit read set walks pages in VA order, which is also allocation
+ * page order, so the caller can use this to group consecutive pages of one
+ * allocation into a single batched copy instead of paying a map and a
+ * TLB-shootdown unmap for each of them. STATUS_NOT_FOUND still means "this is
+ * a direct leaf", exactly as the copying path reports it. */
+NTSTATUS AgxwLookupAllocationShadowPhysicalLocked(
+    PAGXW_ADAPTER Adapter, uint64_t PhysicalAddress,
+    AGXW_ALLOCATION **AllocationOut, SIZE_T *PageIndexOut)
+{
+    if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_PARAMETER;
+    return AgxwFindAllocationShadowPhysicalLocked(
+        Adapter, PhysicalAddress, AllocationOut, PageIndexOut);
+}
+
+/* Does this page need a source->shadow copy right now?
+ *
+ * Split out of the per-page sync so a caller can group consecutive pages that
+ * all need one and copy them through a single mapping. The predicate is
+ * exactly the set of early-outs the per-page path already had, in the same
+ * order, so a page this declines is a page that path would have declined. */
+static BOOLEAN AgxwAllocationShadowPageNeedsGpuCopyLocked(
+    AGXW_ALLOCATION *Allocation, SIZE_T PageIndex)
+{
+    PAGXW_ALLOCATION_FALLBACK_RECORD record =
+        AgxwMemoryFallbackAtLocked(Allocation, PageIndex);
+    PAGXW_KERNEL_ALLOCATION backing;
+
+    if (record == NULL || record->Page.bound == 0u ||
+        record->Page.source_count != NTASI_AGX_BO_SHADOW_MAX_SUBPAGES)
+        return FALSE;
+    if (record->Page.gpu_dirty != 0u)
+        return FALSE;
+    if (AgxwAllocationOwnsCanonicalBacking(Allocation))
+        return FALSE;
+    if (!AgxwMemorySourceAliasMatches(&record->Alias, record->Page.source_pa))
+        return FALSE;
+    backing = AgxwMemoryShadowBackingAt(Allocation, PageIndex);
+    return backing != NULL && backing->CpuAddress != NULL &&
+           backing->Mdl != NULL;
+}
+
+/* Copy a run of consecutive shadow pages through ONE mapping.
+ *
+ * The per-page path costs a map and an unmap for every 16 KiB, and
+ * MmUnmapReservedMapping is a multi-CPU TLB shootdown: measured live, one CPU
+ * sat in KxFlushMultipleTb <- MiFlushTbList <- MmUnmapReservedMapping while
+ * every other processor idled, starved by the shootdown traffic. The declared
+ * read set syncs about 2,237 shadow pages per submit, so that was 2,237
+ * shootdowns per submit.
+ *
+ * The batched window already existed and the shadow WRITEBACK path already
+ * used it; only this read direction was still per page. A 512-page batch turns
+ * those 2,237 pairs into about five.
+ *
+ * Pages that do not need a copy break the run rather than being copied
+ * needlessly, and a run the batch declines falls back to the per-page path, so
+ * no page is ever skipped. Cache ordering is unchanged: clean the source
+ * aliases before the read, clean the native shadow after the write. */
+NTSTATUS AgxwSyncAllocationShadowRunForGpuLocked(
+    PAGXW_ADAPTER Adapter, AGXW_ALLOCATION *Allocation,
+    SIZE_T FirstPage, SIZE_T PageCount)
+{
+    SIZE_T limit;
+    SIZE_T index;
+
+    if (Adapter == NULL || Allocation == NULL || PageCount == 0u ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_PARAMETER;
+    if (FirstPage >= Allocation->ShadowPageCount ||
+        PageCount > Allocation->ShadowPageCount - FirstPage)
+        return STATUS_INVALID_PARAMETER;
+    limit = FirstPage + PageCount;
+
+    for (index = FirstPage; index < limit;) {
+        AGXW_SOURCE_ALIAS_BATCH batch;
+        BOOLEAN usable = TRUE;
+        SIZE_T run_end;
+        SIZE_T run;
+        SIZE_T byte_count;
+
+        if (!AgxwAllocationShadowPageNeedsGpuCopyLocked(Allocation, index)) {
+            index++;
+            continue;
+        }
+        run_end = index + 1u;
+        while (run_end < limit &&
+               AgxwAllocationShadowPageNeedsGpuCopyLocked(Allocation, run_end))
+            run_end++;
+        if (run_end - index < 2u) {
+            NTSTATUS status = AgxwMemoryCopySourceToShadowPageLocked(
+                Adapter, Allocation, index);
+
+            if (!NT_SUCCESS(status))
+                return status;
+            index = run_end;
+            continue;
+        }
+        run = AgxwMemorySourceAliasBatchMapLocked(
+            Adapter, Allocation->FallbackRecords, index, run_end,
+            &batch, &usable);
+        if (run < 2u) {
+            NTSTATUS status;
+
+            if (run != 0u)
+                AgxwMemorySourceAliasBatchUnmapLocked(&batch);
+            /* The batch refused this page's shape; the single-page window
+             * still handles it. */
+            status = AgxwMemoryCopySourceToShadowPageLocked(
+                Adapter, Allocation, index);
+            if (!NT_SUCCESS(status))
+                return status;
+            index++;
+            continue;
+        }
+        byte_count = run * (SIZE_T)NTASI_AGX_BO_UAT_PAGE_SIZE;
+        KeFlushIoBuffers(batch.Alias.Mdl, FALSE, TRUE);
+        KeMemoryBarrier();
+        RtlCopyMemory(batch.BackingMapping, batch.Mapping, byte_count);
+        KeMemoryBarrier();
+        KeFlushIoBuffers(batch.BackingMdl, FALSE, TRUE);
+        KeMemoryBarrier();
+        AgxwMemorySourceAliasBatchUnmapLocked(&batch);
+        (VOID)InterlockedExchangeAdd64(
+            &Adapter->AllocationShadowCopyInBytes, (LONG64)byte_count);
+        index += run;
+    }
+    return STATUS_SUCCESS;
+}
+
 _Use_decl_annotations_
 NTSTATUS AgxwSyncAllocationShadowPhysicalForGpuLocked(
     PAGXW_ADAPTER Adapter, uint64_t PhysicalAddress)

@@ -1966,6 +1966,36 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
+; 0.1.742 takes the TLB shootdown storm off the submit path. Three fixes, all
+; of them the same shape: work that was already batched somewhere was still
+; being done one 16 KiB page at a time somewhere else.
+;
+; MmUnmapReservedMapping is a multi-CPU TLB shootdown. Measured live during a
+; boot that took minutes: one CPU in KxFlushMultipleTb <- MiFlushTbList <-
+; MmUnmapReservedMapping, every other processor parked in HalProcessorIdle,
+; starved by the shootdown traffic.
+;
+; 1. The declared read set synced ~2,237 shadow pages a submit one page at a
+;    time, at a map and a shootdown-unmap each. The 512-page batch window
+;    already existed and the shadow WRITEBACK direction already used it; only
+;    this read direction did not. Consecutive pages of one allocation are
+;    grouped and copied through a single mapping, which turns those ~2,237
+;    pairs into about five. Pages that need no copy break the run rather than
+;    being copied needlessly, and a run the batch declines falls back to the
+;    per-page path, so no page is skipped.
+;
+; 2. The plan and attachment passes run in the SAME submit as the declared read
+;    set, under the same DeviceLock, over pages the read set has already
+;    cleaned -- and passed no flush run, so every one of them took a
+;    map/clean/unmap. A single 3024x1964 render target is ~1,450 pages. One
+;    staged run is now scoped to the whole submit and published once at the
+;    end, on the failure path too, because pages already staged were cleaned
+;    for the device by contract.
+;
+; 3. The retain pass re-walked every page of the declared set with the UNCACHED
+;    walker, at four physical reads per page, immediately after the sync pass
+;    had translated the very same pages. It uses the L3 walk cache now.
+;
 ; 0.1.741 stops copying every shadow page twice.
 ;
 ; The per-submit shadow sync routed each page through one adapter-wide staging
@@ -2308,7 +2338,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/21/2026,0.1.741.0
+DriverVer   = 08/21/2026,0.1.742.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

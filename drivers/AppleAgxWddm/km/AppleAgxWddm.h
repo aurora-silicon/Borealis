@@ -3035,6 +3035,20 @@ typedef struct _AGXW_ADAPTER {
      * Hence an explicit flag rather than a sentinel value. */
     volatile LONG DisplayFlipDisplayedAddressValid;
 
+    /* --- submit-scoped direct flush run, appended at the TAIL -------------
+     * The declared read set already stages its direct-page cleans into one
+     * batched run, but the plan and attachment passes that follow it in the
+     * SAME submit passed no run and fell back to a map/clean/unmap per 16 KiB
+     * page. A single render target is ~1,450 pages, so that was ~1,450
+     * multi-CPU TLB shootdowns per submit re-cleaning pages the read set had
+     * just cleaned.
+     *
+     * Scoping one run to the submit fixes it without threading a parameter
+     * through four wrappers. DeviceLock is held across the whole sequence, so
+     * exactly one submit owns this at a time, and it is cleared before the
+     * lock is dropped. */
+    struct _AGXW_DIRECT_FLUSH_RUN *SubmitDirectFlushRun;
+
 
     /* --- prior-event retirement wake, appended at the TAIL ---------------
      * Signalled when a completion commit releases a queue event slot, which is
@@ -3275,8 +3289,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsCountersEnabled(
  * -> 0x58250 for the scanout seed window, census and policy knob;
  * -> 0x58298 for the preallocated per-submission scratch;
  * -> 0x582b0 for PresentScanout wall time;
- * -> 0x582b8 for the flip cookie validity flag. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x582b8u,
+ * -> 0x582b8 for the flip cookie validity flag;
+ * -> 0x582c0 for the submit-scoped direct flush run. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x582c0u,
                 "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, CreateAllocationFailureCount) == 0x57338u,
@@ -3682,6 +3697,20 @@ NTSTATUS AgxwValidateAllocationRemoveReadyLocked(
 /* Resolve one physical AGX leaf back to the allocation shadow that owns it.
  * Submit obtains this address from the live per-VM UAT walk, so these helpers
  * never scan/copy unrelated processes or allocations. DeviceLock is held. */
+/* Resolve a physical page to its owning shadow allocation without copying, so
+ * the caller can group consecutive pages into one batched copy.
+ * STATUS_NOT_FOUND means the page is a direct leaf. */
+NTSTATUS AgxwLookupAllocationShadowPhysicalLocked(
+    PAGXW_ADAPTER Adapter, uint64_t PhysicalAddress,
+    AGXW_ALLOCATION **AllocationOut, SIZE_T *PageIndexOut);
+
+/* Batched source->shadow sync for a run of consecutive pages. One mapping per
+ * run instead of one per page, which is what keeps MmUnmapReservedMapping's
+ * multi-CPU TLB shootdown off the per-submit path. */
+NTSTATUS AgxwSyncAllocationShadowRunForGpuLocked(
+    PAGXW_ADAPTER Adapter, AGXW_ALLOCATION *Allocation,
+    SIZE_T FirstPage, SIZE_T PageCount);
+
 NTSTATUS AgxwSyncAllocationShadowPhysicalForGpuLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ uint64_t PhysicalAddress);
