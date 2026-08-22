@@ -2649,8 +2649,23 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
                         (VOID)InterlockedExchange64(
                             &adapter->DisplayFlipCompletedGeneration,
                             (LONG64)generation);
+                        /* Retired, so it is NOT deferred.
+                         *
+                         * Deferring keeps the slot and makes the worker
+                         * `continue` onto the same generation again. Combined
+                         * with the retirement above that is a loop: the flip is
+                         * complete and still queued, so it is re-processed
+                         * forever. 0.1.759 shipped exactly that and turned an
+                         * intermittent flyout freeze into a reliable one.
+                         *
+                         * A retired flip has to leave the queue like any other
+                         * completed flip: fall through, release the slot, drop
+                         * the allocation reference. Deferral is only for a flip
+                         * that still has to be retried later. */
+                        deferred = FALSE;
+                    } else {
+                        deferred = TRUE;
                     }
-                    deferred = TRUE;
                 }
             }
         }

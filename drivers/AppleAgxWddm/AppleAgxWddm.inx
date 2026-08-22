@@ -1966,6 +1966,26 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
+; 0.1.760 fixes the loop 0.1.759 introduced: a retired occluded flip must LEAVE
+; the queue.
+;
+; 0.1.759 retired the flip and then still set deferred = TRUE. Deferral keeps
+; the slot and makes the worker `continue` onto the same generation, so a flip
+; that was already complete stayed queued and was re-processed forever. That is
+; why an intermittent flyout freeze became a reliable one.
+;
+; A retired flip now falls through like any other completed flip: slot released,
+; allocation reference dropped. Deferral is reserved for a flip that genuinely
+; has to be retried later.
+;
+; Worth recording, because it reorders the whole investigation: the firmware
+; deaths are a CONSEQUENCE, not a cause. TDR_RECOVERY attempts=1 polls=100000
+; halt_count=0->0 successes=0 with SUBMIT_RENDER_TDR count=0 -- no render work
+; was outstanding when the TDR fired, and the firmware never acknowledged the
+; halt. The GPU did not hang. dxgkrnl timed out waiting for a flip that never
+; retired and TDR'd the adapter, which poisons the mailbox and degrades
+; everything after it. Fixing the stall is what stops FIRMWARE_DOWN count=5.
+;
 ; 0.1.759 fixes the flyout freeze properly: an occluded flip RETIRES.
 ;
 ; This is the fix 0.1.757 should have been. That build tried to stop dxgkrnl
@@ -2679,7 +2699,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/22/2026,0.1.759.0
+DriverVer   = 08/22/2026,0.1.760.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
