@@ -1966,6 +1966,42 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
+; 0.1.763 removes the blocking D589 wait from a present. This is the frame.
+;
+; A present was three serialised waits of about one 16.7 ms frame each:
+;     swap_start        9.4 ms   (DCP not ready while the previous frame scans)
+;     A408 swap_submit 15.2 ms   (vblank-aligned ACK)
+;     await D589       15.4 ms   (waiting for the panel to finish scanning out)
+;     PresentScanout   40.2 ms   -> a 25 fps ceiling, guest CPU 0% busy
+;
+; The third wait bought nothing. The swap is submitted and DCP owns it;
+; blocking until the panel has finished scanning it out is a whole frame the
+; caller spends doing nothing, and it is what stops the next present from
+; overlapping this one's scanout. AppleDisplayAwaitPollingSwap is deleted, not
+; disabled -- a present returns as soon as the swap is submitted.
+;
+; Completion still happens, from the receive path instead of the submitter,
+; which is Asahi's model: dcp_swap_submit takes a callback and the swap
+; completes when the mailbox is drained, never by waiting. D589 is a
+; DCP-initiated callback, so whichever drain runs next dispatches it -- normally
+; the NEXT present's own dcpep traffic, which is precisely the overlap that buys
+; the frame back.
+;
+; The tail needs its own drain. The last frame before the desktop goes idle has
+; no next present, so nothing would pump the mailbox, D589 would never be seen,
+; the flip would never retire, and dxgkrnl would TDR the adapter for a present
+; that had already reached the panel. The vsync worker CALLS a bounded drain --
+; a fixed four-message slice, then return -- while a present is outstanding.
+; Called, not queued: 0.1.747 queued a work item from this same tick and starved
+; the critical work queue into hanging the machine.
+;
+; Learned from 0.1.761, which broke every frame: converting a call to a push is
+; never local to the call site, because the reply does not exist when push
+; returns. That is why swap_start and A408 stay blocking calls here -- their
+; replies are consumed immediately (the swap id, the submit response parse, the
+; AcceptSurface that follows) and moving them needs those consumers to move
+; too. Only the wait with no reply to consume is removed in this build.
+;
 ; 0.1.762 reverts 0.1.761. Pushing A408 stopped every frame.
 ;
 ; The push itself was fine; what I missed is that the caller parses A408's
@@ -2720,7 +2756,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/22/2026,0.1.762.0
+DriverVer   = 08/22/2026,0.1.763.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

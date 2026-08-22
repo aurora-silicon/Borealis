@@ -6618,6 +6618,39 @@ static NTSTATUS AppleDisplayQueryScanoutCapsV3(
     return STATUS_SUCCESS;
 }
 
+/* Bounded, non-blocking advance of an outstanding swap. See the interface
+ * header for why this exists: with the D589 wait removed from the present, the
+ * common case is drained by the next present's own mailbox traffic, and this
+ * covers the last frame before idle where there is no next present.
+ *
+ * A small fixed slice, then return. It must never become the blocking wait it
+ * replaced, and it must never spin: the runtime pump inside service() is what
+ * paces each iteration. */
+#define APPLE_DISPLAY_SWAP_POLL_SLICE 4u
+
+static NTSTATUS AppleDisplayPollSwapCompletionV3(_In_ PVOID Context)
+{
+    PAPPLE_DISPLAY_DEVICE Device = AppleDisplayFromContext(Context);
+    uint32_t slice;
+
+    if (Device == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_PARAMETER;
+    ExAcquireFastMutex(&Device->DcpRuntimeLock);
+    if (!Device->Started || Device->ScanoutQuiescing ||
+        !Device->DcpPlatform.Rtkit.DcpepReady) {
+        ExReleaseFastMutex(&Device->DcpRuntimeLock);
+        return STATUS_DEVICE_NOT_READY;
+    }
+    for (slice = 0u; slice < APPLE_DISPLAY_SWAP_POLL_SLICE; slice++) {
+        if (asi_dcp_dcpep_runtime_poll(&Device->DcpPlatform.Rtkit.Dcpep) !=
+            ASI_DCP_DCPEP_RUNTIME_APP_MESSAGE)
+            break;
+    }
+    ExReleaseFastMutex(&Device->DcpRuntimeLock);
+    AppleDisplayDrainPresentCallbacks(Device);
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS AppleDisplayPresentScanoutV3(
     _In_ PVOID Context, _In_opt_ APPLE_DISPLAY_SCANOUT_HANDLE Handle,
     _Out_ uint32_t *OutSwapId)
@@ -7413,6 +7446,9 @@ VOID AppleDisplayLibraryArmIsrRing(const PVOID Context, BOOLEAN Arm)
 #define APPLE_DISPLAY_LIBRARY_FORWARD_STATUS(Name, Target, Params, Args) \
     NTSTATUS Name Params { return Target Args; }
 
+APPLE_DISPLAY_LIBRARY_FORWARD_STATUS(
+    AppleDisplayLibraryPollSwapCompletion, AppleDisplayPollSwapCompletionV3,
+    (const PVOID Context), (Context))
 APPLE_DISPLAY_LIBRARY_FORWARD_STATUS(
     AppleDisplayLibraryStartDevice, AppleDisplayStartDevice,
     (const PVOID Context, PDXGK_START_INFO StartInfo,

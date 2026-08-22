@@ -1104,6 +1104,26 @@ static VOID AgxwDisplayResyncWorker(_In_ PVOID Context)
 
     if (adapter == NULL)
         return;
+
+    /* Drain an outstanding swap toward D589.
+     *
+     * The present no longer blocks waiting for the panel to finish scanning a
+     * frame out, which is the frame it gets back. Normally the next present's
+     * own mailbox traffic dispatches the previous swap's completion, so this
+     * does nothing. It matters for the LAST frame before the desktop goes
+     * idle: with no next present there is nothing to pump the mailbox, D589
+     * would never be seen, the flip would never retire, and dxgkrnl would TDR
+     * the adapter for a present that had in fact already reached the panel.
+     *
+     * Called, not queued. 0.1.747 queued a work item from this tick and
+     * starved the critical work queue into hanging the machine; this is one
+     * bounded call that services a small fixed slice and returns, on a worker
+     * that already runs. */
+    if (adapter->DisplayStarted &&
+        InterlockedCompareExchange(
+            &adapter->DisplayPendingPresent.InUse, 0, 0) != 0) {
+        (VOID)AppleDisplayLibraryPollSwapCompletion(&adapter->Display);
+    }
     allocation = (HANDLE)InterlockedCompareExchangePointer(
         (PVOID volatile *)&adapter->DisplayResyncAllocation, NULL, NULL);
     address.QuadPart = AgxwDisplayResyncAddress(adapter);

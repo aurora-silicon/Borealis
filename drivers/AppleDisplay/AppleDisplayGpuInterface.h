@@ -502,6 +502,31 @@ typedef NTSTATUS (*PAPPLE_DISPLAY_REGISTER_PRESENT_COMPLETION)(
 typedef NTSTATUS (*PAPPLE_DISPLAY_QUERY_SURFACE_RETIRED)(
     PVOID Context, APPLE_DISPLAY_SCANOUT_HANDLE Handle, uint32_t *OutRetired);
 
+/*
+ * Advance an outstanding swap toward its terminal state without blocking.
+ *
+ * PresentScanout used to wait for D589 before returning, which cost a whole
+ * frame: measured 15.4 ms of a 40.2 ms present, on top of swap_start's 9.4 ms
+ * and A408's 15.2 ms. Three serialised waits of about one frame each is a
+ * 25 fps ceiling with the CPU idle throughout.
+ *
+ * With the wait gone the present returns as soon as the swap is submitted, and
+ * something else has to drain the mailbox for D589. The common case drains
+ * itself: the NEXT present's dcpep calls pump the same mailbox and dispatch the
+ * previous swap's completion, which is the overlap that buys the frame back.
+ * This entry exists for the case with no next present -- the last frame before
+ * the desktop goes idle -- where nothing would otherwise pump and the flip
+ * would never retire.
+ *
+ * Bounded by design: it services a small, fixed slice and returns, so the
+ * caller can be a periodic tick without ever becoming a spin.
+ *
+ * Reached through the library forwarder AppleDisplayLibraryPollSwapCompletion
+ * rather than through this interface struct: the struct is embedded in
+ * AGXW_ADAPTER ahead of every crash-decoder anchor, so one more function
+ * pointer moves all of them.
+ */
+
 typedef struct _APPLE_DISPLAY_GPU_KERNEL_INTERFACE_V3 {
     INTERFACE InterfaceHeader;
     PAPPLE_DISPLAY_QUERY_SCANOUT_CAPS_V3 QueryScanoutCaps;

@@ -46,25 +46,44 @@ for token in (
     require(token in poll, f"nonblocking runtime poll omits {token}")
     checks += 1
 
-await_swap = block(
-    PLATFORM,
-    "static NTSTATUS AppleDisplayAwaitPollingSwap(",
-    "static int AppleDisplayDcpepCallback(",
+# The present MUST NOT wait for D589.
+#
+# This used to pin AppleDisplayAwaitPollingSwap, a bounded PASSIVE poll that ran
+# until the swap reached a terminal state. That wait cost 15.4 ms of a 40.2 ms
+# present -- a whole frame spent waiting for the panel to finish scanning out
+# work DCP already owned -- and with swap_start (9.4 ms) and A408 (15.2 ms) in
+# front of it made three serialised frame-length waits per present, a 25 fps
+# ceiling measured with the guest CPU 0% busy.
+#
+# It is gone, and its absence is now the contract: completion is a DCP-initiated
+# D589 callback dispatched by whichever mailbox drain runs next, which is how
+# Asahi does it (dcp_swap_submit takes a callback; the swap completes from the
+# receive path, never from the submitter).
+require("AppleDisplayAwaitPollingSwap" not in PLATFORM,
+        "the blocking D589 wait is back; a present must not wait for scanout")
+checks += 1
+
+# Something must still drain the tail. The common case is drained by the next
+# present's own mailbox traffic, but the last frame before the desktop goes idle
+# has no next present, and an unretired flip there is a TDR.
+poll_swap = block(
+    DISPLAY,
+    "static NTSTATUS AppleDisplayPollSwapCompletionV3(",
+    "static NTSTATUS AppleDisplayPresentScanoutV3(",
 )
 for token in (
-    "APPLE_DISPLAY_POLLING_SWAP_DEADLINE_FRAMES",
-    "asi_disp_swap_outcome(&Platform->Swap, SwapId",
-    "asi_dcp_dcpep_runtime_poll(&Platform->Dcpep)",
-    "ASI_DCP_DCPEP_RUNTIME_NO_MESSAGE",
-    "AppleDisplayDcpepPump(Platform)",
-    "asi_disp_swap_expire(&Platform->Swap",
-    "STATUS_IO_TIMEOUT",
+    "APPLE_DISPLAY_SWAP_POLL_SLICE",
+    "asi_dcp_dcpep_runtime_poll(&Device->DcpPlatform.Rtkit.Dcpep)",
+    "ExAcquireFastMutex(&Device->DcpRuntimeLock)",
+    "ExReleaseFastMutex(&Device->DcpRuntimeLock)",
+    "AppleDisplayDrainPresentCallbacks(Device)",
 ):
-    require(token in await_swap, f"bounded PASSIVE swap wait omits {token}")
+    require(token in poll_swap, f"bounded swap drain omits {token}")
     checks += 1
-require(await_swap.index("asi_dcp_dcpep_runtime_poll") <
-        await_swap.index("AppleDisplayDcpepPump(Platform)"),
-        "polling wait sleeps before attempting to service endpoint 0x37")
+# Bounded, or it becomes the blocking wait it replaced.
+require("for (slice = 0u; slice < APPLE_DISPLAY_SWAP_POLL_SLICE; slice++)"
+        in poll_swap,
+        "swap drain is not bounded to a fixed slice")
 checks += 1
 
 transaction = block(
@@ -74,9 +93,12 @@ transaction = block(
 )
 accept = transaction.index("asi_disp_swap_accept(&Platform->Swap, SwapId)")
 surface = transaction.index("AppleDisplayRtkitPlatformAcceptSurface(", accept)
-wait = transaction.index("AppleDisplayAwaitPollingSwap(Platform, SwapId)")
-require(accept < surface < wait,
-        "accepted A408 is not pumped only after surface state is committed")
+require(accept < surface,
+        "surface state is committed before the swap is accepted")
+checks += 1
+# The transaction returns as soon as the swap is submitted.
+require("return STATUS_SUCCESS;" in transaction[surface:],
+        "the transaction still blocks instead of returning after submit")
 checks += 1
 
 caps = block(
