@@ -96,9 +96,19 @@ a407 = transaction.index("AppleDisplayDcpepSwapStart")
 timestamp_policy = transaction.index("asi_dcpep_j414s_uses_timestamps")
 validate = transaction.index("asi_dcpep_swap_submit_v13_5_validate")
 reserve = transaction.index("asi_disp_swap_reserve")
-call_build = transaction.index("asi_dcp_dcpep_runtime_call_build")
-require(decode_rate < a407 < timestamp_policy < validate < reserve < call_build,
+# A408 is PUSHED now, not called: it submits and returns, and its reply is
+# consumed in AppleDisplaySwapSubmitDone. Blocking on it cost 15.7 ms of a
+# 26.6 ms present and bought nothing the caller needed -- the swap id comes from
+# swap_start above and the outcome arrives later on D589 either way.
+# The ordering this pins is unchanged and is the real contract: the selected
+# rate is decoded, the timestamp policy chosen, the payload validated and the
+# swap reserved, all BEFORE anything reaches the wire.
+push = transaction.index("asi_dcp_dcpep_runtime_push")
+require(decode_rate < a407 < timestamp_policy < validate < reserve < push,
         "A408 does not validate selected-rate payload before reservation/build")
+checks += 1
+require("asi_dcp_dcpep_runtime_call_build" not in transaction,
+        "A408 is blocking again; it must be pushed")
 checks += 1
 builder = block(
     PLATFORM,
@@ -115,12 +125,26 @@ require("Width, Height, EffectiveRefreshHz" in transaction and
         "Width, Height, 120u" not in transaction,
         "60 Hz A408 can still carry guessed timestamp fields")
 checks += 1
-reject = block(transaction, "if (Ret != 0) {", "if (asi_disp_swap_accept(")
+# The Ret != 0 verdict moved into the completion with the rest of A408's reply
+# consumers. A pushed call has not filled its response buffer when it returns,
+# so deciding at the call site reads an empty buffer -- that is exactly what
+# stopped every frame in 0.1.761.
+submit_done = block(
+    PLATFORM,
+    "static void AppleDisplaySwapSubmitDone(",
+    "static NTSTATUS AppleDisplayDcpepSwapStart(",
+)
+reject = block(submit_done, "if (Ret != 0) {", "if (asi_disp_swap_accept(")
 require("ASI_DISP_SWAP_ABANDON_REJECTED" in reject and
         "AppleDisplayRtkitPlatformNotifySwap" in reject and
-        "return STATUS_DEVICE_PROTOCOL_ERROR;" in reject and
         "ret == 4u" in DCPEP_TEST,
         "A408 Ret=4 is not pinned as a definitive REJECTED event")
+checks += 1
+# The response buffer must outlive the push, or the completion parses freed
+# stack memory.
+require("static uint8_t Response[ASI_DCPEP_SWAP_SUBMIT_V13_5_OUTPUT_SIZE];"
+        in PLATFORM,
+        "A408 response buffer does not outlive the push")
 checks += 1
 swap_callback = last_block(
     DISPLAY,

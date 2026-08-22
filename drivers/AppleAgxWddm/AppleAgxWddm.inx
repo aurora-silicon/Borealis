@@ -1966,6 +1966,38 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
+; 0.1.768 pushes A408 swap_submit, WITH every consumer of its reply moved into
+; the completion. That last clause is the part 0.1.761 got wrong.
+;
+; Blocking on A408 cost 15.7 ms of a 26.6 ms present and bought nothing the
+; caller needed: the swap id came from swap_start, and the outcome arrives later
+; on D589 either way.
+;
+; 0.1.761 pushed A408 and left the reply parse at the call site, and every frame
+; stopped. A blocking call has filled the response buffer by the time it
+; returns; a push has not, because the ACK is what fills it. So the parse read
+; an empty buffer, the swap was never accepted, and nothing reached the panel.
+;
+; This moves the whole verdict into AppleDisplaySwapSubmitDone: the response
+; parse, the uncertain and abandoned paths, the REJECTED event, and the
+; AcceptSurface after a good submit. Same shape as Asahi, where
+; dcp_swap_submit takes a callback and the callback decides rather than the
+; submitter waiting to find out.
+;
+; The response buffer is file scope for the same reason a push cannot keep its
+; consumers: a stack buffer is gone by the time the ACK lands, and the
+; completion would parse freed memory. Only one swap can be in submit at once,
+; because the runtime permits a single outstanding call.
+;
+; A push that never reached the wire still drives the swap terminal at the call
+; site, because its completion will never run.
+;
+; Contracts repinned rather than deleted: A408 must be pushed and not called,
+; the selected rate must still be decoded, the timestamp policy chosen, the
+; payload validated and the swap reserved BEFORE anything reaches the wire, the
+; Ret=4 REJECTED verdict is pinned in the completion where it now lives, and
+; the response buffer is pinned to outlive the push.
+;
 ; 0.1.767 removes the blocking D589 wait -- the re-land, with the reason it
 ; failed before actually fixed rather than worked around.
 ;
@@ -2875,7 +2907,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/22/2026,0.1.767.0
+DriverVer   = 08/22/2026,0.1.768.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
