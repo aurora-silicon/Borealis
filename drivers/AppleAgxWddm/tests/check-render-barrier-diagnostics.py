@@ -25,8 +25,8 @@ def function_body(text: str, signature: str, next_signature: str) -> str:
 
 
 require(
-    "#define AGXW_PAGING_DIAGNOSTICS_VERSION 111u" in CONTRACT
-    and "sizeof(struct agxw_paging_diagnostics) == 10208" in CONTRACT,
+    "#define AGXW_PAGING_DIAGNOSTICS_VERSION 112u" in CONTRACT
+    and "sizeof(struct agxw_paging_diagnostics) == 10224" in CONTRACT,
     "current diagnostics ABI version/size is not pinned",
 )
 require(

@@ -505,6 +505,17 @@ static const struct asi_dcp_iboot_runtime_ops AppleDisplayIbootOps = {
  * complex on this part: ASI_DISP_DCP_INTERRUPT_COUNT is 5, one DART fault line
  * and four mailbox lines, and the driver constructs one platform for it. The
  * timer is created on first use and destroyed by the platform release. */
+/* The IRQL contract is one named helper per question, never a raw
+ * KeGetCurrentIrql() at a decision site. The pump asks a different question
+ * from the transport ceiling: it needs exactly PASSIVE_LEVEL, because
+ * KeWaitForSingleObject on a timer event is a PASSIVE-only wait, whereas
+ * AppleDisplayRtkitPlatformIrqlTooHigh answers "above APC_LEVEL" for helpers
+ * that legitimately run under the runtime fast mutex. */
+static BOOLEAN AppleDisplayDcpepPumpIrqlCanWait(VOID)
+{
+    return KeGetCurrentIrql() == PASSIVE_LEVEL;
+}
+
 static PEX_TIMER AppleDisplayDcpepPumpTimer;
 static KEVENT AppleDisplayDcpepPumpEvent;
 static volatile LONG AppleDisplayDcpepPumpTimerState;
@@ -575,7 +586,7 @@ static int AppleDisplayDcpepPump(void *Opaque)
      * An EX_TIMER_HIGH_RESOLUTION timer signalling an event honours the
      * requested interval, so the loop converges on the swap's real latency.
      * PASSIVE_LEVEL only, which every caller of this pump already is. */
-    if (KeGetCurrentIrql() == PASSIVE_LEVEL &&
+    if (AppleDisplayDcpepPumpIrqlCanWait() &&
         AppleDisplayDcpepPumpTimerReady()) {
         KeClearEvent(&AppleDisplayDcpepPumpEvent);
         if (ExSetTimer(AppleDisplayDcpepPumpTimer, Delay.QuadPart, 0,

@@ -2,6 +2,7 @@
 """Pin the FAST_MUTEX/APC_LEVEL contract for serialized DCP operations."""
 
 from hashlib import sha256
+import re
 from pathlib import Path
 import struct
 
@@ -33,8 +34,29 @@ irql_helper = source_block(
 require("return KeGetCurrentIrql() > APC_LEVEL;" in irql_helper,
         "serialized transport IRQL ceiling is not APC_LEVEL")
 checks += 1
-require(PLATFORM.count("KeGetCurrentIrql()") == 1,
+# One named helper per IRQL question, and no raw test at a decision site.
+# The count is 2, not 1, because the DCPEP pump asks a genuinely different
+# question: KeWaitForSingleObject on the high-resolution timer event is a
+# PASSIVE-only wait, while the transport ceiling admits APC_LEVEL callers
+# holding the runtime fast mutex. Collapsing them would be wrong either way.
+IRQL_HELPERS = (
+    "static BOOLEAN AppleDisplayRtkitPlatformIrqlTooHigh(VOID)\n{\n"
+    "    return KeGetCurrentIrql() > APC_LEVEL;",
+    "static BOOLEAN AppleDisplayDcpepPumpIrqlCanWait(VOID)\n{\n"
+    "    return KeGetCurrentIrql() == PASSIVE_LEVEL;",
+)
+for helper in IRQL_HELPERS:
+    require(helper in PLATFORM,
+            "an IRQL helper is missing or no longer a single named test")
+# Count CODE, not prose. A comment that names the API is documentation, and
+# failing on it just teaches the next person to write a vaguer comment.
+PLATFORM_CODE = re.sub(r"/\*.*?\*/", "", PLATFORM, flags=re.S)
+PLATFORM_CODE = re.sub(r"//[^\n]*", "", PLATFORM_CODE)
+require(PLATFORM_CODE.count("KeGetCurrentIrql()") == len(IRQL_HELPERS),
         "platform helpers bypass the shared serialized IRQL contract")
+require("AppleDisplayDcpepPumpIrqlCanWait() &&\n"
+        "        AppleDisplayDcpepPumpTimerReady()" in PLATFORM,
+        "the DCPEP pump no longer gates its PASSIVE-only wait on the helper")
 checks += 1
 
 for start, end, name in (

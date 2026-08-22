@@ -153,7 +153,7 @@ _Static_assert(sizeof(struct agxw_adapter_identity) == 48, "sizeof adapter_ident
  * public paging failure actionable without logging or registry I/O from the
  * paging callback. */
 #define AGXW_PAGING_DIAGNOSTICS_MAGIC   0x44504741u /* 'AGPD' */
-#define AGXW_PAGING_DIAGNOSTICS_VERSION 111u
+#define AGXW_PAGING_DIAGNOSTICS_VERSION 112u
 
 /* v96: small crash-resilient event rings for the first desktop frames.  A
  * compositor can fill several full-screen buffers before its first flip is
@@ -2199,6 +2199,29 @@ struct agxw_paging_diagnostics {
     uint64_t display_present_scanout_max_ticks;
     uint64_t submit_scratch_hit_count;
     uint64_t submit_scratch_miss_count;
+
+    /* v112: what dxgkrnl actually supplied on the last SetVidPnSourceAddress,
+     * latched at DDI entry and never derived.
+     *
+     * VSYNC_NOTIFY reports a zero flip-retirement cookie on every boot, and a
+     * legacy SetVidPnSourceAddress flip is retired ONLY by that address. If
+     * dxgkrnl cannot match zero, the source's flips retire by timeout, which
+     * is the 1.336 s per flip cadence measured on 0.1.710. These fields
+     * separate the two possibilities that matter: dxgkrnl handed us zero (the
+     * aperture segment descriptor never gets a BaseAddress, so aperture
+     * addresses legitimately start at zero), or it handed us an address and we
+     * lost it somewhere between the DDI and the vsync payload. Those have
+     * completely different fixes and nothing published so far can tell them
+     * apart.
+     *
+     * flags is the raw DXGK_SETVIDPNSOURCEADDRESS_FLAGS word, recorded rather
+     * than masked: dxgkrnl commonly sets FlipImmediate together with
+     * SharedPrimaryTransition, so any promise-gate keyed on the flip bits
+     * alone would misclassify a transition as content-bearing. */
+    uint32_t set_address_primary_segment;
+    uint32_t set_address_primary_address_low;
+    uint32_t set_address_primary_address_high;
+    uint32_t set_address_flags;
 };
 
 /* Why AgxwCreateAllocation refused at stage AGXW_CREATE_ALLOCATION_FAILURE_ENTRY
@@ -2220,7 +2243,7 @@ struct agxw_paging_diagnostics {
 #define AGXW_SUBMIT_WALK_SITE_RETAIN_WRITE   2u
 #define AGXW_SUBMIT_WALK_SITE_RETAIN_READ    3u
 
-_Static_assert(sizeof(struct agxw_paging_diagnostics) == 10208,
+_Static_assert(sizeof(struct agxw_paging_diagnostics) == 10224,
                "sizeof paging_diagnostics");
 
 /* Why an AGXW_ALLOC_ADOPT_EXISTING CreateAllocation was refused (v51

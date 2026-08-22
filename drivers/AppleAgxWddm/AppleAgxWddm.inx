@@ -1966,28 +1966,47 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
-; 0.1.724 gives the DCP swap wait sub-tick granularity.
-; 0.1.723 measured what actually limits the frame rate: PresentScanout blocked
-; 41.6 ms on average and 91.2 ms at worst across 222 presents, against a 16.7 ms
-; frame period. Only one present is outstanding at a time, so that IS the frame
-; time, and it explains why cutting submit cost from 23.8 ms to 15 ms changed
-; nothing visible. Rendering was never the limit; presentation was.
-; The cause is the same tick quantization already removed from the submit path.
-; PresentScanout waits for DCP's swap-complete message by polling, and the pump
-; between polls called KeDelayExecutionThread with a 100 us request. That runs
-; on the standard kernel timer, which only fires on the system clock tick, so
-; any delay shorter than a tick rounds up to a full one. Two or three of those
-; per swap lands exactly on the measured 41.6 ms.
-; An EX_TIMER_HIGH_RESOLUTION timer signalling an event honours the requested
-; interval, so the poll converges on the swap's real latency instead of on the
-; tick. It lives at file scope, not in APPLE_DISPLAY_RTKIT_PLATFORM, because
-; that struct is embedded in AGXW_ADAPTER ahead of every crash-decoder anchor.
-; This is a stopgap. The swap-complete interrupt (D589) is fully implemented
-; here -- ISR, bounded drain ring, COMPLETION_DCPEP_D589 completion source --
-; and dormant only because DISP.asl publishes no interrupt resources unless
-; built with NTASI_ENABLE_DISPLAY_INTERRUPTS. Enabling it removes the poll
-; entirely, which is what the submit path now does and what Asahi does.
-DriverVer   = 08/21/2026,0.1.724.0
+; 0.1.727 accepts a PARTIAL DCP interrupt grant, which is the only grant the
+; firmware makes. 0.1.725 fixed the arity check in agxw_resources.c, and the
+; devnode still failed StartDevice, because the same all-or-nothing rule was
+; duplicated one layer down in asi_disp_dcp_resources_validate: it demanded 0
+; or exactly 5 vectors, so the shipping single-vector grant returned ERR_COUNT.
+; Both layers now take a range, and the by-value match that refuses a foreign
+; or repeated vector is untouched, so a wrong grant still fails closed.
+;
+; The second half of the same bug: the inventory stores vectors BY ROLE, and
+; both re-validation callers copied five slots as if it were a dense prefix.
+; With 935 alone that fed {0,0,0,0,935} back into the validator, which then
+; rejected the zeros. They rebuild the dense granted list now.
+;
+; 0.1.726 names the resource check that refuses a grant. AgxwAcquireHardware
+; returned a bare STATUS_DEVICE_CONFIGURATION_ERROR from a dozen sites, and a
+; devnode that fails StartDevice has no probe to interrogate, so a rejected
+; grant cost a boot to guess at. The failing site, the arity seen and the first
+; display vector now land in the driver key, readable over SSH with no GPU.
+;
+; 0.1.725 accepts the shipping DCP interrupt grant, which the driver had been
+; rejecting outright.
+; agxw_resource_inventory_finalize demanded either exactly one interrupt or the
+; full five-vector set. DISP.asl deliberately grants only 935 recv-not-empty:
+; 932 send-empty and 934 recv-empty are level lines asserted while the mailbox
+; is IDLE, so granting them storms the ISR at DIRQL forever, and 911 stays out
+; until a DART-fault handler exists. Two vectors total is the correct shipping
+; shape, and the all-or-nothing arity rejected it with ERR_COUNT, failing
+; StartDevice with CM_PROB_FAILED_POST_START on the dcpirq profile. The display
+; validator already accepted subsets; only this count check disagreed.
+; The arity is now a range, and tightened while it moved: every vector after
+; the AGX doorbell must be forwarded as a display candidate, so a caller that
+; counts more interrupts than it hands over fails closed instead of silently
+; degrading to polling. Foreign and duplicate vectors are still refused by the
+; display validator exactly as before.
+; With the grant accepted, InterruptsReady becomes true and the completion
+; source selection reaches APPLE_DISPLAY_COMPLETION_DCPEP_D589, replacing the
+; polled swap wait that 0.1.723 measured at 41.6 ms per present.
+; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
+; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
+; the swap latency itself and not the sleep granularity.
+DriverVer   = 08/21/2026,0.1.727.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

@@ -7242,12 +7242,12 @@ NTSTATUS AppleDisplayLibrarySetResourceInventory(
     if (Inventory->boot_framebuffer_present) {
         memory[memory_count++] = Inventory->boot_framebuffer;
     }
-    interrupt_count = Inventory->interrupts_ready
-                          ? ASI_DISP_DCP_INTERRUPT_COUNT
-                          : 0u;
-    for (index = 0u; index < interrupt_count; index++) {
-        interrupts[index] = Inventory->interrupts[index];
-    }
+    /* Rebuild the granted vectors densely. Inventory->interrupts[] is indexed
+     * by ROLE, so a 935-only grant leaves slots 0..3 zero; copying five slots
+     * verbatim fed {0,0,0,0,935} back in and the by-value match rejected the
+     * zeros. */
+    interrupt_count = asi_disp_dcp_resources_granted_interrupts(
+        Inventory, interrupts, ARRAYSIZE(interrupts));
     if (asi_disp_dcp_resources_validate(
             memory, memory_count, interrupts, interrupt_count,
             &validated) != ASI_DISP_DCP_RESOURCE_OK ||

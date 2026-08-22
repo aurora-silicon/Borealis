@@ -136,12 +136,34 @@ static int32_t AgxwAcquireResourceContract(void *Context)
 
     result = agxw_resource_inventory_finalize(
         &inventory, display_interrupts, display_interrupt_count);
+    /* Record what this pass actually saw, always, not only on failure: a grant
+     * that changes shape is far easier to read against a known-good sample. */
+    (VOID)InterlockedExchange(
+        &adapter->ResourceAcquireInterruptCount,
+        (LONG)inventory.interrupt_count);
+    (VOID)InterlockedExchange(
+        &adapter->ResourceAcquireDisplayInterruptCount,
+        (LONG)display_interrupt_count);
+    (VOID)InterlockedExchange(
+        &adapter->ResourceAcquireFirstDisplayVector,
+        display_interrupt_count != 0u ? (LONG)display_interrupts[0] : -1);
+    (VOID)InterlockedExchange(
+        &adapter->ResourceAcquireFinalizeResult, (LONG)result);
     if (result != AGXW_RESOURCES_OK || interrupt_resource == NULL ||
         !backing_pool_present ||
         backing_pool.length !=
             AGXW_BACKING_POOL_V1_RESERVATION_SIZE) {
+        /* Name the failing site rather than collapsing a dozen refusals into
+         * one status a stopped devnode cannot explain. */
+        (VOID)InterlockedExchange(
+            &adapter->ResourceAcquireFailureSite,
+            result != AGXW_RESOURCES_OK        ? 1
+            : interrupt_resource == NULL       ? 2
+            : !backing_pool_present            ? 3
+                                               : 4);
         return (int32_t)STATUS_DEVICE_CONFIGURATION_ERROR;
     }
+    (VOID)InterlockedExchange(&adapter->ResourceAcquireFailureSite, 0);
     for (full_index = 0; full_index < NTASI_AGX_RESOURCE_COUNT;
          full_index++) {
         if (inventory.ranges[full_index].length > MAXSIZE_T) {

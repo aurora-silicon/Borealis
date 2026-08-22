@@ -804,6 +804,13 @@ paging_diagnostics:
                        diagnostics.display_present_scanout_ticks,
                        diagnostics.display_present_scanout_count,
                        diagnostics.display_present_scanout_max_ticks);
+                printf("SET_ADDRESS segment=%" PRIu32
+                       " primary=0x%08" PRIx32 "%08" PRIx32
+                       " flags=0x%08" PRIx32 "\n",
+                       diagnostics.set_address_primary_segment,
+                       diagnostics.set_address_primary_address_high,
+                       diagnostics.set_address_primary_address_low,
+                       diagnostics.set_address_flags);
                 printf("SUBMIT_SCRATCH hits=%" PRIu64 " misses=%" PRIu64 "\n",
                        diagnostics.submit_scratch_hit_count,
                        diagnostics.submit_scratch_miss_count);

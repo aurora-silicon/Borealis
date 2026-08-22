@@ -3026,6 +3026,18 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG64 DisplayPresentScanoutCount;
     volatile LONG64 DisplayPresentScanoutMaxTicks;
 
+    /* --- resource-acquire forensics, appended at the TAIL ----------------
+     * AgxwAcquireHardware returns a bare STATUS_DEVICE_CONFIGURATION_ERROR
+     * from a dozen different checks, and a devnode that fails StartDevice has
+     * no probe to interrogate. Publishing the failing site, the arity it saw
+     * and the vectors it was handed is the difference between one boot and
+     * several when a firmware grant changes shape. */
+    volatile LONG ResourceAcquireFailureSite;
+    volatile LONG ResourceAcquireInterruptCount;
+    volatile LONG ResourceAcquireDisplayInterruptCount;
+    volatile LONG ResourceAcquireFirstDisplayVector;
+    volatile LONG ResourceAcquireFinalizeResult;
+
     /* --- prior-event retirement wake, appended at the TAIL ---------------
      * Signalled when a completion commit releases a queue event slot, which is
      * the exact edge a submit blocked on prior-event retirement waits for.
@@ -3264,8 +3276,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsCountersEnabled(
  * -> 0x58220 for the per-slot address-set flags;
  * -> 0x58250 for the scanout seed window, census and policy knob;
  * -> 0x58298 for the preallocated per-submission scratch;
- * -> 0x582b0 for PresentScanout wall time. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x582b0u,
+ * -> 0x582b0 for PresentScanout wall time;
+ * -> 0x582c8 for resource-acquire forensics. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x582c8u,
                 "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, CreateAllocationFailureCount) == 0x57338u,

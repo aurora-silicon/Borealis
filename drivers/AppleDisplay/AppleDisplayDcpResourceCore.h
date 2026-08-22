@@ -74,14 +74,38 @@ struct asi_disp_dcp_resource_inventory {
  * Validate the exact J414s DCP/DART resource set plus an optional seventh
  * boot-framebuffer window. The latter is a PnP ownership association for
  * dxgkrnl and is never mapped as DCP MMIO. Memory ordering is ignored and
- * output is normalized by role. Interrupts are deliberately all-or-none:
- * zero means bounded polling bring-up; exactly {911,932,933,934,935} enables
- * the later ISR path. Partial or unexpected interrupt routing is rejected.
+ * output is normalized by role. Zero interrupts means bounded polling
+ * bring-up; any subset of {911,932,933,934,935} enables the ISR path.
+ *
+ * The subset used to be rejected, and that was a real defect rather than
+ * caution: DISP.asl grants 935 recv-not-empty ALONE on purpose, because 932
+ * send-empty and 934 recv-empty are level lines asserted while the mailbox is
+ * idle and would storm at DIRQL the moment routing worked, and 911 stays out
+ * until a DART-fault handler exists. Demanding all five therefore rejected
+ * the only grant the firmware ever intends to make, and NTAS0024 failed
+ * StartDevice with CM_PROB_FAILED_POST_START.
+ *
+ * Nothing is loosened beyond arity. Every vector is still matched by value
+ * against the known five and duplicates are still refused, so a foreign or
+ * repeated vector fails closed exactly as before.
  */
 int asi_disp_dcp_resources_validate(
     const struct asi_disp_dcp_memory_resource *memory, size_t memory_count,
     const uint32_t *interrupts, size_t interrupt_count,
     struct asi_disp_dcp_resource_inventory *inventory);
+
+/*
+ * Rebuild the dense list of granted vectors from a validated inventory.
+ *
+ * inventory->interrupts[] is indexed BY ROLE, not by grant order, so with a
+ * partial grant its low slots are zero. Reading it as a dense prefix of length
+ * ASI_DISP_DCP_INTERRUPT_COUNT is what made re-validation feed {0,0,0,0,935}
+ * back into the validator and fail on the zeros. A granted vector is never 0,
+ * so presence is exactly nonzero-ness. Returns the count written.
+ */
+size_t asi_disp_dcp_resources_granted_interrupts(
+    const struct asi_disp_dcp_resource_inventory *inventory,
+    uint32_t *out, size_t capacity);
 
 /* Match the later DxgkCbAcquirePostDisplayOwnership result against the
  * firmware-published ownership resource without mapping that resource. */

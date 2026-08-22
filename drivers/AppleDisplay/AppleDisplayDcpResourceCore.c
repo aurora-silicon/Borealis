@@ -67,10 +67,13 @@ int asi_disp_dcp_resources_validate(
         (interrupt_count != 0 && interrupts == NULL)) {
         return ASI_DISP_DCP_RESOURCE_ERR_ARGUMENT;
     }
+    /* Arity is a RANGE. It used to demand zero or all five, which rejected
+     * the only grant DISP.asl ever makes (935 alone) and failed StartDevice.
+     * The by-value match below is unchanged, so foreign and duplicate vectors
+     * still fail closed; only the count moved. */
     if ((memory_count != ASI_DISP_DCP_RESOURCE_COUNT &&
          memory_count != ASI_DISP_DCP_MEMORY_RESOURCE_COUNT) ||
-        (interrupt_count != 0 &&
-         interrupt_count != ASI_DISP_DCP_INTERRUPT_COUNT)) {
+        interrupt_count > ASI_DISP_DCP_INTERRUPT_COUNT) {
         return ASI_DISP_DCP_RESOURCE_ERR_COUNT;
     }
     memset(inventory, 0, sizeof(*inventory));
@@ -135,6 +138,26 @@ int asi_disp_dcp_resources_validate(
     }
     inventory->interrupts_ready = 1;
     return ASI_DISP_DCP_RESOURCE_OK;
+}
+
+size_t asi_disp_dcp_resources_granted_interrupts(
+    const struct asi_disp_dcp_resource_inventory *inventory,
+    uint32_t *out, size_t capacity)
+{
+    size_t index;
+    size_t count = 0;
+
+    if (inventory == NULL || out == NULL ||
+        capacity < ASI_DISP_DCP_INTERRUPT_COUNT ||
+        !inventory->interrupts_ready) {
+        return 0;
+    }
+    for (index = 0; index < ASI_DISP_DCP_INTERRUPT_COUNT; index++) {
+        if (inventory->interrupts[index] != 0u) {
+            out[count++] = inventory->interrupts[index];
+        }
+    }
+    return count;
 }
 
 int asi_disp_boot_framebuffer_matches(

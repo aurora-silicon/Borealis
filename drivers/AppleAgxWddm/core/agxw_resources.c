@@ -92,8 +92,13 @@ int agxw_resource_inventory_finalize(
              AGXW_RESOURCE_BACKING_POOL_MEMORY_INDEX &&
          inventory->memory_count !=
              AGXW_RESOURCE_BACKING_POOL_MEMORY_INDEX + 1u) ||
-        (inventory->interrupt_count != 1u &&
-         inventory->interrupt_count != AGXW_RESOURCE_MAX_INTERRUPTS) ||
+        inventory->interrupt_count < 1u ||
+        inventory->interrupt_count > AGXW_RESOURCE_MAX_INTERRUPTS ||
+        /* Vector 0 is the AGX doorbell; every other vector in the list must be
+         * handed over as a display candidate. A caller that counted more
+         * interrupts than it forwarded has lost one, and silently treating the
+         * remainder as polling-only would hide it. */
+        display_interrupt_count != (size_t)inventory->interrupt_count - 1u ||
         inventory->first_interrupt_ordinal == UINT32_MAX) {
         return AGXW_RESOURCES_ERR_COUNT;
     }
@@ -106,10 +111,23 @@ int agxw_resource_inventory_finalize(
         AGXW_RESOURCE_BACKING_POOL_MEMORY_INDEX) {
         /* Vector 0 is the AGX doorbell and is never the display's. Hand the
          * remainder over: an empty tail keeps the display on bounded polling
-         * exactly as before, while the full five promote it to interrupt
-         * completion. The display validator refuses any partial or foreign
-         * set, so a wrong firmware grant fails closed here rather than
-         * half-enabling a completion path. */
+         * exactly as before, while any accepted subset promotes it to
+         * interrupt completion.
+         *
+         * The count is a RANGE, not one of two values. It used to demand
+         * either exactly one vector or the full five-vector set, which made
+         * the shipping firmware grant unusable: DISP.asl deliberately grants
+         * only 935 recv-not-empty, because 932 send-empty and 934 recv-empty
+         * are level lines asserted while the mailbox is IDLE and would storm
+         * at DIRQL the moment routing worked, and 911 stays out until a
+         * DART-fault handler exists. Two vectors total is therefore the
+         * correct shipping shape, and the all-or-nothing count rejected it
+         * with ERR_COUNT, failing StartDevice with
+         * CM_PROB_FAILED_POST_START.
+         *
+         * Nothing is loosened by the range: asi_disp_dcp_resources_validate
+         * below still refuses any foreign vector and any duplicate, so a wrong
+         * grant fails closed exactly as before. Only the arity check moved. */
         if (asi_disp_dcp_resources_validate(
                 inventory->display_memory,
                 ASI_DISP_DCP_MEMORY_RESOURCE_COUNT,

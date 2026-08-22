@@ -39,9 +39,19 @@ EXPLICIT_SAFE_PROFILES = {
     # BCM4388 publication, no wireless SID-1 rails). Same ANS warm-handoff
     # posture; added 2026-08-14 for driver bring-up boots.
     "internal-storage-gpu-noacpi-no-wireless",
-    # internal-storage plus the five DCP mailbox/DART vectors {911,932,933,
-    # 934,935} on NTAS0024. display_interrupts is the ONLY variable against
-    # internal-storage: same ANS warm handoff, same GPU, same wireless.
+    # internal-storage plus the DCP recv-not-empty vector 935 on NTAS0024.
+    # display_interrupts is the ONLY variable against internal-storage: same
+    # ANS warm handoff, same GPU, same wireless.
+    #
+    # ONE vector, not five. This used to grant {911,932,933,934,935} and the
+    # description said so long after the platform stopped doing it (mu
+    # 9e4f4d8, "publish only the DCP recv-not-empty vector"). The reduction is
+    # not a simplification, it is a safety requirement: 932 send-empty and 934
+    # recv-empty are LEVEL lines asserted while the mailbox is IDLE, so
+    # granting them re-enters the ISR at DIRQL forever the moment routing
+    # works, and 911 is the DART fault line, which has no handler that could
+    # deassert it. 935 asserts only when a message is actually queued and the
+    # ISR drains it, so it is the only vector currently safe to route.
     #
     # Why it is worth a profile: without those vectors the display side reports
     # completion_source=NONE, so AppleAgxWddm selects DIAGNOSTIC_CPU scanout and
