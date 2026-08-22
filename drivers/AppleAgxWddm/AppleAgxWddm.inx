@@ -1966,6 +1966,43 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
+; 0.1.751 fixes the app-open blank by SEEDING the new primary instead of
+; holding the flip. Fifth attempt, and the first that needs no timing at all.
+;
+; A primary created for a new swapchain is zero-filled, because every backing
+; pool lease is zeroed. DWM is damage driven and will not compose into it until
+; the next damage event, which on a static desktop is seconds away, so
+; publishing it puts a black frame on the panel. That is the blank, and it ends
+; the moment the user touches anything.
+;
+; Every previous attempt tried to HOLD the flip until real pixels arrived, and
+; every one failed on the same structural point: holding breaks the dequeue
+; loop and the worker re-arms immediately, so whatever bounded the hold was
+; also the only thing bounding a spin.
+;   0.1.715  2 s deadline  held=90121    spun, starved completion
+;   0.1.717  no bound      held=1138296  spun, poisoned paging
+;   0.1.740  park          held=346      dxgkrnl timed out, TDR'd the adapter
+;   0.1.747  park + vsync pacing         HUNG the machine, twice
+; and the surviving 8-pass budget only chose how long the panel kept the old
+; frame before showing black anyway, because 8 passes expire in microseconds.
+;
+; 0.1.747 is the one that settles the approach: queueing a flip worker from the
+; vsync tick at 60 Hz, in front of locks PresentScanout holds for ~40 ms,
+; starves the critical work queue and takes the OS with it. Pacing a hold
+; safely is harder than the problem deserves.
+;
+; Seeding sidesteps all of it. The frame currently on the panel is copied into
+; the new primary before the address is published, so the transition shows the
+; previous image and DWM composes over it whenever it gets round to it. No
+; hold, no timer, no pacing, no spin: one bounded copy on the publish pass. It
+; costs a full-surface copy per NEW swapchain, not per frame, and the copy path
+; already refuses a partial seed rather than publishing something that looks
+; like corruption. If it fails, the failure is counted and publication proceeds
+; exactly as it does today.
+;
+; The mechanism already existed behind AgxwDisplaySeedPolicy, defaulted off.
+; This turns it on.
+;
 ; 0.1.750 re-lands the last two reverted optimisations together, because one is
 ; the ordering fix for the other and they cannot be separated.
 ;
@@ -2407,7 +2444,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/21/2026,0.1.750.0
+DriverVer   = 08/21/2026,0.1.751.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

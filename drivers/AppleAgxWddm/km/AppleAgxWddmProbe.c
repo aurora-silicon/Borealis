@@ -423,8 +423,34 @@ VOID AgxwLoadTunables(PAGXW_ADAPTER Adapter)
      * every plane, so dxgkrnl can consult the flip gate but can never switch
      * a source to MPO flips.  See the field comment in AppleAgxWddm.h for
      * why accepting one is unsafe until MPO-typed vsync reporting exists. */
-    /* SAFE-BY-DEFAULT: absent knob = 0 = clean every direct page, unchanged. */
-    value = 0;
+    /* ON by default, and this is the app-open blank fix.
+     *
+     * A primary created for a new swapchain is zero-filled, because every
+     * backing pool lease is zeroed. DWM is damage driven and will not compose
+     * into it until the next damage event, which on a static desktop is
+     * seconds away, so publishing it puts a black frame on the panel. That is
+     * the blank, and it ends the moment the user touches anything.
+     *
+     * Seeding copies the frame currently on the panel into the new primary
+     * before it is published, so the transition shows the previous image
+     * instead of black and DWM composes over it when it gets round to it.
+     *
+     * This replaces four attempts at HOLDING the flip instead, every one of
+     * which failed on the same structural point -- holding breaks the dequeue
+     * loop and the worker re-arms immediately, so the hold bound was also the
+     * only spin bound. 0.1.715 (2 s deadline, held=90121) and 0.1.717 (no
+     * bound, held=1138296) spun until completion starved and paging poisoned.
+     * 0.1.740 parked with no bound and dxgkrnl's own present timeout TDR'd the
+     * adapter (held=346 forced=0, FIRMWARE_DOWN count=5). 0.1.747 paced the
+     * park from the vsync tick and HUNG the machine twice, because queueing a
+     * flip worker at 60 Hz in front of locks held for ~40 ms starves the
+     * critical work queue.
+     *
+     * Seeding needs none of that. There is no hold, no timer, no pacing and no
+     * spin: it is one bounded copy on the publish pass. It costs a full-surface
+     * copy per NEW swapchain, not per frame, and if it fails the failure is
+     * counted and publication proceeds exactly as it does today. */
+    value = 1;
     (VOID)AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject,
                                  L"AgxwDisplaySeedPolicy", &value);
     (VOID)InterlockedExchange(&Adapter->TunableDisplaySeedPolicy,
