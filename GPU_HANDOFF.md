@@ -1,4 +1,4 @@
-# GPU handoff - AppleAgxWddm, as of 0.1.792 (2026-08-22)
+# GPU handoff - AppleAgxWddm, as of 0.1.793 (2026-08-22)
 
 Target: J414s (M2 Pro MacBook Pro), profile `internal-storage`, driver
 `AppleAgxWddm` on `ACPI\NTAS0024`. Unified GPU + display miniport, WDDM 2.1.
@@ -7,39 +7,48 @@ Everything below is measured on hardware unless it says otherwise. Tick values
 are the ARM generic timer at **24 MHz**, so 1 tick = 41.67 ns. Every number in
 this file has been converted for you.
 
-### Current operator state: 0.1.792 closes the measured scheduler lost wakes
+### Current operator state: 0.1.793 names the dominant submit costs
 
-0.1.792 is installed as the sole ranked `oem348.inf` package. Its KMD SHA-256
-is `A1EB00F467F6AA86E108E03339F3F40C15051D70270B7EEBCB9A90469D2E4840`;
+0.1.793 is installed as the sole ranked `oem306.inf` package. Its KMD SHA-256
+is `D9CABB14037F2076605035C1FF7D52B920ACF83004D4ECEDCA05AD89D98F6B80`;
 the deployed Honeykrisp UMD SHA-256 is
-`68860C4D508EBF0D9103401764C84894EF4FB36DA1B589E366304AFCDF790710`.
-It retains 0.1.791's tracked internal mappings and repairs both scheduler-tail
-failures measured in that iteration. The final hardware completion publishes
-every newly ready preempt before requesting its one scheduler DPC. A residual
-DPC retry no longer consumes the timer wake for pending legacy or preempt
-terminals; the PASSIVE worker drains legacy terminals first, services hardware
-and dependencies, drains preempts, then requests one combined DPC.
+`111775CEF5B37C3938673AC57390B23301F78DA9091EA6AEA76BD70B2AFDCF39`.
+It preserves the accepted 0.1.792 scheduler repair and adds diagnostics v122:
+ten disjoint `SubmitCommandVirtual` wall-time phases, submit and completion
+`DeviceLock` wait/hold totals, and read-retention release cost. The package
+passed the normal and sanitizer host suites, ARM64 `/O2 /W4 /WX`, stack audits,
+catalog coverage, and signature verification before the required cold boot.
 
-The cold boot reached the desktop with a matching v121 record. Baseline already
-proved both repaired paths active: 9 final-completion preempts and 50 combined
-scheduler-worker batches published before their DPC, with zero ordering
-failures, zero terminal depth, no TDR or poison, and 122 of 122 exact presents.
-The same Start, Search, and Control Center workload that failed 0.1.790 at cycle
-17 and 0.1.791 at cycle 29 ran through cycle 64 in 196.910 seconds. All 356
-preempt requests completed, both terminal FIFOs ended empty, 334 preempts used
-the completion-tail path, ordering failures stayed zero, and 1,364 of 1,364
-presents completed. There was no TDR, poison, submit failure, kick failure,
-allocation failure, or firmware-down event. Evidence is under
-`build/gputriage/preempt-tail-792/boot1/` in the integration worktree.
+A controlled 12-cycle Start, Search, and Control Center bracket completed in
+22.712 seconds. It advanced 370 submit DDI calls and 139 exact presents, only
+6.12 presents/s. All 43 new preempt requests completed, both scheduler-terminal
+FIFOs ended empty, and there was no TDR, fault report, poison, firmware-down,
+submit-transport failure, or kick failure. This accepts the instrumentation and
+provides a valid performance baseline; it does not accept current throughput.
 
-Accept this as the fix for the two measured lost-terminal races and keep it as
-the default. It does not add an AGX hardware cancel primitive or yet bind every
-preempt request to an admission-closed scheduler fence boundary. Those remain
-separate work if a later trace proves a genuinely live packet exceeds the
-deadline. The next performance iteration should add disjoint submit-phase and
-`DeviceLock` attribution. 0.1.791 reduced the clean phase but total submit time
-only fell from 36.53 to 35.87 ms per call, so the next capture must name the
-remaining roughly 30 ms before another architectural change.
+The bracket spent 400,720,438 QPC ticks in submit, or 45.126 ms per DDI call.
+The phase split is decisive:
+
+- materialization: 251,917,371 ticks / 362 calls = 28.996 ms/call;
+- backing and retention: 90,113,710 / 362 = 10.372 ms/call;
+- final input synchronization: 49,056,356 / 362 = 5.646 ms/call;
+- preflight: 7,419,314 / 370 = 0.836 ms/call;
+- publication: 1,309,381 / 362 = 0.151 ms/call;
+- lock reacquisition: 450,442 / 187 = 0.100 ms/call;
+- initial lock wait: 350,992 / 370 = 0.040 ms/call;
+- setup, shadow-gate wait, and cleanup together remain below 0.015 ms/call.
+
+Materialization is 64.3% of total submit wall time. The implementation first
+zeroes every submission-lifetime global and VM binding, then render
+materialization zeroes the same tilemap, heap metadata, control, user, preempt,
+cluster, timestamp, and auxiliary bindings again. Those bindings were already
+zeroed by the deterministic blanket pass, so the next candidate removes the
+duplicate full-range clears while retaining one exact zero-before-publication
+for every recycled binding. The backing phase also added 496 failed fixed-pool
+lease attempts in this short bracket and remains the next structural target.
+Final synchronization stays third until exact dirty-ownership reuse removes
+the repeated 5.646 ms clean. Evidence is under
+`build/gputriage/submit-qpc-793/boot1/` in the profiler worktree.
 
 ### 0.1.791 tracked maps measured; preempt tail failed
 

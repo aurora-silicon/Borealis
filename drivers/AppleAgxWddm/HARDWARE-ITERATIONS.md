@@ -5,6 +5,38 @@ on hardware. Each entry identifies the tested artifact, the bounded test, and
 the observed result. A failed experiment remains here when the next version
 supersedes its implementation.
 
+## 0.1.793 - accepted instrumentation; throughput still rejected
+
+- Date: 2026-08-22
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole ranked package `oem306.inf`; driver `0.1.793.0` reached
+  the desktop after the required cold boot
+- KMD SHA-256:
+  `D9CABB14037F2076605035C1FF7D52B920ACF83004D4ECEDCA05AD89D98F6B80`
+- Honeykrisp UMD SHA-256:
+  `111775CEF5B37C3938673AC57390B23301F78DA9091EA6AEA76BD70B2AFDCF39`
+- Change: diagnostics v122 partitions every `SubmitCommandVirtual` call into
+  ten disjoint QPC intervals and separately records submit/completion
+  `DeviceLock` wait and hold time plus read-retention release work. It does not
+  change submission, synchronization, or completion semantics.
+- Verification before deployment: normal and ASan/UBSan host suites, ARM64
+  `/O2 /W4 /WX`, packed-store and linked-stack audits, package completeness,
+  catalog coverage, and signing all passed.
+- Hardware result: 12 scheduled Start, Search, and Control Center cycles
+  completed in 22.712 seconds. The bracket advanced 370 submits and 139 exact
+  presents, or 6.12 presents/s. All 43 new preempts completed; both terminal
+  FIFOs ended empty; TDR, fault-report, poison, firmware-down, transport-failure,
+  and kick-failure counters stayed zero.
+- Submit attribution: total 45.126 ms/call. Materialization was 28.996 ms/call,
+  backing/retention 10.372 ms/call, final synchronization 5.646 ms/call,
+  preflight 0.836 ms/call, publication 0.151 ms/call, lock reacquisition
+  0.100 ms/call, and initial lock wait 0.040 ms/call. The remaining three
+  phases together were below 0.015 ms/call.
+- Verdict: accept and keep the attribution instrumentation. Reject throughput.
+  Remove duplicate full-binding zeroes in materialization first, then eliminate
+  failed backing-pool churn and repeated clean synchronization.
+- Preserved evidence: `build/gputriage/submit-qpc-793/boot1/`.
+
 ## 0.1.792 - accepted: measured scheduler-terminal lost wakes closed
 
 - Date: 2026-08-22

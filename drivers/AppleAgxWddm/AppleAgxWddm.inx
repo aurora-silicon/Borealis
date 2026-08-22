@@ -1966,13 +1966,13 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
-; Diagnostics v122 partitions SubmitCommandVirtual wall time at its actual
-; ownership boundaries. Ten disjoint QPC phase totals identify setup, both
-; DeviceLock waits, plan construction, backing retention, the shadow gate,
+; 0.1.793 diagnostics v122 partitions SubmitCommandVirtual wall time at its
+; actual ownership boundaries. Ten disjoint QPC phase totals identify setup,
+; both DeviceLock waits, plan construction, backing retention, the shadow gate,
 ; final input synchronization, materialization, publication and cleanup.
 ; Separate lock-hold totals cover submit and completion, and read-retention
-; release reports both live references and scanned hash slots. The counters
-; run only at diagnostics level 1 or higher and do not alter driver policy.
+; release reports both live references and scanned hash slots. The counters run
+; only at diagnostics level 1 or higher and do not alter driver policy.
 ; 0.1.792 closes the two scheduler-terminal wakes lost by 0.1.791. The final
 ; GPU completion publishes every now-ready preempt before its one scheduler
 ; DPC. The deferred timer no longer lets a residual-DPC retry consume the wake
@@ -3319,7 +3319,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/22/2026,0.1.792.0
+DriverVer   = 08/22/2026,0.1.793.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
