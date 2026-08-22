@@ -5258,6 +5258,68 @@ static BOOLEAN AppleDisplayInterruptRoutine(_In_ const PVOID MiniportDeviceConte
  * more. This is the same split Asahi uses, where the IRQ hands off to a worker
  * rather than decoding in interrupt context.
  */
+/* Ring consumer: the PASSIVE half of Asahi's IRQ-to-worker split.
+ *
+ * The ISR drains the mailbox into the ring at DIRQL. Something at PASSIVE has
+ * to feed those messages into the dcpep runtime so DCP-initiated callbacks --
+ * D589 swap-complete above all -- are dispatched. While a present is running
+ * its own dcpep traffic does that. This covers every other moment, which is
+ * what makes it safe to stop blocking a present on D589.
+ *
+ * QUEUED FROM THE DPC, ONLY WHEN THE ISR ACTUALLY PUSHED. That distinction is
+ * the whole reason this is safe where earlier attempts were not: 0.1.747
+ * queued from the vsync tick unconditionally at 60 Hz and starved the critical
+ * work queue into hanging the machine, and 0.1.764 kept the 60 Hz cadence but
+ * made the work heavy, which starved the AGX completion drain until its ring
+ * overflowed (mailbox_overflow=1, FIRMWARE_DOWN at AgxwApplicationRingPush).
+ * Work that only exists when a message really arrived cannot do either: no
+ * traffic, no worker.
+ *
+ * Single instance, CAS-guarded, so it can never pile up -- the same discipline
+ * AgxwQueueDisplayFlipWorker uses. File scope because APPLE_DISPLAY_DEVICE is
+ * embedded in AGXW_ADAPTER ahead of every crash-decoder anchor. */
+static WORK_QUEUE_ITEM AppleDisplayRingWorkItem;
+static volatile LONG AppleDisplayRingWorkQueued;
+static PAPPLE_DISPLAY_DEVICE AppleDisplayRingWorkDevice;
+
+static VOID AppleDisplayRingWorker(_In_ PVOID Context)
+{
+    PAPPLE_DISPLAY_DEVICE Device = (PAPPLE_DISPLAY_DEVICE)Context;
+    uint32_t budget;
+
+    if (Device == NULL)
+        goto Done;
+    ExAcquireFastMutex(&Device->DcpRuntimeLock);
+    if (Device->Started && !Device->ScanoutQuiescing &&
+        Device->DcpPlatform.Rtkit.DcpepReady &&
+        Device->DcpPlatform.Rtkit.Dcpep.call_pending == 0u) {
+        /* Bounded only against a peer that never stops talking; the normal
+         * exit is the first empty poll. A call in flight owns the mailbox and
+         * consumes its own ACK, so never drain underneath one. */
+        for (budget = 0u; budget < 64u; budget++) {
+            if (asi_dcp_dcpep_runtime_poll(&Device->DcpPlatform.Rtkit.Dcpep) !=
+                ASI_DCP_DCPEP_RUNTIME_APP_MESSAGE)
+                break;
+        }
+    }
+    ExReleaseFastMutex(&Device->DcpRuntimeLock);
+    AppleDisplayDrainPresentCallbacks(Device);
+Done:
+    (VOID)InterlockedExchange(&AppleDisplayRingWorkQueued, 0);
+}
+
+static VOID AppleDisplayQueueRingWorker(_Inout_ PAPPLE_DISPLAY_DEVICE Device)
+{
+    if (Device == NULL || !Device->Started)
+        return;
+    if (InterlockedCompareExchange(&AppleDisplayRingWorkQueued, 1, 0) != 0)
+        return;
+    AppleDisplayRingWorkDevice = Device;
+    ExInitializeWorkItem(&AppleDisplayRingWorkItem, AppleDisplayRingWorker,
+                         Device);
+    ExQueueWorkItem(&AppleDisplayRingWorkItem, DelayedWorkQueue);
+}
+
 static VOID AppleDisplayDpcRoutine(_In_ const PVOID MiniportDeviceContext)
 {
     PAPPLE_DISPLAY_DEVICE Device =
@@ -5267,6 +5329,10 @@ static VOID AppleDisplayDpcRoutine(_In_ const PVOID MiniportDeviceContext)
         return;
     }
     AppleDisplayDcpepPumpWake();
+    /* Hand what the ISR captured to a PASSIVE consumer. Only fires when the
+     * ISR actually pushed, so an idle desktop queues nothing. */
+    if (!asi_disp_isr_ring_empty(&Device->IsrRing))
+        AppleDisplayQueueRingWorker(Device);
     AppleDisplayDrainPresentCallbacks(Device);
     if (!Device->EmbeddedSuppressNotifyDpc) {
         Device->DxgkInterface.DxgkCbNotifyDpc(

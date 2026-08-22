@@ -1966,6 +1966,39 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
+; 0.1.767 removes the blocking D589 wait -- the re-land, with the reason it
+; failed before actually fixed rather than worked around.
+;
+; A present spent a whole frame waiting for the panel to finish scanning out a
+; swap DCP already owned: 15.4 ms of 40.2 ms, and it is what stopped the next
+; present overlapping this one's scanout.
+;
+; 0.1.763 deleted that wait and every frame stopped, because the wait was also
+; the transport's PUMP -- it serviced the mailbox continuously for a frame per
+; present. Replacing it with polling drains failed twice more, and both failures
+; were the same shape: work on a shared thread at a fixed cadence starves the
+; AGX completion path. 0.1.764 made the drain bigger and overflowed the AGX
+; application ring (mailbox_overflow=1, FIRMWARE_DOWN at
+; AgxwApplicationRingPush), which is the GPU side, not the display side.
+;
+; The fix is that the mailbox now drains itself. 0.1.766 armed the DCP
+; interrupt (display_claims 0 -> 891, FIRMWARE_DOWN 0, no overflow), so the ISR
+; drains the mailbox into the ring at DIRQL, and a PASSIVE ring worker feeds
+; those messages to the runtime so D589 is dispatched. That is Asahi's
+; IRQ-to-worker split, and it is why there is no polling worker left to
+; hand-feed and nothing competing for a thread at a fixed rate.
+;
+; The worker is queued FROM THE DPC AND ONLY WHEN THE ISR ACTUALLY PUSHED, CAS
+; guarded against piling up. Work that exists only when a message really
+; arrived cannot starve anything: no traffic, no worker. It also refuses to
+; drain while a blocking call is waiting for its own ACK, since that call owns
+; the mailbox and consumes its own reply.
+;
+; What is still NOT Asahi: swap_start and A408 remain blocking calls. Their
+; replies are consumed immediately -- the swap id, the submit response parse,
+; the AcceptSurface that follows -- and 0.1.761 proved a push cannot be split
+; from its reply consumer. Those convert with their consumers, next.
+;
 ; 0.1.766 turns the DCP interrupt path back ON. This is the parity step.
 ;
 ; 0.1.736 disarmed it on a misreading I should have caught immediately. It gated
@@ -2842,7 +2875,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/22/2026,0.1.766.0
+DriverVer   = 08/22/2026,0.1.767.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
