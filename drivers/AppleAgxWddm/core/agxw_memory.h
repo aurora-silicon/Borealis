@@ -51,6 +51,12 @@ struct agxw_allocation_plan {
     /* AGXW_ALLOC_ADOPT_EXISTING: this primary must consume the calling
      * process's donor latch or fail creation entirely. */
     uint8_t adopt_content;
+    /* Ordinary VM-private BOs admit fallback metadata at create time but do
+     * not consume a physical native-page shadow until a fragmented mapping
+     * actually needs one.  Shared, display, direct-scanout and standard WDDM
+     * allocations keep eager backing because other devices or DDIs may need a
+     * stable physical identity before the first GPU page-table update. */
+    uint8_t sparse_shadow;
 };
 
 /* Resolve an allocation wholly contained in one backing block to the exact
@@ -64,6 +70,25 @@ int agxw_native_page_span(
     uint64_t page_size,
     uint64_t *first_page,
     uint64_t *page_count);
+
+enum agxw_shadow_backing_ownership {
+    AGXW_SHADOW_BACKING_INACTIVE = 0,
+    AGXW_SHADOW_BACKING_PREPARED = 1,
+    AGXW_SHADOW_BACKING_LIVE = 2
+};
+
+enum agxw_shadow_backing_event {
+    AGXW_SHADOW_BACKING_PREPARE = 1,
+    AGXW_SHADOW_BACKING_COMMIT = 2,
+    AGXW_SHADOW_BACKING_ABORT = 3,
+    AGXW_SHADOW_BACKING_RELEASE = 4
+};
+
+/* Apply one physical-shadow ownership transition.  The KMD calls this at the
+ * same points where it leases, publishes, aborts or releases one native page.
+ * Invalid transitions leave the input state unchanged. */
+int agxw_shadow_backing_transition(
+    uint8_t *state, enum agxw_shadow_backing_event event);
 
 /*
  * Validate one complete CreateAllocation request and produce the WDDM-neutral

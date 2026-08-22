@@ -130,6 +130,8 @@ static void test_allocation_policy(void)
           "writeback VM-private BO is accepted");
     check(p.cached == 1, "WRITEBACK becomes a cached allocation");
     check(p.vm_private == 1, "VM_PRIVATE is retained in the plan");
+    check(p.sparse_shadow == 1,
+          "ordinary VM-private BO defers physical shadow backing");
 
     allocation = make_allocation(AGXW_PAGE_SIZE, AGXW_ALLOC_NO_CPU_MAP);
     check(plan(NULL, 0, 0, &allocation, &p) == AGXW_MEMORY_OK,
@@ -154,6 +156,146 @@ static void test_allocation_policy(void)
           "a request above 64 KiB fails closed");
     check(p.allocation_size == 0 && p.flags == 0,
           "unsupported alignment leaves no partial output plan");
+}
+
+static void test_sparse_shadow_policy(void)
+{
+    struct agxw_resource_private resource = make_resource();
+    struct agxw_alloc_private allocation;
+    struct agxw_allocation_plan p;
+
+    allocation = make_allocation(
+        AGXW_PAGE_SIZE, AGXW_ALLOC_WRITEBACK | AGXW_ALLOC_VM_PRIVATE);
+    check(plan(NULL, 0, 0, &allocation, &p) == AGXW_MEMORY_OK &&
+              p.sparse_shadow == 1,
+          "private render allocation uses sparse fallback backing");
+
+    allocation = make_allocation(AGXW_PAGE_SIZE, AGXW_ALLOC_WRITEBACK);
+    check(plan(NULL, 0, 0, &allocation, &p) == AGXW_MEMORY_OK &&
+              p.sparse_shadow == 0,
+          "non-VM-private allocation keeps eager fallback backing");
+
+    allocation = make_allocation(
+        AGXW_PAGE_SIZE, AGXW_ALLOC_WRITEBACK | AGXW_ALLOC_SHAREABLE);
+    check(plan(&resource, sizeof(resource), 1, &allocation, &p) ==
+              AGXW_MEMORY_OK &&
+              p.sparse_shadow == 0,
+          "shared and imported allocation keeps eager fallback backing");
+
+    allocation = make_allocation(
+        AGXW_PAGE_SIZE, AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_PRIMARY);
+    check(plan(&resource, sizeof(resource), 1, &allocation, &p) ==
+              AGXW_MEMORY_OK &&
+              p.sparse_shadow == 0,
+          "primary keeps eager fallback backing");
+
+    allocation = make_allocation(
+        AGXW_PAGE_SIZE, AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_PRIMARY |
+                            AGXW_ALLOC_DIRECT_SCANOUT |
+                            AGXW_ALLOC_NO_CPU_MAP);
+    check(plan(&resource, sizeof(resource), 1, &allocation, &p) ==
+              AGXW_MEMORY_OK &&
+              p.sparse_shadow == 0,
+          "direct scanout keeps eager canonical backing");
+
+    allocation = make_allocation(
+        AGXW_PAGE_SIZE, AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_SCANOUT_DONOR);
+    check(plan(&resource, sizeof(resource), 1, &allocation, &p) ==
+              AGXW_MEMORY_OK &&
+              p.sparse_shadow == 0,
+          "scanout donor keeps eager canonical backing");
+}
+
+static void abort_prepared(uint8_t *states, size_t count, size_t *leases)
+{
+    size_t index;
+
+    for (index = 0; index < count; index++) {
+        if (states[index] != AGXW_SHADOW_BACKING_PREPARED) {
+            continue;
+        }
+        check(agxw_shadow_backing_transition(
+                  &states[index], AGXW_SHADOW_BACKING_ABORT) ==
+                  AGXW_MEMORY_OK,
+              "abort releases a prepared ownership state");
+        (*leases)--;
+    }
+}
+
+static int prepare_with_fault(uint8_t *states, size_t count,
+                              size_t fail_ordinal, size_t *leases)
+{
+    size_t index;
+    size_t ordinal = 0;
+
+    for (index = 0; index < count; index++) {
+        if (states[index] == AGXW_SHADOW_BACKING_LIVE) {
+            continue;
+        }
+        ordinal++;
+        if (ordinal == fail_ordinal) {
+            abort_prepared(states, count, leases);
+            return AGXW_MEMORY_INVALID;
+        }
+        if (agxw_shadow_backing_transition(
+                &states[index], AGXW_SHADOW_BACKING_PREPARE) !=
+            AGXW_MEMORY_OK) {
+            abort_prepared(states, count, leases);
+            return AGXW_MEMORY_INVALID;
+        }
+        (*leases)++;
+    }
+    return AGXW_MEMORY_OK;
+}
+
+static void test_sparse_shadow_lifecycle(void)
+{
+    uint8_t states[4] = {0};
+    uint64_t identity[4] = {0};
+    size_t leases = 0;
+    size_t index;
+
+    check(prepare_with_fault(states, 4, 3, &leases) ==
+              AGXW_MEMORY_INVALID,
+          "fault injection stops the third physical leaf preparation");
+    check(leases == 0 && states[0] == AGXW_SHADOW_BACKING_INACTIVE &&
+              states[1] == AGXW_SHADOW_BACKING_INACTIVE &&
+              states[2] == AGXW_SHADOW_BACKING_INACTIVE &&
+              states[3] == AGXW_SHADOW_BACKING_INACTIVE,
+          "failed transaction releases every newly prepared leaf");
+
+    check(prepare_with_fault(states, 4, 0, &leases) == AGXW_MEMORY_OK &&
+              leases == 4,
+          "successful first fallback prepares one leaf per replacement");
+    for (index = 0; index < 4; index++) {
+        identity[index] = UINT64_C(0x40000000) +
+                          (uint64_t)index * AGXW_PAGE_SIZE;
+        check(agxw_shadow_backing_transition(
+                  &states[index], AGXW_SHADOW_BACKING_COMMIT) ==
+                  AGXW_MEMORY_OK,
+              "commit publishes prepared leaf ownership");
+    }
+    check(leases == 4 && states[0] == AGXW_SHADOW_BACKING_LIVE &&
+              states[3] == AGXW_SHADOW_BACKING_LIVE,
+          "committed fallback leaves remain live");
+
+    check(prepare_with_fault(states, 4, 0, &leases) == AGXW_MEMORY_OK &&
+              leases == 4 && identity[0] == UINT64_C(0x40000000) &&
+              identity[3] == UINT64_C(0x4000c000),
+          "replacement reuses each live physical identity");
+
+    check(agxw_shadow_backing_transition(
+              &states[2], AGXW_SHADOW_BACKING_RELEASE) == AGXW_MEMORY_OK,
+          "shadow-to-direct releases its live physical leaf");
+    leases--;
+    check(states[2] == AGXW_SHADOW_BACKING_INACTIVE && leases == 3,
+          "direct leaf leaves no fallback lease behind");
+
+    check(agxw_shadow_backing_transition(
+              &states[0], AGXW_SHADOW_BACKING_PREPARE) ==
+              AGXW_MEMORY_INVALID &&
+              states[0] == AGXW_SHADOW_BACKING_LIVE,
+          "invalid transition cannot replace a live ownership state");
 }
 
 static void test_resource_ownership(void)
@@ -301,6 +443,8 @@ int main(void)
     test_native_page_span();
     test_vulkan_bo();
     test_allocation_policy();
+    test_sparse_shadow_policy();
+    test_sparse_shadow_lifecycle();
     test_resource_ownership();
     test_scanout_donor_adoption();
     test_malformed_requests();

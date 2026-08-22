@@ -5,6 +5,74 @@ on hardware. Each entry identifies the tested artifact, the bounded test, and
 the observed result. A failed experiment remains here when the next version
 supersedes its implementation.
 
+## 0.1.799.0 - private shadow demand paging accepted; Fast-IPI crash remains
+
+- Date: 2026-08-22
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole ranked package `oem348.inf`; driver `0.1.799.0` reached
+  the desktop with `CM_PROB_NONE` and the visible name `Apple M2 Pro GPU`
+- KMD SHA-256:
+  `26D388F00C318A4FE29AD0DB3ADD45F8CEA34C3A1106AC08BEFC7471B9A4B1D5`
+- Honeykrisp UMD SHA-256:
+  `736B12939BB9083709FA83649C03D0ADB34583022AE55157A9B3CC6D1B366F2F`
+- Change: ordinary VM-private, non-shareable allocations reserve shadow
+  metadata but lease a physical page only for a fragmented 16 KiB UAT leaf.
+  Abort, unbind, direct-backing transition, and destroy return that exact page.
+  Shared/imported/display-capable allocations remain eager. The fixed AGBP is
+  split evenly between cached and noncached pages with bounded cross-zone spill
+  and a four-donor reserve; these allocation paths no longer invoke elastic
+  runtime contiguous allocation.
+- Verification before deployment: the complete normal and ASan/UBSan host
+  suites, 689 completion checks, ARM64 `/O2 /W4 /WX`, code-generation and stack
+  audits, package completeness, catalog coverage, and signing passed.
+- Memory result: the first cold boot reached the desktop, avoiding 0.1.798's
+  startup contiguous-allocation `0x133`. The settled desktop held 14,897 fixed
+  native pages. A bounded Steam bracket added only 2,706 pages, 42.28 MiB, and
+  ended at 17,603 pages with a 17,711-page high-water mark. Elastic usage,
+  elastic failures, cached spills, backing failures, and allocation failures
+  remained zero. Keep this optimization enabled by default.
+- Performance result: 293 SubmitCommand calls and 291 successful submissions
+  advanced during the approximately 50-second Steam bracket. Total CPU cost
+  was 15.251 ms per DDI call. Per successful submit, backing and retention cost
+  3.818 ms, final synchronization 11.173 ms, materialization 0.109 ms, and
+  publication 0.208 ms. Final synchronization declared 206.25 MiB per submit.
+  The display path completed all 264 new presents, but the producer supplied
+  only 5.28 presents/s and 5.86 submits/s.
+- Wakeup result: the same bracket added 10,676 scheduler-DPC requests and 9,199
+  entries, 213.5 requests/s and 184.0 entries/s. This is disproportionate to
+  the submission rate and remains an idle-power and CPU-efficiency target.
+- Stability result: no TDR, GPU fault, poison, firmware-down state, submit
+  failure, or display mismatch was recorded before the system stop. DWM first
+  faulted with `0xc0000005` in `vulkan_asahi.dll` at offset `0xe23b0`. The guest
+  then stopped at 3:56.776 uptime with private all-zero `0xC8`, bucket
+  `nt!KiInterruptException+0x484`. The dump's stack explicitly replays the
+  clock interrupt through `KiPlayInterrupt -> KeClockInterruptNotify` before
+  overflowing. Live HV stacks place a different CPU in
+  `MiCopyOnWrite -> MiCopyPage` waiting in `KiIpiWaitForRequestBarrier`. The
+  earlier dump established a full 15-entry deferred-interrupt replay list of
+  duplicate priority-13 clock interrupts. This remains a lost or stalled
+  Fast-IPI completion problem amplified into `0xC8` by m1n1's timer repost, not
+  a reason to restore eager private shadows.
+- UMD fault attribution: byte-identical `.text` in the packaged and unstripped
+  DLL resolves RVA `0xe23b0` to `queue_submit` reading `cs->type` while walking
+  `cmdbuf->control_streams`. The list node is corrupt or already freed. This is
+  a separate Honeykrisp command-buffer lifetime defect, not a KMD allocation
+  callback fault.
+- Invalid benchmark: the stale guest triangle binary failed device creation
+  with `DXGI_ERROR_SDK_COMPONENT_MISSING` after requesting the unavailable D3D
+  debug layer. Its wrapper reported a mathematically invalid FPS value. No FPS
+  result is accepted for this iteration.
+- Verdict: accept the private demand-backing architecture and reject the whole
+  version as a stability milestone. The largest measured GPU-driver target is
+  now exact final synchronization using dirty and mapping epochs, physical-page
+  deduplication, and tracked host-copy ranges. Resolve the UMD lifetime and
+  AIC/Fast-IPI failures in parallel.
+- Preserved evidence: `build/gputriage/sparse-799-baseline.txt`,
+  `build/gputriage/sparse-799-steam-after.txt`,
+  `build/gputriage/sparse-799-steam-delta.txt`, and
+  `build/gputriage/sparse-799-steam-crash/`. The new minidump SHA-256 is
+  `7890013F2BFE2BD229E360EB8382FB0AEE03A1FB63213F4F843E7B767A61BB38`.
+
 ## 0.1.798.0 - worker churn fixed in source; boot rejected on runtime contiguous allocation
 
 - Date: 2026-08-22

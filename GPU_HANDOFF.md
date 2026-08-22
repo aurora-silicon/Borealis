@@ -1,4 +1,4 @@
-# GPU handoff - AppleAgxWddm, as of 0.1.798.0 (2026-08-22)
+# GPU handoff - AppleAgxWddm, as of 0.1.799.0 (2026-08-22)
 
 Target: J414s (M2 Pro MacBook Pro), profile `internal-storage`, driver
 `AppleAgxWddm` on `ACPI\NTAS0024`. Unified GPU + display miniport, WDDM 2.1.
@@ -7,87 +7,96 @@ Everything below is measured on hardware unless it says otherwise. Tick values
 are the ARM generic timer at **24 MHz**, so 1 tick = 41.67 ns. Every number in
 this file has been converted for you.
 
-### Current operator state: keep scheduler fixes; remove runtime contiguous allocation
+### Current operator state: keep demand-backed private shadows; final sync is dominant
 
-0.1.798.0 is installed as the sole ranked `oem306.inf` package. A retry boot
-reached the desktop with `CM_PROB_NONE`, the visible name `Apple M2 Pro GPU`,
-and KMD SHA-256
-`7FC88248C6E96A89E5DCA1FA408E6FD1A2051D9AA591DF0AD00D533E55827477`.
-Keep the cached/coherent VM policy from 0.1.796.1 and the admission-closed
-preemption transaction from 0.1.797. The latter completed all 14 hardware
-preempts, left both terminal FIFOs empty, completed all 378 presents, and
-recorded no TDR, poison, firmware-down state, submit failure, or display-token
-mismatch.
-
-0.1.797 still exposed two large CPU costs. Its 433 submissions averaged 16.875
-ms total, including 6.260 ms in backing and retention and 9.594 ms in final
-synchronization. Only 990 initial worker enqueues produced 20,888 entries:
-19,898 were tail self-requeues, with 19,933 preempt retry passes for 122
-successful publications and a concurrency peak of three. Empty dependency
-pumps acquired and released admission while the gate was closed, producing two
-redundant wakes per worker. Diagnostics v124 also mapped and scanned about
-24.8 MB of live scanout content under `DeviceLock` per query.
-
-0.1.798 removes those measured defects without weakening preemption. Empty or
-admission-closed dependency pumps return before acquiring a reference;
-NEEDS_DPC and WAIT_DPC rely on their exact scheduler callback; retained work is
-runnable only during replay; no-wake releases are used for internal references;
-and active worker ownership is dropped before a tail requeue. QueryAdapterInfo
-now returns scanout metadata without mapping or reading live primary content.
-The complete normal and sanitizer suites, 689 completion checks, ARM64
-`/O2 /W4 /WX`, code generation and stack audits, package gates, and signing
+0.1.799.0 reached the desktop as the sole ranked `oem348.inf` package with
+`CM_PROB_NONE` and the visible name `Apple M2 Pro GPU`. Its KMD SHA-256 is
+`26D388F00C318A4FE29AD0DB3ADD45F8CEA34C3A1106AC08BEFC7471B9A4B1D5`;
+the retained Honeykrisp UMD SHA-256 is
+`736B12939BB9083709FA83649C03D0ADB34583022AE55157A9B3CC6D1B366F2F`.
+The complete normal and ASan/UBSan host suites, 689 completion checks, ARM64
+`/O2 /W4 /WX`, code-generation and stack audits, package gates, and signing
 passed before deployment.
 
-The retry boot gives a clean measurement of those changes. Twelve Start,
-Search, and Control Center cycles completed in 22.606 seconds. All 33 new
-preempts and 227 presents completed, with no TDR, fault report, poison,
-firmware-down state, submit failure, or display mismatch. The worker storm is
-closed: 763 requests produced 361 enqueues, 361 entries, and 361 exits, while
-peak concurrency stayed at one. Deferred preemption required 134 attempts for
-33 successful notifications, down from 163.39 attempts per notification in
-0.1.797 to 4.06.
+Keep the memory change. Ordinary VM-private, non-shareable allocations now
+reserve metadata but acquire physical shadow backing only when a fragmented
+16 KiB UAT leaf needs it. Unbind, abort, direct-backing transition, and destroy
+return the exact page. Shared, imported, primary, direct, donor, adopted, and
+reserved allocations remain eager because their consumers need stable backing.
+The fixed pool is split evenly between cached and noncached pages; an eager or
+sparse request may spill to the other fixed zone while preserving four donor
+blocks. Runtime elastic allocation has been removed from these paths. A spill
+records the actual cache type so the driver never creates a conflicting CPU
+alias.
 
-This did not close the frame-rate gap. The panel received only 9.61 presents/s.
-The 452 SubmitCommand calls averaged 21.118 ms. Among 446 successful submits,
-backing and retention cost 12.373 ms, final synchronization cost 7.336 ms,
-materialization cost 0.348 ms, and publication cost 0.165 ms. Final
-synchronization declared 201.20 MiB per submit. The fixed backing pool failed
-652 additional searches, while the elastic pool grew by 18,608 native pages,
-290.75 MiB, in only 23.611 seconds. Backing growth is now both the largest CPU
-cost and the proven first-boot crash trigger.
+The first cold boot reached the desktop instead of reproducing 0.1.798's
+contiguous-allocation `0x133`. At the settled desktop, 255 leases occupied
+14,897 native pages; elastic usage, elastic failures, and cached spills were
+all zero. During the bounded Steam bracket, 293 SubmitCommand calls and 291
+successful submissions grew fixed backing by only 2,706 pages, 42.28 MiB.
+The run ended at 17,603 leased pages with a 17,711-page high-water mark. It
+recorded no backing failure, create-allocation failure, TDR, GPU fault, poison,
+firmware-down transition, or display-token mismatch. Elastic usage remained
+exactly zero. This closes the driver-created runtime contiguous allocation
+failure and leaves the optimization enabled by default.
 
-The first 0.1.798 cold boot is a hard stability rejection. LogonUI froze during
-the desktop transition and Windows stopped with `DPC_WATCHDOG_VIOLATION`
-`0x133`, subtype `SINGLE_DPC_TIMEOUT_EXCEEDED`, at 48.485 seconds. WinDbg shows
-CPU4's active DPC was `nt!KiSwapDirectoryTableBaseTarget`, with the DPC time
-count equal to the `0x500` limit; CPU8 had another instance queued. CPU0 had
-entered `MmAllocateContiguousMemorySpecifyCacheNode` from
-`AgxwBackingPoolElasticAllocateLocked` for a 272 KiB chunk: sixteen native 16
-KiB pages plus one alignment page.
+Submission work is still grossly over budget. In the approximately 50-second
+Steam bracket, each SubmitCommand call consumed 15.251 ms of CPU time. Per
+successful submit, backing and retention cost 3.818 ms, final synchronization
+11.173 ms, materialization 0.109 ms, and publication 0.208 ms. Final sync
+declared 206.25 MiB per successful submit. The display path completed all 264
+new presents exactly, but the producer supplied only 5.28 presents/s and 5.86
+submits/s. The next large optimization is therefore exact dirty and mapping
+epochs for final synchronization: deduplicate by physical backing and
+direction, skip allocations whose producer epoch has not advanced, and copy
+only tracked host-visible ranges. Do not weaken shared/imported lifetime rules
+to get there. The present allocation-global fallback ledger has neither VM
+identity nor consumer refcounts; Asahi's explicit VM-to-BO mapping lifetime is
+the reference for the replacement.
 
-The causal chain is exact: eager private shadow provisioning exhausts the 128
-MiB cached AGBP zone during startup; the elastic fallback requests runtime
-contiguous physical memory inside a dxgkrnl DDI and the driver's `DeviceLock`;
-Windows MM trades pages and broadcasts a cross-CPU address-space swap; one
-target DPC exceeds the watchdog limit. This is a driver memory-architecture
-failure, not a display DPC or mailbox failure. The immediate fix-forward target
-is sparse private shadow provisioning, so ordinary private allocations consume
-cached shadow pages only when a fragmented UAT leaf actually needs one. Runtime
-contiguous allocation must leave startup and submit-sensitive paths. Evidence
-is under `build/gputriage/worker-storm-798/boot1/`; the crash framebuffer is in
-`build/debug-snapshots/20260822-215453-0.1.798-logon-transition-freeze-framebuffer/`
-in the primary checkout.
+Scheduler wakeups are the second measured efficiency target. Steam added
+10,676 DPC requests and 9,199 DPC entries in about 50 seconds, 213.5 requests/s
+and 184.0 entries/s, despite only 293 submission calls. Once final-sync
+attribution is exact, eliminate idle dependency polling and redundant scheduler
+wakes without changing the accepted preemption admission transaction.
 
-After that stability gate, land the indexed heap allocator already validated
-on commit `e96be11aaffaeb8851c3c7ec26b3787f8be98958`. Its randomized parity and
+0.1.799 is not a complete stability acceptance. DWM first faulted with access
+violation `0xc0000005` in `vulkan_asahi.dll` at offset `0xe23b0`. Byte-identical
+packaged and unstripped `.text` resolves that RVA to Honeykrisp `queue_submit`
+reading `cs->type` while traversing `cmdbuf->control_streams`; the list node is
+corrupt or already freed. Treat that as a separate UMD command-buffer lifetime
+defect until evidence establishes a causal link to the later system stop.
+
+The machine then stopped at 3:56.776 uptime with the same private all-zero
+`0xC8` signature seen under 0.1.798 load. The new dump identifies
+`nt!KiInterruptException+0x484` and explicitly shows a clock interrupt replayed
+through `KiPlayInterrupt -> KeClockInterruptNotify` before the overflow. Live
+HV stacks show another CPU in `MiCopyOnWrite -> MiCopyPage` stalled in
+`KiIpiWaitForRequestBarrier`. The prior dump proves the relevant per-CPU replay
+list was full with 15 identical priority-13 clock interrupts. m1n1's one-second
+asserted-timer repost turns the original lost or stalled Fast-IPI completion
+into the fatal overflow. Treat the AIC/Fast-IPI defect as a parallel
+platform-stability problem, not evidence to restore eager shadow backing.
+
+The direct triangle result from this run is invalid. The stale guest binary
+requested the unavailable D3D debug layer, failed device creation with
+`DXGI_ERROR_SDK_COMPONENT_MISSING`, and its wrapper divided the requested frame
+count by failure time. Rebuild the corrected binary before quoting any FPS.
+Performance evidence is under `build/gputriage/sparse-799-baseline.txt`,
+`build/gputriage/sparse-799-steam-after.txt`, and
+`build/gputriage/sparse-799-steam-delta.txt`; crash evidence belongs under
+`build/gputriage/sparse-799-steam-crash/`. The new minidump is
+`082226-18109-02.dmp`, SHA-256
+`7890013F2BFE2BD229E360EB8382FB0AEE03A1FB63213F4F843E7B767A61BB38`.
+
+After final-sync instrumentation and dirty-epoch work, measure the indexed heap
+allocator already validated on commit
+`e96be11aaffaeb8851c3c7ec26b3787f8be98958`. Its randomized parity and
 full-capacity tests reduce worst-case reserve search from 327,680 slot
 inspections to 512 nodes plus 128 block gaps, free lookup to a bitmap, rollback
 validation from quadratic to linear, and 512-object garbage collection from
-262,144 scans to 512 dequeues. Measure it as a separate hardware iteration.
-Then deduplicate final synchronization by physical page and direction and
-replace Honeykrisp's unconditional raw image-plane mapping with exact tracked
-host-copy ranges. Shared and imported precision requires KMD-owned allocation
-epochs; do not infer global ownership from one UMD process.
+262,144 scans to 512 dequeues. Keep it as an independently attributable
+hardware iteration.
 
 ### 0.1.796.1 retained VM gain; preemption admission was still open
 

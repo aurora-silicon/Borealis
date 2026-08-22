@@ -1966,6 +1966,14 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
+; 0.1.799 provisions physical shadow pages only when a fragmented VM-private
+; UAT leaf needs them. Shared, imported and display-capable allocations remain
+; eager, but their cached leases stay inside the fixed AGBP extent with a
+; bounded spill that preserves four contiguous scanout donors. The fixed pool
+; is split evenly after 0.1.798 measured only 4,458 noncached pages live while
+; all 8,187 cached pages were occupied and 60,022 pages had escaped to runtime
+; contiguous allocations. Fallback provisioning and sparse materialization no
+; longer call Windows contiguous-memory allocation.
 ; 0.1.798 removes the preemption worker's measured self-requeue loop. Empty or
 ; admission-closed dependency pumps no longer manufacture a zero-reference
 ; wake, NEEDS_DPC/WAIT_DPC rely on their exact scheduler callback instead of a
@@ -3355,7 +3363,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/22/2026,0.1.798.0
+DriverVer   = 08/22/2026,0.1.799.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

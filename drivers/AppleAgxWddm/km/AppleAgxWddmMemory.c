@@ -153,6 +153,7 @@ struct _AGXW_ALLOCATION {
 
 typedef struct _AGXW_ALLOCATION_FALLBACK_RECORD {
     ULONG State; /* 0 free, 1 transaction-private, 2 live */
+    UCHAR BackingOwnership; /* enum agxw_shadow_backing_ownership */
     PAGXW_ALLOCATION Allocation;
     SIZE_T PageIndex;
     AGXW_KERNEL_ALLOCATION Backing;
@@ -372,7 +373,9 @@ static PAGXW_KERNEL_ALLOCATION AgxwMemoryShadowBackingAt(
         PageIndex >= Allocation->ShadowPageCount)
         return NULL;
     record = &Allocation->FallbackRecords[PageIndex];
-    return record->State == 2u && record->Allocation == Allocation &&
+    return record->State == 2u &&
+                   record->BackingOwnership == AGXW_SHADOW_BACKING_LIVE &&
+                   record->Allocation == Allocation &&
                    record->PageIndex == PageIndex
                ? &record->Backing
                : NULL;
@@ -404,7 +407,9 @@ static PAGXW_ALLOCATION_FALLBACK_RECORD AgxwMemoryFallbackAtLocked(
         PageIndex >= Allocation->ShadowPageCount)
         return NULL;
     record = &Allocation->FallbackRecords[PageIndex];
-    return record->State == 2u && record->Allocation == Allocation &&
+    return record->State == 2u &&
+                   record->BackingOwnership == AGXW_SHADOW_BACKING_LIVE &&
+                   record->Allocation == Allocation &&
                    record->PageIndex == PageIndex
                ? record
                : NULL;
@@ -766,10 +771,10 @@ static NTSTATUS AgxwBackingPoolLeaseLocked(
              * and never downgrades.  Without this the spill fragments the zone
              * and the first donor create fails 0xC000009A at
              * FALLBACK_PROVISION.  A cached request that only fits inside the
-             * reserve goes to the elastic path (contiguous system memory)
-             * instead -- the exact pre-reserve failure mode, ~91 MiB earlier.
-             * Direct MmNonCached leases (donors, firmware) are UNCHANGED: they
-             * still search the whole zone; only the cached spill is bounded. */
+             * reserve is refused so the caller can apply a class-specific
+             * policy. Direct MmNonCached leases (donors, firmware) are
+             * unchanged: they still search the whole zone; only the cached
+             * spill is bounded. */
             ULONG spillable_pages =
                 spill_pages > AGXW_BACKING_POOL_DONOR_RESERVE_PAGES
                     ? spill_pages - AGXW_BACKING_POOL_DONOR_RESERVE_PAGES
@@ -1212,26 +1217,6 @@ fail:
     if (owns_mdl)
         ExFreePoolWithTag(Mdl, AGXW_BACKING_POOL_KERNEL_MDL_TAG);
     return STATUS_INSUFFICIENT_RESOURCES;
-}
-
-/* Allocate and publish an elastic record from a path that does not already
- * own DeviceLock.  The list is shared with queue backing and deferred display
- * retirement, so publishing directly from CreateAllocation races their
- * insert/remove operations and trips LIST_ENTRY integrity checking. */
-static NTSTATUS AgxwBackingPoolElasticAllocate(
-    PAGXW_ADAPTER Adapter, SIZE_T NativePages, PMDL CallerMdl,
-    uint64_t *PhysicalPages, PVOID *CpuAddress, PVOID *CpuPages)
-{
-    NTSTATUS status;
-
-    if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
-        return STATUS_INVALID_PARAMETER;
-    AgxwMemoryLock(Adapter);
-    status = AgxwBackingPoolElasticAllocateLocked(
-        Adapter, NativePages, CallerMdl, PhysicalPages,
-        CpuAddress, CpuPages);
-    AgxwMemoryUnlock(Adapter);
-    return status;
 }
 
 /* Release an elastic block by its mapped address.  FALSE means the address is
@@ -2200,12 +2185,21 @@ static VOID AgxwMemorySourceAliasBatchUnmapLocked(
     RtlZeroMemory(Batch, sizeof(*Batch));
 }
 
-/* One bitmap range lease admits the complete allocation, independent of its
- * leaf count.  Transaction records are source-PFN metadata only and retain
- * the live allocation's already-owned GPU physical identity. */
+/* Every allocation admits dense record and MDL metadata here.  Display,
+ * shared and externally visible allocations also take one eager bitmap range.
+ * Ordinary VM-private allocations leave each backing inactive and lease one
+ * physical native page only when a fragmented REPLACE needs it.  Transaction
+ * records are source-PFN metadata only; replacement retains the live
+ * allocation record's physical identity.
+ *
+ * This matches Asahi's ownership boundary: gem::new_object admits the BO,
+ * while mmu::bind_object obtains its SG table when the VM mapping is created.
+ * WDDM has already supplied source PFNs, so only an unrepresentable 4-KiB
+ * group needs extra driver-owned storage. */
 static NTSTATUS AgxwMemoryFallbackRecordsProvision(
     PAGXW_ADAPTER Adapter, SIZE_T RecordCount,
     PAGXW_ALLOCATION Owner, BOOLEAN TransactionReserve,
+    BOOLEAN EagerBacking,
     ULONG RecordsTag,
     PAGXW_ALLOCATION_FALLBACK_RECORD *RecordsOut)
 {
@@ -2226,10 +2220,11 @@ static NTSTATUS AgxwMemoryFallbackRecordsProvision(
         RecordCount > MAXULONG ||
         InterlockedCompareExchange(
             &Adapter->BackingPoolReady, 0, 0) == 0 ||
-        TransactionReserve == (Owner != NULL)) {
+        TransactionReserve == (Owner != NULL) ||
+        (TransactionReserve && EagerBacking)) {
         return STATUS_INVALID_PARAMETER;
     }
-    if (!TransactionReserve &&
+    if (!TransactionReserve && EagerBacking &&
         RecordCount > Adapter->BackingPoolPageCount)
         return STATUS_INSUFFICIENT_RESOURCES;
     records_size = RecordCount * sizeof(*records);
@@ -2285,61 +2280,29 @@ static NTSTATUS AgxwMemoryFallbackRecordsProvision(
         RtlZeroMemory(
             block->PhysicalPages,
             RecordCount * sizeof(*block->PhysicalPages));
-        status = AgxwBackingPoolLease(
-            Adapter, (ULONG)RecordCount, block->PoolCacheType, FALSE,
-            &block->PoolFirstPage, &lease_cpu);
-        if (status == STATUS_INSUFFICIENT_RESOURCES) {
-            /* Cached resources must not consume the noncached scanout reserve
-             * merely because the small cached carveout is full.  That policy
-             * starved the next 23.75 MiB primary during ordinary Terminal
-             * teardown (0.1.695): DWM failed fast with 0xc00001ad and DCP was
-             * left scanning an all-zero surface even though system RAM was
-             * available.  Prefer cached elastic backing, represented by one
-             * CPU pointer per 16 KiB leaf so 64 MiB requests do not exceed the
-             * 16-bit MDL Size field.  The noncached pool is only the final
-             * cached fallback and remains the sole source for direct primaries.
-             * Never serve a noncached request from cached memory. */
-            NTSTATUS alternate_status = STATUS_INSUFFICIENT_RESOURCES;
-
-            if (block->PoolCacheType == MmCached) {
-                block->ElasticCpuPages = (PVOID *)ExAllocatePool2(
-                    POOL_FLAG_NON_PAGED,
-                    RecordCount * sizeof(*block->ElasticCpuPages),
-                    AGXW_ALLOCATION_SHADOW_POOL_TAG);
-                if (block->ElasticCpuPages != NULL) {
-                    alternate_status = AgxwBackingPoolElasticAllocate(
-                        Adapter, RecordCount, NULL,
-                        block->PhysicalPages, &lease_cpu,
-                        block->ElasticCpuPages);
-                    if (NT_SUCCESS(alternate_status))
-                        block->PoolFirstPage =
-                            AGXW_BACKING_POOL_PAGE_ELASTIC;
-                    else {
-                        ExFreePoolWithTag(
-                            block->ElasticCpuPages,
-                            AGXW_ALLOCATION_SHADOW_POOL_TAG);
-                        block->ElasticCpuPages = NULL;
-                    }
-                }
-            }
-
-            if (NT_SUCCESS(alternate_status)) {
-                status = alternate_status;
-            } else if (block->PoolCacheType == MmCached) {
-                /* Preserve the historical one-way spill only as a last
-                 * resort if system-backed cached allocation genuinely fails. */
-                status = AgxwBackingPoolLease(
-                    Adapter, (ULONG)RecordCount, MmNonCached, FALSE,
-                    &block->PoolFirstPage, &lease_cpu);
-                if (NT_SUCCESS(status))
-                    block->PoolCacheType = MmNonCached;
-            }
-        }
+        /* Shared, imported and display-capable allocations remain eager until
+         * their backing ledger becomes per-VM. Keep those leases inside the
+         * boot-reserved AGBP extent: cached requests may use the bounded head
+         * of the noncached zone, while the four-donor tail stays unavailable
+         * to spill. Runtime contiguous system allocation in this DDI caused
+         * the measured 0x133 MM address-space-swap DPC timeout. */
+        status = EagerBacking
+                     ? AgxwBackingPoolLease(
+                           Adapter, (ULONG)RecordCount,
+                           block->PoolCacheType, TRUE,
+                           &block->PoolFirstPage, &lease_cpu)
+                     : STATUS_SUCCESS;
         if (!NT_SUCCESS(status))
             goto fail;
-        block->PoolPageCount = (ULONG)RecordCount;
-        block->PoolCpuAddress = lease_cpu;
-        block->PoolLeaseActive = TRUE;
+        if (EagerBacking) {
+            if (block->PoolFirstPage >=
+                AGXW_BACKING_POOL_NONCACHED_FIRST_PAGE) {
+                block->PoolCacheType = MmNonCached;
+            }
+            block->PoolPageCount = (ULONG)RecordCount;
+            block->PoolCpuAddress = lease_cpu;
+            block->PoolLeaseActive = TRUE;
+        }
     }
     records = block->Records;
     for (index = 0u; index < RecordCount; index++) {
@@ -2354,7 +2317,7 @@ static NTSTATUS AgxwMemoryFallbackRecordsProvision(
         MmInitializeMdl(
             alias_mdl, NULL, NTASI_AGX_BO_UAT_PAGE_SIZE);
         record->Alias.Mdl = alias_mdl;
-        if (!TransactionReserve) {
+        if (!TransactionReserve && EagerBacking) {
             PMDL backing_mdl =
                 (PMDL)((PUCHAR)block->BackingMdlStorage +
                        index * mdl_stride);
@@ -2392,6 +2355,7 @@ static NTSTATUS AgxwMemoryFallbackRecordsProvision(
             record->Backing.PageCount = 1u;
             record->Backing.Size = NTASI_AGX_BO_UAT_PAGE_SIZE;
             record->Backing.CacheType = block->PoolCacheType;
+            record->BackingOwnership = AGXW_SHADOW_BACKING_LIVE;
         }
     }
     *RecordsOut = records;
@@ -2442,6 +2406,223 @@ fail:
     return status;
 }
 
+static PAGXW_ALLOCATION_FALLBACK_BLOCK AgxwMemoryFallbackBlockForRecord(
+    PAGXW_ALLOCATION_FALLBACK_RECORD Record, SIZE_T *IndexOut)
+{
+    PAGXW_ALLOCATION_FALLBACK_BLOCK block;
+    SIZE_T index;
+
+    if (Record == NULL || Record->TransactionReserve ||
+        Record->Allocation == NULL ||
+        Record->Allocation->FallbackRecords == NULL ||
+        Record < Record->Allocation->FallbackRecords ||
+        Record >= Record->Allocation->FallbackRecords +
+                      Record->Allocation->ShadowPageCount) {
+        return NULL;
+    }
+    index = (SIZE_T)(Record - Record->Allocation->FallbackRecords);
+    block = CONTAINING_RECORD(
+        Record->Allocation->FallbackRecords,
+        AGXW_ALLOCATION_FALLBACK_BLOCK, Records);
+    if (block->Magic != AGXW_ALLOCATION_FALLBACK_BLOCK_MAGIC ||
+        block->RecordCount != Record->Allocation->ShadowPageCount ||
+        block->BackingMdlStorage == NULL || block->PhysicalPages == NULL ||
+        block->AliasMdlStride != AgxwMemoryLeafMdlStride()) {
+        return NULL;
+    }
+    if (IndexOut != NULL)
+        *IndexOut = index;
+    return block;
+}
+
+/* DeviceLock is held.  This is the sole sparse physical-acquire point.  The
+ * record remains transaction-private until commit changes PREPARED to LIVE,
+ * so any later prepare failure can return this exact one-page lease. */
+static NTSTATUS AgxwMemoryFallbackPrepareSparseBackingLocked(
+    PAGXW_ADAPTER Adapter, PAGXW_ALLOCATION_FALLBACK_RECORD Record)
+{
+    PAGXW_ALLOCATION_FALLBACK_BLOCK block;
+    PMDL mdl;
+    PPFN_NUMBER pfns;
+    PVOID cpu_address = NULL;
+    uint64_t *physical_slot;
+    uint64_t physical;
+    ULONG first_page = 0u;
+    SIZE_T index;
+    SIZE_T subpage;
+    NTSTATUS status;
+
+    if (Adapter == NULL || Record == NULL || Record->State != 1u ||
+        Record->Allocation == NULL ||
+        Record->Allocation->Plan.sparse_shadow == 0u ||
+        Record->BackingOwnership != AGXW_SHADOW_BACKING_INACTIVE ||
+        Record->Backing.Mdl != NULL || Record->Backing.CpuAddress != NULL ||
+        Record->Backing.PhysicalPages != NULL) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    block = AgxwMemoryFallbackBlockForRecord(Record, &index);
+    if (block == NULL || block->PoolLeaseActive ||
+        block->ElasticCpuPages != NULL) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    mdl = (PMDL)((PUCHAR)block->BackingMdlStorage +
+                 index * block->AliasMdlStride);
+    physical_slot = &block->PhysicalPages[index];
+    if (*physical_slot != 0u)
+        return STATUS_INVALID_DEVICE_STATE;
+    RtlZeroMemory(mdl, block->AliasMdlStride);
+    status = AgxwBackingPoolLeaseLocked(
+        Adapter, 1u, Record->Allocation->Plan.cached != 0u
+                         ? MmCached : MmNonCached,
+        TRUE, &first_page, &cpu_address);
+    if (!NT_SUCCESS(status)) {
+        *physical_slot = 0u;
+        RtlZeroMemory(mdl, block->AliasMdlStride);
+        return status;
+    }
+    if (first_page >= Adapter->BackingPoolPageCount || cpu_address == NULL) {
+        AgxwBackingPoolReleaseLocked(
+            Adapter, first_page, 1u,
+            Record->Allocation->Plan.cached != 0u
+                ? MmCached : MmNonCached);
+        *physical_slot = 0u;
+        RtlZeroMemory(mdl, block->AliasMdlStride);
+        return STATUS_DRIVER_INTERNAL_ERROR;
+    }
+    physical = Adapter->BackingPoolHeader.data_base +
+               (uint64_t)first_page * NTASI_AGX_BO_UAT_PAGE_SIZE;
+    if (physical == 0u || physical >= AGXW_PHYSICAL_ADDRESS_LIMIT ||
+        (physical & (NTASI_AGX_BO_UAT_PAGE_SIZE - 1u)) != 0u) {
+        AgxwBackingPoolReleaseLocked(
+            Adapter, first_page, 1u,
+            Record->Allocation->Plan.cached != 0u
+                ? MmCached : MmNonCached);
+        *physical_slot = 0u;
+        RtlZeroMemory(mdl, block->AliasMdlStride);
+        return STATUS_DRIVER_INTERNAL_ERROR;
+    }
+    *physical_slot = physical;
+    MmInitializeMdl(mdl, NULL, NTASI_AGX_BO_UAT_PAGE_SIZE);
+    pfns = MmGetMdlPfnArray(mdl);
+    for (subpage = 0u;
+         subpage < NTASI_AGX_BO_SHADOW_MAX_SUBPAGES; subpage++) {
+        pfns[subpage] = (PFN_NUMBER)(
+            (physical + subpage * PAGE_SIZE) >> PAGE_SHIFT);
+    }
+    mdl->MdlFlags |= MDL_PAGES_LOCKED;
+    Record->Backing.Mdl = mdl;
+    Record->Backing.CpuAddress = cpu_address;
+    Record->Backing.PhysicalPages = physical_slot;
+    Record->Backing.PageCount = 1u;
+    Record->Backing.Size = NTASI_AGX_BO_UAT_PAGE_SIZE;
+    Record->Backing.CacheType =
+        first_page >= AGXW_BACKING_POOL_NONCACHED_FIRST_PAGE
+            ? MmNonCached
+            : MmCached;
+    if (agxw_shadow_backing_transition(
+            &Record->BackingOwnership,
+            AGXW_SHADOW_BACKING_PREPARE) != AGXW_MEMORY_OK) {
+        AgxwBackingPoolReleaseLocked(
+            Adapter, first_page, 1u, Record->Backing.CacheType);
+        *physical_slot = 0u;
+        RtlZeroMemory(mdl, block->AliasMdlStride);
+        RtlZeroMemory(&Record->Backing, sizeof(Record->Backing));
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    return STATUS_SUCCESS;
+}
+
+/* DeviceLock is held.  Abort releases PREPARED; shadow-to-direct and destroy
+ * release LIVE.  Eager records never call this because their backing belongs
+ * to the allocation-wide lease. */
+static VOID AgxwMemoryFallbackReleaseSparseBackingLocked(
+    PAGXW_ADAPTER Adapter, PAGXW_ALLOCATION_FALLBACK_RECORD Record,
+    enum agxw_shadow_backing_event Event)
+{
+    PAGXW_ALLOCATION_FALLBACK_BLOCK block;
+    PMDL mdl;
+    uint64_t *physical_slot;
+    uint64_t physical;
+    ULONG first_page = 0u;
+    ULONG zone_first = 0u;
+    ULONG zone_pages = 0u;
+    PUCHAR zone_data = NULL;
+    SIZE_T index;
+    BOOLEAN pool_backed;
+
+    block = AgxwMemoryFallbackBlockForRecord(Record, &index);
+    if (Adapter == NULL || block == NULL ||
+        Record->Allocation->Plan.sparse_shadow == 0u ||
+        Record->Backing.Mdl == NULL || Record->Backing.CpuAddress == NULL ||
+        Record->Backing.PhysicalPages == NULL ||
+        Record->Backing.PageCount != 1u ||
+        Record->Backing.Size != NTASI_AGX_BO_UAT_PAGE_SIZE) {
+        KeBugCheckEx(
+            DRIVER_VERIFIER_DETECTED_VIOLATION,
+            0x41575838u, (ULONG_PTR)Record,
+            Record != NULL ? Record->BackingOwnership : 0u, Event);
+    }
+    mdl = Record->Backing.Mdl;
+    physical_slot = Record->Backing.PhysicalPages;
+    physical = *physical_slot;
+    pool_backed = AgxwBackingPoolZoneForAddress(
+        Adapter, Record->Backing.CpuAddress,
+        &zone_first, &zone_pages, &zone_data);
+    if (physical == 0u || physical >= AGXW_PHYSICAL_ADDRESS_LIMIT ||
+        (physical & (NTASI_AGX_BO_UAT_PAGE_SIZE - 1u)) != 0u ||
+        (!pool_backed && Record->Backing.CacheType != MmCached)) {
+        KeBugCheckEx(
+            DRIVER_VERIFIER_DETECTED_VIOLATION,
+            0x41575838u, (ULONG_PTR)Record,
+            (ULONG_PTR)physical, 1u);
+    }
+    if (pool_backed) {
+        if (physical < Adapter->BackingPoolHeader.data_base ||
+            (physical - Adapter->BackingPoolHeader.data_base) %
+                    NTASI_AGX_BO_UAT_PAGE_SIZE != 0u ||
+            (physical - Adapter->BackingPoolHeader.data_base) /
+                    NTASI_AGX_BO_UAT_PAGE_SIZE > MAXULONG) {
+            KeBugCheckEx(
+                DRIVER_VERIFIER_DETECTED_VIOLATION,
+                0x41575838u, (ULONG_PTR)Record,
+                (ULONG_PTR)physical, 2u);
+        }
+        first_page = (ULONG)(
+            (physical - Adapter->BackingPoolHeader.data_base) /
+            NTASI_AGX_BO_UAT_PAGE_SIZE);
+        if (first_page >= Adapter->BackingPoolPageCount ||
+            first_page < zone_first || first_page >= zone_first + zone_pages ||
+            Record->Backing.CpuAddress !=
+                zone_data + (SIZE_T)(first_page - zone_first) *
+                                NTASI_AGX_BO_UAT_PAGE_SIZE) {
+            KeBugCheckEx(
+                DRIVER_VERIFIER_DETECTED_VIOLATION,
+                0x41575838u, (ULONG_PTR)Record,
+                first_page, Adapter->BackingPoolPageCount);
+        }
+    }
+    if (agxw_shadow_backing_transition(
+            &Record->BackingOwnership, Event) != AGXW_MEMORY_OK) {
+        KeBugCheckEx(
+            DRIVER_VERIFIER_DETECTED_VIOLATION,
+            0x41575838u, (ULONG_PTR)Record,
+            Record->BackingOwnership, Event);
+    }
+    if (pool_backed) {
+        AgxwBackingPoolReleaseLocked(
+            Adapter, first_page, 1u, Record->Backing.CacheType);
+    } else if (!AgxwBackingPoolElasticReleaseLocked(
+                   Adapter, Record->Backing.CpuAddress, 1u)) {
+        KeBugCheckEx(
+            DRIVER_VERIFIER_DETECTED_VIOLATION,
+            0x41575838u, (ULONG_PTR)Record,
+            (ULONG_PTR)Record->Backing.CpuAddress, 3u);
+    }
+    *physical_slot = 0u;
+    RtlZeroMemory(mdl, block->AliasMdlStride);
+    RtlZeroMemory(&Record->Backing, sizeof(Record->Backing));
+}
+
 static VOID AgxwMemoryFallbackRecordsDestroy(
     PAGXW_ALLOCATION_FALLBACK_RECORD Records, SIZE_T RecordCount,
     ULONG RecordsTag)
@@ -2462,6 +2643,16 @@ static VOID AgxwMemoryFallbackRecordsDestroy(
             (ULONG_PTR)RecordCount, (ULONG_PTR)block->Magic);
     }
     for (index = 0u; Records != NULL && index < RecordCount; index++) {
+        UCHAR expected_ownership = block->PoolLeaseActive
+                                       ? AGXW_SHADOW_BACKING_LIVE
+                                       : AGXW_SHADOW_BACKING_INACTIVE;
+
+        if (Records[index].BackingOwnership != expected_ownership) {
+            KeBugCheckEx(
+                DRIVER_VERIFIER_DETECTED_VIOLATION,
+                0x41575838u, (ULONG_PTR)&Records[index],
+                Records[index].BackingOwnership, expected_ownership);
+        }
         AgxwMemorySourceAliasRelease(&Records[index].Alias);
         RtlZeroMemory(&Records[index].Backing,
                       sizeof(Records[index].Backing));
@@ -3547,6 +3738,13 @@ VOID AgxwAbortAllocationLeafTransactionLocked(
             Transaction->Page[index].PreparedRecord;
 
         if (record != NULL) {
+            if (!record->TransactionReserve && record->Allocation != NULL &&
+                record->Allocation->Plan.sparse_shadow != 0u &&
+                record->BackingOwnership ==
+                    AGXW_SHADOW_BACKING_PREPARED) {
+                AgxwMemoryFallbackReleaseSparseBackingLocked(
+                    adapter, record, AGXW_SHADOW_BACKING_ABORT);
+            }
             AgxwMemorySourceAliasRelease(&record->Alias);
             RtlZeroMemory(&record->Page, sizeof(record->Page));
             RtlZeroMemory(&record->Lookup, sizeof(record->Lookup));
@@ -3657,10 +3855,19 @@ static PAGXW_ALLOCATION_FALLBACK_RECORD AgxwMemoryFallbackReserveLocked(
     }
     if (record != NULL) {
         if (record->TransactionReserve) {
+            if (record->BackingOwnership !=
+                AGXW_SHADOW_BACKING_INACTIVE) {
+                return NULL;
+            }
             record->Allocation = Allocation;
             record->PageIndex = PageIndex;
         } else if (record->Allocation != Allocation ||
                    record->PageIndex != PageIndex) {
+            return NULL;
+        } else if (record->BackingOwnership !=
+                       (Allocation->Plan.sparse_shadow != 0u
+                            ? AGXW_SHADOW_BACKING_INACTIVE
+                            : AGXW_SHADOW_BACKING_LIVE)) {
             return NULL;
         }
         record->State = 1u;
@@ -4038,7 +4245,7 @@ NTSTATUS AgxwInitializeAllocationFallbackPool(PAGXW_ADAPTER Adapter)
     records = NULL;
     status = AgxwMemoryFallbackRecordsProvision(
         Adapter, AGXW_ALLOCATION_FALLBACK_TRANSACTION_CAPACITY,
-        NULL, TRUE,
+        NULL, TRUE, FALSE,
         AGXW_ALLOCATION_FALLBACK_TAG,
         &records);
     if (NT_SUCCESS(status)) {
@@ -4402,6 +4609,13 @@ NTSTATUS AgxwPrepareAllocationLeafTransactionLocked(
         RtlZeroMemory(
             &plan->PreparedRecord->Page,
             sizeof(plan->PreparedRecord->Page));
+        if (!plan->PreparedRecord->TransactionReserve &&
+            allocation->Plan.sparse_shadow != 0u) {
+            status = AgxwMemoryFallbackPrepareSparseBackingLocked(
+                Adapter, plan->PreparedRecord);
+            if (!NT_SUCCESS(status))
+                goto fail;
+        }
         for (subpage = 0u;
              subpage < NTASI_AGX_BO_SHADOW_MAX_SUBPAGES; subpage++) {
             source_pa[subpage] = source[subpage].page_address;
@@ -4576,6 +4790,11 @@ static VOID AgxwMemoryFallbackReleaseCommittedLocked(
     AgxwMemorySourceAliasRelease(&Record->Alias);
     RtlZeroMemory(&Record->Page, sizeof(Record->Page));
     (VOID)InterlockedExchange(&Record->DisplayReferenceCount, 0);
+    if (!Record->TransactionReserve && Record->Allocation != NULL &&
+        Record->Allocation->Plan.sparse_shadow != 0u) {
+        AgxwMemoryFallbackReleaseSparseBackingLocked(
+            Adapter, Record, AGXW_SHADOW_BACKING_RELEASE);
+    }
     if (Record->TransactionReserve) {
         Record->Allocation = NULL;
         Record->PageIndex = 0u;
@@ -4679,6 +4898,16 @@ VOID AgxwCommitAllocationLeafTransactionLocked(
                 NTASI_AGX_BO_UAT_PAGE_SIZE);
             KeFlushIoBuffers(publish_record->Backing.Mdl, FALSE, TRUE);
             KeMemoryBarrier();
+            if (publish_record->Allocation->Plan.sparse_shadow != 0u &&
+                agxw_shadow_backing_transition(
+                    &publish_record->BackingOwnership,
+                    AGXW_SHADOW_BACKING_COMMIT) != AGXW_MEMORY_OK) {
+                KeBugCheckEx(
+                    DRIVER_VERIFIER_DETECTED_VIOLATION,
+                    0x41575838u, (ULONG_PTR)publish_record,
+                    publish_record->BackingOwnership,
+                    AGXW_SHADOW_BACKING_COMMIT);
+            }
         }
         publish_record->State = 2u;
         AgxwMemoryShadowLookupPublishCommittedLocked(
@@ -11064,6 +11293,7 @@ static NTSTATUS AgxwCreateAllocationImpl(
     Diagnostic->Stage = AGXW_CREATE_ALLOCATION_FAILURE_FALLBACK_PROVISION;
     status = AgxwMemoryFallbackRecordsProvision(
         adapter, shadow_pages, allocation, FALSE,
+        plan.sparse_shadow == 0u ? TRUE : FALSE,
         AGXW_ALLOCATION_SHADOW_META_TAG,
         &allocation->FallbackRecords);
     if (!NT_SUCCESS(status)) {

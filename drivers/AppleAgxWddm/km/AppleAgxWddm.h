@@ -394,71 +394,17 @@ typedef struct _AGXW_ELASTIC_RECORD {
  * memory-attribute classes.  The lower half has one permanent Normal-cached
  * CPU mapping and the upper half has one permanent noncached CPU mapping.
  * No physical byte is present in both aliases. */
-/* The split is deliberately ASYMMETRIC, not 50/50.
- *
- * The two halves are not interchangeable: a scanout-donor allocation MUST come
- * from the noncached half (DCP scans those pages out, and the CPU must not hold
- * them dirty in cache), while a cached request can be served from either --
- * noncached is the stricter attribute, so the spill is one-way,
- * cached -> noncached.
- *
- * With an even split the cached half saturated during startup and never
- * drained (measured: 8453 pages in use just after boot, 32189/32768 = 98% once
- * the compositor came up, then flat, and completely unaffected by killing
- * DWM). Because nothing can spill INTO the cached half, ~503 MiB of a 1 GiB
- * carveout was stranded, leaving the compositor only the noncached half. That
- * is why DWM failed a 24 MB image at ~600 MB no matter which heap size the ICD
- * advertised.
- *
- * A quarter is still ~3x the measured post-boot cached demand, and anything
- * beyond it spills into the noncached half instead of being refused. */
-/* 0.1.425: back to an even split.  The 25/75 experiment (0.1.423) was
- * measured at the LOGON SCREEN, where nothing composites, so it looked
- * harmless.  With a real desktop session it starves the cached half: DWM
- * failed a 23,756,544-byte primary with cached=16293/16384 used (91 pages
- * free) while noncached still had 5134 free, and DXVK -- which sizes its
- * budget from the 640 MiB heap, not from either half -- kept asking.  A
- * 256 MiB cached half cannot back a 640 MiB advertised heap. */
-/* 0.1.515: 25/75 again, and this time the 0.1.425 objection does not apply.
- *
- * That revert was correct at the time: a 256 MiB cached half could not back a
- * 640 MiB advertised heap, because a cached request that did not fit was simply
- * refused.  It is no longer refused -- AgxwBackingPoolAllocateKernelLocked now
- * serves cached requests from contiguous system memory once this zone is out,
- * so the cached half is a fast reserve rather than a ceiling.
- *
- * The noncached half has no such escape and is now the binding constraint:
- * ARM64 forbids the cached alias a noncached system allocation would leave
- * behind, so it can only ever be what the carveout gives it.  Measured at
- * 50/50 with a live desktop: noncached 32366/32768 leased, 402 pages free,
- * largest free run 116 pages, and DWM refused a 23 MB surface -- while the
- * cached half still had 2891 free.  Give the scarce, un-growable half the
- * space and let the growable one grow. */
-/* 0.1.533: 12.5/87.5, same rule applied to a newer measurement.
- *
- * With a live desktop at 25/75 the noncached half was 46974/49152 leased --
- * 95%, only 2178 free -- and a 23,789,568-byte (1452-page) NONCACHED
- * fallback provision failed: CREATE_ALLOCATION_FAILURE stage=6
- * (FALLBACK_PROVISION) cache_class=2 (NONCACHED). That failure starves
- * AgxwQueueBufferVmPrepareLocked (QUEUE_CREATE step=12
- * STATUS_INSUFFICIENT_RESOURCES), so no queue buffer VM exists, submits then
- * fail STATUS_CONFLICTING_ADDRESSES, SUBMIT_TRANSPORT never attempts, nothing
- * renders, and the surface the display path reads is legitimately all zeros.
- * The black desktop was downstream of this the whole time.
- *
- * The cached half was comparably full (15425/16384) but that is NOT symmetric:
- * cached overflow is served from contiguous system memory
- * (BACKING_POOL_ELASTIC measured 5736 pages, failures=0), so it is a fast
- * reserve, not a ceiling. Noncached still has no escape -- ARM64 forbids the
- * cached alias a noncached system allocation would leave behind
- * (see WHY THE CARVEOUT EXISTS) -- so it remains the binding constraint and
- * gets the space. Watch BACKING_POOL noncached free/largest_free_run and
- * CREATE_ALLOCATION_FAILURE count to tell whether this is enough; if noncached
- * saturates again the answer is to stop classifying so much as noncached
- * (core/agxw_memory.c keys on AGXW_ALLOC_SCANOUT_DONOR | AGXW_ALLOC_PRIMARY),
- * not to keep shrinking the cached reserve. */
+/* 0.1.799 restores an even split after the allocation policy changed. The old
+ * 12.5/87.5 split was measured when ordinary primaries incorrectly consumed
+ * the noncached zone. On 0.1.798, only 4,458 noncached pages were leased while
+ * the 8,187-page cached zone was full and 60,022 pages had escaped to runtime
+ * contiguous allocations. A 23.611-second shell bracket added another 18,608
+ * elastic pages and the first boot hit a 0x133 watchdog in Windows MM while
+ * allocating one 272 KiB chunk. Half the 1 GiB carveout leaves 512 MiB for
+ * DCP-only noncached storage, well above the measured 69.7 MiB live set and
+ * four-donor reserve, while making runtime contiguous backing unnecessary. */
 #define AGXW_BACKING_POOL_CACHED_PAGE_COUNT \
-    (AGXW_BACKING_POOL_V1_PAGE_COUNT / 8u)
+    (AGXW_BACKING_POOL_V1_PAGE_COUNT / 2u)
 #define AGXW_BACKING_POOL_NONCACHED_FIRST_PAGE \
     AGXW_BACKING_POOL_CACHED_PAGE_COUNT
 #define AGXW_BACKING_POOL_NONCACHED_PAGE_COUNT \
@@ -487,11 +433,9 @@ _Static_assert(
  *
  * Four donors: DWM's flip chain is measured at 3 buffers, +1 for swapchain
  * regeneration overlap.  Direct MmNonCached leases (donors, firmware objects)
- * still search the WHOLE zone -- the reserve only stops the spill (and spill
- * only; see AgxwBackingPoolLeaseLocked).  Cost when the reserve matters:
- * a spilled-cached request that only fits in the reserve goes ELASTIC instead
- * (measured healthy: BACKING_POOL_ELASTIC failures=0), i.e. the pre-reserve
- * failure mode is strictly preserved, ~91 MiB earlier. */
+ * still search the WHOLE zone. The reserve only stops cached spill; a request
+ * that fits only in that tail is refused so its caller can apply an explicit,
+ * class-specific policy without consuming scanout capacity. */
 #define AGXW_SCANOUT_DONOR_NATIVE_PAGES 1452u
 #define AGXW_BACKING_POOL_DONOR_RESERVE_PAGES \
     (4u * AGXW_SCANOUT_DONOR_NATIVE_PAGES)

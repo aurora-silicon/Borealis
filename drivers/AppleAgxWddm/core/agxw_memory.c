@@ -45,6 +45,47 @@ int agxw_native_page_span(
     return AGXW_MEMORY_OK;
 }
 
+int agxw_shadow_backing_transition(
+    uint8_t *state, enum agxw_shadow_backing_event event)
+{
+    uint8_t next;
+
+    if (state == NULL) {
+        return AGXW_MEMORY_INVALID;
+    }
+    next = *state;
+    switch (event) {
+    case AGXW_SHADOW_BACKING_PREPARE:
+        if (*state != AGXW_SHADOW_BACKING_INACTIVE) {
+            return AGXW_MEMORY_INVALID;
+        }
+        next = AGXW_SHADOW_BACKING_PREPARED;
+        break;
+    case AGXW_SHADOW_BACKING_COMMIT:
+        if (*state != AGXW_SHADOW_BACKING_PREPARED) {
+            return AGXW_MEMORY_INVALID;
+        }
+        next = AGXW_SHADOW_BACKING_LIVE;
+        break;
+    case AGXW_SHADOW_BACKING_ABORT:
+        if (*state != AGXW_SHADOW_BACKING_PREPARED) {
+            return AGXW_MEMORY_INVALID;
+        }
+        next = AGXW_SHADOW_BACKING_INACTIVE;
+        break;
+    case AGXW_SHADOW_BACKING_RELEASE:
+        if (*state != AGXW_SHADOW_BACKING_LIVE) {
+            return AGXW_MEMORY_INVALID;
+        }
+        next = AGXW_SHADOW_BACKING_INACTIVE;
+        break;
+    default:
+        return AGXW_MEMORY_INVALID;
+    }
+    *state = next;
+    return AGXW_MEMORY_OK;
+}
+
 int agxw_create_allocation_plan(
     const struct agxw_resource_private *resource,
     uint32_t resource_blob_size,
@@ -197,6 +238,13 @@ int agxw_create_allocation_plan(
     plan.adopt_content =
         (allocation->flags & AGXW_ALLOC_ADOPT_EXISTING) != 0u ? 1u : 0u;
 #endif
+    plan.sparse_shadow =
+        plan.vm_private != 0u && plan.shareable == 0u &&
+        plan.primary == 0u && plan.direct_scanout == 0u &&
+        plan.scanout_donor == 0u && plan.adopt_content == 0u &&
+        allocation->reserved == 0u
+            ? 1u
+            : 0u;
 
     *out_plan = plan;
     return AGXW_MEMORY_OK;

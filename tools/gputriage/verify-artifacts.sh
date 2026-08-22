@@ -50,7 +50,11 @@ check dxvk_d3d11.dll         "Invalid Aurora runtime-owned texture" "dxvk patch 
 check dxvk_d3d11.dll         "Invalid Aurora linear scanout texture" "dxvk patch 0005-umd-linear-scanout-import"
 # Triton UMD
 check AuroraD3D11Triton.dll  "AuroraGpuBridgeAcquireCurrentThread" "UMD bridge exports"
-check AuroraD3D11Triton.dll  "end resource NOT OK"   "EndResource failure diagnostic"
+# Do not require AGX_GPU_DIAG=2-only log strings here. Shipping that diagnostic
+# level solely to satisfy an artifact marker adds logging and formatting work
+# to the resource-handoff hot path, invalidating performance and idle-power
+# measurements. The bridge export above is present in release builds and is
+# the stable content proof for this component.
 
 if [ $fail -ne 0 ]; then
   echo >&2
