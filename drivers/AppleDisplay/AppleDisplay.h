@@ -277,8 +277,3 @@ VOID AppleDisplayLibraryArmIsrRing(const PVOID Context, BOOLEAN Arm);
 VOID AppleDisplayLibraryObserveIsrDelivery(VOID);
 
 #endif
-
-/* Bounded, non-blocking advance of an outstanding swap. See
- * AppleDisplayGpuInterface.h for why the present no longer waits for D589 and
- * why this covers the last frame before idle. */
-NTSTATUS AppleDisplayLibraryPollSwapCompletion(const PVOID Context);

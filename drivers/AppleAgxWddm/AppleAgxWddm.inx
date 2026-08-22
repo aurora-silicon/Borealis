@@ -1966,6 +1966,34 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
+; 0.1.765 resets the swap path to 0.1.760, the last build measured clean.
+;
+; 0.1.761 through 0.1.764 all failed the same way and I kept building on top of
+; a broken base instead of returning to a known-good one. The evidence that
+; should have stopped me sooner: FIRMWARE_DOWN first_site is AppleAgxWddm.c:140
+; with mailbox_overflow=1 -- that is AgxwApplicationRingPush failing, the AGX
+; application ring, which is the GPU side and has nothing to do with the
+; display swap I was editing. A full ring sets overflow AND poison, poison
+; marks the firmware down, and every present after that is downstream of a dead
+; adapter.
+;
+; The likely mechanism, and the reason a bigger drain made it no better: the
+; vsync worker was calling a drain of up to 256 messages sixty times a second on
+; a shared worker thread. That is the same starvation class as 0.1.747, which
+; hung the machine by queueing work from this tick -- I avoided the queue and
+; then made the work itself heavy instead, which starves the AGX completion
+; drain just as effectively.
+;
+; What survives, because it is independent and tested: the push/service
+; transport and its three tests. It is inert -- nothing calls it -- so it cannot
+; be what broke these boots.
+;
+; What comes back only with evidence: removing the D589 wait is still the right
+; change and still worth a frame. It needs a drain that does not compete with
+; the GPU's own completion path, which means owning a thread rather than
+; borrowing the vsync worker's, and it needs to be measured against a base that
+; is known clean rather than stacked on three broken builds.
+;
 ; 0.1.764 makes the drain that replaced the D589 wait actually keep up.
 ;
 ; 0.1.763 removed the blocking wait and stopped every frame. The wait was not
@@ -2786,7 +2814,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/22/2026,0.1.764.0
+DriverVer   = 08/22/2026,0.1.765.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

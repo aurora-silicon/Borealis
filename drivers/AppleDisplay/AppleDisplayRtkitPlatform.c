@@ -799,18 +799,71 @@ static uint64_t AppleDisplayNowNs(void)
 
 static NTSTATUS AppleDisplayDcpepRuntimeStatus(int CoreStatus);
 
-/* The blocking D589 wait used to live here and is deliberately gone.
- *
- * It polled at 100 us until the swap reached a terminal state, which cost
- * 15.4 ms of a 40.2 ms present -- a whole frame spent waiting for the panel to
- * finish scanning out work DCP already owned. Nothing needed that wait:
- * completion is a DCP-initiated D589 callback, dispatched by whichever mailbox
- * drain runs next. Deleting it is what lets the next present overlap this
- * one's scanout.
- *
- * Asahi has no equivalent: dcp_swap_submit takes a callback and the swap
- * completes from the receive path, never from the submitter.
+/*
+ * Shipping J414s firmware currently has no published DCP interrupt
+ * resources, so D589 can arrive after A408's synchronous ACK with nobody to
+ * drain endpoint 0x37.  Wait here, on the existing PASSIVE display worker and
+ * under its DcpRuntimeLock serialization, until this exact swap is terminal.
+ * Eight frames is long enough to cover normal presentation jitter while
+ * remaining far below dxgkrnl's watchdog.  A missing completion becomes an
+ * explicit uncertain transaction instead of silently occupying the one
+ * outstanding-present slot forever.
  */
+static NTSTATUS AppleDisplayAwaitPollingSwap(
+    PAPPLE_DISPLAY_RTKIT_PLATFORM Platform, uint32_t SwapId)
+{
+    enum asi_disp_swap_outcome Outcome;
+    enum asi_disp_swap_abandon_reason Reason;
+    uint64_t DeadlineNs;
+    uint64_t StartNs;
+    uint64_t NowNs;
+    int CoreStatus;
+
+    if (Platform == NULL || SwapId == 0 ||
+        Platform->Swap.frame_period_ns == 0 ||
+        Platform->Swap.frame_period_ns >
+            UINT64_MAX / APPLE_DISPLAY_POLLING_SWAP_DEADLINE_FRAMES) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    DeadlineNs = Platform->Swap.frame_period_ns *
+                 APPLE_DISPLAY_POLLING_SWAP_DEADLINE_FRAMES;
+    StartNs = AppleDisplayNowNs();
+    for (;;) {
+        if (asi_disp_swap_outcome(&Platform->Swap, SwapId, &Outcome,
+                                  &Reason) != ASI_DISP_SWAP_OK) {
+            return STATUS_DEVICE_PROTOCOL_ERROR;
+        }
+        if (Outcome == ASI_DISP_SWAP_OUTCOME_COMPLETED)
+            return STATUS_SUCCESS;
+        if (Outcome == ASI_DISP_SWAP_OUTCOME_ABANDONED)
+            return STATUS_DEVICE_PROTOCOL_ERROR;
+        if (Outcome == ASI_DISP_SWAP_OUTCOME_UNCERTAIN)
+            return STATUS_IO_TIMEOUT;
+
+        CoreStatus = asi_dcp_dcpep_runtime_poll(&Platform->Dcpep);
+        if (CoreStatus < 0)
+            return AppleDisplayDcpepRuntimeStatus(CoreStatus);
+
+        if (asi_disp_swap_outcome(&Platform->Swap, SwapId, &Outcome,
+                                  &Reason) != ASI_DISP_SWAP_OK) {
+            return STATUS_DEVICE_PROTOCOL_ERROR;
+        }
+        if (Outcome == ASI_DISP_SWAP_OUTCOME_COMPLETED)
+            return STATUS_SUCCESS;
+        if (Outcome == ASI_DISP_SWAP_OUTCOME_ABANDONED)
+            return STATUS_DEVICE_PROTOCOL_ERROR;
+
+        NowNs = AppleDisplayNowNs();
+        if (NowNs < StartNs || NowNs - StartNs >= DeadlineNs) {
+            (void)asi_disp_swap_expire(&Platform->Swap, NowNs, DeadlineNs);
+            return STATUS_IO_TIMEOUT;
+        }
+        if (CoreStatus == ASI_DCP_DCPEP_RUNTIME_NO_MESSAGE &&
+            AppleDisplayDcpepPump(Platform) != 0) {
+            return STATUS_IO_DEVICE_ERROR;
+        }
+    }
+}
 
 /* ---- IOMFB AP-client platform glue ----
  *
@@ -2058,24 +2111,7 @@ static NTSTATUS AppleDisplayRtkitPlatformPublishSurfaceTransaction(
         }
         AppleDisplayRtkitPlatformAcceptSurface(
             Platform, SurfaceToken, DeviceAddress, Stride, Width, Height);
-        /* Do NOT wait for D589 here.
-         *
-         * The swap is submitted and DCP owns it; waiting for the panel to
-         * finish scanning it out is a whole frame the caller spends doing
-         * nothing. Measured: 15.4 ms of a 40.2 ms present, on top of
-         * swap_start 9.4 ms and A408 15.2 ms -- three serialised waits of
-         * about one frame each, a 25 fps ceiling with the CPU 0% busy.
-         *
-         * Returning here is what lets the next present overlap this one's
-         * scanout, which is the frame we get back. The completion still
-         * arrives: D589 is a DCP-initiated callback dispatched by whichever
-         * mailbox drain runs next, normally the next present's own dcpep
-         * traffic, and AppleDisplayPollSwapCompletionV3 covers the last frame
-         * before idle where there is no next present.
-         *
-         * Asahi does exactly this -- dcp_swap_submit takes a callback and the
-         * swap completes from the receive path, never from the submitter. */
-        return STATUS_SUCCESS;
+        return AppleDisplayAwaitPollingSwap(Platform, SwapId);
     }
 
     /* Preserve v2's iboot behavior: it has no completion contract and may
