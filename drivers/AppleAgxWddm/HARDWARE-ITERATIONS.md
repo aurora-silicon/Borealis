@@ -5,6 +5,44 @@ on hardware. Each entry identifies the tested artifact, the bounded test, and
 the observed result. A failed experiment remains here when the next version
 supersedes its implementation.
 
+## 0.1.792 - accepted: measured scheduler-terminal lost wakes closed
+
+- Date: 2026-08-22
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole ranked package `oem348.inf`; driver `0.1.792.0` reached
+  the desktop after the required cold boot
+- KMD SHA-256:
+  `A1EB00F467F6AA86E108E03339F3F40C15051D70270B7EEBCB9A90469D2E4840`
+- Honeykrisp UMD SHA-256:
+  `68860C4D508EBF0D9103401764C84894EF4FB36DA1B589E366304AFCDF790710`
+- Change: a final hardware completion publishes every newly ready PREEMPTED
+  notification before its one scheduler-DPC request. The residual-DPC timer
+  also queues the PASSIVE scheduler worker instead of returning early. That
+  worker drains legacy terminals, services hardware and dependencies, drains
+  preempts, then requests one combined DPC. `LastCompletedFenceId` is sampled
+  inside the synchronized PREEMPTED callback. V121 counters measure both
+  publish-before-DPC transactions and their ordering failures.
+- Verification before deployment: the complete normal and ASan/UBSan host
+  suites passed, including 672 completion checks. The ARM64 `/W4 /WX` build,
+  packed-store, queue/TDR and linked-stack gates, catalog coverage, signature,
+  and package verification passed.
+- Boot control: the desktop baseline recorded 127 completed submits, 122 of
+  122 exact presents, zero TDR or poison, and 11 of 11 preempts completed. Nine
+  preempts used the final-completion tail. Fifty worker batches published
+  legacy terminals before DPC. Both ordering-failure counters were zero and
+  both terminal FIFOs were empty.
+- Stress result: the same scheduled Start, Search, and Control Center workload
+  that failed 0.1.790 at cycle 17 and 0.1.791 at cycle 29 ran through cycle 64
+  in 196.910 seconds. All 356 preempt commands completed. The final snapshot
+  had preempt and legacy depth zero, 334 completion-tail publications, zero
+  ordering failures, 1,364 of 1,364 exact presents, and no TDR, poison, submit
+  failure, kick failure, allocation failure, or firmware-down event.
+- Verdict: accept the repair for both measured scheduler-terminal lost-wake
+  paths and keep it as the default. This does not claim AGX hardware packet
+  cancellation or a full admission-closed preemption transaction; implement
+  those only if a later trace proves live work exceeds the scheduler deadline.
+- Preserved evidence: `build/gputriage/preempt-tail-792/boot1/`.
+
 ## 0.1.791 - tracked maps accepted; scheduler preempt tail still failed
 
 - Date: 2026-08-22

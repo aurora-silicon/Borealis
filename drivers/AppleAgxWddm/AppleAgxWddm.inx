@@ -1966,6 +1966,13 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
+; 0.1.792 closes the two scheduler-terminal wakes lost by 0.1.791. The final
+; GPU completion publishes every now-ready preempt before its one scheduler
+; DPC. The deferred timer no longer lets a residual-DPC retry consume the wake
+; for a pending legacy or preempt terminal; its PASSIVE worker drains legacy
+; terminals first, services hardware and dependencies, drains preempts, then
+; requests one combined DPC. PREEMPTED samples LastCompletedFenceId inside the
+; synchronized callback, and v121 counters prove publish-before-DPC ordering.
 ; 0.1.791 gives private Honeykrisp driver-owned CPU mappings explicit tracked
 ; ownership. Their first mapping still publishes one complete snapshot, then
 ; command, descriptor, shader, scratch, query, sparse-map and internal pool
@@ -3305,7 +3312,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/22/2026,0.1.791.0
+DriverVer   = 08/22/2026,0.1.792.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
