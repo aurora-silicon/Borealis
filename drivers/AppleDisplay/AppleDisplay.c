@@ -6371,28 +6371,24 @@ static NTSTATUS AppleDisplayPresentScanout(
         Status = STATUS_DEVICE_HARDWARE_ERROR;
         goto PresentExit;
     }
-    /* A hidden source ACCEPTS and drops its presents; it does not fail them.
+    /* A hidden source REFUSES its presents, and that refusal is load-bearing.
      *
-     * Returning DEVICE_NOT_READY here is what freezes the desktop while a
-     * taskbar flyout is open. Windows hides the source for the duration, every
-     * present dxgkrnl sends is failed rather than dropped, and it stalls
-     * retrying instead of moving on -- so the panel sits on its last frame
-     * until the flyout closes. Search holds the source hidden throughout,
-     * which is why it never rendered once.
+     * 0.1.757 tried accepting and dropping them instead, to stop dxgkrnl
+     * stalling while a taskbar flyout hid the source. It froze the machine at
+     * the logon-to-desktop handoff and took five TDRs with it
+     * (FIRMWARE_DOWN count=5, mailbox_poisoned=1). The reason is that a
+     * dropped present still returns *OutSwapId = 0, so the caller has a
+     * present it believes was submitted and a swap id that will never reach a
+     * terminal state; the pending present is stranded and the deadline turns
+     * into a TDR.
      *
-     * The code above already states the intended contract: hidden-source
-     * presents are intentionally dropped, and FullscreenPresentPending makes
-     * the first present after a show rebuild the whole image rather than
-     * trusting a dirty-rect delta against pixels we no longer retain. Nothing
-     * is visible while the source is hidden, so reporting success is truthful
-     * about the only thing that matters -- there is no pixel to get wrong. */
-    if (Handle != NULL && !Device->Committed) {
+     * Accepting a present is a promise that a swap exists. Until a dropped
+     * present can be retired immediately and explicitly -- completing the flip
+     * at the miniport without inventing a swap -- refusing is the honest
+     * answer, even though it costs the freeze. */
+    if (Handle != NULL &&
+        (!Device->Committed || !Device->SourceVisible)) {
         Status = STATUS_DEVICE_NOT_READY;
-        goto PresentExit;
-    }
-    if (Handle != NULL && !Device->SourceVisible) {
-        Device->FullscreenPresentPending = TRUE;
-        Status = STATUS_SUCCESS;
         goto PresentExit;
     }
     if (Handle == NULL) {
@@ -6672,28 +6668,24 @@ static NTSTATUS AppleDisplayPresentScanoutV3(
         Status = STATUS_GRAPHICS_PRESENT_OCCLUDED;
         goto PresentV3Exit;
     }
-    /* A hidden source ACCEPTS and drops its presents; it does not fail them.
+    /* A hidden source REFUSES its presents, and that refusal is load-bearing.
      *
-     * Returning DEVICE_NOT_READY here is what freezes the desktop while a
-     * taskbar flyout is open. Windows hides the source for the duration, every
-     * present dxgkrnl sends is failed rather than dropped, and it stalls
-     * retrying instead of moving on -- so the panel sits on its last frame
-     * until the flyout closes. Search holds the source hidden throughout,
-     * which is why it never rendered once.
+     * 0.1.757 tried accepting and dropping them instead, to stop dxgkrnl
+     * stalling while a taskbar flyout hid the source. It froze the machine at
+     * the logon-to-desktop handoff and took five TDRs with it
+     * (FIRMWARE_DOWN count=5, mailbox_poisoned=1). The reason is that a
+     * dropped present still returns *OutSwapId = 0, so the caller has a
+     * present it believes was submitted and a swap id that will never reach a
+     * terminal state; the pending present is stranded and the deadline turns
+     * into a TDR.
      *
-     * The code above already states the intended contract: hidden-source
-     * presents are intentionally dropped, and FullscreenPresentPending makes
-     * the first present after a show rebuild the whole image rather than
-     * trusting a dirty-rect delta against pixels we no longer retain. Nothing
-     * is visible while the source is hidden, so reporting success is truthful
-     * about the only thing that matters -- there is no pixel to get wrong. */
-    if (Handle != NULL && !Device->Committed) {
+     * Accepting a present is a promise that a swap exists. Until a dropped
+     * present can be retired immediately and explicitly -- completing the flip
+     * at the miniport without inventing a swap -- refusing is the honest
+     * answer, even though it costs the freeze. */
+    if (Handle != NULL &&
+        (!Device->Committed || !Device->SourceVisible)) {
         Status = STATUS_DEVICE_NOT_READY;
-        goto PresentV3Exit;
-    }
-    if (Handle != NULL && !Device->SourceVisible) {
-        Device->FullscreenPresentPending = TRUE;
-        Status = STATUS_SUCCESS;
         goto PresentV3Exit;
     }
     if (Handle == NULL) {

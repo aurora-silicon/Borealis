@@ -1966,6 +1966,30 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
+; 0.1.758 reverts half of 0.1.757. Accepting hidden-source presents froze the
+; machine at the logon-to-desktop handoff and took five TDRs with it.
+;
+; Measured on 0.1.757: FIRMWARE_DOWN count=5, mailbox_poisoned=1, and the user
+; never reached the desktop at all. The mistake is precise: a dropped present
+; still returned *OutSwapId = 0, so the caller held a present it believed was
+; submitted against a swap id that can never reach a terminal state. The
+; pending present is stranded, its deadline expires, and that is the TDR.
+; Accepting a present is a promise that a swap exists, and I broke that promise
+; while trying to stop dxgkrnl stalling.
+;
+; The refusal is back. It costs the flyout freeze, which is the symptom this
+; was meant to fix, and that is the correct trade against a machine that cannot
+; reach its desktop. Doing this properly means retiring a dropped present
+; immediately and explicitly at the miniport -- completing the flip without
+; inventing a swap id -- which is a miniport-side change, not a display-side
+; return code.
+;
+; KEPT from 0.1.757, because it is independent and correct: the visibility
+; handoff no longer blacks the inherited framebuffer. The handoff still happens
+; and still releases the withdrawn primary's scanout refs as the DDI demands;
+; only the erase is gone, so the panel keeps its last image rather than being
+; handed a zeroed buffer. Same correction as StopDevice in 0.1.755.
+;
 ; 0.1.757 fixes the taskbar-flyout FREEZE, which is what the blank became once
 ; 0.1.756 stopped publishing zeroed primaries.
 ;
@@ -2618,7 +2642,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/22/2026,0.1.757.0
+DriverVer   = 08/22/2026,0.1.758.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
