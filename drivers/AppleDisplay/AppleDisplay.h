@@ -267,4 +267,9 @@ DRIVER_INITIALIZE DriverEntry;
 /* DxgkDdi* prototypes live in AppleDisplay.c only; nothing else links
  * against this module. */
 
+/* Arm or disarm the ISR-owned mailbox handoff. Call with TRUE only once the
+ * owning miniport's interrupt routine will actually forward to
+ * AppleDisplayLibraryInterruptRoutine, and with FALSE before it stops. */
+VOID AppleDisplayLibraryArmIsrRing(const PVOID Context, BOOLEAN Arm);
+
 #endif

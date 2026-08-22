@@ -1943,15 +1943,6 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
         AppleDisplayBrightnessMarkPendingLocked(Device);
     Device->Started = TRUE;
     ExReleaseFastMutex(&Device->DcpRuntimeLock);
-    /* Hand the FIFO to the ISR now, and only now. The boot handshake above has
-     * finished, so there is no PASSIVE reader mid-exchange to race, and from
-     * here the ISR is the FIFO's only consumer while this side reads the ring.
-     * Armed only when interrupts were actually granted; without a grant the
-     * reader keeps the FIFO and behaves exactly as it always has. */
-    AppleDisplayDcpepRingAttach(
-        Device->DcpPlatform.InterruptsReady && !Device->DcpPlatform.PollingOnly
-            ? &Device->IsrRing
-            : NULL);
     AppleDisplayProbeSwapCompletion(Device);
     DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_INFO_LEVEL,
                "AppleDisplay: started POST framebuffer pa=%llx "
@@ -7299,6 +7290,33 @@ NTSTATUS AppleDisplayLibrarySetResourceInventory(
     Device->EmbeddedResourceInventory = validated;
     Device->EmbeddedResourceInventoryReady = TRUE;
     return STATUS_SUCCESS;
+}
+
+/*
+ * Hand the hardware I2A FIFO to the ISR, or take it back.
+ *
+ * This is deliberately NOT called from AppleDisplayStartDevice. The owning
+ * miniport's interrupt routine only begins forwarding to ours once IT marks
+ * the display started, and that happens after our start returns. Arming any
+ * earlier leaves a window where this side is ring-only and nothing is pushing:
+ * measured on 0.1.732, AppleDisplayProbeSwapCompletion runs in exactly that
+ * window, starved, and the whole devnode failed with STATUS_DEVICE_NOT_READY
+ * and CM_PROB_FAILED_POST_START.
+ *
+ * Disarming is equally load bearing on teardown, so the reader takes the FIFO
+ * back the moment the ISR stops being called.
+ */
+VOID AppleDisplayLibraryArmIsrRing(const PVOID Context, BOOLEAN Arm)
+{
+    PAPPLE_DISPLAY_DEVICE Device = AppleDisplayFromContext(Context);
+
+    if (Device == NULL)
+        return;
+    AppleDisplayDcpepRingAttach(
+        Arm && Device->DcpPlatform.InterruptsReady &&
+                !Device->DcpPlatform.PollingOnly
+            ? &Device->IsrRing
+            : NULL);
 }
 
 #define APPLE_DISPLAY_LIBRARY_FORWARD_STATUS(Name, Target, Params, Args) \

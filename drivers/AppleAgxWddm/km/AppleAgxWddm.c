@@ -1249,6 +1249,13 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
         adapter->HardwarePrepared = TRUE;
         adapter->FirmwareBooted = TRUE;
         adapter->DisplayStarted = TRUE;
+        /* Our interrupt routine starts forwarding to the display's the instant
+         * the flag above is set, so this is the exact point at which the ISR
+         * becomes the mailbox's consumer. Arming any earlier starves the
+         * display's own PASSIVE reader, which is still finishing its start:
+         * measured on 0.1.732 as STATUS_DEVICE_NOT_READY out of the display
+         * start admission stage and CM_PROB_FAILED_POST_START on the devnode. */
+        AppleDisplayLibraryArmIsrRing(&adapter->Display, TRUE);
         adapter->Started = TRUE;
         if (!retainedRestart) {
             (VOID)InterlockedExchange(
@@ -1695,6 +1702,9 @@ static NTSTATUS AgxwStopDevice(const PVOID MiniportDeviceContext)
                 &adapter->LifecycleRestartStatus, (LONG)status);
             return status;
         }
+        /* Take the FIFO back before we stop forwarding, or nothing drains
+         * it and a level-triggered line has no consumer at all. */
+        AppleDisplayLibraryArmIsrRing(&adapter->Display, FALSE);
         adapter->DisplayStarted = FALSE;
         KeEnterCriticalRegion();
         ExAcquirePushLockExclusive(&adapter->DeviceLock);
@@ -3676,6 +3686,9 @@ static NTSTATUS AgxwStopDeviceAndReleasePostDisplayOwnership(
     status = AppleDisplayLibraryStopDeviceAndReleasePostDisplayOwnership(
         &adapter->Display, TargetId, DisplayInfo);
     if (NT_SUCCESS(status)) {
+        /* Take the FIFO back before we stop forwarding, or nothing drains
+         * it and a level-triggered line has no consumer at all. */
+        AppleDisplayLibraryArmIsrRing(&adapter->Display, FALSE);
         adapter->DisplayStarted = FALSE;
         KeEnterCriticalRegion();
         ExAcquirePushLockExclusive(&adapter->DeviceLock);

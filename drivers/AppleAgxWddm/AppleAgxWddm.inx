@@ -1966,6 +1966,23 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
+; 0.1.733 arms the mailbox handoff at the only moment it is safe to.
+;
+; 0.1.732 armed it from AppleDisplayStartDevice, and the whole devnode failed
+; with CM_PROB_FAILED_POST_START while DxgkDdiStartDevice itself returned
+; SUCCESS (acquired_mask=0x1ff, failed_stage=NONE). The display start admission
+; record carried STATUS_DEVICE_NOT_READY, which named the window: the owning
+; miniport's interrupt routine only begins forwarding to the display's once IT
+; marks the display started, and that is AFTER the display's start returns.
+; Arming inside that start leaves a stretch where the reader is ring-only and
+; nothing is pushing. AppleDisplayProbeSwapCompletion runs in exactly that
+; stretch and starved.
+;
+; The owner arms and disarms now, on the same line as the flag its ISR
+; consults, so "the ISR forwards" and "the ring is the mailbox" become one
+; state rather than two that can disagree. Disarm happens before forwarding
+; stops, so a level-triggered line is never left with no consumer.
+;
 ; 0.1.732 makes the mailbox handoff exclusive, and stops scrubbing hot paths
 ; one byte at a time.
 ;
@@ -2112,7 +2129,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/21/2026,0.1.732.0
+DriverVer   = 08/21/2026,0.1.733.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
