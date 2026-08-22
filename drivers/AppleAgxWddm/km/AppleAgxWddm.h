@@ -3026,17 +3026,6 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG64 DisplayPresentScanoutCount;
     volatile LONG64 DisplayPresentScanoutMaxTicks;
 
-    /* --- resource-acquire forensics, appended at the TAIL ----------------
-     * AgxwAcquireHardware returns a bare STATUS_DEVICE_CONFIGURATION_ERROR
-     * from a dozen different checks, and a devnode that fails StartDevice has
-     * no probe to interrogate. Publishing the failing site, the arity it saw
-     * and the vectors it was handed is the difference between one boot and
-     * several when a firmware grant changes shape. */
-    volatile LONG ResourceAcquireFailureSite;
-    volatile LONG ResourceAcquireInterruptCount;
-    volatile LONG ResourceAcquireDisplayInterruptCount;
-    volatile LONG ResourceAcquireFirstDisplayVector;
-    volatile LONG ResourceAcquireFinalizeResult;
 
     /* --- prior-event retirement wake, appended at the TAIL ---------------
      * Signalled when a completion commit releases a queue event slot, which is
@@ -3276,9 +3265,8 @@ static __forceinline BOOLEAN AgxwDiagnosticsCountersEnabled(
  * -> 0x58220 for the per-slot address-set flags;
  * -> 0x58250 for the scanout seed window, census and policy knob;
  * -> 0x58298 for the preallocated per-submission scratch;
- * -> 0x582b0 for PresentScanout wall time;
- * -> 0x582c8 for resource-acquire forensics. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x582c8u,
+ * -> 0x582b0 for PresentScanout wall time. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x582b0u,
                 "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, CreateAllocationFailureCount) == 0x57338u,
@@ -3502,6 +3490,20 @@ extern volatile LONG AgxwPowerGateRefuseMask;
 extern volatile LONG AgxwRestartAdoptedCount;
 extern volatile LONG AgxwRestartAdoptDownStatus;
 extern volatile LONG AgxwRestartRecoveryCleared;
+/* Resource-acquire forensics.
+ *
+ * File scope, not AGXW_ADAPTER fields, for two reasons that both matter here:
+ * the adapter's crash-decoder anchors must not move, and a devnode that fails
+ * StartDevice has no adapter to interrogate anyway. These reach the driver key
+ * beside the full-start record, which is readable over SSH with no GPU. */
+extern volatile LONG AgxwResourceAcquireFailureSite;
+extern volatile LONG AgxwResourceAcquireInterruptCount;
+extern volatile LONG AgxwResourceAcquireDisplayInterruptCount;
+extern volatile LONG AgxwResourceAcquireFirstDisplayVector;
+extern volatile LONG AgxwResourceAcquireFinalizeResult;
+extern volatile LONG AgxwResourceAcquireMemoryCount;
+extern volatile LONG AgxwResourceAcquireDisplayResult;
+extern volatile LONG AgxwResourceAcquireDisplayDegraded;
 extern volatile LONG AgxwRestartAscInherited;
 extern volatile LONG AgxwRestartAscStopStatus;
 extern volatile LONG AgxwRestartEscalatedCount;

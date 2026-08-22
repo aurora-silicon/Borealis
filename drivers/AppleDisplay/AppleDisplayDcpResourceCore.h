@@ -64,18 +64,26 @@ struct asi_disp_dcp_resource_inventory {
     struct asi_disp_dcp_memory_resource
         memory[ASI_DISP_DCP_RESOURCE_COUNT];
     struct asi_disp_dcp_memory_resource boot_framebuffer;
+    /* Granted vectors in GRANT ORDER, densely packed, terminated by the
+     * first zero. These are TRANSLATED vectors, not raw ACPI GSIVs; on this
+     * machine GSIV 935 arrives as Vector 2305. */
     uint32_t interrupts[ASI_DISP_DCP_INTERRUPT_COUNT];
     int boot_framebuffer_present;
     int polling_only;
     int interrupts_ready;
 };
 
+/* Deliberately NOT a field here: a count of how many granted vectors happened
+ * to equal a raw GSIV. This struct is embedded in AGXW_ADAPTER ahead of every
+ * crash-decoder anchor, so growing it by one int moves all of them. The same
+ * fact is derivable offline from the recorded vectors. */
+
 /*
  * Validate the exact J414s DCP/DART resource set plus an optional seventh
  * boot-framebuffer window. The latter is a PnP ownership association for
  * dxgkrnl and is never mapped as DCP MMIO. Memory ordering is ignored and
- * output is normalized by role. Zero interrupts means bounded polling
- * bring-up; any subset of {911,932,933,934,935} enables the ISR path.
+ * Memory output is normalized by role. Zero interrupts means bounded polling
+ * bring-up; one to five granted vectors enable the ISR path.
  *
  * The subset used to be rejected, and that was a real defect rather than
  * caution: DISP.asl grants 935 recv-not-empty ALONE on purpose, because 932
@@ -85,9 +93,12 @@ struct asi_disp_dcp_resource_inventory {
  * the only grant the firmware ever intends to make, and NTAS0024 failed
  * StartDevice with CM_PROB_FAILED_POST_START.
  *
- * Nothing is loosened beyond arity. Every vector is still matched by value
- * against the known five and duplicates are still refused, so a foreign or
- * repeated vector fails closed exactly as before.
+ * Interrupt vectors are NOT matched against the raw GSIV table. They arrive
+ * from the translated resource list, where GSIV 935 shows up as Vector 2305,
+ * so a by-value match against raw GSIVs rejects every real grant. Provenance
+ * is guaranteed instead by the list itself: these descriptors are on our own
+ * devnode's _CRS, after the doorbell the caller already claimed. Zero and
+ * duplicate vectors still fail closed.
  */
 int asi_disp_dcp_resources_validate(
     const struct asi_disp_dcp_memory_resource *memory, size_t memory_count,

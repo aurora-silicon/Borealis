@@ -562,6 +562,42 @@ VOID AgxwWriteLatestFullStartResult(
          * inherited and halted, and whether the inherited-ACTIVE domains were
          * adopted and power-cycled.  A restart that fails in POWER_DOMAINS is
          * otherwise indistinguishable from a cold-boot hardware fault. */
+        /* Which resource check refused the grant, and what it was handed.
+         * A bare STATUS_DEVICE_CONFIGURATION_ERROR out of the contract stage
+         * names none of a dozen sites, and the devnode is stopped by the time
+         * anyone can ask. */
+        {
+            static const struct {
+                PCWSTR Name;
+                volatile LONG *Value;
+            } ResourceForensics[] = {
+                { L"AgxwResAcqFailureSite", &AgxwResourceAcquireFailureSite },
+                { L"AgxwResAcqInterruptCount",
+                  &AgxwResourceAcquireInterruptCount },
+                { L"AgxwResAcqDisplayInterrupts",
+                  &AgxwResourceAcquireDisplayInterruptCount },
+                { L"AgxwResAcqFirstDisplayVector",
+                  &AgxwResourceAcquireFirstDisplayVector },
+                { L"AgxwResAcqFinalizeResult",
+                  &AgxwResourceAcquireFinalizeResult },
+                { L"AgxwResAcqMemoryCount", &AgxwResourceAcquireMemoryCount },
+                { L"AgxwResAcqDisplayResult",
+                  &AgxwResourceAcquireDisplayResult },
+                { L"AgxwResAcqDisplayDegraded",
+                  &AgxwResourceAcquireDisplayDegraded },
+            };
+            ULONG index;
+
+            for (index = 0; index < RTL_NUMBER_OF(ResourceForensics);
+                 index++) {
+                RtlInitUnicodeString(&stepName, ResourceForensics[index].Name);
+                value = (ULONG)InterlockedCompareExchange(
+                    ResourceForensics[index].Value, 0, 0);
+                (VOID)ZwSetValueKey(key, &stepName, 0, REG_DWORD, &value,
+                                    (ULONG)sizeof(value));
+            }
+        }
+
         RtlInitUnicodeString(&stepName, L"AgxwRestartAscInherited");
         value = (ULONG)InterlockedCompareExchange(&AgxwRestartAscInherited, 0, 0);
         (VOID)ZwSetValueKey(key, &stepName, 0, REG_DWORD, &value, (ULONG)sizeof(value));

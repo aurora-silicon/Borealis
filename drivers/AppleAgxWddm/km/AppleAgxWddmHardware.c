@@ -54,6 +54,7 @@ static int32_t AgxwAcquireResourceContract(void *Context)
     PCM_RESOURCE_LIST translated;
     struct ntasi_agx_resource_range backing_pool;
     BOOLEAN backing_pool_present = FALSE;
+    struct asi_disp_dcp_resource_inventory probe_display;
     uint32_t ordinal = 0;
     ULONG full_index;
     NTSTATUS status;
@@ -136,19 +137,47 @@ static int32_t AgxwAcquireResourceContract(void *Context)
 
     result = agxw_resource_inventory_finalize(
         &inventory, display_interrupts, display_interrupt_count);
+    (VOID)InterlockedExchange(
+        &AgxwResourceAcquireInterruptCount, (LONG)inventory.interrupt_count);
+    (VOID)InterlockedExchange(
+        &AgxwResourceAcquireMemoryCount, (LONG)inventory.memory_count);
+    (VOID)InterlockedExchange(
+        &AgxwResourceAcquireFinalizeResult, (LONG)result);
+    /* A display completion source is an OPTIMISATION. Losing the entire GPU
+     * because one vector was not recognised is the wrong trade, and it is the
+     * trade this path made: publishing 935 on NTAS0024 took the devnode from
+     * working to CM_PROB_FAILED_POST_START.
+     *
+     * So retry without the display vectors. The driver then runs exactly as it
+     * did before the grant existed, on bounded polling, and the forensics
+     * below still record what was rejected. Never the reverse: an accepted set
+     * is never downgraded, and nothing about the by-value match is relaxed. */
+    if (result != AGXW_RESOURCES_OK && display_interrupt_count != 0u) {
+        struct agxw_resource_inventory polling = inventory;
+
+        polling.interrupt_count = 1u;
+        if (agxw_resource_inventory_finalize(&polling, NULL, 0) ==
+            AGXW_RESOURCES_OK) {
+            (VOID)InterlockedExchange(
+                &AgxwResourceAcquireDisplayDegraded, 1);
+            inventory = polling;
+            result = AGXW_RESOURCES_OK;
+        }
+    }
     /* Record what this pass actually saw, always, not only on failure: a grant
      * that changes shape is far easier to read against a known-good sample. */
     (VOID)InterlockedExchange(
-        &adapter->ResourceAcquireInterruptCount,
-        (LONG)inventory.interrupt_count);
-    (VOID)InterlockedExchange(
-        &adapter->ResourceAcquireDisplayInterruptCount,
+        &AgxwResourceAcquireDisplayInterruptCount,
         (LONG)display_interrupt_count);
     (VOID)InterlockedExchange(
-        &adapter->ResourceAcquireFirstDisplayVector,
+        &AgxwResourceAcquireFirstDisplayVector,
         display_interrupt_count != 0u ? (LONG)display_interrupts[0] : -1);
     (VOID)InterlockedExchange(
-        &adapter->ResourceAcquireFinalizeResult, (LONG)result);
+        &AgxwResourceAcquireDisplayResult,
+        (LONG)asi_disp_dcp_resources_validate(
+            inventory.display_memory, ASI_DISP_DCP_MEMORY_RESOURCE_COUNT,
+            display_interrupt_count != 0u ? display_interrupts : NULL,
+            display_interrupt_count, &probe_display));
     if (result != AGXW_RESOURCES_OK || interrupt_resource == NULL ||
         !backing_pool_present ||
         backing_pool.length !=
@@ -156,14 +185,14 @@ static int32_t AgxwAcquireResourceContract(void *Context)
         /* Name the failing site rather than collapsing a dozen refusals into
          * one status a stopped devnode cannot explain. */
         (VOID)InterlockedExchange(
-            &adapter->ResourceAcquireFailureSite,
+            &AgxwResourceAcquireFailureSite,
             result != AGXW_RESOURCES_OK        ? 1
             : interrupt_resource == NULL       ? 2
             : !backing_pool_present            ? 3
                                                : 4);
         return (int32_t)STATUS_DEVICE_CONFIGURATION_ERROR;
     }
-    (VOID)InterlockedExchange(&adapter->ResourceAcquireFailureSite, 0);
+    (VOID)InterlockedExchange(&AgxwResourceAcquireFailureSite, 0);
     for (full_index = 0; full_index < NTASI_AGX_RESOURCE_COUNT;
          full_index++) {
         if (inventory.ranges[full_index].length > MAXSIZE_T) {
@@ -750,6 +779,14 @@ volatile LONG AgxwPowerGateRefuseMask = 0;
 volatile LONG AgxwRestartAdoptedCount = 0;
 volatile LONG AgxwRestartAdoptDownStatus = 0;
 volatile LONG AgxwRestartRecoveryCleared = 0;
+volatile LONG AgxwResourceAcquireFailureSite = -1;
+volatile LONG AgxwResourceAcquireInterruptCount = -1;
+volatile LONG AgxwResourceAcquireDisplayInterruptCount = -1;
+volatile LONG AgxwResourceAcquireFirstDisplayVector = -1;
+volatile LONG AgxwResourceAcquireFinalizeResult = -1;
+volatile LONG AgxwResourceAcquireMemoryCount = -1;
+volatile LONG AgxwResourceAcquireDisplayResult = -1;
+volatile LONG AgxwResourceAcquireDisplayDegraded = 0;
 volatile LONG AgxwRestartAscInherited = 0;
 volatile LONG AgxwRestartAscStopStatus = 0;
 volatile LONG AgxwRestartEscalatedCount = 0;

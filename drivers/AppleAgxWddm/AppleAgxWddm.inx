@@ -1966,6 +1966,36 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
+; 0.1.729 matches DCP interrupt vectors the way they actually arrive. The
+; validator compared them against the raw ACPI GSIVs {911,932,933,934,935},
+; but they come from the TRANSLATED resource list. Measured on this machine:
+; DISP.asl publishes GSIV 935, the PnP arbiter allocates 935, and the
+; descriptor the miniport is handed carries Vector 2305. So the by-value match
+; rejected every real grant it would ever see. That is the whole reason
+; NTAS0024 went to CM_PROB_FAILED_POST_START the moment a vector was published,
+; and no amount of arity fixing could have helped.
+;
+; What is checkable here is provenance and shape, and both still are. The
+; vectors arrive on our own devnode's _CRS, after the doorbell descriptor the
+; caller already claimed, so a foreign line cannot appear in the list at all.
+; Zero and duplicate vectors still fail closed. Storage moved from role-indexed
+; to grant order, which nothing downstream notices: interrupts_ready is the
+; only field read, and it selects ISR versus polling completion rather than
+; naming which mailbox line fired.
+;
+; 0.1.728 stops letting a display vector cost the whole GPU. A DCP completion
+; source is an optimisation; losing NTAS0024 entirely because one vector was
+; not recognised is the wrong trade, and it is the trade this path made. When
+; the display resource set is refused, the contract is re-finalised without the
+; display vectors and the driver runs on bounded polling exactly as it did
+; before the grant existed. An accepted set is never downgraded.
+;
+; The refusal is recorded rather than swallowed: the failing site, arity,
+; first display vector, memory count, and both validator results land in the
+; driver key as plain DWORDs beside the full-start record, readable over SSH
+; with no GPU. 0.1.727 shipped these as adapter fields, which a devnode that
+; fails StartDevice has no way to expose.
+;
 ; 0.1.727 accepts a PARTIAL DCP interrupt grant, which is the only grant the
 ; firmware makes. 0.1.725 fixed the arity check in agxw_resources.c, and the
 ; devnode still failed StartDevice, because the same all-or-nothing rule was
@@ -2006,7 +2036,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/21/2026,0.1.727.0
+DriverVer   = 08/21/2026,0.1.729.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
