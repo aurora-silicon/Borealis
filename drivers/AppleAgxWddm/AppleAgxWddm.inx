@@ -1966,6 +1966,26 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
+; 0.1.749 re-lands the second of the four reverted optimisations: the shadow
+; copy stops bouncing every page through a staging buffer.
+;
+; It used to go source -> Adapter->AllocationShadowStaging, unmap, staging ->
+; backing. That copied every page TWICE and bought nothing, because the
+; destination backing->CpuAddress is a persistent kernel mapping valid for the
+; whole life of the allocation, so both ends can be live at once and one copy
+; does the job.
+;
+; Measured on a live desktop: 2,237 shadow pages per submit at 16 KiB each is
+; about 36 MB of real work, and the bounce made it 72 MB. The single
+; adapter-wide staging buffer also serialised every shadow copy in the driver
+; against every other one, which this removes as a side effect.
+;
+; The staging helper is kept for the page-table transaction path, which
+; genuinely needs the bytes held somewhere it can still abandon: it stages,
+; then decides whether to publish. Only the per-submit shadow sync stops using
+; it. Cache discipline is unchanged and still ordered the same way: clean the
+; source alias before reading it, clean the native shadow after writing it.
+;
 ; 0.1.748 reverts 0.1.747's vsync-paced park: it HUNG the machine.
 ;
 ; Two hangs, both Kernel-Power event 41 with no minidump written, so the system
@@ -2361,7 +2381,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/21/2026,0.1.748.0
+DriverVer   = 08/21/2026,0.1.749.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
