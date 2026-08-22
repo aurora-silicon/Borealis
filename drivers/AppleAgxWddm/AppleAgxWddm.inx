@@ -1966,6 +1966,29 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
+; 0.1.746 re-lands ONE of the four reverted optimisations: the UAT walk cache.
+; It goes back alone, on its own hardware result, because bundling four changes
+; is what made the last fault impossible to attribute.
+;
+; ntasi_agx_uat_walk costs four physical reads per page -- TTBAT, L1, L2, then
+; the L3 leaf -- and every page inside one L3 table repeats the first three for
+; nothing, because an L3 table covers everything sharing va >> L2_BIT. The
+; declared read set walks 13,144 pages per call, so that is ~52,000 reads a
+; submit where ~13,000 will do.
+;
+; The cache holds only the L3 table base and the window it is valid for. Every
+; page still reads its own leaf, so no result is inferred, and the cache is
+; invalidated by any change of context, TTBAT base or L3 window. DeviceLock is
+; held across the whole read-set sync, which is what makes the tables stable
+; for its lifetime. Both walkers share one implementation so the cached path
+; cannot drift from the uncached one.
+;
+; Chosen first of the four because it is the only one that cannot plausibly
+; explain the failure it was reverted for: it touches the submit read path
+; only, and device creation does not submit. If D3D11CreateDevice still
+; succeeds and firmware stays up on this build, that is established and the
+; next one goes back in.
+;
 ; 0.1.745 also reverts the never-written PARK, returning the driver to exactly
 ; the 0.1.738 shape that had DirectFlip live and firmware healthy.
 ;
@@ -2321,7 +2344,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/21/2026,0.1.745.0
+DriverVer   = 08/21/2026,0.1.746.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
