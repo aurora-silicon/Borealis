@@ -68,6 +68,33 @@ you see a TDR, check `ISR_SOURCE unclaimed` before assuming the GPU hung.
 
 ---
 
+## 2b. What the operator actually experiences today
+
+Read this before the counters. The machine boots and renders, but it is not
+usable as a daily driver, and the two complaints have not moved this session:
+
+> "its still very slow... blanking fix is not there either... i triggered start
+> menu, it still goes black. wtf. its still laggy as fuck"
+
+Concretely, on 0.1.778:
+
+- **Laggy.** Submit is **16.33 ms**, so ~61 submits/sec is the ceiling before
+  anything else. `PresentScanout` is no longer the problem (6.97 us after
+  0.1.770) — submit is, and 54% of it is the read-set flush. **No fix has
+  shipped for this yet.** §3.3 is the whole story and it is still at the
+  measure-first stage.
+- **Flyouts freeze.** See §3.1. Search never displays at all. This is the most
+  visible defect.
+- **Unstable boots.** ~4 of 8 boots come up wedged and need a reboot (§3.2).
+
+Note the operator describes the flyout symptom as both "goes black" and "frozen"
+at different times. Both have been observed and they are not the same failure:
+0.1.776 measured genuine forced publications of a zeroed primary (black), while
+0.1.778 measured a frozen panel with the present path fully healthy. Do not
+assume one term means the other; ask or measure which one is happening.
+
+---
+
 ## 3. Open issues, in priority order
 
 ### 3.1 Start-menu freeze — TOP PRIORITY, still unfixed after 0.1.777/0.1.778
