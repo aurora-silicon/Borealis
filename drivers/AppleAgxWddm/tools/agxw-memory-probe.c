@@ -2110,6 +2110,36 @@ paging_diagnostics:
                    diagnostics.completion_post_notify_retire_failures,
                    diagnostics.completion_post_notify_retire_status);
         }
+        if (diagnostics.version >= 121u) {
+            printf("PREEMPT_TAIL attempts=%" PRIu32
+                   " events=%" PRIu32
+                   " published=%" PRIu32
+                   " pending=%" PRIu32
+                   " dpc=%" PRIu32
+                   " before_dpc=%" PRIu32
+                   " order_fail=%" PRIu32 "\n",
+                   diagnostics.preempt_completion_tail_attempts,
+                   diagnostics.preempt_completion_tail_publish_events,
+                   diagnostics.preempt_completion_tail_published_count,
+                   diagnostics.preempt_completion_tail_pending_after_publish,
+                   diagnostics.preempt_completion_tail_dpc_requests,
+                   diagnostics.preempt_completion_tail_publish_before_dpc,
+                   diagnostics.preempt_completion_tail_order_failures);
+            printf("SCHEDULER_WORKER dispatches=%" PRIu32
+                   " legacy=%" PRIu32 "/%" PRIu32
+                   " preempt=%" PRIu32 "/%" PRIu32
+                   " dpc=%" PRIu32
+                   " before_dpc=%" PRIu32
+                   " order_fail=%" PRIu32 "\n",
+                   diagnostics.scheduler_worker_dispatches,
+                   diagnostics.scheduler_worker_legacy_published,
+                   diagnostics.scheduler_worker_legacy_pending,
+                   diagnostics.scheduler_worker_preempt_published,
+                   diagnostics.scheduler_worker_preempt_pending,
+                   diagnostics.scheduler_worker_dpc_requests,
+                   diagnostics.scheduler_worker_published_before_dpc,
+                   diagnostics.scheduler_worker_order_failures);
+        }
         if (diagnostics.version >= 35u) {
             printf("PNP_RESTART stop=%" PRIu32 "/%" PRIu32
                    " restart=%" PRIu32 "/%" PRIu32

@@ -153,7 +153,7 @@ _Static_assert(sizeof(struct agxw_adapter_identity) == 48, "sizeof adapter_ident
  * public paging failure actionable without logging or registry I/O from the
  * paging callback. */
 #define AGXW_PAGING_DIAGNOSTICS_MAGIC   0x44504741u /* 'AGPD' */
-#define AGXW_PAGING_DIAGNOSTICS_VERSION 120u
+#define AGXW_PAGING_DIAGNOSTICS_VERSION 121u
 
 /* v96: small crash-resilient event rings for the first desktop frames.  A
  * compositor can fill several full-screen buffers before its first flip is
@@ -2453,6 +2453,30 @@ struct agxw_paging_diagnostics {
     uint64_t submit_read_set_stable_backing_direct_pages;
     uint64_t submit_read_set_stable_backing_shadow_pages;
     uint64_t submit_read_set_max_logical_streak;
+
+    /* v121: the final DMA completion's PASSIVE worker publishes every preempt
+     * made ready by the AcceptedSubmissionCount 1 -> 0 transition before its
+     * one scheduler-DPC request.  publish_events and before_dpc must advance
+     * together; order_failures must remain zero. */
+    uint32_t preempt_completion_tail_attempts;
+    uint32_t preempt_completion_tail_publish_events;
+    uint32_t preempt_completion_tail_published_count;
+    uint32_t preempt_completion_tail_pending_after_publish;
+    uint32_t preempt_completion_tail_dpc_requests;
+    uint32_t preempt_completion_tail_publish_before_dpc;
+    uint32_t preempt_completion_tail_order_failures;
+    uint32_t preempt_completion_tail_reserved;
+
+    /* The deferred PASSIVE worker drains legacy terminals first and preempts
+     * last, then requests one DPC for the combined synthetic batch. */
+    uint32_t scheduler_worker_dispatches;
+    uint32_t scheduler_worker_legacy_published;
+    uint32_t scheduler_worker_legacy_pending;
+    uint32_t scheduler_worker_preempt_published;
+    uint32_t scheduler_worker_preempt_pending;
+    uint32_t scheduler_worker_dpc_requests;
+    uint32_t scheduler_worker_published_before_dpc;
+    uint32_t scheduler_worker_order_failures;
 };
 
 /* Why AgxwCreateAllocation refused at stage AGXW_CREATE_ALLOCATION_FAILURE_ENTRY
@@ -2474,7 +2498,7 @@ struct agxw_paging_diagnostics {
 #define AGXW_SUBMIT_WALK_SITE_RETAIN_WRITE   2u
 #define AGXW_SUBMIT_WALK_SITE_RETAIN_READ    3u
 
-_Static_assert(sizeof(struct agxw_paging_diagnostics) == 11504,
+_Static_assert(sizeof(struct agxw_paging_diagnostics) == 11568,
                "sizeof paging_diagnostics");
 
 /* Why an AGXW_ALLOC_ADOPT_EXISTING CreateAllocation was refused (v51

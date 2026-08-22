@@ -3295,6 +3295,31 @@ typedef struct _AGXW_ADAPTER {
     uint32_t SubmitReadSetLogicalStreak[AGXW_VM_CONTEXT_COUNT];
     uint64_t SubmitReadSetValidVmMask;
 
+    /* Append-only v121 final-completion preempt handoff proof.  These fields
+     * are observational: the stack-local tail transaction and the preempt
+     * FIFO remain authoritative.  A publish event must be counted before its
+     * paired scheduler-DPC request, and order failures must remain zero. */
+    volatile LONG PreemptCompletionTailAttempts;
+    volatile LONG PreemptCompletionTailPublishEvents;
+    volatile LONG PreemptCompletionTailPublishedCount;
+    volatile LONG PreemptCompletionTailPendingAfterPublish;
+    volatile LONG PreemptCompletionTailDpcRequests;
+    volatile LONG PreemptCompletionTailPublishBeforeDpc;
+    volatile LONG PreemptCompletionTailOrderFailures;
+    volatile LONG PreemptCompletionTailReserved;
+
+    /* Append-only v121 PASSIVE scheduler-worker transaction proof.  Legacy
+     * terminals drain before hardware/fence service, preempts drain after it,
+     * and every synthetic terminal batch publishes one scheduler DPC. */
+    volatile LONG SchedulerWorkerDispatches;
+    volatile LONG SchedulerWorkerLegacyPublished;
+    volatile LONG SchedulerWorkerLegacyPending;
+    volatile LONG SchedulerWorkerPreemptPublished;
+    volatile LONG SchedulerWorkerPreemptPending;
+    volatile LONG SchedulerWorkerDpcRequests;
+    volatile LONG SchedulerWorkerPublishedBeforeDpc;
+    volatile LONG SchedulerWorkerOrderFailures;
+
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Take the firmware down and record where. Use INSTEAD OF assigning
@@ -3426,8 +3451,10 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x582f0 for the v117 occluded-ownership census;
  * -> 0x58440 for the v118 display lifecycle census and visibility ring;
  * -> 0x58460 for the v119 mailbox-flow proof;
- * -> 0x58de0 for the v120 read-set reuse census and per-VM signatures. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x58de0u,
+ * -> 0x58de0 for the v120 read-set reuse census and per-VM signatures;
+ * -> 0x58e00 for the v121 final-completion preempt handoff proof;
+ * -> 0x58e20 for the v121 PASSIVE scheduler-worker transaction. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x58e20u,
                 "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, CreateAllocationFailureCount) == 0x57338u,
@@ -3459,6 +3486,19 @@ _Static_assert(
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, SubmitReadSetValidVmMask) == 0x58dd8u,
     "AGXW_ADAPTER v120 read-set tail end");
+_Static_assert(
+    FIELD_OFFSET(AGXW_ADAPTER, PreemptCompletionTailAttempts) == 0x58de0u,
+    "AGXW_ADAPTER v121 preempt-tail offset");
+_Static_assert(
+    FIELD_OFFSET(AGXW_ADAPTER, PreemptCompletionTailOrderFailures) ==
+        0x58df8u,
+    "AGXW_ADAPTER v121 preempt-tail order-failure offset");
+_Static_assert(
+    FIELD_OFFSET(AGXW_ADAPTER, SchedulerWorkerDispatches) == 0x58e00u,
+    "AGXW_ADAPTER v121 scheduler-worker offset");
+_Static_assert(
+    FIELD_OFFSET(AGXW_ADAPTER, SchedulerWorkerOrderFailures) == 0x58e1cu,
+    "AGXW_ADAPTER v121 scheduler-worker tail offset");
 
 #define AGXW_DEVICE_MAGIC 0x44565847u /* 'GXVD' */
 #define AGXW_CONTEXT_MAGIC 0x54584347u /* 'GCXT' */

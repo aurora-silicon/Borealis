@@ -3114,6 +3114,43 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
             submit_read_set_max_logical_streak,
             SubmitReadSetMaxLogicalStreak);
 #undef AGXW_COPY_READSET_REUSE
+        diagnostics.preempt_completion_tail_attempts =
+            AgxwDiagRead32(&Adapter->PreemptCompletionTailAttempts);
+        diagnostics.preempt_completion_tail_publish_events =
+            AgxwDiagRead32(
+                &Adapter->PreemptCompletionTailPublishEvents);
+        diagnostics.preempt_completion_tail_published_count =
+            AgxwDiagRead32(
+                &Adapter->PreemptCompletionTailPublishedCount);
+        diagnostics.preempt_completion_tail_pending_after_publish =
+            AgxwDiagRead32(
+                &Adapter->PreemptCompletionTailPendingAfterPublish);
+        diagnostics.preempt_completion_tail_dpc_requests =
+            AgxwDiagRead32(
+                &Adapter->PreemptCompletionTailDpcRequests);
+        diagnostics.preempt_completion_tail_publish_before_dpc =
+            AgxwDiagRead32(
+                &Adapter->PreemptCompletionTailPublishBeforeDpc);
+        diagnostics.preempt_completion_tail_order_failures =
+            AgxwDiagRead32(
+                &Adapter->PreemptCompletionTailOrderFailures);
+        diagnostics.scheduler_worker_dispatches =
+            AgxwDiagRead32(&Adapter->SchedulerWorkerDispatches);
+        diagnostics.scheduler_worker_legacy_published =
+            AgxwDiagRead32(&Adapter->SchedulerWorkerLegacyPublished);
+        diagnostics.scheduler_worker_legacy_pending =
+            AgxwDiagRead32(&Adapter->SchedulerWorkerLegacyPending);
+        diagnostics.scheduler_worker_preempt_published =
+            AgxwDiagRead32(&Adapter->SchedulerWorkerPreemptPublished);
+        diagnostics.scheduler_worker_preempt_pending =
+            AgxwDiagRead32(&Adapter->SchedulerWorkerPreemptPending);
+        diagnostics.scheduler_worker_dpc_requests =
+            AgxwDiagRead32(&Adapter->SchedulerWorkerDpcRequests);
+        diagnostics.scheduler_worker_published_before_dpc =
+            AgxwDiagRead32(
+                &Adapter->SchedulerWorkerPublishedBeforeDpc);
+        diagnostics.scheduler_worker_order_failures =
+            AgxwDiagRead32(&Adapter->SchedulerWorkerOrderFailures);
         /* v52: exact AGBP bitmap census and last CreateAllocation failure. */
         AgxwFillMemoryDiagnostics(Adapter, diagnosticsOutput);
         /* v51: adoption counters + the on-demand read of the latched

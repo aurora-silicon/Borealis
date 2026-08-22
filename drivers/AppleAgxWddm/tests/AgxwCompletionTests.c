@@ -935,6 +935,222 @@ static void test_reset_retains_only_paging_scheduler_terminals(void)
           "all-nonpaging reset epoch becomes an empty canonical ring");
 }
 
+enum preempt_tail_test_event {
+    PREEMPT_TAIL_TEST_PUBLISH = 1,
+    PREEMPT_TAIL_TEST_DPC = 2,
+};
+
+struct preempt_tail_test_backend {
+    unsigned int events[2];
+    unsigned int event_count;
+    unsigned int publish_calls;
+    unsigned int dpc_calls;
+    uint32_t published_count;
+    bool pending_after_publish;
+    bool dpc_result;
+};
+
+static bool preempt_tail_test_publish(
+    void *context, uint32_t *published_count)
+{
+    struct preempt_tail_test_backend *backend =
+        (struct preempt_tail_test_backend *)context;
+
+    backend->publish_calls++;
+    backend->events[backend->event_count++] = PREEMPT_TAIL_TEST_PUBLISH;
+    *published_count = backend->published_count;
+    return backend->pending_after_publish;
+}
+
+static bool preempt_tail_test_dpc(void *context)
+{
+    struct preempt_tail_test_backend *backend =
+        (struct preempt_tail_test_backend *)context;
+
+    backend->dpc_calls++;
+    backend->events[backend->event_count++] = PREEMPT_TAIL_TEST_DPC;
+    return backend->dpc_result;
+}
+
+static void test_preempt_tail_publishes_before_one_dpc(void)
+{
+    struct preempt_tail_test_backend backend;
+    struct agxw_preempt_tail_result result;
+
+    memset(&backend, 0, sizeof(backend));
+    memset(&result, 0xff, sizeof(result));
+    backend.published_count = 2u;
+    backend.dpc_result = true;
+    check(agxw_preempt_tail_dispatch(
+              true, &backend, preempt_tail_test_publish,
+              preempt_tail_test_dpc, &result),
+          "dispatch idle completion tail");
+    check(backend.event_count == 2u &&
+              backend.events[0] == PREEMPT_TAIL_TEST_PUBLISH &&
+              backend.events[1] == PREEMPT_TAIL_TEST_DPC,
+          "ready preempts publish before scheduler DPC request");
+    check(backend.publish_calls == 1u && backend.dpc_calls == 1u,
+          "idle tail performs one preempt drain and one DPC request");
+    check(result.publish_attempted && result.published_count == 2u &&
+              !result.pending_after_publish && result.dpc_request_result,
+          "idle tail returns exact publish and DPC outcomes");
+
+    memset(&backend, 0, sizeof(backend));
+    backend.pending_after_publish = true;
+    check(agxw_preempt_tail_dispatch(
+              true, &backend, preempt_tail_test_publish,
+              preempt_tail_test_dpc, &result) &&
+              result.publish_attempted && result.pending_after_publish &&
+              !result.dpc_request_result,
+          "failed or coalesced DPC preserves pending-preempt result");
+    check(backend.publish_calls == 1u && backend.dpc_calls == 1u &&
+              backend.events[0] == PREEMPT_TAIL_TEST_PUBLISH &&
+              backend.events[1] == PREEMPT_TAIL_TEST_DPC,
+          "pending preempt still precedes the single DPC request");
+
+    memset(&backend, 0, sizeof(backend));
+    backend.dpc_result = true;
+    check(agxw_preempt_tail_dispatch(
+              false, &backend, NULL, preempt_tail_test_dpc, &result),
+          "dispatch non-idle completion tail");
+    check(backend.publish_calls == 0u && backend.dpc_calls == 1u &&
+              backend.event_count == 1u &&
+              backend.events[0] == PREEMPT_TAIL_TEST_DPC &&
+              !result.publish_attempted && result.published_count == 0u,
+          "non-idle completion requests one DPC without preempt drain");
+
+    memset(&backend, 0, sizeof(backend));
+    check(!agxw_preempt_tail_dispatch(
+              true, &backend, NULL, preempt_tail_test_dpc, &result) &&
+              backend.event_count == 0u,
+          "missing idle publish callback fails before side effects");
+    check(!agxw_preempt_tail_dispatch(
+              true, &backend, preempt_tail_test_publish, NULL, &result) &&
+              backend.event_count == 0u,
+          "missing DPC callback fails before side effects");
+}
+
+enum scheduler_worker_test_event {
+    SCHEDULER_WORKER_TEST_LEGACY = 1,
+    SCHEDULER_WORKER_TEST_SERVICE = 2,
+    SCHEDULER_WORKER_TEST_PREEMPT = 3,
+    SCHEDULER_WORKER_TEST_DPC = 4,
+};
+
+struct scheduler_worker_test_backend {
+    unsigned int events[4];
+    unsigned int event_count;
+    uint32_t legacy_published;
+    uint32_t preempt_published;
+    bool legacy_pending;
+    bool preempt_pending;
+    bool dpc_result;
+};
+
+static bool scheduler_worker_test_legacy(
+    void *context, uint32_t *published_count)
+{
+    struct scheduler_worker_test_backend *backend =
+        (struct scheduler_worker_test_backend *)context;
+
+    backend->events[backend->event_count++] = SCHEDULER_WORKER_TEST_LEGACY;
+    *published_count = backend->legacy_published;
+    return backend->legacy_pending;
+}
+
+static void scheduler_worker_test_service(void *context)
+{
+    struct scheduler_worker_test_backend *backend =
+        (struct scheduler_worker_test_backend *)context;
+
+    backend->events[backend->event_count++] = SCHEDULER_WORKER_TEST_SERVICE;
+}
+
+static bool scheduler_worker_test_preempt(
+    void *context, uint32_t *published_count)
+{
+    struct scheduler_worker_test_backend *backend =
+        (struct scheduler_worker_test_backend *)context;
+
+    backend->events[backend->event_count++] = SCHEDULER_WORKER_TEST_PREEMPT;
+    *published_count = backend->preempt_published;
+    return backend->preempt_pending;
+}
+
+static bool scheduler_worker_test_request_dpc(void *context)
+{
+    struct scheduler_worker_test_backend *backend =
+        (struct scheduler_worker_test_backend *)context;
+
+    backend->events[backend->event_count++] = SCHEDULER_WORKER_TEST_DPC;
+    return backend->dpc_result;
+}
+
+static void test_scheduler_worker_drains_legacy_then_preempt_before_one_dpc(void)
+{
+    struct scheduler_worker_test_backend backend;
+    struct agxw_scheduler_worker_result result;
+
+    memset(&backend, 0, sizeof(backend));
+    backend.legacy_published = 1u;
+    backend.preempt_published = 2u;
+    backend.dpc_result = true;
+    check(agxw_scheduler_worker_dispatch(
+              &backend, scheduler_worker_test_legacy,
+              scheduler_worker_test_service,
+              scheduler_worker_test_preempt,
+              scheduler_worker_test_request_dpc, &result),
+          "dispatch PASSIVE scheduler worker transaction");
+    check(backend.event_count == 4u &&
+              backend.events[0] == SCHEDULER_WORKER_TEST_LEGACY &&
+              backend.events[1] == SCHEDULER_WORKER_TEST_SERVICE &&
+              backend.events[2] == SCHEDULER_WORKER_TEST_PREEMPT &&
+              backend.events[3] == SCHEDULER_WORKER_TEST_DPC,
+          "legacy and preempt notifications precede one scheduler DPC");
+    check(result.legacy_published_count == 1u &&
+              result.preempt_published_count == 2u &&
+              result.dpc_request_attempted && result.dpc_request_result,
+          "scheduler worker reports exact combined publication result");
+
+    memset(&backend, 0, sizeof(backend));
+    backend.legacy_pending = true;
+    backend.preempt_pending = true;
+    check(agxw_scheduler_worker_dispatch(
+              &backend, scheduler_worker_test_legacy,
+              scheduler_worker_test_service,
+              scheduler_worker_test_preempt,
+              scheduler_worker_test_request_dpc, &result),
+          "dispatch worker with retained synthetic terminals");
+    check(backend.event_count == 3u &&
+              backend.events[0] == SCHEDULER_WORKER_TEST_LEGACY &&
+              backend.events[1] == SCHEDULER_WORKER_TEST_SERVICE &&
+              backend.events[2] == SCHEDULER_WORKER_TEST_PREEMPT &&
+              result.legacy_pending && result.preempt_pending &&
+              !result.dpc_request_attempted,
+          "empty publication requests no spurious scheduler DPC");
+}
+
+static void test_scheduler_timer_retries_dpc_and_queues_worker(void)
+{
+    struct agxw_scheduler_timer_plan plan;
+
+    plan = agxw_scheduler_timer_plan(true, true, false, false, false);
+    check(plan.retry_residual_dpc && plan.queue_passive_worker,
+          "live residual generation also queues PASSIVE terminal worker");
+
+    plan = agxw_scheduler_timer_plan(true, false, true, false, true);
+    check(plan.retry_residual_dpc && !plan.queue_passive_worker,
+          "retained GPU stop retries only the live display DPC");
+
+    plan = agxw_scheduler_timer_plan(false, true, false, false, false);
+    check(!plan.retry_residual_dpc && plan.queue_passive_worker,
+          "synthetic terminal worker does not require residual DPC");
+
+    plan = agxw_scheduler_timer_plan(true, true, true, true, false);
+    check(plan.retry_residual_dpc && !plan.queue_passive_worker,
+          "stopping adapter forbids PASSIVE worker after DPC retry");
+}
+
 int main(void)
 {
     test_success_retry_and_exact_retirement();
@@ -947,6 +1163,9 @@ int main(void)
     test_timeout_multi_pipe_flag_reordering();
     test_timeout_progress_grace_uses_monotonic_time();
     test_reset_retains_only_paging_scheduler_terminals();
+    test_preempt_tail_publishes_before_one_dpc();
+    test_scheduler_worker_drains_legacy_then_preempt_before_one_dpc();
+    test_scheduler_timer_retries_dpc_and_queues_worker();
     printf("AgxwCompletionTests: PASS (%u checks)\n", checks);
     return 0;
 }
