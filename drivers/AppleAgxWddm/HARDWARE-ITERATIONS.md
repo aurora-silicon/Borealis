@@ -5,6 +5,56 @@ on hardware. Each entry identifies the tested artifact, the bounded test, and
 the observed result. A failed experiment remains here when the next version
 supersedes its implementation.
 
+## 0.1.789 - rejected boot; single synchronization boundary proved
+
+- Date: 2026-08-22
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole ranked package `oem306.inf`; driver `0.1.789.0` reached
+  LogonUI after a cold boot, then the spinner and display stopped
+- KMD SHA-256:
+  `11B6058C5158B92B94EB5A95EDAC0B22A515AD032703E49E12B7D0264548748D`
+- Honeykrisp UMD SHA-256:
+  `D29F57194F3922A9BC7C21A79293F6458461B8D700D1A10DFBC558475B8852B8`
+- Change: remove the duplicate broad input synchronization from gated submits.
+  Retention and mapping validation still cover the only `DeviceLock` drop.
+  Declared, plan, compute executable, and render metadata inputs now share one
+  final synchronization boundary and one direct-flush publisher immediately
+  before materialization. Mapping failure replays every already-staged PFN
+  through the exact physical flush path instead of dropping the staged prefix.
+- Execution proof: 34 successful real submits produced exactly 34 broad read
+  synchronizations. They declared 4,321,230,848 bytes and 263,747 pages. The
+  direct publisher flushed 279,334 pages in 564 runs with zero fallback. There
+  were zero submit DDI failures and zero kick failures or timeouts. This proves
+  the duplicate pre-gate pass was removed, but the frozen LogonUI boot blocked
+  the planned Start workload and any throughput comparison.
+- Failure: dxgkrnl issued three preempt requests while one submission was
+  accepted. No request could complete immediately. The software DDI cannot
+  preempt AGX and waited for natural global drain. All three requests later
+  completed through the deferred path, every AGX pipe reached matching
+  submitted and completed progress, the outstanding fence census was empty,
+  and the firmware reported no timeout event. TDR had already started.
+- Recovery result: Reset waited for a firmware halt that had never been
+  requested, then failed at ASC restart stage 21 with `0xc0000483`. Paging,
+  completion, and mailbox poison latched and `FIRMWARE_DOWN` reached five. DWM
+  faulted with `0xc00001ad` in `udwm.dll` and Explorer faulted in
+  `dxvk_d3d11.dll`. Windows still had about 9.7 GiB free and only 3.8 GiB
+  committed. The three backing-pool failures were recoverable carveout misses,
+  and no allocation, queue, or submit failure latched. The capture rules out
+  global or backing-pool exhaustion, but does not order the first preempt
+  against the DWM exception.
+- Root cause: the driver advertises `SchedulingCaps.PreemptionAware=1` while
+  reporting graphics and compute preemption granularities as `NONE`. The
+  Windows 8 scheduler therefore requires a preemption DDI that this hardware
+  path cannot honor. Asahi only halts firmware after a real firmware timeout;
+  it does not synthesize host preemption by draining all work.
+- Verdict: reject this boot as a stable or performance result. Keep the single
+  synchronization boundary. The next version must advertise
+  `PreemptionAware=0`, retain `MultiEngineAware=1`, and leave both granularities
+  at `NONE`, then pass repeated cold-boot LogonUI and shell tests before memory
+  optimization continues.
+- Preserved evidence: `build/gputriage/single-sync-789/boot1/` and
+  `build/gputriage/logs-20260822-175857-789-logon-hang/`.
+
 ## 0.1.788 - accepted partial optimization; extended Search test failed
 
 - Date: 2026-08-22

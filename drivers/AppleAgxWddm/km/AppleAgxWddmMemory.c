@@ -5152,6 +5152,49 @@ static NTSTATUS AgxwDirectFlushRunPublishLocked(
     return STATUS_SUCCESS;
 }
 
+/* Preserve every already-staged page when the batched mapping cannot be
+ * created. The old fallback switched later additions to the single-page path
+ * but left the full staged run behind; Finish then saw Usable == FALSE and
+ * discarded it. That could publish a submit whose oldest direct pages had
+ * never changed cache ownership. The normal batched path is untouched. */
+static NTSTATUS AgxwDirectFlushRunPublishFallbackLocked(
+    PAGXW_ADAPTER Adapter, PAGXW_DIRECT_FLUSH_RUN Run)
+{
+    const ULONG subpages_per_native =
+        NTASI_AGX_BO_UAT_PAGE_SIZE / PAGE_SIZE;
+    PPFN_NUMBER pfns;
+    ULONG page_index;
+
+    if (Adapter == NULL || Run == NULL || Run->PageCount == 0u)
+        return STATUS_SUCCESS;
+    if (Adapter->SubmitDirectFlushMdl == NULL ||
+        Run->PageCount > Adapter->SubmitDirectFlushPageCapacity)
+        return STATUS_INVALID_DEVICE_STATE;
+    pfns = MmGetMdlPfnArray(Adapter->SubmitDirectFlushMdl);
+    if (pfns == NULL)
+        return STATUS_INVALID_DEVICE_STATE;
+
+    for (page_index = 0u; page_index < Run->PageCount; page_index++) {
+        const SIZE_T first = (SIZE_T)page_index * subpages_per_native;
+        const uint64_t physical = (uint64_t)pfns[first] << PAGE_SHIFT;
+        ULONG subpage;
+        NTSTATUS status;
+
+        for (subpage = 1u; subpage < subpages_per_native; subpage++) {
+            if (pfns[first + subpage] != pfns[first] + subpage)
+                return STATUS_DATA_ERROR;
+        }
+        (VOID)InterlockedIncrement64(
+            &Adapter->SubmitPerfReadSetFlushFallbackPages);
+        status = AgxwFlushDirectPhysicalForDeviceLocked(
+            Adapter, physical, Run->DeviceWritesMemory);
+        if (!NT_SUCCESS(status))
+            return status;
+    }
+    Run->PageCount = 0u;
+    return STATUS_SUCCESS;
+}
+
 _Use_decl_annotations_
 NTSTATUS AgxwDirectFlushRunAdd(
     PAGXW_ADAPTER Adapter, PAGXW_DIRECT_FLUSH_RUN Run,
@@ -5175,8 +5218,11 @@ NTSTATUS AgxwDirectFlushRunAdd(
             AgxwDirectFlushRunPublishLocked(Adapter, Run);
 
         if (!NT_SUCCESS(status)) {
-            /* The window itself failed, so this page and every later one take
-             * the single-page publisher.  Run->Usable is already clear. */
+            /* The window itself failed. Publish every PFN already staged
+             * before switching this and later pages to the exact path. */
+            status = AgxwDirectFlushRunPublishFallbackLocked(Adapter, Run);
+            if (!NT_SUCCESS(status))
+                return status;
             (VOID)InterlockedIncrement64(
                 &Adapter->SubmitPerfReadSetFlushFallbackPages);
             return AgxwFlushDirectPhysicalForDeviceLocked(
@@ -5211,10 +5257,10 @@ NTSTATUS AgxwDirectFlushRunFinish(
 {
     if (Adapter == NULL || Run == NULL)
         return STATUS_INVALID_PARAMETER;
-    if (!Run->Usable || Run->PageCount == 0u) {
-        Run->PageCount = 0u;
+    if (Run->PageCount == 0u)
         return STATUS_SUCCESS;
-    }
+    if (!Run->Usable)
+        return AgxwDirectFlushRunPublishFallbackLocked(Adapter, Run);
     return AgxwDirectFlushRunPublishLocked(Adapter, Run);
 }
 

@@ -1966,6 +1966,12 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
+; 0.1.789 removes the duplicate broad input synchronization performed by every
+; fallback-gated submission. Retention and mapping-generation validation still
+; bracket the only DeviceLock drop, but declared, plan, compute-executable and
+; render-meta inputs now synchronize once against the final live mappings,
+; immediately before materialization. One submit-scoped direct-flush publisher
+; is finished on every success or failure path before firmware can observe work.
 ; 0.1.788 closes two ownership holes found by the 0.1.787 hardware failure.
 ; Reusing a cached BO with an existing CPU mapping re-establishes whole-BO
 ; dirty ownership for the new logical lifetime. A device-wide clean-submit
@@ -3287,7 +3293,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/22/2026,0.1.788.0
+DriverVer   = 08/22/2026,0.1.789.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

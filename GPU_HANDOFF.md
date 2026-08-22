@@ -1,4 +1,4 @@
-# GPU handoff - AppleAgxWddm, as of 0.1.788 (2026-08-22)
+# GPU handoff - AppleAgxWddm, as of 0.1.789 (2026-08-22)
 
 Target: J414s (M2 Pro MacBook Pro), profile `internal-storage`, driver
 `AppleAgxWddm` on `ACPI\NTAS0024`. Unified GPU + display miniport, WDDM 2.1.
@@ -7,60 +7,53 @@ Everything below is measured on hardware unless it says otherwise. Tick values
 are the ARM generic timer at **24 MHz**, so 1 tick = 41.67 ns. Every number in
 this file has been converted for you.
 
-### Current operator state: 0.1.788 is faster, but not performant or stable
+### Current operator state: 0.1.789 rejects a false preemption contract
 
-0.1.788 is installed as the sole ranked `oem348.inf` package. Its KMD SHA-256
-is `1A5F9711DD83B20B3334CEEA4E49EC63DB10096ED4B8900A3602754F82169C76`;
+0.1.789 is installed as the sole ranked `oem306.inf` package. Its KMD SHA-256
+is `11B6058C5158B92B94EB5A95EDAC0B22A515AD032703E49E12B7D0264548748D`;
 the deployed Honeykrisp UMD SHA-256 is
-`7786C647FD988520283DC0C3D27E3D94F4207C385BABCD60455004B66B7E9767`.
-Its source is pushed as `aurora/honeykrisp-windows` commit
-`a489281beee68e16553da439ab4a74069675a617`.
-The devnode is `CM_PROB_NONE`, the service is running, and the final matching
-v120 probe recorded 742 completed submits and 405 exact submitted/completed
-presents without a submit failure, poison latch, TDR, GPU fault, firmware-down
-transition, mailbox failure, or compositor fault.
+`D29F57194F3922A9BC7C21A79293F6458461B8D700D1A10DFBC558475B8852B8`.
+The package reached LogonUI after the required cold boot. The spinner advanced,
+then the physical display stopped. Do not run a performance workload in this
+boot.
 
-That bounded result did not survive extended shell use. Search opened and
-initially rendered, as did Start and Control Center, but later froze in place.
-The matched post-freeze probe had completed all 931 submitted presents exactly
-and held no pending flip, then recorded one failed TDR recovery at ASC firmware
-restart stage 21 (`0xc0000483`), paging/completion/mailbox poison, five
-firmware-down transitions, and a DWM `0xc00001ad` fault in `udwm.dll` followed
-by restart. Treat this as a retained stability defect, not a lost scanout
-completion. The performance measurements below predate the poison and remain
-valid. Evidence is `build/gputriage/precise-788/boot1/after-search-freeze.txt`.
+The synchronization change itself executed as designed before the stop. The
+driver completed 34 real submits and recorded 34 broad read synchronizations,
+4,321,230,848 declared bytes, 263,747 read pages, 279,334 direct-flush pages,
+and no flush fallback or submit DDI failure. This proves that 0.1.789 removed
+the duplicate pre-gate pass. It does not provide an interactive throughput
+measurement.
 
-This version keeps v5's separate lifetime-retention and CPU-clean vectors, but
-closes the two correctness holes found by 0.1.787. Cached BO reuse marks an
-existing persistent mapping whole-dirty before the new logical lifetime can
-write it. A device-wide short ownership gate prevents another context from
-overtaking detached dirty state before `SubmitCommand` accepts or rejects it.
-The complete live-VA census no longer fails at 257 disjoint BOs: it bridges the
-smallest legal guard gaps to fit the 256-range ABI while never crossing the
-firmware carveout, and KMD advisory walkers skip the unmapped guard pages.
+The stop is a host scheduling contract failure. Windows issued three preempt
+requests while one submission was accepted. None could complete immediately,
+because `AgxwPreemptCommand` cannot stop or cancel AGX work. It only waits for
+the natural global drain. All three deferred requests later drained, all AGX
+submitted and completed progress values matched, the fence census was empty,
+and no firmware timeout event occurred. Dxgkrnl had already entered TDR. Reset
+then waited for an AGX firmware halt that had never been requested, failed at
+ASC restart stage 21 with `0xc0000483`, and latched paging, completion, and
+mailbox poison. DWM faulted with `0xc00001ad` in `udwm.dll`; Explorer faulted
+in `dxvk_d3d11.dll` during the same failure interval. System memory was
+healthy, with roughly 9.7 GiB free and 3.8 GiB committed. The three reported
+backing-pool failures were recoverable carveout misses. No allocation, queue,
+or submit failure latched. The capture rules out system or backing-pool
+exhaustion, but it cannot timestamp the first preempt against the DWM exception.
 
-The exact Start comparison is materially better. Fifteen Ctrl+Esc cycles took
-17.215 seconds and advanced 127 exact presents/completions, or 7.38 presents/s.
-The bracket contained 276 submits, or 2.17 submits per present. 0.1.786 measured
-0.82 presents/s and 4.24 submits per present for the same 15-cycle shape. A
-second run completed in 17.590 seconds. The full driver-key value hash was
-unchanged across that run, proving COUNTERS mode no longer turns successful
-allocation, context, paging, or capability traffic into registry writes.
+The capability advertisement is false. `PreemptionAware=1` selects the Windows
+8 scheduler contract, but both advertised preemption granularities are `NONE`
+and the DDI has no real hardware preemption operation. Asahi likewise does not
+invent host preemption. It retires event-stamped work naturally and enters the
+firmware halt path only after a real firmware timeout. 0.1.790 must set
+`PreemptionAware=0`, retain `MultiEngineAware=1`, and leave both granularities
+at `NONE`. This selects the Windows 7 scheduling policy until the driver can
+actually stop or cancel AGX work.
 
-The 60 Hz goal is still far away. The first Start bracket declared
-103,225,344,000 read bytes, traversed 6,300,375 pages, and synchronized
-1,017,900 pages through shadow backing. Submit CPU time was 9.170 seconds,
-33.22 ms per submit. A 30-second idle window still declared 1.36 GB and spent
-265.25 ms in only nine submits. The remaining primary fault is that persistent
-internal mappings are classified whole-BO conservative forever, so their exact
-write hooks cannot make them clean after an accepted submission.
-
-The KMD also retains read lifetime per shadow page even though its allocation-
-wide `SubmissionReferenceCount` already blocks every leaf replacement and
-destroy. Each submit therefore walks the complete live VA, allocates and grows
-a per-page hash table, and releases it again at completion. Move that authority
-to one reference per distinct allocation while leaving writeback page-specific.
-Evidence for 0.1.788 is under `build/gputriage/precise-788/boot1/`.
+Keep 0.1.789's single final synchronization boundary. After the capability fix
+passes repeated LogonUI and shell tests, resume the memory work: collapse read
+lifetime retention to one reference per allocation, then make internal Mesa
+mappings precisely tracked. Evidence is under
+`build/gputriage/single-sync-789/boot1/` and
+`build/gputriage/logs-20260822-175857-789-logon-hang/`.
 
 ### Last accepted performance change: 0.1.786 submission batching
 

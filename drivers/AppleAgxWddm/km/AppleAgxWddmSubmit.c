@@ -2724,7 +2724,9 @@ static NTSTATUS AgxwSubmitSyncDeclaredReadSetLocked(
 {
     const struct agxw_submit_read_range *ranges;
     struct agxw_submit_shadow_perf perf;
-    AGXW_DIRECT_FLUSH_RUN flush_run;
+    AGXW_DIRECT_FLUSH_RUN local_flush_run;
+    PAGXW_DIRECT_FLUSH_RUN flush_run;
+    BOOLEAN owns_flush_run;
     LARGE_INTEGER start;
     BOOLEAN measure;
     uint64_t bytes = 0u;
@@ -2763,10 +2765,17 @@ static NTSTATUS AgxwSubmitSyncDeclaredReadSetLocked(
         ((uint64_t)Source->vm_id << 32);
     perf.backing_signature_b = UINT64_C(0x082efa98ec4e6c89) ^
         Source->vm_id;
-    /* One staged run for the WHOLE declared set, not one per range.  The set
-     * is the entire live BO table, so per-range runs would still take one
-     * mapping per ~66 pages; one run takes one per 512. */
-    AgxwDirectFlushRunBegin(Adapter, &flush_run, FALSE);
+    /* Join the submit-wide publisher when the caller owns one. Otherwise keep
+     * the standalone contract used by diagnostics and compatibility callers.
+     * One publisher spans declared, plan, and executable inputs, so a tail
+     * from one class is not mapped and torn down merely because the next
+     * class begins. */
+    flush_run = Adapter->SubmitDirectFlushRun;
+    owns_flush_run = flush_run == NULL;
+    if (owns_flush_run) {
+        AgxwDirectFlushRunBegin(Adapter, &local_flush_run, FALSE);
+        flush_run = &local_flush_run;
+    }
     start.QuadPart = measure ? KeQueryPerformanceCounter(NULL).QuadPart : 0;
     for (index = 0u; index < read_range_count; index++) {
         NTSTATUS status;
@@ -2783,7 +2792,7 @@ static NTSTATUS AgxwSubmitSyncDeclaredReadSetLocked(
         status = AgxwSubmitApplyAdvisoryShadowRangeLocked(
             Adapter, Source, ranges[index].gpu_va,
             ranges[index].length, AGXW_SUBMIT_SHADOW_SYNC_TO_GPU,
-            measure ? &perf : NULL, &flush_run);
+            measure ? &perf : NULL, flush_run);
 
         if (!NT_SUCCESS(status)) {
             result = status;
@@ -2793,9 +2802,9 @@ static NTSTATUS AgxwSubmitSyncDeclaredReadSetLocked(
     /* Publish the tail even on failure: pages already staged were cleaned for
      * the device by contract, and leaving them unpublished would silently drop
      * maintenance the walk promised. */
-    {
+    if (owns_flush_run) {
         NTSTATUS flush_status =
-            AgxwDirectFlushRunFinish(Adapter, &flush_run);
+            AgxwDirectFlushRunFinish(Adapter, flush_run);
 
         if (NT_SUCCESS(result) && !NT_SUCCESS(flush_status))
             result = flush_status;
@@ -5412,18 +5421,80 @@ BOOLEAN AgxwSubmitFenceDependencyAbort(PAGXW_ADAPTER Adapter)
     }
 }
 
-_Use_decl_annotations_
+/* Synchronize every GPU-readable input exactly once, after the last possible
+ * DeviceLock drop and before materialization can make firmware work visible.
+ *
+ * The fallback write gate used to force a second copy of this entire block:
+ * the DDI synchronized before preparing backing, dropped DeviceLock to wait,
+ * then synchronized again. A matched 0.1.788 Start run recorded 376 broad
+ * syncs for 249 queue-backed submissions; the 127 surplus calls matched the
+ * gated path exactly and moved about 29 GB. Retention still happens before the
+ * wait so paging can be detected and rebuilt, but cache ownership is published
+ * only here, against the final live mappings.
+ *
+ * One direct-flush publisher spans the declared set, plan, and executable
+ * ranges. It is finished on every exit before the caller can publish or kick
+ * firmware; a partially staged failure is therefore never silently dropped. */
+static NTSTATUS AgxwSubmitSyncAllInputsForGpuLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ const struct agxw_dma_copy_source *Source,
+    _In_ const AGXW_SUBMIT_CONTEXT_VIEW *View,
+    _In_ const struct agxw_submit_private *Private,
+    _In_ const struct ntasi_agx_submit_plan *Plan,
+    _Inout_ LONG *FailureStage,
+    _Out_ uint64_t *FailureVa)
+{
+    AGXW_DIRECT_FLUSH_RUN flush_run;
+    NTSTATUS status;
+    NTSTATUS flush_status;
+
+    if (Adapter == NULL || Source == NULL || View == NULL ||
+        Private == NULL || Plan == NULL || FailureStage == NULL ||
+        FailureVa == NULL || Adapter->SubmitDirectFlushRun != NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    AgxwDirectFlushRunBegin(Adapter, &flush_run, FALSE);
+    Adapter->SubmitDirectFlushRun = &flush_run;
+
+    *FailureStage = 1001;
+    status = AgxwSubmitSyncDeclaredReadSetLocked(Adapter, Source, Private);
+    if (NT_SUCCESS(status)) {
+        *FailureStage = 1002;
+        status = AgxwSubmitSyncPlanForGpuLocked(
+            Adapter, Source, View, Plan, FailureStage, FailureVa);
+    }
+    if (NT_SUCCESS(status)) {
+        *FailureStage = 1003;
+        status = AgxwSubmitSyncComputeExecutablesLocked(
+            Adapter, Source, View, Plan);
+    }
+    if (NT_SUCCESS(status)) {
+        *FailureStage = 1004;
+        status = AgxwSubmitSyncRenderMetaExecutablesLocked(
+            Adapter, Source, View, Plan, FailureStage);
+    }
+
+    flush_status = AgxwDirectFlushRunFinish(Adapter, &flush_run);
+    Adapter->SubmitDirectFlushRun = NULL;
+    if (NT_SUCCESS(status) && !NT_SUCCESS(flush_status)) {
+        *FailureStage = 1005;
+        status = flush_status;
+    }
+
+    AgxwSubmitDiagCapturePlanLocked(Adapter, Source, View, Plan);
+    return status;
+}
+
 /*
  * The real DDI body.  Reached only through AgxwSubmitCommandVirtual below,
  * which holds the drain gate for its entire duration.
  */
+_Use_decl_annotations_
 static NTSTATUS AgxwSubmitCommandVirtualInner(
     CONST HANDLE hAdapter,
     CONST DXGKARG_SUBMITCOMMANDVIRTUAL *pSubmitCommand)
 {
-    AGXW_DIRECT_FLUSH_RUN submit_flush_run;
-    BOOLEAN submit_flush_run_open = FALSE;
-    NTSTATUS plan_sync_status = STATUS_SUCCESS;
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
     BOOLEAN scratch_owned = FALSE;
     struct agxw_submit_preflight *preflight = NULL;
@@ -5743,64 +5814,6 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
             goto unlock;
         }
     }
-    diag_stage = 1001;
-    /* One staged clean for the WHOLE submit, covering the declared read set
-     * and the plan/attachment passes that follow it. Without this the plan
-     * pass re-cleaned the same physical pages one at a time, at a multi-CPU
-     * TLB shootdown each. */
-    AgxwDirectFlushRunBegin(adapter, &submit_flush_run, FALSE);
-    adapter->SubmitDirectFlushRun = &submit_flush_run;
-    submit_flush_run_open = TRUE;
-    status = AgxwSubmitSyncDeclaredReadSetLocked(
-        adapter, &source, submit_private);
-    if (!NT_SUCCESS(status))
-        goto unlock;
-    diag_stage = 1002;
-    plan_sync_status = AgxwSubmitSyncPlanForGpuLocked(
-        adapter, &source, &view, &preflight->plan,
-        &diag_stage, &diag_plan_failure_va);
-    /* Publish the submit's staged cleans HERE, before anything can kick
-     * firmware.
-     *
-     * This is the rule the declared read set already states: no GPU work may
-     * start between staging a clean and publishing it. Publishing at the
-     * unlock label instead put the cleans AFTER the command was published and
-     * the firmware kicked, so the GPU could read pages whose maintenance had
-     * not landed. Measured on 0.1.742: PAGING_DIAG poison=1, FIRMWARE_DOWN
-     * count=5 out of the TDR in-place recovery path, device lost, and DWM back
-     * on WARP.
-     *
-     * Published on the failure path too: pages already staged were cleaned for
-     * the device by contract, and dropping them would silently discard
-     * maintenance the walk promised. */
-    {
-        NTSTATUS flush_status =
-            AgxwDirectFlushRunFinish(adapter, &submit_flush_run);
-
-        adapter->SubmitDirectFlushRun = NULL;
-        submit_flush_run_open = FALSE;
-        status = NT_SUCCESS(plan_sync_status) ? flush_status : plan_sync_status;
-    }
-    if (!NT_SUCCESS(status))
-        goto unlock;
-    diag_stage = 1003;
-    status = AgxwSubmitSyncComputeExecutablesLocked(
-        adapter, &source, &view, &preflight->plan);
-    if (!NT_SUCCESS(status))
-        goto unlock;
-    status = AgxwSubmitSyncRenderMetaExecutablesLocked(
-        adapter, &source, &view, &preflight->plan, &diag_stage);
-    if (!NT_SUCCESS(status)) {
-        AgxwSubmitDiagCapturePlanLocked(
-            adapter, &source, &view, &preflight->plan);
-        goto unlock;
-    }
-    /* Every exact direct/shadow range named by the packet, including linked
-     * compute and render meta-shader/descriptor pages, is now synchronized.
-     * No adapter-global gather or unrelated-process copy is required. */
-    AgxwSubmitDiagCapturePlanLocked(
-        adapter, &source, &view, &preflight->plan);
-
     has_render = AgxwSubmitPlanContainsRender(&preflight->plan);
     memory_options.measured_clusters = AGXW_T6020_CLUSTER_COUNT;
     /* Both clustered and non-clustered diagnostic builds consumed the full
@@ -6031,11 +6044,8 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
                 read_context.VmId = view.VmId;
                 source.vm_id = view.VmId;
                 diag_stage = 20;
-                status = AgxwSubmitSyncDeclaredReadSetLocked(
-                    adapter, &source, submit_private);
-                if (NT_SUCCESS(status))
-                    status = AgxwSubmitRetainDeclaredReadSetLocked(
-                        adapter, &source, submit_private, backing);
+                status = AgxwSubmitRetainDeclaredReadSetLocked(
+                    adapter, &source, submit_private, backing);
                 if (NT_SUCCESS(status))
                     status = AgxwSubmitRetainAttachmentsWritebackLocked(
                         adapter, &source, &preflight->plan, backing);
@@ -6045,42 +6055,7 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
             fallback_gate_fault = TRUE;
             goto unlock;
         }
-        /* The wait deliberately dropped DeviceLock. Paging may have replaced
-         * a clean input shadow, and CPU-visible source pages may have changed
-         * before this scheduler packet became firmware-visible. Refresh and
-         * revalidate every exact input named by the retained plan now. */
-        status = AgxwSubmitSyncDeclaredReadSetLocked(
-            adapter, &source, submit_private);
-        if (NT_SUCCESS(status))
-            status = AgxwSubmitSyncPlanForGpuLocked(
-                adapter, &source, &view, &preflight->plan,
-                &diag_stage, &diag_plan_failure_va);
-        if (NT_SUCCESS(status)) {
-            diag_stage = 21;
-            status = AgxwSubmitSyncComputeExecutablesLocked(
-                adapter, &source, &view, &preflight->plan);
-        }
-        if (NT_SUCCESS(status)) {
-            diag_stage = 22;
-            status = AgxwSubmitSyncRenderMetaExecutablesLocked(
-                adapter, &source, &view, &preflight->plan, &diag_stage);
-        }
-        if (!NT_SUCCESS(status)) {
-            AgxwSubmitDiagCapturePlanLocked(
-                adapter, &source, &view, &preflight->plan);
-            fallback_gate_fault = TRUE;
-            goto unlock;
-        }
-        if (AgxwQueueSubmitBackingHasWritebackLocked(backing)) {
-            diag_stage = 23;
-            status = AgxwQueueSubmitBackingClaimWritebackGateLocked(
-                adapter, backing);
-            if (!NT_SUCCESS(status)) {
-                fallback_gate_fault = TRUE;
-                goto unlock;
-            }
-            fallback_gate_acquired = FALSE;
-        } else {
+        if (!AgxwQueueSubmitBackingHasWritebackLocked(backing)) {
             AgxwReleaseAllocationShadowSubmission(adapter);
             fallback_gate_acquired = FALSE;
             if (AgxwDiagnosticsCountersEnabled(adapter)) {
@@ -6088,6 +6063,32 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
                     &adapter->AllocationShadowGateBypassCount);
             }
         }
+    }
+    /* This is the sole broad synchronization boundary. It runs after every
+     * possible DeviceLock drop and mapping-generation rebuild. The fragmented
+     * write gate, when needed, remains owned across this block. */
+    status = AgxwSubmitSyncAllInputsForGpuLocked(
+        adapter, &source, &view, submit_private, &preflight->plan,
+        &diag_stage, &diag_plan_failure_va);
+    if (!NT_SUCCESS(status)) {
+        if (fallback_gate_acquired)
+            fallback_gate_fault = TRUE;
+        goto unlock;
+    }
+    if (AgxwQueueSubmitBackingHasWritebackLocked(backing)) {
+        diag_stage = 23;
+        if (!fallback_gate_acquired) {
+            status = STATUS_INVALID_DEVICE_STATE;
+            fallback_gate_fault = TRUE;
+            goto unlock;
+        }
+        status = AgxwQueueSubmitBackingClaimWritebackGateLocked(
+            adapter, backing);
+        if (!NT_SUCCESS(status)) {
+            fallback_gate_fault = TRUE;
+            goto unlock;
+        }
+        fallback_gate_acquired = FALSE;
     }
     diag_stage = 24;
     status = AgxwQueueSubmitTransactionMaterializeLocked(
@@ -6344,19 +6345,6 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
         }
     }
 unlock:
-    /* Publish the submit's staged cleans before anything can kick firmware.
-     * Publishing on the failure path too is deliberate: pages already staged
-     * were cleaned for the device by contract, and leaving them unpublished
-     * would silently drop maintenance the walk promised. */
-    if (submit_flush_run_open) {
-        NTSTATUS flush_status =
-            AgxwDirectFlushRunFinish(adapter, &submit_flush_run);
-
-        adapter->SubmitDirectFlushRun = NULL;
-        submit_flush_run_open = FALSE;
-        if (NT_SUCCESS(status) && !NT_SUCCESS(flush_status))
-            status = flush_status;
-    }
     if (ddi_success && queue_published && owner_published &&
         AgxwDiagnosticsCountersEnabled(adapter))
         (void)InterlockedExchange(&adapter->SubmitDiagPhase, 3);
