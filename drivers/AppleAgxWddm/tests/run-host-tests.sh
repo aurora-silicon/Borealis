@@ -81,6 +81,11 @@ build_and_run agxw-dma-copy \
     "$root/../AppleAgxGpu/cores/agx-uat-core/agx_uat.c" \
     "$root/tests/AgxwDmaCopyTests.c"
 
+build_and_run agxw-cdd-copy \
+    -pthread \
+    "$root/core/agxw_cdd_copy.c" \
+    "$root/tests/AgxwCddCopyTests.c"
+
 build_and_run agxw-render \
     "$root/core/agxw_contract.c" \
     "$root/core/agxw_render.c" \
@@ -265,6 +270,7 @@ python3 "$root/tests/check-utm-render-parity.py"
 python3 "$root/tests/check-unified-display-ddi.py"
 python3 "$root/tests/check-display-caps-contract.py"
 python3 "$root/tests/check-direct-scanout-v3.py"
+python3 "$root/tests/check-mpo-contract.py"
 python3 "$root/tests/check-appleagx-shared-core-parity.py"
 python3 "$root/tests/check-hardware-backend.py"
 python3 "$root/tests/check-paging-ddi.py"
@@ -276,6 +282,7 @@ python3 "$root/tests/check-va-interlock-context.py"
 python3 "$root/tests/check-submit-ddi.py"
 python3 "$root/tests/check-prior-event-drain.py"
 python3 "$root/tests/check-submit-readset.py"
+python3 "$root/tests/check-submit-perf-census.py"
 python3 "$root/tests/check-submit-fence-dependencies.py"
 python3 "$root/tests/check-render-barrier-diagnostics.py"
 python3 "$root/tests/check-render-tdr-snapshot.py"
@@ -361,6 +368,14 @@ if command -v clang >/dev/null 2>&1; then
         "$root/tests/AgxwDmaCopyTests.c" \
         -o "$out/agxw-dma-copy-sanitize"
     "$out/agxw-dma-copy-sanitize"
+
+    clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
+        -fsanitize=address,undefined -fno-omit-frame-pointer -pthread \
+        -I "$root/core" \
+        "$root/core/agxw_cdd_copy.c" \
+        "$root/tests/AgxwCddCopyTests.c" \
+        -o "$out/agxw-cdd-copy-sanitize"
+    "$out/agxw-cdd-copy-sanitize"
 
     clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
         -fsanitize=address,undefined -fno-omit-frame-pointer \

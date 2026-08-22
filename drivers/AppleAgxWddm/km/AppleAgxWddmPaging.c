@@ -201,7 +201,8 @@ static NTSTATUS AgxwAllocatePageTableTwinSlab(
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS AgxwAllocateGdiDmaTwin(
+_Use_decl_annotations_
+NTSTATUS AgxwAllocatePagingDmaTwin(
     PVOID *HardwareOut, PHYSICAL_ADDRESS *PhysicalOut)
 {
     PHYSICAL_ADDRESS lowest;
@@ -246,6 +247,19 @@ static NTSTATUS AgxwAllocateGdiDmaTwin(
     *HardwareOut = hardware;
     *PhysicalOut = physical;
     return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+VOID AgxwFreePagingDmaTwin(
+    PVOID *Hardware, PHYSICAL_ADDRESS *PhysicalAddress)
+{
+    if (Hardware != NULL && *Hardware != NULL) {
+        MmFreeContiguousMemory(*Hardware);
+        *Hardware = NULL;
+    }
+    if (PhysicalAddress != NULL) {
+        RtlZeroMemory(PhysicalAddress, sizeof(*PhysicalAddress));
+    }
 }
 
 static VOID AgxwPageTableShadowDiscardBacking(
@@ -356,7 +370,7 @@ static VOID AgxwDestroyPageTableTransactionState(PAGXW_ADAPTER Adapter)
          slabs != NULL && index < AGXW_PAGE_TABLE_TWIN_SLAB_COUNT;
          index++) {
         if (slabs[index].AllocationCpuAddress != NULL) {
-            RtlSecureZeroMemory(
+            RtlZeroMemory(
                 slabs[index].AlignedCpuAddress,
                 (SIZE_T)slabs[index].TwinCount *
                     (SIZE_T)AGXW_PAGE_SIZE);
@@ -364,12 +378,12 @@ static VOID AgxwDestroyPageTableTransactionState(PAGXW_ADAPTER Adapter)
         }
     }
     if (reserve != NULL) {
-        RtlSecureZeroMemory(reserve, sizeof(*reserve));
+        RtlZeroMemory(reserve, sizeof(*reserve));
         ExFreePoolWithTag(
             reserve, AGXW_PAGE_TABLE_TRANSACTION_POOL_TAG);
     }
     if (Adapter->PageTableTransactionStorage != NULL) {
-        RtlSecureZeroMemory(
+        RtlZeroMemory(
             Adapter->PageTableTransactionStorage,
             Adapter->PageTableTransactionStorageSize);
         ExFreePoolWithTag(
@@ -487,13 +501,12 @@ NTSTATUS AgxwInitializePagingState(PAGXW_ADAPTER Adapter)
         AGXW_ALLOCATION_SHADOW_LOOKUP_CAPACITY;
     Adapter->AllocationShadowLookupCount = 0u;
     Adapter->AllocationShadowLookupGeneration = 0u;
-    status = AgxwAllocateGdiDmaTwin(
-        &Adapter->GdiDmaTwinCpuAddress,
-        &Adapter->GdiDmaTwinPhysicalAddress);
-    if (!NT_SUCCESS(status)) {
-        AgxwDestroyPagingState(Adapter);
-        return status;
-    }
+    /* Paging-DMA twins are process-owned. Keep the historical adapter fields
+     * zero to preserve the append-only crash ABI without retaining a writable
+     * alias shared by unrelated clients. */
+    Adapter->PagingDmaTwinCpuAddress = NULL;
+    RtlZeroMemory(&Adapter->PagingDmaTwinPhysicalAddress,
+                  sizeof(Adapter->PagingDmaTwinPhysicalAddress));
     Adapter->GdiKmdProcess = NULL;
     Adapter->GdiInternalContextCount = 0;
     RtlZeroMemory(Adapter->PagingBufferTracks,
@@ -502,6 +515,12 @@ NTSTATUS AgxwInitializePagingState(PAGXW_ADAPTER Adapter)
     KeInitializeEvent(
         &Adapter->AllocationShadowSubmissionEvent,
         SynchronizationEvent, TRUE);
+    /* Notification, not synchronization: several submits may be waiting on the
+     * same retirement and all of them must wake. The waiter clears it while
+     * holding DeviceLock, which is the same lock retirement needs, so a wake
+     * cannot be lost between the clear and the wait. */
+    KeInitializeEvent(
+        &Adapter->PriorEventRetirementEvent, NotificationEvent, FALSE);
     (VOID)InterlockedExchange(
         &Adapter->AllocationShadowSubmissionOwned, 0);
     return STATUS_SUCCESS;
@@ -513,13 +532,9 @@ VOID AgxwDestroyPagingState(PAGXW_ADAPTER Adapter)
     if (Adapter == NULL) {
         return;
     }
-    if (Adapter->GdiDmaTwinCpuAddress != NULL) {
-        MmFreeContiguousMemory(Adapter->GdiDmaTwinCpuAddress);
-        Adapter->GdiDmaTwinCpuAddress = NULL;
-        RtlZeroMemory(
-            &Adapter->GdiDmaTwinPhysicalAddress,
-            sizeof(Adapter->GdiDmaTwinPhysicalAddress));
-    }
+    AgxwFreePagingDmaTwin(
+        &Adapter->PagingDmaTwinCpuAddress,
+        &Adapter->PagingDmaTwinPhysicalAddress);
     Adapter->GdiKmdProcess = NULL;
     Adapter->GdiInternalContextCount = 0;
     AgxwDestroyAllocationFallbackPool(Adapter);
@@ -1018,7 +1033,11 @@ static NTSTATUS AgxwPageTableTransactionBeginLocked(
         return STATUS_INVALID_DEVICE_STATE;
     transaction = (PAGXW_PAGE_TABLE_TRANSACTION)
         Adapter->PageTableTransactionStorage;
-    RtlZeroMemory(transaction, sizeof(*transaction));
+    /* Header only. The release path scrubs the used prefix, so the arrays are
+     * already clean up to the counts, and an entry above the counts can never
+     * be read. */
+    transaction->ShadowCount = 0u;
+    transaction->ReclaimCount = 0u;
     transaction->Adapter = Adapter;
     (VOID)InterlockedExchange(
         &Adapter->PageTableTransactionPrepareOrdinal, 0);
@@ -1290,6 +1309,43 @@ static NTSTATUS AgxwPageTableTransactionPrepareCpuShadowLocked(
         VidMmCpuAddress, OwnerProcess, ShadowOut);
 }
 
+/* Release the shared page-table transaction, zeroing only what was used.
+ *
+ * The transaction embeds Shadow[2049] and Reclaim[4096] -- about 130 KB -- and
+ * a typical UPDATE_PAGE_TABLE fills one to three shadow slots. Zeroing the
+ * whole object at begin AND again at commit/abort was ~260 KB of memset per
+ * paging operation, under DeviceLock, to scrub a few hundred used bytes. Under
+ * a MakeResident burst that is tens of MB/s of pure memset on the paging
+ * thread.
+ *
+ * Only the prefixes are zeroed because only the prefixes are ever read: every
+ * iteration in this file is bounded by ShadowCount or ReclaimCount, never by
+ * the array capacity, and each shadow plan is explicitly zeroed as it is
+ * appended (AgxwPageTableTransactionAppendShadow). Entries above the counts
+ * are unreachable by construction, so scrubbing them bought nothing. */
+static VOID AgxwPageTableTransactionScrubLocked(
+    _Inout_ PAGXW_PAGE_TABLE_TRANSACTION Transaction)
+{
+    ULONG shadow_count = Transaction->ShadowCount;
+    ULONG reclaim_count = Transaction->ReclaimCount;
+
+    if (shadow_count > AGXW_PAGE_TABLE_TRANSACTION_MAX_SHADOWS)
+        shadow_count = AGXW_PAGE_TABLE_TRANSACTION_MAX_SHADOWS;
+    if (reclaim_count > AGXW_PAGE_TABLE_SHADOW_CAPACITY)
+        reclaim_count = AGXW_PAGE_TABLE_SHADOW_CAPACITY;
+    if (shadow_count != 0u) {
+        RtlZeroMemory(Transaction->Shadow,
+                      (SIZE_T)shadow_count * sizeof(Transaction->Shadow[0]));
+    }
+    if (reclaim_count != 0u) {
+        RtlZeroMemory(Transaction->Reclaim,
+                      (SIZE_T)reclaim_count * sizeof(Transaction->Reclaim[0]));
+    }
+    Transaction->Adapter = NULL;
+    Transaction->ShadowCount = 0u;
+    Transaction->ReclaimCount = 0u;
+}
+
 static VOID AgxwPageTableTransactionAbortLocked(
     PAGXW_PAGE_TABLE_TRANSACTION Transaction)
 {
@@ -1306,7 +1362,7 @@ static VOID AgxwPageTableTransactionAbortLocked(
         if (plan->NewShadow)
             AgxwPageTableShadowDiscardBacking(Adapter, plan->Shadow);
     }
-    RtlZeroMemory(Transaction, sizeof(*Transaction));
+    AgxwPageTableTransactionScrubLocked(Transaction);
     (VOID)InterlockedExchange(
         &Adapter->PageTableTransactionInUse, 0);
 }
@@ -1368,7 +1424,7 @@ static VOID AgxwPageTableTransactionCommitLocked(
             Adapter->PageTableShadowCount++;
         }
     }
-    RtlZeroMemory(Transaction, sizeof(*Transaction));
+    AgxwPageTableTransactionScrubLocked(Transaction);
     (VOID)InterlockedExchange(
         &Adapter->PageTableTransactionInUse, 0);
 }
@@ -2354,32 +2410,35 @@ static BOOLEAN AgxwAllocationlessDmaRunMappedLocked(
     return FALSE;
 }
 
-/* DeviceLock must be held. The dedicated GDI device has no RenderKm entry and
- * every ordinary render/submit path rejects its InternalContext, so dxgmms2's
- * privileged DMA-pool pages are scheduler bookkeeping rather than executable
- * commands. VidMm publishes them as handleless, discontiguous 4-KiB PFNs
- * before any aperture MAP. The first pool buffer uses InitialUpdate and the
- * second uses an otherwise identical flags-zero update. Admit only those two
- * measured 64-KiB leaf shapes, owned by the exact GDI process, for
- * substitution with the immutable zero twin. */
-static BOOLEAN AgxwGdiDmaTwinUpdateValidLocked(
+/* DeviceLock must be held. Every kernel-owned lightweight SystemContext or
+ * InternalContext can receive a 64-KiB scheduler DMA pool. VidMm maps it as
+ * sixteen handleless, discontiguous 4-KiB PFNs before any aperture MAP. The
+ * first buffer uses InitialUpdate and a later buffer can use flags zero. Admit
+ * only that exact measured leaf shape and require a live KMD process for
+ * substitution with that process's isolated zero twin. VidMm can publish this
+ * pool before CreateContext, so a context-reference count is not an ordering
+ * invariant. Read-only and writable PTEs are both safe because no twin is
+ * shared across DXG processes. */
+static BOOLEAN AgxwPagingDmaTwinUpdateValidLocked(
     PAGXW_ADAPTER Adapter,
     const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *Update,
-    UINT Flags, BOOLEAN Repeat)
+    UINT Flags, BOOLEAN Repeat, uint64_t *TwinPhysicalAddress)
 {
     uint64_t first_va;
+    uint64_t twin_physical = 0u;
     uint32_t index;
 
+    if (TwinPhysicalAddress != NULL)
+        *TwinPhysicalAddress = 0u;
     if (Adapter == NULL || Update == NULL || Repeat ||
+        TwinPhysicalAddress == NULL ||
         (Flags != 0u && Flags != 0x2u) ||
-        Adapter->GdiInternalContextCount == 0u ||
-        Adapter->GdiKmdProcess == NULL ||
-        Adapter->GdiKmdProcess != Update->hProcess ||
-        Adapter->GdiDmaTwinCpuAddress == NULL ||
-        Adapter->GdiDmaTwinPhysicalAddress.QuadPart <= 0 ||
-        ((uint64_t)Adapter->GdiDmaTwinPhysicalAddress.QuadPart &
+        !AgxwProcessPagingDmaTwinLocked(
+            Adapter, Update->hProcess, &twin_physical) ||
+        (twin_physical &
          (AGXW_WDDM_LARGE_PAGE_SIZE - 1u)) != 0u ||
         Update->hAllocation != NULL || Update->PageTableLevel != 0u ||
+        Update->DriverProtection != 0u ||
         Update->AllocationOffsetInBytes != 0u ||
         Update->NumPageTableEntries !=
             AGXW_WDDM_LARGE_PAGE_SIZE / PAGE_SIZE ||
@@ -2413,6 +2472,7 @@ static BOOLEAN AgxwGdiDmaTwinUpdateValidLocked(
             return FALSE;
         }
     }
+    *TwinPhysicalAddress = twin_physical;
     return TRUE;
 }
 
@@ -2558,7 +2618,7 @@ static NTSTATUS AgxwPrepareLeafEntries(
     const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *Update,
     BOOLEAN HasPlan,
     BOOLEAN AllowAllocationlessDma,
-    BOOLEAN UseGdiDmaTwin,
+    uint64_t PagingDmaTwinAddress,
     BOOLEAN Repeat,
     uint64_t DriverProtection,
     uint64_t *Staged,
@@ -2597,10 +2657,10 @@ static NTSTATUS AgxwPrepareLeafEntries(
                 return STATUS_DATA_ERROR;
             }
         }
-        allocationless_dma = UseGdiDmaTwin;
-        if (UseGdiDmaTwin) {
+        allocationless_dma = PagingDmaTwinAddress != 0u;
+        if (PagingDmaTwinAddress != 0u) {
             uint64_t twin =
-                (uint64_t)Adapter->GdiDmaTwinPhysicalAddress.QuadPart +
+                PagingDmaTwinAddress +
                 (uint64_t)output_index * AGXW_PAGE_SIZE;
 
             for (group_index = 0;
@@ -2822,6 +2882,15 @@ static VOID AgxwCaptureUpdate(
             &Adapter->PagingPoisoned, 0, 0) != 0) {
         return;
     }
+    /* Roughly forty-five interlocked full-barrier stores follow, on every
+     * UPDATE_PAGE_TABLE, and they are pure telemetry: the capture exists to
+     * describe a REJECTED update, and a rejection latches PagingPoisoned above.
+     * The driver's own contract is explicit that "level 0 means no telemetry
+     * whatsoever, down to the individual InterlockedIncrement"; this site
+     * predates that rule. Under a MakeResident burst it is thousands of
+     * uncontended-but-serializing RMWs per second inside DeviceLock. */
+    if (!AgxwDiagnosticsCountersEnabled(Adapter))
+        return;
 
     (VOID)InterlockedExchange(
         &Adapter->PagingFailureDetail, AGXW_UPDATE_DETAIL_NONE);
@@ -3154,7 +3223,8 @@ static NTSTATUS AgxwUpdatePageTable(
     uint64_t effective_driver_protection = 0u;
     BOOLEAN has_plan = FALSE;
     BOOLEAN allow_allocationless_dma = FALSE;
-    BOOLEAN use_gdi_dma_twin = FALSE;
+    BOOLEAN use_paging_dma_twin = FALSE;
+    uint64_t paging_dma_twin_address = 0u;
     BOOLEAN partial_initial_clear = FALSE;
     BOOLEAN initial_table_leaf = FALSE;
     BOOLEAN entries_prepared = FALSE;
@@ -3202,8 +3272,8 @@ static NTSTATUS AgxwUpdatePageTable(
         Update->hAllocation == NULL && !repeat &&
         (flags == 0x2u || flags == 0xau) &&
         Update->AllocationOffsetInBytes == 0u;
-    use_gdi_dma_twin = AgxwGdiDmaTwinUpdateValidLocked(
-        Adapter, Update, flags, repeat);
+    use_paging_dma_twin = AgxwPagingDmaTwinUpdateValidLocked(
+        Adapter, Update, flags, repeat, &paging_dma_twin_address);
     if (use64k) {
         if (Update->PageTableLevel != 0u) {
             return AgxwUpdateRefuse(
@@ -3380,7 +3450,8 @@ static NTSTATUS AgxwUpdatePageTable(
         } else {
             status = AgxwPrepareLeafEntries(
                 Adapter, Update, has_plan, allow_allocationless_dma,
-                use_gdi_dma_twin, repeat, effective_driver_protection,
+                use_paging_dma_twin ? paging_dma_twin_address : 0u,
+                repeat, effective_driver_protection,
                 staged, output_count,
                 &leaf_transaction, &zero_copy_4k_delta);
         }
@@ -3544,6 +3615,15 @@ static NTSTATUS AgxwUpdatePageTable(
             Adapter, root_process,
             (uint64_t)table_shadow->HardwarePhysicalAddress.QuadPart,
             agxw_page_table_entry_count(2u));
+    /* VidMm owns the process hierarchy and can replace a hardware-table twin
+     * while servicing any level of the logical update. That can orphan a
+     * descriptor below which the queue mapper installed KMD-only scratch
+     * leaves even though the allocation record and root PA are unchanged.
+     * Mark every configured generation for this process; the next submit or
+     * teardown reconciles the exact owned mappings before using them. */
+    if (Update->hProcess != NULL)
+        AgxwNoteUserUatProcessPageTableMutationLocked(
+            Adapter, Update->hProcess);
     return STATUS_SUCCESS;
 }
 
@@ -3808,15 +3888,20 @@ static NTSTATUS AgxwPagingFailClosed(
                  InternalStatus == STATUS_INTERNAL_ERROR;
         if (poison)
             (VOID)InterlockedExchange(&Adapter->PagingPoisoned, 1);
+        /* This path is exceptional, not frame telemetry. Persist the exact
+         * already-captured shape once while still at PASSIVE_LEVEL so a
+         * watchdog reset cannot erase the first refusal. */
+        (VOID)InterlockedExchange(&Adapter->VaDiagDirty, 1);
+        AgxwVaDiagFlushIfDirty(Adapter);
     }
 
-    /* A larger DMA buffer cannot repair a semantic, resource, or internal
-     * failure.  Returning INSUFFICIENT here caused dxgmms2 to replay the exact
-     * refused UPDATE forever.  The only such return in this DDI is now the
-     * explicit token-capacity check, where additional DMA bytes really are
-     * sufficient.  Preserve the exact latched status here so an impossible
-     * supported-path failure stops diagnostically instead of burning a CPU. */
-    return InternalStatus;
+    /* The WDDM callback contract permits only SUCCESS, ALLOCATION_BUSY, and
+     * INSUFFICIENT_DMA_BUFFER. The latter is reserved for the explicit token-
+     * capacity path because a larger DMA buffer really can repair it. No
+     * paging state was published on this semantic failure, so report the only
+     * legal fail-closed status and retain InternalStatus solely in telemetry.
+     * Returning raw STATUS_INVALID_HANDLE here caused bugcheck 0x10E/0xB. */
+    return STATUS_GRAPHICS_ALLOCATION_BUSY;
 }
 
 _Use_decl_annotations_
@@ -3983,8 +4068,9 @@ NTSTATUS AgxwBuildPagingBuffer(
         break;
     case DXGK_OPERATION_TRANSFER:
         /* Stage 5: the CPU performs the move and no DMA bytes are consumed;
-         * see AgxwMemoryPagingTransfer. */
-        status = AgxwMemoryPagingTransfer(adapter, pBuildPagingBuffer);
+         * see AgxwMemoryPagingTransferLocked. DeviceLock is already held. */
+        status = AgxwMemoryPagingTransferLocked(
+            adapter, pBuildPagingBuffer);
         break;
     case DXGK_OPERATION_DISCARD_CONTENT:
     case DXGK_OPERATION_NOTIFY_RESIDENCY:

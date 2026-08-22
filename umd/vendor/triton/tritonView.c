@@ -315,6 +315,7 @@ tritonRotateResourceViews(PTRITON_DEVICE pD,
     UINT reboundSrvs = 0;
     UINT reboundDsvs = 0;
     UINT reboundUavs = 0;
+    UINT boundRtvCount = 0;
     HRESULT worst = S_OK;
     UINT i;
     UINT stage;
@@ -335,9 +336,27 @@ tritonRotateResourceViews(PTRITON_DEVICE pD,
 
     if (hasKind[TRITON_VIEW_RTV] || hasKind[TRITON_VIEW_DSV] ||
         hasKind[TRITON_VIEW_UAV]) {
-        ID3D11DeviceContext1_OMGetRenderTargetsAndUnorderedAccessViews(
+        /* RTV and pixel-UAV slots share the OM namespace.  The D3D11
+         * contract requires UAVStartSlot to equal the number of bound RTVs;
+         * querying eight RTVs and all 64 UAVs from slot zero is overlapping
+         * and may return no RTV state.  That left the immediate context bound
+         * to the pre-rotation COM view even after its wrapper was recreated,
+         * so DWM repeatedly rendered one primary while DXGI flipped another.
+         * Snapshot RTV/DSV first, then query only the legal UAV suffix. */
+        ID3D11DeviceContext1_OMGetRenderTargets(
             pD->pCtx1, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, oldRtvs,
-            &oldDsv, 0, D3D11_1_UAV_SLOT_COUNT, oldOmUavs);
+            &oldDsv);
+        for (i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
+            if (oldRtvs[i] != NULL)
+                boundRtvCount = i + 1u;
+        }
+        if (hasKind[TRITON_VIEW_UAV] &&
+            boundRtvCount < D3D11_1_UAV_SLOT_COUNT) {
+            ID3D11DeviceContext1_OMGetRenderTargetsAndUnorderedAccessViews(
+                pD->pCtx1, 0, NULL, NULL, boundRtvCount,
+                D3D11_1_UAV_SLOT_COUNT - boundRtvCount,
+                &oldOmUavs[boundRtvCount]);
+        }
         memcpy(newRtvs, oldRtvs, sizeof(newRtvs));
         memcpy(newOmUavs, oldOmUavs, sizeof(newOmUavs));
         newDsv = oldDsv;

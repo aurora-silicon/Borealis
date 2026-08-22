@@ -24,6 +24,7 @@ driver_caps = CAPS[start:end]
 
 for statement in (
     "caps->MemoryManagementCaps.SectionBackedPrimary = 1;",
+    "caps->MemoryManagementCaps.NonCpuVisiblePrimary = 1;",
     "caps->PresentationCaps.NoScreenToScreenBlt = 0;",
     "caps->PresentationCaps.DriverSupportsCddDwmInterop = 1;",
     "caps->FlipCaps.FlipOnVSyncMmIo = TRUE;",
@@ -35,6 +36,9 @@ for statement in (
 require("caps->MemoryManagementCaps.SectionBackedPrimary = 0;" not in
         driver_caps,
         "driver disabled the WDDM aperture/shared-primary contract")
+require("caps->MemoryManagementCaps.NonCpuVisiblePrimary = 0;" not in
+        driver_caps,
+        "driver disabled the direct GPU/DCP primary contract")
 
 require(driver_caps.index("caps->MemoryManagementCaps.SectionBackedPrimary = 1;") <
         driver_caps.index("caps->FlipCaps.FlipOnVSyncMmIo = TRUE;"),
@@ -62,7 +66,8 @@ require("AgxwTraceSetAddressEntry(adapter, Args);" in DISPLAY and
         "AgxwTraceSetAddressResult(" in DISPLAY and
         "AgxwWriteSetAddressTrace(Adapter);" in DISPLAY,
         "SetAddress admission does not retain exact entry/reject evidence")
-set_address_start = DISPLAY.index("NTSTATUS AgxwSetVidPnSourceAddress(\n")
+set_address_start = DISPLAY.rindex(
+    "static NTSTATUS AgxwSetVidPnSourceAddressInternal(")
 set_address = DISPLAY[set_address_start:]
 reference_position = set_address.index("AgxwReferenceDisplayAllocation(")
 trace_view_position = set_address.index(

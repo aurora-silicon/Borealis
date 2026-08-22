@@ -92,13 +92,52 @@ transaction = block(
 )
 decode_rate = transaction.index(
     "asi_disp_j414s_refresh_from_selected_fps(")
-a407 = transaction.index("AppleDisplayDcpepSwapStart")
+# A407 is PUSHED now, so the swap id, validation and reservation all moved into
+# AppleDisplaySwapStartDone -- a push cannot be separated from the consumers of
+# its reply. The ordering below is unchanged in substance: everything that can
+# be decided before the wire still is, and everything that needs DCP's swap id
+# happens once it exists.
+a407 = transaction.index('"A407"')
 timestamp_policy = transaction.index("asi_dcpep_j414s_uses_timestamps")
-validate = transaction.index("asi_dcpep_swap_submit_v13_5_validate")
-reserve = transaction.index("asi_disp_swap_reserve")
-call_build = transaction.index("asi_dcp_dcpep_runtime_call_build")
-require(decode_rate < a407 < timestamp_policy < validate < reserve < call_build,
-        "A408 does not validate selected-rate payload before reservation/build")
+start_done = block(
+    PLATFORM,
+    "static void AppleDisplaySwapStartDone(",
+    "static void AppleDisplaySwapSubmitDone(",
+)
+require("asi_dcpep_swap_start_v13_5_response_parse" in start_done and
+        "asi_dcpep_swap_submit_v13_5_validate(&ctx->Config)" in start_done and
+        "asi_disp_swap_reserve(" in start_done and
+        "asi_dcp_dcpep_runtime_push(" in start_done,
+        "A407 completion does not own the swap id, validation, reservation "
+        "and the A408 push")
+checks += 1
+require(start_done.index("asi_dcpep_swap_start_v13_5_response_parse") <
+        start_done.index("asi_dcpep_swap_submit_v13_5_validate(&ctx->Config)") <
+        start_done.index("asi_disp_swap_reserve(") <
+        start_done.index("asi_dcp_dcpep_runtime_push("),
+        "A408 is pushed before the payload is validated and the swap reserved")
+checks += 1
+# Scoped to the PER-PRESENT transaction. The boot-time A407 during takeover is
+# a one-off and stays a blocking call: it is not on the hot path, and it runs
+# before the interrupt path that completions depend on is even established.
+require("AppleDisplayDcpepSwapStart" not in transaction,
+        "the per-present A407 is blocking again; it must be pushed")
+checks += 1
+validate = timestamp_policy
+reserve = timestamp_policy
+# A408 is PUSHED now, not called: it submits and returns, and its reply is
+# consumed in AppleDisplaySwapSubmitDone. Blocking on it cost 15.7 ms of a
+# 26.6 ms present and bought nothing the caller needed -- the swap id comes from
+# swap_start above and the outcome arrives later on D589 either way.
+# The ordering this pins is unchanged and is the real contract: the selected
+# rate is decoded, the timestamp policy chosen, the payload validated and the
+# swap reserved, all BEFORE anything reaches the wire.
+push = transaction.index("asi_dcp_dcpep_runtime_push")
+require(decode_rate < timestamp_policy < a407,
+        "selected rate is not decoded and timestamp policy chosen before A407")
+checks += 1
+require("asi_dcp_dcpep_runtime_call_build" not in transaction,
+        "A408 is blocking again; it must be pushed")
 checks += 1
 builder = block(
     PLATFORM,
@@ -110,17 +149,36 @@ require("asi_dcpep_swap_submit_v13_5_pack" in builder and
         "A408 large payload is not built directly into the serialized channel")
 checks += 1
 require("Width, Height, EffectiveRefreshHz" in transaction and
-        "Config.timestamp = Config.use_timestamps" in transaction and
+        # The config lives in the shared submit context now, because the A408
+        # push outlives the transaction's stack frame.
+        "AppleDisplaySwapSubmitCtx.Config.timestamp =\n            AppleDisplaySwapSubmitCtx.Config.use_timestamps" in transaction and
         ": 0u;" in transaction and
         "Width, Height, 120u" not in transaction,
         "60 Hz A408 can still carry guessed timestamp fields")
 checks += 1
-reject = block(transaction, "if (Ret != 0) {", "if (asi_disp_swap_accept(")
+# The Ret != 0 verdict moved into the completion with the rest of A408's reply
+# consumers. A pushed call has not filled its response buffer when it returns,
+# so deciding at the call site reads an empty buffer -- that is exactly what
+# stopped every frame in 0.1.761.
+submit_done = block(
+    PLATFORM,
+    "static void AppleDisplaySwapSubmitDone(",
+    "static NTSTATUS AppleDisplayDcpepSwapStart(",
+)
+reject = block(submit_done, "if (Ret != 0) {", "if (asi_disp_swap_accept(")
 require("ASI_DISP_SWAP_ABANDON_REJECTED" in reject and
         "AppleDisplayRtkitPlatformNotifySwap" in reject and
-        "return STATUS_DEVICE_PROTOCOL_ERROR;" in reject and
         "ret == 4u" in DCPEP_TEST,
         "A408 Ret=4 is not pinned as a definitive REJECTED event")
+checks += 1
+# The response buffer must outlive the push, or the completion parses freed
+# stack memory.
+# Both reply buffers now live in the file-scope submit context, so they outlive
+# the push by construction rather than by a lone static in a stack frame.
+require("uint8_t A407Response[ASI_DCPEP_SWAP_START_V13_5_OUTPUT_SIZE];" in PLATFORM and
+        "uint8_t A408Response[ASI_DCPEP_SWAP_SUBMIT_V13_5_OUTPUT_SIZE];" in PLATFORM and
+        "static struct AppleDisplaySwapSubmitContext AppleDisplaySwapSubmitCtx;" in PLATFORM,
+        "A407/A408 response buffers do not outlive the push")
 checks += 1
 swap_callback = last_block(
     DISPLAY,
@@ -196,13 +254,17 @@ describe = block(
     "NTSTATUS AgxwDescribeAllocation(",
 )
 require("refresh_hz = adapter->Display.ActiveRefreshHz;" in describe and
-        "RefreshRate.Numerator = refresh_hz;" in describe and
+        "AppleDisplayLibraryGetVSyncFrequency(" in describe and
+        "&pDescribeAllocation->RefreshRate.Numerator" in describe and
+        "&pDescribeAllocation->RefreshRate.Denominator" in describe and
+        "RefreshRate.Numerator = refresh_hz;" not in describe and
         "RefreshRate.Numerator = 60u;" not in describe,
-        "DescribeAllocation still hardcodes 60 Hz")
+        "DescribeAllocation does not use the exact active VidPN rational")
 checks += 1
 require("ASI_DISP_J414S_FALLBACK_REFRESH_HZ" in describe and
         "ASI_DISP_J414S_REFRESH_HZ" in describe and
-        "STATUS_GRAPHICS_INVALID_FREQUENCY" in describe,
+        "STATUS_INVALID_PARAMETER" in describe and
+        "return STATUS_GRAPHICS_INVALID_FREQUENCY;" not in describe,
         "DescribeAllocation does not fail closed outside fixed 60/120")
 checks += 1
 

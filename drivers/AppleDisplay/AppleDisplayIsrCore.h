@@ -107,6 +107,16 @@ bool asi_disp_isr_ring_pop(struct asi_disp_isr_ring *ring,
 uint32_t asi_disp_isr_ring_used(const struct asi_disp_isr_ring *ring);
 bool asi_disp_isr_ring_empty(const struct asi_disp_isr_ring *ring);
 
+/* True when a further push would be dropped.
+ *
+ * The ISR must consult this BEFORE taking a message off the FIFO. Dropping a
+ * captured message is not survivable here: the D589 swap-complete it carries
+ * is the only retirement signal a present has, so one lost message is one
+ * present that can never complete. Leaving the message in the FIFO instead
+ * keeps the level-triggered line asserted, the HAL re-enters once the consumer
+ * has drained, and nothing is lost. */
+bool asi_disp_isr_ring_full(const struct asi_disp_isr_ring *ring);
+
 /*
  * Classify one ISR invocation from what it observed. `drained` is how many
  * messages the caller actually took this invocation; `more_pending` is

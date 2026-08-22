@@ -23,6 +23,13 @@ bool asi_disp_isr_ring_empty(const struct asi_disp_isr_ring *ring)
     return asi_disp_isr_ring_used(ring) == 0;
 }
 
+bool asi_disp_isr_ring_full(const struct asi_disp_isr_ring *ring)
+{
+    if (ring == NULL)
+        return true;
+    return asi_disp_isr_ring_used(ring) >= ASI_DISP_ISR_RING_CAPACITY;
+}
+
 bool asi_disp_isr_ring_push(struct asi_disp_isr_ring *ring, uint64_t payload,
                             uint32_t endpoint)
 {

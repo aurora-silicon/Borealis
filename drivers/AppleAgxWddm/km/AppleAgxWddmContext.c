@@ -329,7 +329,9 @@ NTSTATUS AgxwCreateContext(HANDLE hDevice,
 
         AgxwContextLock(adapter);
         if (!AgxwContextDeviceReady(device) ||
-            device->SystemContextCount == MAXULONG) {
+            device->SystemContextCount == MAXULONG ||
+            !AgxwProcessPagingDmaContextReferenceLocked(
+                adapter, device->KmdProcess)) {
             AgxwContextUnlock(adapter);
             ExFreePoolWithTag(context, AGXW_CONTEXT_POOL_TAG);
             AgxwTraceCreateContext(adapter, 5u,
@@ -401,7 +403,9 @@ NTSTATUS AgxwCreateContext(HANDLE hDevice,
              (device->KmdProcess == NULL ||
               adapter->GdiInternalContextCount == MAXULONG ||
               (adapter->GdiInternalContextCount != 0u &&
-               adapter->GdiKmdProcess != device->KmdProcess)))) {
+               adapter->GdiKmdProcess != device->KmdProcess))) ||
+            !AgxwProcessPagingDmaContextReferenceLocked(
+                adapter, device->KmdProcess)) {
             AgxwContextUnlock(adapter);
             ExFreePoolWithTag(context, AGXW_CONTEXT_POOL_TAG);
             AgxwTraceCreateContext(adapter, 7u,
@@ -633,7 +637,9 @@ NTSTATUS AgxwDestroyContext(HANDLE hContext)
          * SystemContextCount and leak-checked by DestroyDevice. */
         if (context->Magic != AGXW_CONTEXT_MAGIC ||
             context->Device->Magic != AGXW_DEVICE_MAGIC ||
-            context->Device->SystemContextCount == 0u) {
+            context->Device->SystemContextCount == 0u ||
+            !AgxwProcessPagingDmaContextDereferenceLocked(
+                adapter, context->Device->KmdProcess)) {
             AgxwContextUnlock(adapter);
             return STATUS_INVALID_HANDLE;
         }
@@ -655,7 +661,9 @@ NTSTATUS AgxwDestroyContext(HANDLE hContext)
             (context->GdiContext &&
              (adapter->GdiInternalContextCount == 0u ||
               adapter->GdiKmdProcess !=
-                  context->Device->KmdProcess))) {
+                  context->Device->KmdProcess)) ||
+            !AgxwProcessPagingDmaContextDereferenceLocked(
+                adapter, context->Device->KmdProcess)) {
             AgxwContextUnlock(adapter);
             return STATUS_INVALID_HANDLE;
         }

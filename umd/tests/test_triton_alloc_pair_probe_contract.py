@@ -73,6 +73,7 @@ class AllocatePairProbeContract(unittest.TestCase):
             "allocate.pPrivateDriverData = &resource_private",
             "AGXW_ALLOC_PRIMARY | AGXW_ALLOC_SHAREABLE |",
             "AGXW_ALLOC_DIRECT_SCANOUT",
+            "AGXW_ALLOC_NO_CPU_MAP",
             "info.Flags.Primary = 1u",
         ):
             self.assertIn(token, body)

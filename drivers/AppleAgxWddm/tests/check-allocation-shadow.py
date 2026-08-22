@@ -94,7 +94,7 @@ require(
 
 gather = MEMORY[
     MEMORY.index("static NTSTATUS AgxwMemoryGatherSourcePageLocked(") :
-    MEMORY.index("static VOID AgxwMemoryPublishStagedShadowPageLocked(")
+    MEMORY.index("static NTSTATUS AgxwMemoryCopySourceIntoShadowLocked(")
 ]
 require(
     "AgxwMemorySourceAliasMatches(Alias, SourcePa)" in gather
@@ -107,6 +107,25 @@ require(
     and "MmCopyMemory(" not in gather
     and "MM_COPY_MEMORY_PHYSICAL" not in gather,
     "fragmented source gather can bypass dirty CPU cache lines",
+)
+direct_copy = MEMORY[
+    MEMORY.index("static NTSTATUS AgxwMemoryCopySourceIntoShadowLocked(") :
+    MEMORY.index("static NTSTATUS AgxwMemoryCopySourceToShadowPageLocked(")
+]
+require(
+    "AgxwMemorySourceAliasMatches(Alias, SourcePa)" in direct_copy
+    and "KeFlushIoBuffers(Alias->Mdl, FALSE, TRUE)" in direct_copy
+    and "AgxwMemorySourceAliasMapLocked(" in direct_copy
+    and "Backing->CpuAddress" in direct_copy
+    and "RtlCopyMemory(" in direct_copy
+    and "AgxwMemorySourceAliasUnmapLocked(" in direct_copy
+    and "KeFlushIoBuffers(Backing->Mdl, FALSE, TRUE)" in direct_copy
+    and "Adapter->AllocationShadowStaging" not in direct_copy
+    and direct_copy.index("AgxwMemorySourceAliasMapLocked(")
+    < direct_copy.index("RtlCopyMemory(")
+    < direct_copy.index("AgxwMemorySourceAliasUnmapLocked(")
+    < direct_copy.index("KeFlushIoBuffers(Backing->Mdl, FALSE, TRUE)"),
+    "submit shadow sync reintroduced the adapter staging bounce or lost cache ordering",
 )
 require(
     "static ULONG_PTR AgxwSubmitDrainCpuWriteBuffersIpi(" in SUBMIT
@@ -157,7 +176,14 @@ require(
     and "status = AgxwBackingPoolLease(" in fallback_provision
     and fallback_provision.count("AgxwBackingPoolLease(") == 2
     and "if (block->PoolCacheType == MmCached)" in fallback_provision
-    and "AgxwBackingPoolElasticAllocateLocked(" in fallback_provision
+    and "AgxwBackingPoolElasticAllocate(" in fallback_provision
+    and "block->ElasticCpuPages" in fallback_provision
+    and "block->PhysicalPages, &lease_cpu," in fallback_provision
+    and "block->ElasticCpuPages);" in fallback_provision
+    and fallback_provision.index("AgxwBackingPoolElasticAllocate(")
+    < fallback_provision.rindex("AgxwBackingPoolLease(")
+    and "block->PoolCacheType, FALSE" in fallback_provision
+    and "MmNonCached, FALSE" in fallback_provision
     and "block->PoolLeaseActive = TRUE" in fallback_provision
     and "block->PoolFirstPage" in fallback_provision
     and "Adapter->BackingPoolHeader.data_base" in fallback_provision
@@ -168,7 +194,7 @@ require(
     and "MmAllocatePagesForMdl" not in fallback_provision
     and "MmAllocateMappingAddress" not in fallback_provision
     and "IoAllocateMdl(" not in fallback_provision,
-    "allocation admission lacks one-range AGBP leasing, cached spill, or synthetic leaf MDLs",
+    "allocation admission lacks elastic-first cached backing, reserved noncached scanout capacity, or synthetic leaf MDLs",
 )
 primary_reserve = MEMORY[
     MEMORY.index("static NTSTATUS AgxwMemoryPrimaryArenaReserve(") :
@@ -342,13 +368,16 @@ require(
 )
 
 apply_range = SUBMIT[
-    SUBMIT.index("static NTSTATUS AgxwSubmitApplyShadowRangeLocked(") :
+    SUBMIT.index("static NTSTATUS AgxwSubmitApplyShadowRangePolicyLocked(") :
     SUBMIT.index("static NTSTATUS AgxwSubmitApplyOptionalShadowRangeLocked(")
 ]
 require(
-    "ntasi_agx_uat_walk(" in apply_range
+    "ntasi_agx_uat_walk_cached(" in apply_range
+    and "struct ntasi_agx_uat_walk_cache walk_cache" in apply_range
     and "ntasi_agx_uat_perm_gpu(leaf)" in apply_range
-    and "AgxwSyncAllocationShadowPhysicalForGpuLocked(" in apply_range
+    and "AgxwLookupAllocationShadowPhysicalLocked(" in apply_range
+    and "AgxwSyncAllocationShadowRunForGpuLocked(" in apply_range
+    and "run_pages++" in apply_range
     and "AgxwMarkAllocationShadowPhysicalGpuDirtyLocked(" in apply_range
     and "if (status == STATUS_NOT_FOUND)" in apply_range
     and "AgxwFlushDirectPhysicalForDeviceLocked(" in apply_range

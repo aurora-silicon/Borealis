@@ -245,6 +245,177 @@ int asi_dcp_dcpep_runtime_initialize(
     }
 }
 
+/* ---------------------------------------------------------------------------
+ * Asynchronous calls: push, then complete from the receive path.
+ *
+ * State is file scope rather than runtime fields because struct
+ * asi_dcp_dcpep_runtime is embedded in APPLE_DISPLAY_RTKIT_PLATFORM, which is
+ * embedded in AGXW_ADAPTER ahead of every crash-decoder anchor -- growing it
+ * would move all of them. There is exactly one DCP complex on this part, and
+ * the runtime that owns the stack is recorded so a second one cannot silently
+ * share it.
+ * ------------------------------------------------------------------------- */
+struct dcpep_async_slot {
+    asi_dcp_dcpep_runtime_done_fn done;
+    void *cookie;
+    uint8_t *output;
+    uint32_t output_len;
+    uint32_t input_len;
+    uint32_t call_offset;
+};
+
+static struct dcpep_async_slot dcpep_async_stack[ASI_DCP_DCPEP_MAX_CALL_DEPTH];
+static const struct asi_dcp_dcpep_runtime *dcpep_async_owner;
+static uint32_t dcpep_async_depth;
+
+uint32_t asi_dcp_dcpep_runtime_outstanding(
+    const struct asi_dcp_dcpep_runtime *runtime)
+{
+    if (runtime == NULL || dcpep_async_owner != runtime)
+        return 0u;
+    return dcpep_async_depth;
+}
+
+int asi_dcp_dcpep_runtime_push(
+    struct asi_dcp_dcpep_runtime *runtime, const char tag[4],
+    uint32_t input_len, uint32_t output_len, uint8_t *output,
+    size_t output_capacity, asi_dcp_dcpep_runtime_input_builder builder,
+    void *builder_opaque, asi_dcp_dcpep_runtime_done_fn done, void *cookie)
+{
+    struct dcpep_async_slot *slot;
+    uint8_t *channel;
+    uint32_t data_size;
+    uint32_t call_offset;
+    uint8_t call_ctx;
+
+#if AGXW_ENABLE_IOMFB_CLIENT
+    if (runtime != NULL && runtime->channel_dirty != 0)
+        return ASI_DCP_DCPEP_RUNTIME_ERR_STATE;
+#endif
+    if (runtime == NULL || tag == NULL || done == NULL ||
+        (output == NULL && output_len != 0) ||
+        output_capacity < output_len || runtime->initialized == 0 ||
+        runtime->call_pending >= ASI_DCP_DCPEP_MAX_CALL_DEPTH) {
+        return ASI_DCP_DCPEP_RUNTIME_ERR_ARGUMENT;
+    }
+    /* One owner. A second runtime pushing here would complete against the
+     * wrong stack, which is worse than refusing. */
+    if (dcpep_async_owner != NULL && dcpep_async_owner != runtime)
+        return ASI_DCP_DCPEP_RUNTIME_ERR_STATE;
+    /* A pushed call and a blocking call cannot be outstanding together: the
+     * blocking wait consumes ACKs itself and would eat this one. */
+    if (runtime->call_pending != dcpep_async_depth)
+        return ASI_DCP_DCPEP_RUNTIME_ERR_STATE;
+
+    data_size = asi_dcpep_call_data_size(input_len, output_len);
+    call_offset = runtime->command_offset;
+    if (call_offset > UINT16_MAX ||
+        !asi_dcpep_channel_offset_valid(call_offset, data_size)) {
+        return ASI_DCP_DCPEP_RUNTIME_ERR_RANGE;
+    }
+    channel = runtime->shmem + ASI_DCPEP_CH_CMD_BASE + call_offset;
+    asi_dcpep_call_hdr_pack(tag, input_len, output_len, channel);
+    if (builder != NULL &&
+        builder(builder_opaque, channel + ASI_DCPEP_CALL_HDR_SIZE,
+                input_len) != 0) {
+        return ASI_DCP_DCPEP_RUNTIME_ERR_ARGUMENT;
+    }
+
+    slot = &dcpep_async_stack[dcpep_async_depth];
+    slot->done = done;
+    slot->cookie = cookie;
+    slot->output = output;
+    slot->output_len = output_len;
+    slot->input_len = input_len;
+    slot->call_offset = call_offset;
+
+    call_ctx = runtime->in_callback != 0 ? (uint8_t)ASI_DCPEP_CTX_CB
+                                         : (uint8_t)ASI_DCPEP_CTX_CMD;
+    runtime->call_pending++;
+    dcpep_async_depth++;
+    dcpep_async_owner = runtime;
+    runtime->command_offset =
+        call_offset + asi_dcpep_call_stride(input_len, output_len);
+    if (ntasi_rtkit_runtime_send_application(
+            runtime->rtkit, ASI_DCPEP_ENDPOINT,
+            asi_dcpep_msg(call_ctx, false, (uint16_t)call_offset,
+                          data_size)) != NTASI_RTKIT_RUNTIME_OK) {
+        /* Nothing reached the wire, so unwind completely and do NOT call the
+         * completion: the contract is that a failed push never completes. */
+        runtime->call_pending--;
+        dcpep_async_depth--;
+        runtime->command_offset = call_offset;
+        if (dcpep_async_depth == 0u)
+            dcpep_async_owner = NULL;
+        return ASI_DCP_DCPEP_RUNTIME_ERR_TRANSPORT;
+    }
+    return ASI_DCP_DCPEP_RUNTIME_OK;
+}
+
+int asi_dcp_dcpep_runtime_service(struct asi_dcp_dcpep_runtime *runtime)
+{
+    struct ntasi_asc_message message;
+    struct dcpep_async_slot slot;
+    uint32_t output_offset;
+    uint8_t ctx;
+    bool ack;
+    uint16_t message_offset;
+    uint32_t message_length;
+    enum asi_dcpep_rx_route route;
+    int status;
+
+    if (runtime == NULL || runtime->initialized == 0)
+        return ASI_DCP_DCPEP_RUNTIME_ERR_ARGUMENT;
+    status = service_once(runtime, &message);
+    if (status != ASI_DCP_DCPEP_RUNTIME_APP_MESSAGE)
+        return status;
+    if (asi_dcpep_msg_parse(message.payload, &ctx, &ack, &message_offset,
+                            &message_length) != ASI_DCPEP_OK)
+        return ASI_DCP_DCPEP_RUNTIME_ERR_PROTOCOL;
+    if (!ack) {
+        if (asi_dcpep_rx_classify(ctx, false, &route) != ASI_DCPEP_OK) {
+            if (runtime->unrecognised_messages == 0)
+                runtime->first_unrecognised_payload = message.payload;
+            runtime->unrecognised_messages++;
+            return ASI_DCP_DCPEP_RUNTIME_OK;
+        }
+        /* A DCP-initiated callback -- D589 swap-complete arrives this way. */
+        return dispatch_callback(runtime, message.payload);
+    }
+    if (dcpep_async_owner != runtime || dcpep_async_depth == 0u) {
+        /* An ACK with nothing pushed is stale traffic from a prior epoch, or
+         * belongs to a blocking call that is consuming its own ACKs. Neither
+         * is ours to complete. */
+        return ASI_DCP_DCPEP_RUNTIME_OK;
+    }
+    if (asi_dcpep_rx_classify(ctx, true, &route) != ASI_DCPEP_OK ||
+        route != ASI_DCPEP_RX_ACK_CMD || message_offset != 0 ||
+        message_length != 0) {
+        return ASI_DCP_DCPEP_RUNTIME_ERR_PROTOCOL;
+    }
+    /* LIFO: an ACK completes the innermost outstanding call, exactly as the
+     * command_offset stack and m1n1's DCPCallChannel model it. */
+    slot = dcpep_async_stack[dcpep_async_depth - 1u];
+    dcpep_async_depth--;
+    runtime->call_pending--;
+    runtime->command_offset = slot.call_offset;
+    if (dcpep_async_depth == 0u)
+        dcpep_async_owner = NULL;
+
+    status = ASI_DCP_DCPEP_RUNTIME_OK;
+    if (slot.output_len != 0) {
+        output_offset = asi_dcpep_call_out_off(
+            ASI_DCPEP_CH_CMD_BASE + slot.call_offset, slot.input_len);
+        if ((uint64_t)output_offset + slot.output_len > runtime->shmem_size)
+            status = ASI_DCP_DCPEP_RUNTIME_ERR_RANGE;
+        else
+            memcpy(slot.output, runtime->shmem + output_offset,
+                   slot.output_len);
+    }
+    slot.done(slot.cookie, status, slot.output, slot.output_len);
+    return ASI_DCP_DCPEP_RUNTIME_OK;
+}
+
 static int dcpep_runtime_call_common(
     struct asi_dcp_dcpep_runtime *runtime, const char tag[4],
     const void *input, uint32_t input_len, uint32_t output_len,

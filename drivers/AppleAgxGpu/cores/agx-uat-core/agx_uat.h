@@ -259,6 +259,40 @@ unsigned ntasi_agx_uat_ttbr_sel(const struct ntasi_agx_uat_params *p, uint64_t v
  * little-endian u64 at physical address `pa`. Returns 0 on success. */
 typedef int (*ntasi_agx_read64_fn)(void *ctx, uint64_t pa, uint64_t *out);
 
+/*
+ * Walk cache for scanning a contiguous VA range.
+ *
+ * ntasi_agx_uat_walk() costs four physical reads per page: TTBAT, L1, L2 and
+ * the L3 leaf. Every page inside one L3 table repeats the first three for no
+ * reason -- an L3 table covers everything sharing `va >> NTASI_AGX_UAT_L2_BIT`.
+ * A read-set sync that walks ~9,900 pages a submit therefore issues ~39,600
+ * reads where ~9,900 plus a handful would do.
+ *
+ * Zero-initialise before the first call and pass the same cache for every page
+ * of the scan. It caches only the L3 table base and the window that base is
+ * valid for, so a hit still reads the real leaf entry and nothing about the
+ * result is inferred. The cache is invalidated by any change of context, TTBAT
+ * base, or L3 window, and holds no reference to memory that could be freed
+ * under it; callers must still hold whatever lock keeps the tables stable, the
+ * same as for the uncached walk.
+ */
+struct ntasi_agx_uat_walk_cache {
+    uint64_t ttbat_base;
+    uint64_t l3_base;
+    uint64_t window;   /* va >> NTASI_AGX_UAT_L2_BIT for the cached L3 table */
+    uint32_t vm_ctx;
+    unsigned sel;
+    int valid;
+};
+
+/* Same contract and return codes as ntasi_agx_uat_walk(), plus the cache.
+ * Passing cache == NULL is legal and behaves exactly like the uncached walk. */
+int ntasi_agx_uat_walk_cached(const struct ntasi_agx_uat_params *p,
+                              ntasi_agx_read64_fn rd, void *ctx,
+                              uint64_t ttbat_base, uint32_t vm_ctx,
+                              uint64_t va, struct ntasi_agx_uat_walk_cache *cache,
+                              uint64_t *pa_out, uint64_t *leaf_pte_out);
+
 /* Mutable page-table backend. alloc_page must return a zeroed, physically
  * 16-KiB-aligned page. free_page is called only for pages allocated through
  * this interface and only after their parent descriptor has been cleared. */

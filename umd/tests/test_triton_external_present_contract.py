@@ -95,6 +95,7 @@ class ExternalPresentContract(unittest.TestCase):
             "resource_private.allocation_count = 1u",
             "AGXW_ALLOC_PRIMARY | AGXW_ALLOC_SHAREABLE |",
             "AGXW_ALLOC_DIRECT_SCANOUT",
+            "AGXW_ALLOC_NO_CPU_MAP",
             "info.Flags.Primary = 1u",
             "allocate.hResource = hRTResource.handle",
             "allocate.NumAllocations = 1u",
@@ -123,6 +124,7 @@ class ExternalPresentContract(unittest.TestCase):
         self.assertLess(measured, published)
         self.assertLess(published, returned)
         self.assertLess(returned, ordinary_bridge)
+
         self.assertIn("pD, &desc, native_allocation, &borrowed_resource", create)
         self.assertIn("resource->hKMAllocation = native_allocation;", create)
         self.assertIn("resource->OwnsKmResource = TRUE;", create)
@@ -277,32 +279,30 @@ class ExternalPresentContract(unittest.TestCase):
             create,
         )
 
-    def test_direct_scanout_flushes_without_user_mode_fence_stall(self) -> None:
+    def test_direct_scanout_uses_kmd_write_completion_interlock(self) -> None:
         for token in (
-            "tritonPresentFlushDirect",
+            "tritonPresentPublishDirect(PTRITON_DEVICE pD)",
+            "crossed vkQueueSubmit2",
+            "marked the exact\n     * direct allocation gpu_dirty",
             "if (src->IsLinearScanout)",
-            "ID3D11DeviceContext1_Flush(pD->pCtx1)",
-            "return DXGI_ERROR_UNSUPPORTED;",
-            "display worker defers that exact allocation",
+            "hr = tritonPresentPublishDirect(pD);",
+            "else\n        hr = tritonPresentFlushAndWait(pD);",
         ):
             self.assertIn(token, DXGI)
         direct = DXGI[
-            DXGI.index("tritonPresentFlushDirect(") :
-            DXGI.index("/* Redirected surfaces")
+            DXGI.index("tritonPresentPublishDirect(") :
+            DXGI.index("tritonPresentFlushAndWait(")
         ]
-        for forbidden in (
-            "ID3D11Device5_CreateFence",
-            "ID3D11DeviceContext4_Signal",
-            "ID3D11Fence_SetEventOnCompletion",
-            "DXGI_ERROR_DEVICE_HUNG",
-        ):
-            self.assertNotIn(forbidden, direct)
+        self.assertIn("ID3D11DeviceContext4_Signal", direct)
+        self.assertNotIn("ID3D11Fence_GetCompletedValue", direct)
+        self.assertNotIn("ID3D11Fence_SetEventOnCompletion", direct)
+        self.assertNotIn("WaitForSingleObject", direct)
         submit = DXGI[
             DXGI.index("tritonSubmitPresent(") :
             DXGI.index("tritonDxgiPresent(")
         ]
         self.assertLess(
-            submit.index("tritonPresentFlushDirect"),
+            submit.index("tritonPresentPublishDirect"),
             submit.index("hr = pD->pfnPresentCb"),
         )
         self.assertIn("BOOL                   IsLinearScanout;", TRITON)
@@ -312,18 +312,19 @@ class ExternalPresentContract(unittest.TestCase):
             "ID3D11Device5_CreateFence",
             "ID3D11DeviceContext4_Signal",
             "ID3D11Fence_SetEventOnCompletion",
-            "present-fence: redirected-surface completion gate ready",
-            "same-queue Present or a GPU-to-GPU fence dependency",
+            "present-fence: completion gate ready",
+            "Complete their render queue before publishing them to DWM",
+            "device5, 0u, (D3D11_FENCE_FLAG)0u",
         ):
             self.assertIn(token, DXGI)
+        self.assertNotIn("device5, 0u, D3D11_FENCE_FLAG_NONE", DXGI)
         submit = DXGI[
             DXGI.index("tritonSubmitPresent(") :
             DXGI.index("tritonDxgiPresent(")
         ]
-        redirected = submit[submit.index("} else {") :]
         self.assertLess(
-            redirected.index("hr = tritonPresentFlushAndWait(pD)"),
-            redirected.index("hr = pD->pfnPresentCb"),
+            submit.index("hr = tritonPresentFlushAndWait(pD)"),
+            submit.index("hr = pD->pfnPresentCb"),
         )
 
     def test_dxvk_private_flag_is_stripped_and_forces_linear_tiling(self) -> None:

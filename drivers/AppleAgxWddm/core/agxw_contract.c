@@ -104,13 +104,17 @@ int agxw_alloc_private_validate(const struct agxw_alloc_private *alloc,
         (alloc->flags & AGXW_ALLOC_SHAREABLE) != 0) {
         return -1;
     }
-    /* A desktop primary is a CPU-accessible, resource-owned shared object.
-     * Reject every private-policy combination that would make the KMD return
-     * a WDDM-forbidden primary allocation flag or make Lock2 impossible. */
+    /* A standard desktop primary is a CPU-accessible, resource-owned shared
+     * object.  A DIRECT_SCANOUT primary is the deliberate WDDM 2.x
+     * NonCpuVisiblePrimary exception: DEFAULT/CPUAccess=0 rendering and DCP
+     * consume the same allocation-owned pages and Lock2 must fail. */
     if ((alloc->flags & AGXW_ALLOC_PRIMARY) != 0 &&
         ((alloc->flags & AGXW_ALLOC_SHAREABLE) == 0 ||
          (alloc->flags & (AGXW_ALLOC_WRITEBACK | AGXW_ALLOC_VM_PRIVATE |
-                          AGXW_ALLOC_NO_CPU_MAP)) != 0)) {
+                          AGXW_ALLOC_NO_CPU_MAP)) !=
+             (((alloc->flags & AGXW_ALLOC_DIRECT_SCANOUT) != 0)
+                  ? AGXW_ALLOC_NO_CPU_MAP
+                  : 0u))) {
         return -1;
     }
 #if AGXW_ENABLE_SCANOUT_ADOPTION
@@ -142,7 +146,7 @@ int agxw_alloc_private_validate(const struct agxw_alloc_private *alloc,
              (AGXW_ALLOC_PRIMARY | AGXW_ALLOC_SHAREABLE) ||
          (alloc->flags &
           (AGXW_ALLOC_WRITEBACK | AGXW_ALLOC_VM_PRIVATE |
-           AGXW_ALLOC_NO_CPU_MAP | AGXW_ALLOC_PITCH_ALIGN128 |
+           AGXW_ALLOC_PITCH_ALIGN128 |
            AGXW_ALLOC_SCANOUT_DONOR | AGXW_ALLOC_ADOPT_EXISTING)) != 0)) {
         return -1;
     }

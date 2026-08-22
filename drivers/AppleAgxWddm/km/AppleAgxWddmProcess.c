@@ -160,6 +160,95 @@ BOOLEAN AgxwProcessDeviceDereferenceLocked(
     return TRUE;
 }
 
+/* DeviceLock must be held. This is deliberately a per-process ownership edge,
+ * not an adapter-global latch: unrelated processes can own equal-shaped
+ * kernel DMA pools concurrently, and a stale/freed process must never inherit
+ * another process's allocationless admission. */
+_Use_decl_annotations_
+BOOLEAN AgxwProcessPagingDmaContextReferenceLocked(
+    PAGXW_ADAPTER Adapter, HANDLE ProcessHandle)
+{
+    PAGXW_PROCESS process =
+        AgxwProcessFindLocked(Adapter, ProcessHandle);
+
+    if (process == NULL || process->Magic != AGXW_PROCESS_MAGIC ||
+        process->Adapter != Adapter ||
+        process->PagingDmaContextReferences == MAXULONG) {
+        return FALSE;
+    }
+    process->PagingDmaContextReferences++;
+    return TRUE;
+}
+
+_Use_decl_annotations_
+BOOLEAN AgxwProcessPagingDmaContextDereferenceLocked(
+    PAGXW_ADAPTER Adapter, HANDLE ProcessHandle)
+{
+    PAGXW_PROCESS process =
+        AgxwProcessFindLocked(Adapter, ProcessHandle);
+
+    if (process == NULL || process->Magic != AGXW_PROCESS_MAGIC ||
+        process->Adapter != Adapter ||
+        process->PagingDmaContextReferences == 0u) {
+        return FALSE;
+    }
+    process->PagingDmaContextReferences--;
+    return TRUE;
+}
+
+_Use_decl_annotations_
+BOOLEAN AgxwProcessOwnsPagingDmaContextLocked(
+    PAGXW_ADAPTER Adapter, HANDLE ProcessHandle)
+{
+    PAGXW_PROCESS process =
+        AgxwProcessFindLocked(Adapter, ProcessHandle);
+
+    return process != NULL && process->Magic == AGXW_PROCESS_MAGIC &&
+           process->Adapter == Adapter &&
+           process->PagingDmaContextReferences != 0u;
+}
+
+_Use_decl_annotations_
+BOOLEAN AgxwProcessPagingDmaTwinLocked(
+    PAGXW_ADAPTER Adapter, HANDLE ProcessHandle,
+    uint64_t *PhysicalAddress)
+{
+    PAGXW_PROCESS process =
+        AgxwProcessFindLocked(Adapter, ProcessHandle);
+    uint64_t physical;
+
+    if (PhysicalAddress != NULL)
+        *PhysicalAddress = 0u;
+    if (process == NULL || process->Magic != AGXW_PROCESS_MAGIC ||
+        process->Adapter != Adapter || PhysicalAddress == NULL ||
+        process->PagingDmaTwinCpuAddress == NULL ||
+        process->PagingDmaTwinPhysicalAddress.QuadPart <= 0) {
+        return FALSE;
+    }
+    physical =
+        (uint64_t)process->PagingDmaTwinPhysicalAddress.QuadPart;
+    if ((physical & (AGXW_WDDM_LARGE_PAGE_SIZE - 1u)) != 0u) {
+        return FALSE;
+    }
+    *PhysicalAddress = physical;
+    return TRUE;
+}
+
+/* DeviceLock must be held by every caller.  Unlike SubmitCommandVirtual's
+ * system-worker PID, this value is captured when dxgkrnl creates the owning
+ * DXGPROCESS and remains stable for the process object's lifetime. */
+_Use_decl_annotations_
+HANDLE AgxwProcessOwnerPidLocked(PAGXW_ADAPTER Adapter, HANDLE ProcessHandle)
+{
+    PAGXW_PROCESS process =
+        AgxwProcessFindLocked(Adapter, ProcessHandle);
+
+    if (process == NULL || process->Magic != AGXW_PROCESS_MAGIC ||
+        process->Adapter != Adapter)
+        return NULL;
+    return process->OwnerProcessId;
+}
+
 /* DeviceLock must be held. A WDDM GPU-VA root belongs to the process, not to
  * an individual D3DKMT device. Vulkan legitimately opens separate physical-
  * and logical-device thunks in one process, so later device ASIDs must adopt
@@ -200,6 +289,7 @@ NTSTATUS AgxwCreateProcess(CONST HANDLE hAdapter,
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
     PAGXW_PROCESS process;
     PAGXW_PROCESS current;
+    NTSTATUS paging_twin_status;
 
     AgxwTraceCreateProcess(adapter, 0u, STATUS_PENDING, pArgs);
 
@@ -239,6 +329,7 @@ NTSTATUS AgxwCreateProcess(CONST HANDLE hAdapter,
     process->Magic = AGXW_PROCESS_MAGIC;
     process->Adapter = adapter;
     process->DxgkProcess = pArgs->hDxgkProcess;
+    process->OwnerProcessId = PsGetCurrentProcessId();
     process->Flags = pArgs->Flags.Value;
     process->NumPasid = pArgs->NumPasid;
     /* A GPU-MMU adapter without platform GPUVA-IOMMU support still has one
@@ -246,12 +337,25 @@ NTSTATUS AgxwCreateProcess(CONST HANDLE hAdapter,
      * Its subsequent system-device CreateDevice uses Pasid 0, so preserve a
      * single coherent identity instead of rejecting system-process creation. */
     process->Pasid = pArgs->pPasid != NULL ? pArgs->pPasid[0] : 0u;
+    paging_twin_status = AgxwAllocatePagingDmaTwin(
+        &process->PagingDmaTwinCpuAddress,
+        &process->PagingDmaTwinPhysicalAddress);
+    if (!NT_SUCCESS(paging_twin_status)) {
+        process->Magic = 0u;
+        process->Adapter = NULL;
+        ExFreePoolWithTag(process, AGXW_PROCESS_POOL_TAG);
+        AgxwTraceCreateProcess(adapter, 6u, paging_twin_status, pArgs);
+        return paging_twin_status;
+    }
 
     AgxwProcessLock(adapter);
     if (!AgxwProcessAdapterReady(adapter)) {
         AgxwProcessUnlock(adapter);
+        AgxwFreePagingDmaTwin(
+            &process->PagingDmaTwinCpuAddress,
+            &process->PagingDmaTwinPhysicalAddress);
         ExFreePoolWithTag(process, AGXW_PROCESS_POOL_TAG);
-        AgxwTraceCreateProcess(adapter, 6u, STATUS_DEVICE_NOT_READY, pArgs);
+        AgxwTraceCreateProcess(adapter, 7u, STATUS_DEVICE_NOT_READY, pArgs);
         return STATUS_DEVICE_NOT_READY;
     }
     /* Dxgkrnl creates this object once per DXGPROCESS. Refuse duplicate
@@ -260,8 +364,11 @@ NTSTATUS AgxwCreateProcess(CONST HANDLE hAdapter,
          current = current->Next) {
         if (current->DxgkProcess == pArgs->hDxgkProcess) {
             AgxwProcessUnlock(adapter);
+            AgxwFreePagingDmaTwin(
+                &process->PagingDmaTwinCpuAddress,
+                &process->PagingDmaTwinPhysicalAddress);
             ExFreePoolWithTag(process, AGXW_PROCESS_POOL_TAG);
-            AgxwTraceCreateProcess(adapter, 7u,
+            AgxwTraceCreateProcess(adapter, 8u,
                                    STATUS_OBJECT_NAME_COLLISION, pArgs);
             return STATUS_OBJECT_NAME_COLLISION;
         }
@@ -301,7 +408,8 @@ NTSTATUS AgxwDestroyProcess(CONST HANDLE hAdapter, CONST HANDLE hKmdProcess)
             adapter, 1u, STATUS_INVALID_HANDLE);
         return STATUS_INVALID_HANDLE;
     }
-    if (process->DeviceReferences != 0u) {
+    if (process->DeviceReferences != 0u ||
+        process->PagingDmaContextReferences != 0u) {
         AgxwProcessUnlock(adapter);
         AgxwTraceDestroyProcessResult(
             adapter, 2u, STATUS_DEVICE_BUSY);
@@ -338,6 +446,9 @@ NTSTATUS AgxwDestroyProcess(CONST HANDLE hAdapter, CONST HANDLE hKmdProcess)
     process->Adapter = NULL;
     AgxwProcessUnlock(adapter);
 
+    AgxwFreePagingDmaTwin(
+        &process->PagingDmaTwinCpuAddress,
+        &process->PagingDmaTwinPhysicalAddress);
     ExFreePoolWithTag(process, AGXW_PROCESS_POOL_TAG);
     AgxwTraceDestroyProcessResult(adapter, 0u, STATUS_SUCCESS);
     return STATUS_SUCCESS;

@@ -139,342 +139,27 @@ tritonSetPredication(D3D10DDI_HDEVICE hDevice, D3D10DDI_HQUERY hPred, BOOL Predi
  * bit-by-bit rather than forwarded. Unmapped DDI bits (CAPTURE,
  * MULTIPLANE_OVERLAY, TILED, DISPLAYABLE) have no CheckFormatSupport API
  * equivalent and stay 0. */
-/* tritonMsaaQuality is the single source of truth for multisample support,
- * shared by CheckMultisampleQualityLevels AND the CheckFormatSupport
- * MULTISAMPLE_RENDERTARGET bit.  The D3D11 runtime validates both during
- * device finalization and rejects the device with
- * DXGI_ERROR_DRIVER_INTERNAL_ERROR (0x887a0020) whenever they disagree in
- * EITHER direction -- a quality level above 1x without the support bit, or the
- * support bit with no quality level -- and equally when the render-target-
- * capable members of one typeless family disagree with each other.  Host
- * backends map family members to different underlying formats with independent
- * MSAA support (see k_msaaGroups), so forwarding the host answer per format can
- * split a family.  tritonMsaaQuality therefore reports the family MAXIMUM for
- * every render-target-capable member -- typeless parent and typed views alike,
- * so a colour target is not dragged down to an integer sibling's zero -- and 0
- * for read-only depth views and non-renderable members. */
 /* Cap-query results are constant per host device, but DWM/Direct2D re-query
  * format caps on every composition frame, and each query is a host round-trip
  * whose reply-wait sleeps the calling (compositor) thread.  Answer re-queries
  * from a local cache.
  *
- * Validity lives in bit 31 of the value rather than in a separate array, so a
- * reader observes both through a single load and a plain load is sufficient.
- * Split arrays would instead need the publish's two stores ordered against the
- * read's two loads: on ARM64 the validity store may become visible first and
- * hand back a stale zero, which is then latched and never re-derived.  Bit 31
- * is free in both caches -- the format cache holds only the DDI support bits,
- * the MSAA cache a quality count for SampleCount <= 32. */
-#define TRITON_CACHE_VALID 0x80000000u
-static volatile LONG s_msaaCache[256][33];
-static volatile LONG s_fmtCache[256];
-
-/* Every DXGI typeless format family: the typeless parent together with all
- * its typed view formats (depth, colour, integer, sRGB).  MSAA is a
- * resource-allocation property shared by the whole family, but each host
- * backend maps the members to DIFFERENT underlying formats with independent
- * MSAA support -- DXVK maps them to different VkFormats (framebufferColor vs
- * framebufferIntegerColor vs framebufferDepth sample counts), and DXMT maps a
- * TYPELESS parent to *Uint (no MSAA on Apple GPUs) while the FLOAT view maps
- * to *Float (MSAA).  Rows shorter than the width are zero-filled by C, and
- * DXGI_FORMAT_UNKNOWN (0) terminates each row. */
-static const DXGI_FORMAT k_msaaGroups[][7] = {
-    { DXGI_FORMAT_R32G32B32A32_TYPELESS, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32G32B32A32_UINT, DXGI_FORMAT_R32G32B32A32_SINT },
-    { DXGI_FORMAT_R32G32B32_TYPELESS, DXGI_FORMAT_R32G32B32_FLOAT, DXGI_FORMAT_R32G32B32_UINT, DXGI_FORMAT_R32G32B32_SINT },
-    { DXGI_FORMAT_R16G16B16A16_TYPELESS, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_UNORM, DXGI_FORMAT_R16G16B16A16_UINT, DXGI_FORMAT_R16G16B16A16_SNORM, DXGI_FORMAT_R16G16B16A16_SINT },
-    { DXGI_FORMAT_R32G32_TYPELESS, DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R32G32_UINT, DXGI_FORMAT_R32G32_SINT },
-    { DXGI_FORMAT_R32G8X24_TYPELESS, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS, DXGI_FORMAT_X32_TYPELESS_G8X24_UINT },
-    { DXGI_FORMAT_R10G10B10A2_TYPELESS, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R10G10B10A2_UINT, DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM },
-    { DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R8G8B8A8_UINT, DXGI_FORMAT_R8G8B8A8_SNORM, DXGI_FORMAT_R8G8B8A8_SINT },
-    { DXGI_FORMAT_R16G16_TYPELESS, DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R16G16_UINT, DXGI_FORMAT_R16G16_SNORM, DXGI_FORMAT_R16G16_SINT },
-    { DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_SINT },
-    { DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_R24_UNORM_X8_TYPELESS, DXGI_FORMAT_X24_TYPELESS_G8_UINT },
-    { DXGI_FORMAT_R8G8_TYPELESS, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8G8_UINT, DXGI_FORMAT_R8G8_SNORM, DXGI_FORMAT_R8G8_SINT },
-    { DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_D16_UNORM, DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R16_SNORM, DXGI_FORMAT_R16_SINT },
-    { DXGI_FORMAT_R8_TYPELESS, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8_UINT, DXGI_FORMAT_R8_SNORM, DXGI_FORMAT_R8_SINT },
-    { DXGI_FORMAT_BC1_TYPELESS, DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC1_UNORM_SRGB },
-    { DXGI_FORMAT_BC2_TYPELESS, DXGI_FORMAT_BC2_UNORM, DXGI_FORMAT_BC2_UNORM_SRGB },
-    { DXGI_FORMAT_BC3_TYPELESS, DXGI_FORMAT_BC3_UNORM, DXGI_FORMAT_BC3_UNORM_SRGB },
-    { DXGI_FORMAT_BC4_TYPELESS, DXGI_FORMAT_BC4_UNORM, DXGI_FORMAT_BC4_SNORM },
-    { DXGI_FORMAT_BC5_TYPELESS, DXGI_FORMAT_BC5_UNORM, DXGI_FORMAT_BC5_SNORM },
-    { DXGI_FORMAT_B8G8R8A8_TYPELESS, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB },
-    { DXGI_FORMAT_B8G8R8X8_TYPELESS, DXGI_FORMAT_B8G8R8X8_UNORM, DXGI_FORMAT_B8G8R8X8_UNORM_SRGB },
-    { DXGI_FORMAT_BC6H_TYPELESS, DXGI_FORMAT_BC6H_UF16, DXGI_FORMAT_BC6H_SF16 },
-    { DXGI_FORMAT_BC7_TYPELESS, DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_BC7_UNORM_SRGB },
-};
-
-/* Locate the family row containing Format, or NULL for a standalone format
- * (R11G11B10_FLOAT, A8_UNORM, packed/video) that has no typeless family and
- * thus no parent<->child constraint. */
-static const DXGI_FORMAT *tritonMsaaGroup(DXGI_FORMAT Format)
+ * The full 32-bit DDI mask must remain representable because
+ * D3D10_DDI_FORMAT_SUPPORT_NOT_SUPPORTED is bit 31.  Per-device value and
+ * validity arrays therefore stay separate; an interlocked validity read/write
+ * supplies the acquire/release ordering around the ordinary value access. */
+static UINT tritonMsaaQuality(UINT SampleCount)
 {
-    if (Format == DXGI_FORMAT_UNKNOWN)
-        return NULL;
-    for (unsigned i = 0; i < sizeof(k_msaaGroups) / sizeof(k_msaaGroups[0]); i++)
-        for (unsigned j = 0; j < 7 && k_msaaGroups[i][j] != DXGI_FORMAT_UNKNOWN; j++)
-            if (k_msaaGroups[i][j] == Format)
-                return k_msaaGroups[i];
-    return NULL;
-}
-
-/* The X-padded depth-read / stencil-read view formats of the R32G8X24 and
- * R24G8 families are shader-resource-only: you create the MSAA depth resource
- * through the typeless / typed-depth member and only READ it through these, so
- * they are never MSAA targets and must report 0. */
-static BOOL tritonMsaaReadOnlyDepthView(DXGI_FORMAT Format)
-{
-    switch (Format) {
-    case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
-    case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
-    case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
-    case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
-        return TRUE;
-    default:
-        return FALSE;
-    }
-}
-
-/* Formats excluded from a family's MSAA-quality MAXIMUM: every typeless parent
- * (you render through a typed view, so the parent's own host mapping is not a
- * meaningful target to sample) and the read-only depth views.  They do not
- * raise the family value -- but a typeless parent still REPORTS and carries the
- * family value afterward, because the runtime treats it as a render-target-
- * capable member that must agree with its typed targets. */
-static BOOL tritonMsaaForbidden(DXGI_FORMAT Format)
-{
-    switch (Format) {
-    case DXGI_FORMAT_R32G32B32A32_TYPELESS:
-    case DXGI_FORMAT_R32G32B32_TYPELESS:
-    case DXGI_FORMAT_R16G16B16A16_TYPELESS:
-    case DXGI_FORMAT_R32G32_TYPELESS:
-    case DXGI_FORMAT_R32G8X24_TYPELESS:
-    case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
-    case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
-    case DXGI_FORMAT_R10G10B10A2_TYPELESS:
-    /* In the R10G10B10A2 cast set (D3DFCS_R10G10B10A2), so it stays a family
-     * member -- but it is render-target-disallowed, so it must not raise the
-     * family maximum. */
-    case DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM:
-    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
-    case DXGI_FORMAT_R16G16_TYPELESS:
-    case DXGI_FORMAT_R32_TYPELESS:
-    case DXGI_FORMAT_R24G8_TYPELESS:
-    case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
-    case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
-    case DXGI_FORMAT_R8G8_TYPELESS:
-    case DXGI_FORMAT_R16_TYPELESS:
-    case DXGI_FORMAT_R8_TYPELESS:
-    case DXGI_FORMAT_BC1_TYPELESS:
-    case DXGI_FORMAT_BC2_TYPELESS:
-    case DXGI_FORMAT_BC3_TYPELESS:
-    case DXGI_FORMAT_BC4_TYPELESS:
-    case DXGI_FORMAT_BC5_TYPELESS:
-    case DXGI_FORMAT_B8G8R8A8_TYPELESS:
-    case DXGI_FORMAT_B8G8R8X8_TYPELESS:
-    case DXGI_FORMAT_BC6H_TYPELESS:
-    case DXGI_FORMAT_BC7_TYPELESS:
-        return TRUE;
-    default:
-        return FALSE;
-    }
-}
-
-/* Native per-format MSAA quality, gated on the host's OWN render-target
- * capability for THIS exact format.  DXMT answers CheckMultisampleQualityLevels
- * from a device-level sample-count check without consulting renderability, so
- * without this gate it would report MSAA quality for integer / non-target
- * formats; requiring the host's MULTISAMPLE_RENDERTARGET bit first keeps the
- * per-format quality truthful for DXVK, DXMT and D3DMetal alike. */
-static UINT tritonNativeMsaaQuality(PTRITON_DEVICE pD, DXGI_FORMAT Format,
-                                    UINT SampleCount)
-{
-    UINT support = 0;
-    UINT quality = 0;
-    if (FAILED(ID3D11Device1_CheckFormatSupport(pD->pDev1, Format, &support)) ||
-        !(support & D3D11_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET) ||
-        FAILED(ID3D11Device1_CheckMultisampleQualityLevels(pD->pDev1, Format,
-                                                           SampleCount, &quality)))
-        return 0;
-    return quality;
-}
-
-/* Whether the host can use Format as a render target at all (colour or
- * depth-stencil), independent of MSAA.  The runtime requires every RT-capable
- * member of a typeless family to agree on multisample support, so these are
- * the members that must be lifted to the family value; a member that is not a
- * render target (an SRV-only or otherwise non-renderable format) is exempt and
- * stays at zero. */
-static BOOL tritonHostRenderTargetable(PTRITON_DEVICE pD, DXGI_FORMAT Format)
-{
-    UINT support = 0;
-    if (FAILED(ID3D11Device1_CheckFormatSupport(pD->pDev1, Format, &support)))
-        return FALSE;
-    /* COLOUR render targets only.  This is the single definition of
-     * "can be an MSAA target", and it must match the CheckFormatSupport
-     * MULTISAMPLE_RENDERTARGET gate exactly: the runtime rejects the device
-     * with DXGI_ERROR_DRIVER_INTERNAL_ERROR when the quality level and the
-     * support bit disagree in EITHER direction.  Accepting DEPTH_STENCIL here
-     * while the support bit requires a colour target produced exactly that
-     * split for formats 19/20/21 (ddi=0x9 with CheckMSQL q=1). */
-    return (support & D3D11_FORMAT_SUPPORT_RENDER_TARGET) != 0;
-}
-
-static UINT tritonMsaaQuality(PTRITON_DEVICE pD, DXGI_FORMAT Format, UINT SampleCount)
-{
-    /* BISECT (0.1.373): report NO multisample support at all.  This is
-     * self-consistent by construction -- CheckMultisampleQualityLevels and the
-     * CheckFormatSupport MULTISAMPLE_RENDERTARGET bit both derive from this
-     * function -- and "no MSAA" is a legal thing for a driver to report.  If
-     * D3D11CreateDevice still returns DXGI_ERROR_DRIVER_INTERNAL_ERROR with
-     * this in place, the WDDM2.0 finalization rejection is NOT the MSAA/format
-     * family rule and the search moves to the cap surface. */
-    (void)pD; (void)Format;
-    /* 0.1.429: the 0.1.373 bisect above returned 0 for EVERY sample count,
-     * including SampleCount == 1, and was never reverted -- everything below
-     * this point has been dead code since.
-     *
-     * Sample count 1 is not multisampling and is not optional: the DDI
-     * requires CheckMultisampleQualityLevels(count=1) to report exactly one
-     * quality level for any format the device supports at all.  Reporting 0
-     * says "this format cannot be used even unmultisampled", which is a
-     * contract violation the runtime acts on during device finalization.
-     * Measured with a stable DWM (0.1.428): 5460 CheckMSQL calls, then
-     * DestroyDevice + DxgiTrimResidencySet and no present ever issued.
-     *
-     * Keep the bisect's actual intent -- no MSAA above 1x, which is legal and
-     * self-consistent because the CheckFormatSupport MULTISAMPLE_RENDERTARGET
-     * bit is derived from tritonMsaaQuality(Format, 4) and stays 0 -- while
-     * honouring the mandatory 1x case. */
-    if (SampleCount == 1)
+    /* The packaged Honeykrisp pin exposes 1x, 2x and 4x for every optimal 2D
+     * colour/depth attachment format (hk_physical_device.c and hk_image.c).
+     * Triton's exact typed-target filter is the per-format half of that
+     * contract.  Answering the pinned mask locally avoids recursively entering
+     * a nested D3D11 capability query while the outer runtime finalizes this
+     * same device; live 0.1.688 measured one such recursive q4 call at roughly
+     * a minute.  Quality level count is one for each supported sample count. */
+    if (SampleCount == 1u || SampleCount == 2u || SampleCount == 4u)
         return 1u;
-    /* 0.1.444: answer non-power-of-two sample counts WITHOUT a host round-trip.
-     *
-     * D3D sample counts are powers of two, but the runtime sweeps 2..31 for
-     * every format at device finalization.  Each miss used to walk up to 7
-     * typeless-family members and issue two host queries each, so one sweep
-     * cost on the order of 19,000 round-trips -- and the family loop below
-     * only caches after it has already paid for them.  Measured consequence:
-     * the sweep is still running when the device is torn down, and WHERE it
-     * dies varies (fmt=41 on one instance, fmt=89 on another), which is the
-     * signature of a time limit rather than a bad answer for any one format.
-     * 26 of every 30 counts are answerable as 0 by inspection. */
-    if (SampleCount != 2u && SampleCount != 4u && SampleCount != 8u &&
-        SampleCount != 16u && SampleCount != 32u)
-        return 0u;
-    /* 0.1.449: MSAA above 1x is OFF by default again (TRITON_MSAA=1 opts in).
-     *
-     * Bisect, from data already on hand: at 0.1.432 with MSAA disabled DWM
-     * created devices and resources (CreateDevice=6 CreateResource=22
-     * aliased=21).  From 0.1.433, which restored the family-normalized MSAA
-     * logic below, D3D11CreateDevice fails 0x887a0020
-     * DXGI_ERROR_DRIVER_INTERNAL_ERROR -- reproducible in 10 s with a 40-line
-     * probe.  So the family logic reports a combination the runtime refuses,
-     * which is precisely what the 0.1.373 bisect was chasing when it disabled
-     * MSAA wholesale.
-     *
-     * Reporting no MSAA above 1x is legal and self-consistent by construction
-     * (this function is the single source for both CheckMSQL and the
-     * CheckFormatSupport MULTISAMPLE_RENDERTARGET bit), and it costs the
-     * desktop nothing: dwmcore.dll never calls CheckMultisampleQualityLevels
-     * at all (verified by disassembly of its whole device path).  The 1x
-     * guarantee above is a separate, genuine contract fix and is KEPT.
-     *
-     * Getting real MSAA back is its own task: find which family member pair
-     * the runtime objects to, with the probe, one format at a time. */
-    {
-        const char *msaa = getenv("TRITON_MSAA");
-        if (msaa == NULL || msaa[0] != '1')
-            return 0u;
-    }
-    /* 0.1.432: the 0.1.373 bisect's `return 0u` is REMOVED and the real
-     * family-normalized logic below is live again.
-     *
-     * Reporting no MSAA at any count was self-consistent (which is what
-     * cleared the 0x887a0020 finalization rejection) but it contradicts the
-     * feature levels this driver advertises in
-     * GetCaps(D3D11DDICAPS_3DPIPELINESUPPORT): FL 10.1 requires 4x MSAA on
-     * every render-target format and FL 11.0 requires 8x on all but
-     * R32G32B32A32.  A device claiming 11_1 with zero quality levels above 1x
-     * does not meet the level it claims, and any CreateTexture2D with
-     * SampleDesc.Count > 1 fails outright.
-     *
-     * The consistency rule the bisect was chasing is satisfied structurally
-     * here rather than by reporting nothing: tritonMsaaQuality is the single
-     * source of truth for BOTH CheckMultisampleQualityLevels and the
-     * CheckFormatSupport MULTISAMPLE_RENDERTARGET bit (which is derived from
-     * tritonMsaaQuality(Format, 4)), and every render-target-capable member of
-     * a typeless family is published the family MAXIMUM while read-only depth
-     * views and non-renderable members stay 0. */
-    if ((UINT)Format < 256u && SampleCount <= 32u) {
-        const UINT e = (UINT)s_msaaCache[Format][SampleCount];
-        if (e & TRITON_CACHE_VALID)
-            return e & ~TRITON_CACHE_VALID;
-    }
-
-    /* Required DDI edge cases, independent of format capability. */
-    if (SampleCount == 1)
-        return 1;
-    if (SampleCount == 0 || SampleCount > 32)
-        return 0;
-
-    const DXGI_FORMAT *group = tritonMsaaGroup(Format);
-    if (group) {
-        /* The family value is the MAXIMUM MSAA quality over the family's real
-         * typed targets.  A raw host answer splits the family: DXMT reports
-         * MSAA on R32G32B32A32_FLOAT but not on its render-target-capable
-         * integer sibling R32G32B32A32_UINT, because Apple GPUs cannot
-         * multisample an integer render target. */
-        UINT famMax = 0;
-        for (unsigned j = 0; j < 7 && group[j] != DXGI_FORMAT_UNKNOWN; j++) {
-            if (tritonMsaaForbidden(group[j]))
-                continue;
-            UINT m = tritonNativeMsaaQuality(pD, group[j], SampleCount);
-            if (m > famMax)
-                famMax = m;
-        }
-        /* Publish one consistent value per member: read-only depth views and
-         * non-renderable members stay 0 (they are exempt from the agreement),
-         * while every render-target-capable member -- the typeless parent AND
-         * each typed target, integer/SINT views included -- reports the family
-         * value.  Lifting the integer sibling UP, rather than dragging the
-         * colour target down to its zero, keeps the family uniform without
-         * losing MSAA on the common render targets. */
-        for (unsigned j = 0; j < 7 && group[j] != DXGI_FORMAT_UNKNOWN; j++)
-            if ((UINT)group[j] < 256u) {
-                UINT val;
-                /* WDDM2.0 EXPERIMENT (0.1.366): report the X-padded
-                 * depth-read/stencil-read views CONSISTENTLY with their
-                 * typeless parent instead of forcing 0.  Semantically they are
-                 * never MSAA targets, but at the WDDM2.x device interface the
-                 * runtime validates this family by format support alone and
-                 * rejects the device at finalization -- measured 0.1.365: DWM
-                 * created 16 devices, each ran the full CheckMSQL sweep to
-                 * fmt=99 then GetCaps 137/153 and was immediately destroyed,
-                 * with no resource ever created and SetDisplayMode never
-                 * called. */
-                if (tritonMsaaReadOnlyDepthView(group[j]))
-                    val = 0;
-                else if (tritonHostRenderTargetable(pD, group[j]))
-                    val = famMax;
-                else
-                    val = 0;
-                InterlockedExchange(&s_msaaCache[group[j]][SampleCount],
-                                    (LONG)(val | TRITON_CACHE_VALID));
-            }
-        /* Re-derive rather than read back: this format's own entry is what the
-         * loop just published, and deriving keeps the >= 256 case correct. */
-        if (tritonMsaaReadOnlyDepthView(Format))    return 0;
-        if (tritonHostRenderTargetable(pD, Format)) return famMax;
-        return 0;
-    }
-
-    /* Standalone format with no typeless family: its own native quality, with
-     * no parent/child constraint to satisfy. */
-    UINT n = tritonNativeMsaaQuality(pD, Format, SampleCount);
-    if ((UINT)Format < 256u && SampleCount <= 32u)
-        InterlockedExchange(&s_msaaCache[Format][SampleCount],
-                            (LONG)(n | TRITON_CACHE_VALID));
-    return n;
+    return 0u;
 }
 /* D3D11 logic ops apply to INTEGER render targets only. Anything else must
  * not carry OUTPUT_MERGER_LOGIC_OP, however enthusiastic the host is. */
@@ -492,6 +177,45 @@ static BOOL tritonFormatIsIntegerRenderTarget(DXGI_FORMAT f)
     case DXGI_FORMAT_R8G8_UINT:         case DXGI_FORMAT_R8G8_SINT:
     case DXGI_FORMAT_R16_UINT:          case DXGI_FORMAT_R16_SINT:
     case DXGI_FORMAT_R8_UINT:           case DXGI_FORMAT_R8_SINT:
+        return TRUE;
+    default:
+        return FALSE;
+    }
+}
+
+static BOOL tritonFormatCarriesDepthMsaa(DXGI_FORMAT f)
+{
+    switch (f) {
+    case DXGI_FORMAT_R32G8X24_TYPELESS:
+    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+    case DXGI_FORMAT_R32_TYPELESS:
+    case DXGI_FORMAT_D32_FLOAT:
+    case DXGI_FORMAT_R24G8_TYPELESS:
+    case DXGI_FORMAT_D24_UNORM_S8_UINT:
+    case DXGI_FORMAT_R16_TYPELESS:
+    case DXGI_FORMAT_D16_UNORM:
+        return TRUE;
+    default:
+        return FALSE;
+    }
+}
+
+static BOOL tritonFormatMayBeNotSupported(DXGI_FORMAT f)
+{
+    switch (f) {
+    case DXGI_FORMAT_A8P8:
+    case DXGI_FORMAT_AI44:
+    case DXGI_FORMAT_AYUV:
+    case DXGI_FORMAT_IA44:
+    case DXGI_FORMAT_NV11:
+    case DXGI_FORMAT_P010:
+    case DXGI_FORMAT_P016:
+    case DXGI_FORMAT_P8:
+    case DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM:
+    case DXGI_FORMAT_Y210:
+    case DXGI_FORMAT_Y216:
+    case DXGI_FORMAT_Y410:
+    case DXGI_FORMAT_Y416:
         return TRUE;
     default:
         return FALSE;
@@ -577,69 +301,90 @@ tritonCheckFormatSupport(D3D10DDI_HDEVICE hDevice, DXGI_FORMAT Format, UINT *pOu
     if (!pD || !pOut) { if (pOut) *pOut = 0; return; }
     *pOut = 0;
     if ((UINT)Format < 256u) {
-        const UINT e = (UINT)s_fmtCache[Format];
-        if (e & TRITON_CACHE_VALID) { *pOut = e & ~TRITON_CACHE_VALID; return; }
+        if (InterlockedCompareExchange(&pD->formatSupportValid[Format],
+                                       0, 0) != 0) {
+            *pOut = (UINT)pD->formatSupportCache[Format];
+            return;
+        }
     }
     UINT s1 = 0;
+    TR_LOG("FORMAT_CAP_STAGE format=%u stage=host_cfs_begin",
+           (unsigned)Format);
     HRESULT cfsHr = ID3D11Device1_CheckFormatSupport(pD->pDev1, Format, &s1);
+    TR_LOG("FORMAT_CAP_STAGE format=%u stage=host_cfs_end hr=0x%08lx host1=0x%08x",
+           (unsigned)Format, (unsigned long)cfsHr, s1);
     if (FAILED(cfsHr)) {
+        /* The DDI permits NOT_SUPPORTED only for this bounded optional/video
+         * format set, and requires it to be the sole bit.  Other host failures
+         * are real DDI errors rather than a capability mask. */
+        if (tritonFormatMayBeNotSupported(Format))
+            *pOut = D3D10_DDI_FORMAT_SUPPORT_NOT_SUPPORTED;
+        else
+            tritonSetError(pD, cfsHr);
         /* Unsupported-format probes are part of normal runtime capability
-         * discovery.  Do not synchronously log one line per rejected format;
-         * the zero answer is the complete contract response. */
+         * discovery.  DIAG=2 records only the first cache-miss query for each
+         * format so client capability decisions can be reconstructed without
+         * restoring per-frame capability-query spam. */
+        TR_LOG("FORMAT_CAP format=%u host_hr=0x%08lx host1=0x%08x "
+               "host2=0x%08x ddi=0x%08x",
+               (unsigned)Format, (unsigned long)cfsHr, 0u, 0u, *pOut);
+        if ((UINT)Format < 256u) {
+            InterlockedExchange(&pD->formatSupportCache[Format],
+                                (LONG)*pOut);
+            InterlockedExchange(&pD->formatSupportValid[Format], 1);
+        }
         return;
     }
     /* FORMAT_SUPPORT2 (typed UAV load/store, OM logic op) has no DDI bit in
      * the minimal set below, so it is queried but not currently translated. */
     UINT s2 = 0;
     D3D11_FEATURE_DATA_FORMAT_SUPPORT2 fs2 = { Format, 0 };
+    TR_LOG("FORMAT_CAP_STAGE format=%u stage=host_support2_begin",
+           (unsigned)Format);
     if (SUCCEEDED(ID3D11Device1_CheckFeatureSupport(pD->pDev1,
             D3D11_FEATURE_FORMAT_SUPPORT2, &fs2, sizeof(fs2))))
         s2 = fs2.OutFormatSupport2;
+    TR_LOG("FORMAT_CAP_STAGE format=%u stage=host_support2_end host2=0x%08x",
+           (unsigned)Format, s2);
     *pOut = tritonTranslateFormatSupport(Format, s1, s2);
 
-    /* Derive MULTISAMPLE_RENDERTARGET from the SAME family-normalized helper
-     * CheckMultisampleQualityLevels answers from, so the support bit and the
-     * quality-level query agree for every format; the helper already reports 0
-     * for shader-resource-only depth/stencil view formats, which are not valid
-     * MSAA targets.  A 4x query is the FL10.1+ gate. */
-    if (tritonMsaaQuality(pD, Format, 4) > 0)
+    /* Preserve an exact colour resource's nested render-target answer,
+     * including a typeless parent when the nested device itself reports it as
+     * render-target + multisample capable. Windows validates the parent and
+     * its first typed child as one cast family during device finalization;
+     * stripping only the parent's DDI MSAA bit makes the first positive child
+     * quality result fail the whole device with 0x887a0020. Depth remains
+     * narrower because the public D3D support bits describe a castable depth
+     * resource family rather than a DDI colour render target. Hardware A/Bs
+     * pin the WDDM2 carrier set precisely: the typeless resource parent and
+     * typed DSV must agree, while read-only depth/stencil view spellings must
+     * not advertise the DDI MSAA-target bit. Preserve the exact nested promise
+     * only on those eight carrier formats. Ordinary colour-capable siblings
+     * remain governed by colorTarget below. This neither scans siblings nor
+     * lifts a capability absent from this format's nested answer. The bundled
+     * backend contract includes 4x, so its local 4x answer is also the
+     * existence gate for the DDI bit. */
+    const BOOL depthResource =
+        tritonFormatCarriesDepthMsaa(Format) &&
+        (s1 & D3D11_FORMAT_SUPPORT_DEPTH_STENCIL) != 0;
+    const BOOL colorTarget =
+        (*pOut & D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET) != 0;
+    if ((s1 & D3D11_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET) != 0 &&
+        (colorTarget || depthResource) &&
+        tritonMsaaQuality(4u) > 0u)
         *pOut |= D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET;
     else
         *pOut &= ~(UINT)D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET;
 
-    /* Only a real target may carry the bit -- a colour RENDERTARGET (DDI mask)
-     * or a depth-stencil target (host support; a depth format carries no colour
-     * bits but its MSAA depth must still be advertised).  A mask whose ONLY bit
-     * is MULTISAMPLE_RENDERTARGET makes the runtime reject the device with
-     * DXGI_ERROR_DRIVER_INTERNAL_ERROR (0x887a0020) at every feature level.
-     *
-     * Family members are already covered by tritonHostRenderTargetable, which
-     * gates the family value on the same host bits.  This is load-bearing for a
-     * standalone format, where tritonNativeMsaaQuality requires only the host's
-     * MULTISAMPLE_RENDERTARGET bit -- not RENDER_TARGET or DEPTH_STENCIL -- and
-     * DXMT's CheckMultisampleQualityLevels answers from a device-wide
-     * sample-count query without consulting the format at all. */
-    {
-        /* WDDM2.0: require a REAL colour render target.  The old rule also
-         * accepted any host DEPTH_STENCIL format, which left formats 19/20/21
-         * advertising ddi=0x9 -- SHADER_SAMPLE|MULTISAMPLE_RENDERTARGET with no
-         * RENDERTARGET bit.  At the WDDM2.x device interface the runtime
-         * rejects the device outright for this family with
-         * DXGI_ERROR_DRIVER_INTERNAL_ERROR: measured 0.1.370 by calling
-         * D3D11CreateDevice directly on the guest -- HARDWARE hr=0x887A0020
-         * while WARP succeeded (hr=0, FL 0xB000) on the same runtime, so the
-         * rejection is ours and specific to what this driver reports.  MSAA
-         * depth is not something this driver can back anyway; report it
-         * nowhere rather than inconsistently. */
-        const BOOL msaaTargetable =
-            (*pOut & D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET) != 0;
-        if (!msaaTargetable)
-            *pOut &= ~(UINT)D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET;
+    if ((UINT)Format < 256u) {
+        InterlockedExchange(&pD->formatSupportCache[Format], (LONG)*pOut);
+        InterlockedExchange(&pD->formatSupportValid[Format], 1);
     }
-
-    if ((UINT)Format < 256u)
-        InterlockedExchange(&s_fmtCache[Format],
-                            (LONG)(*pOut | TRITON_CACHE_VALID));
+    TR_LOG("FORMAT_CAP format=%u host_hr=0x%08lx host1=0x%08x "
+           "host2=0x%08x ddi=0x%08x",
+           (unsigned)Format, (unsigned long)cfsHr, s1, s2, *pOut);
+    TR_LOG("FORMAT_CAP_STAGE format=%u stage=ddi_return",
+           (unsigned)Format);
 }
 
 void APIENTRY
@@ -648,42 +393,35 @@ tritonCheckMultisampleQualityLevels(D3D10DDI_HDEVICE hDevice, DXGI_FORMAT Format
 {
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     if (!pD || !pNumQualityLevels) { if (pNumQualityLevels) *pNumQualityLevels = 0; return; }
-    /* Answer from the same cached mask CheckFormatSupport builds, so quality
-     * and the MULTISAMPLE_RENDERTARGET bit cannot diverge: D3DMetal reports
-     * MSAA quality for R10G10B10_XR_BIAS_A2_UNORM while reporting zero format
-     * support for it, which the runtime rejects with 0x887a0020. */
-    UINT support = 0;
-    tritonCheckFormatSupport(hDevice, Format, &support);
-    if (support & D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET) {
-        *pNumQualityLevels = tritonMsaaQuality(pD, Format, SampleCount);
-    } else if (SampleCount <= 1) {
-        /* 0.1.431: gate 1x on the HOST answer, never on the translated DDI
-         * mask.
-         *
-         * tritonTranslateFormatSupport maps only four DDI bits
-         * (SHADER_SAMPLE / RENDERTARGET / BLENDABLE / VERTEX_BUFFER) and the
-         * DDI has no depth-stencil bit at all, so every depth format --
-         * D24_UNORM_S8_UINT, D32_FLOAT_S8X24_UINT, D16, D32 -- translates to
-         * support == 0.  The old `&& support` term then answered ZERO quality
-         * levels at SampleCount 1, which states "this format cannot be used
-         * even unmultisampled".  Sample count 1 is not multisampling and is
-         * mandatory for any format the device supports at all; reporting 0 is
-         * the contract violation the runtime acts on during device
-         * finalization.  The 0.1.429 fix put this guarantee inside
-         * tritonMsaaQuality, but the runtime reaches THIS branch instead, so
-         * the violation was still live for exactly the depth formats a
-         * compositor needs. */
-        UINT host = 0;
-        *pNumQualityLevels =
-            (pD->pDev1 != NULL &&
-             SUCCEEDED(ID3D11Device1_CheckFormatSupport(pD->pDev1, Format,
-                                                        &host)) &&
-             host != 0u)
-                ? 1u
-                : 0u;
-    } else {
+#if AGX_GPU_DIAG >= 2
+    const LONG diagSequence = InterlockedIncrement(&pD->msaaDiagSequence);
+    if (diagSequence <= 64)
+        TR_LOG("MSAA_CAP sequence=%ld stage=entry format=%u samples=%u",
+               diagSequence, (unsigned)Format, SampleCount);
+#endif
+    if (SampleCount == 1u) {
+        *pNumQualityLevels = 1u;
+    } else if (SampleCount == 0u || SampleCount > 32u) {
         *pNumQualityLevels = 0u;
+    } else if (SampleCount != 2u && SampleCount != 4u && SampleCount != 8u &&
+               SampleCount != 16u && SampleCount != 32u) {
+        *pNumQualityLevels = 0u;
+    } else {
+        /* Answer from the same cached mask CheckFormatSupport builds, so
+         * quality and the MULTISAMPLE_RENDERTARGET bit cannot diverge. */
+        UINT support = 0;
+        tritonCheckFormatSupport(hDevice, Format, &support);
+        if (support & D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET)
+            *pNumQualityLevels = tritonMsaaQuality(SampleCount);
+        else
+            *pNumQualityLevels = 0u;
     }
+#if AGX_GPU_DIAG >= 2
+    if (diagSequence <= 64)
+        TR_LOG("MSAA_CAP sequence=%ld stage=return format=%u samples=%u quality=%u",
+               diagSequence, (unsigned)Format, SampleCount,
+               *pNumQualityLevels);
+#endif
 }
 
 /* CheckCounter* are vendor-specific; no counters exposed. */
@@ -824,9 +562,7 @@ tritonCheckDirectFlipSupport(D3D10DDI_HDEVICE hDev, D3D10DDI_HRESOURCE hRes, D3D
 void APIENTRY
 tritonAssignDebugBinary(D3D10DDI_HDEVICE hDev, D3D10DDI_HSHADER hShader, UINT size, const VOID *pData) {}
 
-/* WDDM 1.3 CheckMultisampleQualityLevels (Flags-aware). The DDI's
- * D3DWDDM1_3DDI_CHECK_MULTISAMPLE_QUALITY_LEVELS_TILED_RESOURCE bit
- * matches D3D11's, so pass through. Falls back without Device3. */
+/* WDDM 1.3 CheckMultisampleQualityLevels (Flags-aware). */
 
 void APIENTRY
 tritonCheckMultisampleQualityLevels_1_3(D3D10DDI_HDEVICE hDevice, DXGI_FORMAT Format,
@@ -835,24 +571,27 @@ tritonCheckMultisampleQualityLevels_1_3(D3D10DDI_HDEVICE hDevice, DXGI_FORMAT Fo
 {
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     if (!pD || !pNumQualityLevels) { if (pNumQualityLevels) *pNumQualityLevels = 0; return; }
+    if (SampleCount == 1u) {
+        *pNumQualityLevels = 1u;
+        return;
+    }
+    if (SampleCount == 0u || SampleCount > 32u) {
+        *pNumQualityLevels = 0u;
+        return;
+    }
+    if (SampleCount != 2u && SampleCount != 4u && SampleCount != 8u &&
+        SampleCount != 16u && SampleCount != 32u) {
+        *pNumQualityLevels = 0u;
+        return;
+    }
     /* The ordinary (Flags == 0) WDDM 1.3 query has the same contract as the
-     * legacy DDI, so route it through the family-normalized 11.x handler.
-     * Going straight to Device3 here would expose the raw per-format host
-     * result and break both the support-vs-quality and the typeless-family
-     * agreement.  Only the Flags-aware tiled-resource variant has semantics
-     * that handler cannot represent, so it keeps the Device3 path. */
+     * legacy DDI, including its exact-format cache. */
     if (Flags == 0) {
         tritonCheckMultisampleQualityLevels(hDevice, Format, SampleCount, pNumQualityLevels);
         return;
     }
-    if (pD->pDev3) {
-        UINT n = 0;
-        HRESULT hr = ID3D11Device3_CheckMultisampleQualityLevels1(
-            pD->pDev3, Format, SampleCount, Flags, &n);
-        *pNumQualityLevels = SUCCEEDED(hr) ? n : 0;
-        return;
-    }
-    TR_STUB("CheckMultisampleQualityLevels_1_3 with Flags (no Device3)");
+    /* Tiled-resource multisampling is optional and not implemented by this
+     * forwarding layer.  Fail closed without recursively querying Device3. */
     *pNumQualityLevels = 0;
 }
 

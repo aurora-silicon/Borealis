@@ -423,6 +423,43 @@ VOID AgxwLoadTunables(PAGXW_ADAPTER Adapter)
      * every plane, so dxgkrnl can consult the flip gate but can never switch
      * a source to MPO flips.  See the field comment in AppleAgxWddm.h for
      * why accepting one is unsafe until MPO-typed vsync reporting exists. */
+    /* ON by default, and this is the app-open blank fix.
+     *
+     * A primary created for a new swapchain is zero-filled, because every
+     * backing pool lease is zeroed. DWM is damage driven and will not compose
+     * into it until the next damage event, which on a static desktop is
+     * seconds away, so publishing it puts a black frame on the panel. That is
+     * the blank, and it ends the moment the user touches anything.
+     *
+     * Seeding copies the frame currently on the panel into the new primary
+     * before it is published, so the transition shows the previous image
+     * instead of black and DWM composes over it when it gets round to it.
+     *
+     * This replaces four attempts at HOLDING the flip instead, every one of
+     * which failed on the same structural point -- holding breaks the dequeue
+     * loop and the worker re-arms immediately, so the hold bound was also the
+     * only spin bound. 0.1.715 (2 s deadline, held=90121) and 0.1.717 (no
+     * bound, held=1138296) spun until completion starved and paging poisoned.
+     * 0.1.740 parked with no bound and dxgkrnl's own present timeout TDR'd the
+     * adapter (held=346 forced=0, FIRMWARE_DOWN count=5). 0.1.747 paced the
+     * park from the vsync tick and HUNG the machine twice, because queueing a
+     * flip worker at 60 Hz in front of locks held for ~40 ms starves the
+     * critical work queue.
+     *
+     * Seeding needs none of that. There is no hold, no timer, no pacing and no
+     * spin: it is one bounded copy on the publish pass. It costs a full-surface
+     * copy per NEW swapchain, not per frame, and if it fails the failure is
+     * counted and publication proceeds exactly as it does today. */
+    value = 1;
+    (VOID)AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject,
+                                 L"AgxwDisplaySeedPolicy", &value);
+    (VOID)InterlockedExchange(&Adapter->TunableDisplaySeedPolicy,
+                              (LONG)value);
+    value = 0;
+    (VOID)AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject,
+                                 L"AgxwDirectFlushPolicy", &value);
+    (VOID)InterlockedExchange(&Adapter->TunableDirectFlushPolicy,
+                              (LONG)value);
     value = 0;
     (VOID)AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject,
                                  L"AgxwMpoAllowFlip", &value);
@@ -551,6 +588,42 @@ VOID AgxwWriteLatestFullStartResult(
          * inherited and halted, and whether the inherited-ACTIVE domains were
          * adopted and power-cycled.  A restart that fails in POWER_DOMAINS is
          * otherwise indistinguishable from a cold-boot hardware fault. */
+        /* Which resource check refused the grant, and what it was handed.
+         * A bare STATUS_DEVICE_CONFIGURATION_ERROR out of the contract stage
+         * names none of a dozen sites, and the devnode is stopped by the time
+         * anyone can ask. */
+        {
+            static const struct {
+                PCWSTR Name;
+                volatile LONG *Value;
+            } ResourceForensics[] = {
+                { L"AgxwResAcqFailureSite", &AgxwResourceAcquireFailureSite },
+                { L"AgxwResAcqInterruptCount",
+                  &AgxwResourceAcquireInterruptCount },
+                { L"AgxwResAcqDisplayInterrupts",
+                  &AgxwResourceAcquireDisplayInterruptCount },
+                { L"AgxwResAcqFirstDisplayVector",
+                  &AgxwResourceAcquireFirstDisplayVector },
+                { L"AgxwResAcqFinalizeResult",
+                  &AgxwResourceAcquireFinalizeResult },
+                { L"AgxwResAcqMemoryCount", &AgxwResourceAcquireMemoryCount },
+                { L"AgxwResAcqDisplayResult",
+                  &AgxwResourceAcquireDisplayResult },
+                { L"AgxwResAcqDisplayDegraded",
+                  &AgxwResourceAcquireDisplayDegraded },
+            };
+            ULONG index;
+
+            for (index = 0; index < RTL_NUMBER_OF(ResourceForensics);
+                 index++) {
+                RtlInitUnicodeString(&stepName, ResourceForensics[index].Name);
+                value = (ULONG)InterlockedCompareExchange(
+                    ResourceForensics[index].Value, 0, 0);
+                (VOID)ZwSetValueKey(key, &stepName, 0, REG_DWORD, &value,
+                                    (ULONG)sizeof(value));
+            }
+        }
+
         RtlInitUnicodeString(&stepName, L"AgxwRestartAscInherited");
         value = (ULONG)InterlockedCompareExchange(&AgxwRestartAscInherited, 0, 0);
         (VOID)ZwSetValueKey(key, &stepName, 0, REG_DWORD, &value, (ULONG)sizeof(value));
@@ -877,14 +950,33 @@ VOID AgxwWriteVaInterlockDiagnostics(
     AGXW_VA_DIAG_DWORD(L"AgxwShadowSyncFailures", AllocationShadowSyncFailures);
     AGXW_VA_DIAG_DWORD(L"AgxwZcLeaf64KValid", ZcLeaf64KValidCount);
     AGXW_VA_DIAG_DWORD(L"AgxwZcLeaf4KValid", ZcLeaf4KValidCount);
+    AGXW_VA_DIAG_DWORD(L"AgxwPagingFailureCount", PagingFailureCount);
+    AGXW_VA_DIAG_DWORD(L"AgxwPagingFailureStatus", PagingFailureStatus);
+    AGXW_VA_DIAG_DWORD(L"AgxwPagingFailureOperation", PagingFailureOperation);
+    AGXW_VA_DIAG_DWORD(L"AgxwPagingFailureDetail", PagingFailureDetail);
+    AGXW_VA_DIAG_DWORD(L"AgxwPagingUpdateFlags", PagingUpdateFlags);
+    AGXW_VA_DIAG_DWORD(L"AgxwPagingUpdateLevel", PagingUpdateLevel);
+    AGXW_VA_DIAG_DWORD(L"AgxwPagingUpdateStartIndex", PagingUpdateStartIndex);
+    AGXW_VA_DIAG_DWORD(L"AgxwPagingUpdateEntryCount", PagingUpdateEntryCount);
+    AGXW_VA_DIAG_DWORD(L"AgxwPagingUpdateHasAllocation",
+                      PagingUpdateAllocationPresent);
+    AGXW_VA_DIAG_DWORD(L"AgxwPagingUpdateMode", PagingUpdateMode);
+    AGXW_VA_DIAG_DWORD(L"AgxwPagingUpdateFirstVaLow", PagingUpdateFirstVaLow);
+    AGXW_VA_DIAG_DWORD(L"AgxwPagingUpdateFirstVaHigh", PagingUpdateFirstVaHigh);
 #undef AGXW_VA_DIAG_DWORD
+    /* Failure-only paging evidence must survive an immediate dxgmms2
+     * bugcheck. ZwSetValueKey alone can remain only in the lazy hive cache. */
+    if (InterlockedCompareExchange(
+            &Adapter->PagingFailureCount, 0, 0) != 0) {
+        (VOID)ZwFlushKey(key);
+    }
     ZwClose(key);
 }
 
 _Use_decl_annotations_
 VOID AgxwVaDiagFlushIfDirty(PAGXW_ADAPTER Adapter)
 {
-    /* This writes roughly forty REG_DWORD values through ZwSetValueKey on
+    /* This writes roughly fifty REG_DWORD values through ZwSetValueKey on
      * every context create.  It is pure telemetry, so it is gated with the
      * rest: AgxwDiagnosticsLevel 0 must not open the registry at all. */
     if (Adapter == NULL || Adapter->PhysicalDeviceObject == NULL ||

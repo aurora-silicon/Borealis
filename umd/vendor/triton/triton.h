@@ -69,6 +69,17 @@ typedef struct TRITON_DEVICE {
     ID3D11DeviceContext3           *pCtx3;
     D3D_FEATURE_LEVEL               FeatureLevel;
 
+    /* Host format capabilities belong to the nested device and can differ
+     * when CreateDevice falls back to another feature level.  Value and
+     * validity are separate so the full 32-bit DDI mask remains representable
+     * (NOT_SUPPORTED itself is bit 31).  Interlocked validity publication
+     * orders the preceding value store for concurrent runtime queries. */
+    volatile LONG                   formatSupportCache[256];
+    volatile LONG                   formatSupportValid[256];
+#if AGX_GPU_DIAG >= 2
+    volatile LONG                   msaaDiagSequence;
+#endif
+
     /* Currently-bound VS and element layout. Used to lazily create the
      * ID3D11InputLayout the first time both are known. Weak refs: the
      * owning TRITON_SHADER / TRITON_ELEMENTLAYOUT may be destroyed while
@@ -101,6 +112,7 @@ typedef struct TRITON_DEVICE {
      * present is then unavailable but rendering still works. */
     HANDLE                                           hKMContext;
     PFNDDXGIDDI_PRESENTCB                            pfnPresentCb;
+    PFNDDXGIDDI_PRESENT_MULTIPLANE_OVERLAYCB         pfnPresentMpoCb;
 
     /* Set once tritonPresentEnsureRuntimeCtx has SUCCESSFULLY issued
      * VIOGPU_CTX_INIT for this device, giving its KMD context a valid virtio
@@ -108,14 +120,12 @@ typedef struct TRITON_DEVICE {
      * escape leaves it clear so the next resource create retries. */
     BOOL                                             RuntimeCtxInited;
 
-    /* Present GPU-done fence: gates the flip on the producing context's
-     * actual GPU completion.  The presentable blob and the host's render
-     * target alias the same shmem across a process boundary, and Metal has
-     * no implicit cross-device sync, so without an explicit fence the
-     * KMD/DWM scans out a half-rendered backbuffer.  Lazily created on
-     * first present; *Disabled if the host stack lacks
-     * ID3D11Device5/ID3D11Fence, in which case present falls back to a bare
-     * Flush. */
+    /* Present fence shared by two synchronization contracts. Redirected
+     * surfaces wait for its GPU-completed value. Direct primaries use the
+     * patched DXVK Signal path only as a queue-submission publication barrier;
+     * KMD's allocation-scoped gpu_dirty interlock waits for real completion.
+     * Lazily created on first present; *Disabled if the host stack lacks
+     * ID3D11Device5/ID3D11Fence, in which case presentation fails closed. */
     ID3D11DeviceContext4           *pCtx4;
     ID3D11Fence                    *pPresentFence;
     UINT64                          presentFenceValue;

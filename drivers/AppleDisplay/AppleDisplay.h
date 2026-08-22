@@ -44,7 +44,7 @@
  * mechanism that makes them move together, not this comment.
  */
 #define APPLE_DISPLAY_EMBEDDED_DDI_INTERFACE_VERSION 0x6003
-#if defined(APPLE_DISPLAY_EMBEDDED_LIBRARY)
+#if defined(APPLE_DISPLAY_EMBEDDED_LIBRARY) || defined(APPLE_AGX_WDDM_H)
 #if defined(DXGKDDI_INTERFACE_VERSION)
 #if DXGKDDI_INTERFACE_VERSION != APPLE_DISPLAY_EMBEDDED_DDI_INTERFACE_VERSION
 #error Embedded AppleDisplay must use the enclosing WDDM 2.1 DDI layout
@@ -259,6 +259,7 @@ typedef struct _APPLE_DISPLAY_DEVICE {
      * was observed for a swap this driver submitted.  Gates the polled
      * completion capability so it is reported as evidence, not as hope. */
     BOOLEAN PolledSwapCompletionProven;
+
 } APPLE_DISPLAY_DEVICE, *PAPPLE_DISPLAY_DEVICE;
 
 #if !defined(APPLE_DISPLAY_EMBEDDED_LIBRARY)
@@ -267,5 +268,14 @@ DRIVER_INITIALIZE DriverEntry;
 
 /* DxgkDdi* prototypes live in AppleDisplay.c only; nothing else links
  * against this module. */
+
+/* Arm or disarm the ISR-owned mailbox handoff. Call with TRUE only once the
+ * owning miniport's interrupt routine will actually forward to
+ * AppleDisplayLibraryInterruptRoutine, and with FALSE before it stops. */
+VOID AppleDisplayLibraryArmIsrRing(const PVOID Context, BOOLEAN Arm);
+
+/* Call from the owning miniport's ISR when an interrupt arrives on a message
+ * other than the GPU doorbell, i.e. when the DCP line really fired. */
+VOID AppleDisplayLibraryObserveIsrDelivery(VOID);
 
 #endif

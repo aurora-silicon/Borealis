@@ -72,6 +72,14 @@
 #define APPLE_SDHOST_FAST_POLL_US 5u
 #define APPLE_SDHOST_FAST_POLL_COUNT 200u
 
+/* A periodic KTIMER is quantized to the Windows clock tick on this target
+ * (~15.6 ms), which caps 512-byte PIO at roughly 32 KiB/s.  Every request gets
+ * an immediate DPC instead.  That DPC waits only long enough to cover the
+ * controller's normal command/data latency; the periodic timer remains the
+ * recovery path for genuinely slow operations. */
+#define APPLE_SDHOST_FAST_POLL_US 5u
+#define APPLE_SDHOST_FAST_POLL_COUNT 200u
+
 /* SDPORT submits one PIO block per StartTransfer request. */
 #define APPLE_SDHOST_PIO_MAX_BLOCK 2048u
 

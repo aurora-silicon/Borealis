@@ -93,7 +93,7 @@ case $winsys in
             build_kind="Honeykrisp D3DKMT ICD diagnostic legacy-render A/B (current transport and safety contracts; pre-0047 render semantics)"
         else
             out_component=honeykrisp-d3dkmt-windows
-            patch_summary="0004 through 0008, 0010 through 0016$patch_0017, 0030 through 0083"
+            patch_summary="0004 through 0008, 0010 through 0016$patch_0017, 0030 through 0090"
             build_kind="Honeykrisp D3DKMT ICD (dxgkrnl; REQUIRES a working AppleAgxWddm miniport)"
         fi
         [[ -f $wddm_core/agxw_contract.h && -f $wddm_core/agxw_contract.c ]] || {
@@ -489,7 +489,58 @@ if [[ $winsys == d3dkmt ]]; then
     # around the context storage this patch extends.
     (cd "$scratch" && git apply \
         "$port/patches/0083-cache-submit-readset-membership.patch")
+    # Empty Vulkan submits carry real timeline dependencies. Use the exact
+    # blobless WDDM SynchronizationOnly context and propagate every transfer
+    # failure instead of returning false VK_SUCCESS to DXVK/D3D11 fences.
+    (cd "$scratch" && git apply \
+        "$port/patches/0084-fix-empty-submit-sync-transfer.patch")
+    # A signal-only empty submit is DXVK's D3D11 fence completion boundary.
+    # Wait for the already-submitted queue timeline and publish its outputs
+    # through the observable CPU fence path; a VM-only GPU context has no DMA
+    # packet whose execution could make its callback pair authoritative.
+    (cd "$scratch" && git apply \
+        "$port/patches/0085-complete-signal-only-empty-submit-on-cpu.patch")
+    # Preserve the last real-submit dependency chain in memory and write one
+    # bounded record only if a signal-only completion finds the queue behind.
+    # This is compiled out below diagnostic level 2.
+    (cd "$scratch" && git apply \
+        "$port/patches/0086-trace-first-queue-timeline-gap.patch")
+    # A D3D11 fence can be attached to a real Vulkan submission rather than a
+    # signal-only empty submit. At diagnostic level 2, wait for that submit's
+    # private retire fence and verify every application output was published.
+    (cd "$scratch" && git apply \
+        "$port/patches/0087-validate-real-submit-output-fences.patch")
+    # Live 0.1.668 disproved the private-retire wait: a client timed out after
+    # all packet outputs were already current, and the diagnostic itself then
+    # poisoned the device. DWM's missing fence never reached this seam. Keep
+    # the passive signal-current history but remove the wait/fail-closed block.
+    (cd "$scratch" && git apply \
+        "$port/patches/0088-remove-real-submit-retire-poison.patch")
+    # Mesa represents a binary signal with API value zero. Publish that output
+    # through the provider's binary epoch operation; timeline_signal(0) is a
+    # no-op and deadlocks vkQueueWaitIdle on the following epoch-one wait.
+    (cd "$scratch" && git apply \
+        "$port/patches/0089-signal-binary-empty-submit-output.patch")
+    # Cached WDDM allocations now have elastic system-memory backing. Restore
+    # the normal Windows UMA heap/budget and stop counting the protected
+    # noncached scanout carveout as general Vulkan capacity.
+    (cd "$scratch" && git apply \
+        "$port/patches/0090-restore-dynamic-UMA-memory-budget.patch")
 fi
+
+# Triton answers the bundled backend's MSAA sample-count mask locally while
+# the outer D3D runtime is finalizing a device. Pin both the physical-device
+# property and the exact image-format rule here so a Mesa update cannot change
+# that cross-layer contract silently.
+for source in \
+    "$scratch/src/asahi/vulkan/hk_physical_device.c" \
+    "$scratch/src/asahi/vulkan/hk_image.c"; do
+    rg -U -q 'VK_SAMPLE_COUNT_1_BIT[[:space:]]*\|[[:space:]]*VK_SAMPLE_COUNT_2_BIT[[:space:]]*\|[[:space:]]*VK_SAMPLE_COUNT_4_BIT' \
+        "$source" || {
+        print -u2 "Honeykrisp MSAA mask changed in $source; update Triton contract"
+        exit 3
+    }
+done
 rg -Fq "join_paths(meson.project_source_root(), 'src/asahi')" \
     "$scratch/src/asahi/libagx/meson.build" || {
     print -u2 "libagx src/asahi include fix was not applied"
@@ -734,6 +785,8 @@ fi
     print "Mesa commit: $mesa_pin"
     print "Architecture: $target ($triple)"
     print "Winsys backend: $winsys"
+    print "GPU diagnostics: $gpu_diag"
+    print "MSAA attachment sample counts: 1,2,4"
     print "Patches: $patch_summary"
     print "KMD UAPI source: drivers/AppleAgxGpu/cores/kmd-uapi-core"
     if [[ $winsys == d3dkmt ]]; then

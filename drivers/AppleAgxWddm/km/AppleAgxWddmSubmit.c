@@ -25,11 +25,6 @@
 #include "agxw_dma_copy.h"
 #include "agxw_submit.h"
 
-#define AGXW_SUBMIT_CMDBUF_TAG 'BSGA'
-#define AGXW_SUBMIT_PREFLIGHT_TAG 'PSGA'
-#define AGXW_SUBMIT_MEMORY_TAG 'MSGA'
-#define AGXW_SUBMIT_TRANSACTION_TAG 'TSGA'
-#define AGXW_SUBMIT_PUBLICATION_TAG 'LSGA'
 #define AGXW_SUBMIT_FENCE_QUEUE_TAG 'FSGA'
 #define AGXW_SUBMIT_PHYSICAL_ADDRESS_LIMIT (UINT64_C(1) << 48)
 #define AGXW_SUBMIT_ASC_RETRY_BUDGET_100NS (200ull * 10ull * 1000ull)
@@ -52,6 +47,12 @@
 /* m1n1 kboot_gpu.c pins nclusters=2 for T6020; agx_initdata.h documents
  * why this is the G14X selector for every M2 Pro bin. */
 #define AGXW_T6020_CLUSTER_COUNT 2u
+/* Mesa's AGX genxml defines one hardware Scissor descriptor as 16 bytes.
+ * The UAPI publishes only the array base, not its allocation extent. */
+#define AGXW_SUBMIT_SCISSOR_DESCRIPTOR_SIZE 16u
+/* Mesa's AGX genxml explicitly says Depth Bias is an unpadded 12-byte
+ * descriptor. The render UAPI likewise carries only the array base. */
+#define AGXW_SUBMIT_DEPTH_BIAS_DESCRIPTOR_SIZE 12u
 
 typedef struct _AGXW_SUBMIT_PUBLICATION {
     PAGXW_ADAPTER Adapter;
@@ -109,6 +110,13 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
 enum agxw_submit_shadow_action {
     AGXW_SUBMIT_SHADOW_SYNC_TO_GPU = 0,
     AGXW_SUBMIT_SHADOW_MARK_GPU_DIRTY = 1,
+};
+
+struct agxw_submit_shadow_perf {
+    uint64_t pages;
+    uint64_t shadow_pages;
+    uint64_t direct_pages;
+    uint64_t unmapped_pages;
 };
 
 /*
@@ -775,6 +783,113 @@ static BOOLEAN AgxwSubmitPlanContainsRender(
  * still executing at the deadline retains its byte-exact firmware barrier;
  * a retired source never leaves a stale barrier referring to a freed slot.
  */
+VOID AgxwSubmitScratchRelease(PAGXW_ADAPTER Adapter)
+{
+    if (Adapter == NULL)
+        return;
+    /* Only ever released at teardown, where no submission can be in flight. */
+    if (Adapter->SubmitScratchCmdbuf != NULL) {
+        ExFreePoolWithTag(Adapter->SubmitScratchCmdbuf,
+                          AGXW_SUBMIT_CMDBUF_TAG);
+        Adapter->SubmitScratchCmdbuf = NULL;
+    }
+    if (Adapter->SubmitScratchPreflight != NULL) {
+        ExFreePoolWithTag(Adapter->SubmitScratchPreflight,
+                          AGXW_SUBMIT_PREFLIGHT_TAG);
+        Adapter->SubmitScratchPreflight = NULL;
+    }
+    if (Adapter->SubmitScratchMemoryPlan != NULL) {
+        ExFreePoolWithTag(Adapter->SubmitScratchMemoryPlan,
+                          AGXW_SUBMIT_MEMORY_TAG);
+        Adapter->SubmitScratchMemoryPlan = NULL;
+    }
+    if (Adapter->SubmitScratchTransaction != NULL) {
+        ExFreePoolWithTag(Adapter->SubmitScratchTransaction,
+                          AGXW_SUBMIT_TRANSACTION_TAG);
+        Adapter->SubmitScratchTransaction = NULL;
+    }
+    if (Adapter->SubmitScratchPublication != NULL) {
+        ExFreePoolWithTag(Adapter->SubmitScratchPublication,
+                          AGXW_SUBMIT_PUBLICATION_TAG);
+        Adapter->SubmitScratchPublication = NULL;
+    }
+    Adapter->SubmitScratchCmdbufBytes = 0u;
+    (VOID)InterlockedExchange(&Adapter->SubmitScratchInUse, 0);
+}
+
+/* One reusable set of the five per-submission buffers. Allocation failure is
+ * not fatal: a NULL member simply leaves every submission on the original pool
+ * path. */
+VOID AgxwSubmitScratchProvision(PAGXW_ADAPTER Adapter)
+{
+    if (Adapter == NULL)
+        return;
+    Adapter->SubmitScratchCmdbufBytes = (SIZE_T)AGXW_WDDM_LARGE_PAGE_SIZE;
+    Adapter->SubmitScratchCmdbuf = ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, Adapter->SubmitScratchCmdbufBytes,
+        AGXW_SUBMIT_CMDBUF_TAG);
+    Adapter->SubmitScratchPreflight = ExAllocatePool2(
+        POOL_FLAG_PAGED, sizeof(struct agxw_submit_preflight),
+        AGXW_SUBMIT_PREFLIGHT_TAG);
+    Adapter->SubmitScratchMemoryPlan = ExAllocatePool2(
+        POOL_FLAG_PAGED, sizeof(struct ntasi_agx_submission_memory_plan),
+        AGXW_SUBMIT_MEMORY_TAG);
+    Adapter->SubmitScratchTransaction = ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, sizeof(struct agxw_submit_transaction),
+        AGXW_SUBMIT_TRANSACTION_TAG);
+    Adapter->SubmitScratchPublication = ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, sizeof(AGXW_SUBMIT_PUBLICATION),
+        AGXW_SUBMIT_PUBLICATION_TAG);
+    if (Adapter->SubmitScratchCmdbuf == NULL ||
+        Adapter->SubmitScratchPreflight == NULL ||
+        Adapter->SubmitScratchMemoryPlan == NULL ||
+        Adapter->SubmitScratchTransaction == NULL ||
+        Adapter->SubmitScratchPublication == NULL) {
+        AgxwSubmitScratchRelease(Adapter);
+    }
+}
+
+
+/* Every blocking wait in the submit DDI goes through here.
+ *
+ * SUBMIT_PERF ticks is QPC wall-clock over the whole DDI, so a 1 ms
+ * KeDelayExecutionThread is indistinguishable in it from 1 ms of real work.
+ * That made "the driver computes too much" and "the driver waits on the
+ * previous submit" the same number, and they have completely different fixes.
+ * Count the sleeps and their elapsed time separately. */
+static VOID AgxwSubmitDelayCounted(
+    _Inout_ PAGXW_ADAPTER Adapter, _In_ PLARGE_INTEGER Delay,
+    _Inout_ volatile LONG64 *Ticks, _Inout_ volatile LONG64 *Sleeps,
+    _In_opt_ PKEVENT Event)
+{
+    LARGE_INTEGER start;
+    BOOLEAN measure = Adapter != NULL &&
+                      AgxwDiagnosticsCountersEnabled(Adapter);
+
+    start.QuadPart = measure ? KeQueryPerformanceCounter(NULL).QuadPart : 0;
+    /* With an event, wake on the completion itself and use Delay only as the
+     * upper bound. KeDelayExecutionThread rounds a 1 ms request up to system
+     * timer granularity -- measured 8.15 ms -- so a pure sleep here waits on a
+     * timer to notice a retirement the firmware doorbell interrupt already
+     * delivered. Callers that sleep while HOLDING DeviceLock must pass NULL:
+     * the signaller needs that same lock, so waiting on the event there would
+     * deadlock rather than merely stall. */
+    if (Event != NULL)
+        (void)KeWaitForSingleObject(
+            Event, Executive, KernelMode, FALSE, Delay);
+    else
+        (void)KeDelayExecutionThread(KernelMode, FALSE, Delay);
+    if (!measure)
+        return;
+    {
+        LARGE_INTEGER end = KeQueryPerformanceCounter(NULL);
+
+        if (end.QuadPart >= start.QuadPart)
+            (void)InterlockedExchangeAdd64(Ticks, end.QuadPart - start.QuadPart);
+    }
+    (void)InterlockedIncrement64(Sleeps);
+}
+
 static NTSTATUS AgxwSubmitWaitForPriorEventsRetirementLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ const DXGKARG_SUBMITCOMMANDVIRTUAL *Submit,
@@ -798,6 +913,13 @@ static NTSTATUS AgxwSubmitWaitForPriorEventsRetirementLocked(
 
     deadline = KeQueryInterruptTime() +
                AGXW_SUBMIT_BARRIER_RETIRE_BUDGET_100NS;
+    /* Recomputed per iteration below to whatever is LEFT of the budget.
+     *
+     * A fixed 1 ms slice made this a poll: wake, re-query, sleep again. With
+     * the retirement event it only needs to be a deadline, so the thread sleeps
+     * exactly once and the firmware doorbell wakes it. The slice also never
+     * meant 1 ms -- KeDelayExecutionThread rounds up to timer granularity, so
+     * it measured 8.15 ms. */
     retry_delay.QuadPart = -AGXW_SUBMIT_BARRIER_RETIRE_DELAY_100NS;
     for (;;) {
         AGXW_SUBMIT_CONTEXT_VIEW refreshed;
@@ -812,6 +934,17 @@ static NTSTATUS AgxwSubmitWaitForPriorEventsRetirementLocked(
             KeQueryInterruptTime() >= deadline)
             return STATUS_SUCCESS;
 
+        /* Clear BEFORE dropping the lock. Retirement requires DeviceLock,
+         * which is still held here, so no signal can be missed in the gap
+         * between the clear and the wait. */
+        (VOID)KeClearEvent(&Adapter->PriorEventRetirementEvent);
+        {
+            ULONGLONG now = KeQueryInterruptTime();
+
+            retry_delay.QuadPart = now >= deadline
+                                       ? 0
+                                       : -(LONGLONG)(deadline - now);
+        }
         ExReleasePushLockExclusive(&Adapter->DeviceLock);
         KeLeaveCriticalRegion();
         /* The hardware poll timer can fire while its dxgkrnl DPC remains
@@ -821,7 +954,11 @@ static NTSTATUS AgxwSubmitWaitForPriorEventsRetirementLocked(
          * has been reserved or published yet, so the drain can only retire
          * prior owned submissions. */
         drain_status = AgxwCompletionDrainApplicationRing(Adapter);
-        (void)KeDelayExecutionThread(KernelMode, FALSE, &retry_delay);
+        AgxwSubmitDelayCounted(
+            Adapter, &retry_delay,
+            &Adapter->SubmitPerfBarrierWaitTicks,
+            &Adapter->SubmitPerfBarrierWaitSleeps,
+            &Adapter->PriorEventRetirementEvent);
         KeEnterCriticalRegion();
         ExAcquirePushLockExclusive(&Adapter->DeviceLock);
 
@@ -975,7 +1112,7 @@ static VOID AgxwSubmitDiagStore64(
     (void)InterlockedExchange(High, (LONG)(uint32_t)(Value >> 32));
 }
 
-static VOID AgxwSubmitDiagRecordFullscreenRender(
+static LONG AgxwSubmitDiagRecordFullscreenRender(
     _Inout_ PAGXW_ADAPTER Adapter, uint32_t SubmitGeneration,
     uint32_t Width, uint32_t Height, uint64_t TargetDva,
     uint64_t TargetPa, int WalkStatus)
@@ -990,7 +1127,7 @@ static VOID AgxwSubmitDiagRecordFullscreenRender(
     }
     event = &Adapter->FullscreenRenderEvents[
         ((uint32_t)serial - 1u) % AGXW_SCANOUT_EVENT_RING_COUNT];
-    event->serial = 0u;
+    RtlZeroMemory(event, sizeof(*event));
     event->submit_generation = SubmitGeneration;
     event->width = Width;
     event->height = Height;
@@ -1001,6 +1138,7 @@ static VOID AgxwSubmitDiagRecordFullscreenRender(
     event->walk_status = WalkStatus;
     KeMemoryBarrier();
     (void)InterlockedExchange((volatile LONG *)&event->serial, serial);
+    return serial;
 }
 
 /* Name the GPU VA that failed a submission-validation UAT walk.  Sticky-first:
@@ -1062,7 +1200,10 @@ static VOID AgxwSubmitDiagDdiEnter(
 }
 
 static VOID AgxwSubmitDiagDdiFinish(
-    _Inout_opt_ PAGXW_ADAPTER Adapter, LONG Stage, NTSTATUS Status)
+    _Inout_opt_ PAGXW_ADAPTER Adapter,
+    _In_opt_ const DXGKARG_SUBMITCOMMANDVIRTUAL *Submit,
+    uint32_t VmId, uint32_t OwnerPid, uint64_t PlanVa,
+    LONG Stage, NTSTATUS Status)
 {
     /* A zero entry count means this callback is completing a paging packet;
      * leave the sticky user-submit record untouched.  It is also what a gated
@@ -1085,8 +1226,33 @@ static VOID AgxwSubmitDiagDdiFinish(
      * and never recovers is indistinguishable from a single late failure when
      * only the last one is kept, and the two have opposite diagnoses. */
     if (InterlockedIncrement(&Adapter->SubmitDiagDdiFailureCount) == 1) {
+        uint64_t context = Submit != NULL ?
+            (uint64_t)(ULONG_PTR)Submit->hContext : 0u;
+        uint64_t fence = Submit != NULL ?
+            (uint64_t)Submit->SubmissionFenceId : 0u;
+
         (void)InterlockedExchange(
             &Adapter->SubmitDiagDdiFirstFailureStatus, (LONG)Status);
+        (void)InterlockedExchange(
+            &Adapter->SubmitDiagDdiFirstFailureEntry,
+            InterlockedCompareExchange(
+                &Adapter->SubmitDiagDdiEntryCount, 0, 0));
+        (void)InterlockedExchange(
+            &Adapter->SubmitDiagDdiFirstFailurePid,
+            (LONG)(ULONG_PTR)PsGetCurrentProcessId());
+        AgxwSubmitDiagStore64(
+            &Adapter->SubmitDiagDdiFirstFailureContextLow,
+            &Adapter->SubmitDiagDdiFirstFailureContextHigh, context);
+        AgxwSubmitDiagStore64(
+            &Adapter->SubmitDiagDdiFirstFailureFenceLow,
+            &Adapter->SubmitDiagDdiFirstFailureFenceHigh, fence);
+        (void)InterlockedExchange(
+            &Adapter->SubmitDiagDdiFirstFailureVm, (LONG)VmId);
+        (void)InterlockedExchange(
+            &Adapter->SubmitDiagDdiFirstFailureOwnerPid, (LONG)OwnerPid);
+        AgxwSubmitDiagStore64(
+            &Adapter->SubmitDiagDdiFirstFailurePlanVaLow,
+            &Adapter->SubmitDiagDdiFirstFailurePlanVaHigh, PlanVa);
         KeMemoryBarrier();
         (void)InterlockedExchange(
             &Adapter->SubmitDiagDdiFirstFailureStage, Stage);
@@ -1580,13 +1746,21 @@ static VOID AgxwSubmitDiagCaptureComputeMaterializedLocked(
  * adapter allocation scan: DWM commonly has dozens of live allocations from
  * several processes, and copying all of them on every submission both moved
  * gigabytes and allowed unrelated GPU output to be copied over CPU pages. */
-static NTSTATUS AgxwSubmitApplyShadowRangeLocked(
+static NTSTATUS AgxwSubmitApplyShadowRangePolicyLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ const struct agxw_dma_copy_source *Source,
     uint64_t GpuVa, uint64_t Length,
-    enum agxw_submit_shadow_action Action)
+    enum agxw_submit_shadow_action Action,
+    BOOLEAN SkipUnmapped,
+    _Inout_opt_ struct agxw_submit_shadow_perf *Perf,
+    _Inout_opt_ PAGXW_DIRECT_FLUSH_RUN FlushRun)
 {
     const uint64_t page_mask = NTASI_AGX_UAT_PAGE_SIZE - 1u;
+    struct ntasi_agx_uat_walk_cache walk_cache;
+    /* Open run of consecutive shadow pages awaiting one batched copy. */
+    AGXW_ALLOCATION *run_owner = NULL;
+    SIZE_T run_first = 0u;
+    SIZE_T run_pages = 0u;
     uint64_t first;
     uint64_t end;
     uint64_t current;
@@ -1610,15 +1784,43 @@ static NTSTATUS AgxwSubmitApplyShadowRangeLocked(
          AGXW_VM_KERNEL_CARVEOUT_BASE < end))
         return STATUS_ACCESS_VIOLATION;
     first = GpuVa & ~page_mask;
+    /* One walk cache for the whole range.
+     *
+     * Every page in this range resolves through the same TTBAT, L1 and L2
+     * entries until it crosses an L3 window, so the uncached walk was paying
+     * four physical reads per page to re-derive three constants. Measured on a
+     * live desktop: 9,909 pages walked per submit across 135 ranges, so about
+     * 39,600 reads where roughly 10,000 will do.
+     *
+     * This caches the L3 table base only. Every page still reads its own leaf
+     * entry, so nothing about the result is inferred, and the cache is
+     * invalidated by any change of context, TTBAT base or L3 window. DeviceLock
+     * is held across the whole read-set sync, which is what makes the tables
+     * stable for its lifetime. */
+    RtlZeroMemory(&walk_cache, sizeof(walk_cache));
     for (current = first; current < end;) {
         uint64_t physical = 0u;
         uint64_t leaf = 0u;
         NTSTATUS status;
-        int walk_status = ntasi_agx_uat_walk(
+        int walk_status = ntasi_agx_uat_walk_cached(
             &ntasi_agx_uat_params_g13g14, Source->read64,
             Source->context, Source->ttbat_physical, Source->vm_id,
-            current, &physical, &leaf);
+            current, &walk_cache, &physical, &leaf);
 
+        if (walk_status == NTASI_AGX_UAT_ERR_UNMAPPED && SkipUnmapped) {
+            if (Perf != NULL) {
+                Perf->pages++;
+                Perf->unmapped_pages++;
+            }
+            if (AgxwDiagnosticsCountersEnabled(Adapter)) {
+                (VOID)InterlockedIncrement(
+                    &Adapter->SubmitDiagAdvisoryUnmappedCount);
+            }
+            if (current > UINT64_MAX - NTASI_AGX_UAT_PAGE_SIZE)
+                return STATUS_INTEGER_OVERFLOW;
+            current += NTASI_AGX_UAT_PAGE_SIZE;
+            continue;
+        }
         if (walk_status != NTASI_AGX_UAT_OK) {
             AgxwSubmitDiagNoteWalkFailure(
                 Adapter, AGXW_SUBMIT_WALK_SITE_SHADOW_SYNC, Source->vm_id, current);
@@ -1626,15 +1828,92 @@ static NTSTATUS AgxwSubmitApplyShadowRangeLocked(
         }
         if ((ntasi_agx_uat_perm_gpu(leaf) & NTASI_AGX_UAT_PERM_R) == 0u)
             return STATUS_ACCESS_DENIED;
-        status = Action == AGXW_SUBMIT_SHADOW_SYNC_TO_GPU
-                     ? AgxwSyncAllocationShadowPhysicalForGpuLocked(
-                           Adapter, physical)
-                     : AgxwMarkAllocationShadowPhysicalGpuDirtyLocked(
-                           Adapter, physical);
+        if (Perf != NULL)
+            Perf->pages++;
+        if (Action == AGXW_SUBMIT_SHADOW_SYNC_TO_GPU) {
+            AGXW_ALLOCATION *owner = NULL;
+            SIZE_T owner_page = 0u;
+
+            /* Group consecutive pages of one allocation and copy the group
+             * through a SINGLE mapping.
+             *
+             * Page-at-a-time was costing a map and an unmap per 16 KiB, and
+             * MmUnmapReservedMapping is a multi-CPU TLB shootdown. Measured
+             * on a live desktop, this sync touches ~2,237 shadow pages per
+             * submit, so that was ~2,237 shootdowns per submit, each IPI-ing
+             * every processor. Runs are flushed as soon as the allocation or
+             * the page index stops being consecutive, so nothing is deferred
+             * past the point the per-page path would have done it. */
+            status = AgxwLookupAllocationShadowPhysicalLocked(
+                Adapter, physical, &owner, &owner_page);
+            if (NT_SUCCESS(status)) {
+                if (run_owner == owner &&
+                    run_pages != 0u &&
+                    owner_page == run_first + run_pages) {
+                    run_pages++;
+                } else {
+                    if (run_pages != 0u) {
+                        status = AgxwSyncAllocationShadowRunForGpuLocked(
+                            Adapter, run_owner, run_first, run_pages);
+                        if (!NT_SUCCESS(status))
+                            return status;
+                    }
+                    run_owner = owner;
+                    run_first = owner_page;
+                    run_pages = 1u;
+                }
+                if (Perf != NULL)
+                    Perf->shadow_pages++;
+                if (current > UINT64_MAX - NTASI_AGX_UAT_PAGE_SIZE)
+                    return STATUS_INTEGER_OVERFLOW;
+                current += NTASI_AGX_UAT_PAGE_SIZE;
+                continue;
+            }
+            /* Not a shadow page: close any open run before classifying it. */
+            if (run_pages != 0u) {
+                NTSTATUS run_status =
+                    AgxwSyncAllocationShadowRunForGpuLocked(
+                        Adapter, run_owner, run_first, run_pages);
+
+                run_owner = NULL;
+                run_pages = 0u;
+                if (!NT_SUCCESS(run_status))
+                    return run_status;
+            }
+        } else {
+            status = AgxwMarkAllocationShadowPhysicalGpuDirtyLocked(
+                Adapter, physical);
+        }
         if (status == STATUS_NOT_FOUND) {
-            status = AgxwFlushDirectPhysicalForDeviceLocked(
-                Adapter, physical & ~page_mask,
-                Action == AGXW_SUBMIT_SHADOW_MARK_GPU_DIRTY);
+            if (Perf != NULL)
+                Perf->direct_pages++;
+            /* With a staged run the clean is deferred to the end of the walk,
+             * which costs one mapping per run instead of one per page.  No GPU
+             * work can start in between: DeviceLock is held across the whole
+             * read-set sync and the firmware is not kicked until well after
+             * it returns. */
+            /* Prefer the submit-scoped run when this caller brought none:
+             * the plan and attachment passes run inside the same submit as
+             * the declared read set, under the same DeviceLock, and cleaning
+             * one page at a time there costs a TLB shootdown per page. */
+            if (FlushRun == NULL)
+                FlushRun = Adapter->SubmitDirectFlushRun;
+            if (FlushRun == NULL) {
+                status = AgxwFlushDirectPhysicalForDeviceLocked(
+                    Adapter, physical & ~page_mask,
+                    Action == AGXW_SUBMIT_SHADOW_MARK_GPU_DIRTY);
+            } else if (InterlockedCompareExchange(
+                           &Adapter->TunableDirectFlushPolicy, 0, 0) != 0) {
+                /* Experiment only, off by default. The page is still walked,
+                 * classified and counted; only the clean is skipped, and only
+                 * for the whole-device advisory read set. */
+                status = STATUS_SUCCESS;
+            } else {
+                status = AgxwDirectFlushRunAdd(
+                    Adapter, FlushRun, physical & ~page_mask);
+            }
+        } else if (NT_SUCCESS(status) && Perf != NULL) {
+            Perf->shadow_pages++;
         }
         if (!NT_SUCCESS(status))
             return status;
@@ -1642,7 +1921,27 @@ static NTSTATUS AgxwSubmitApplyShadowRangeLocked(
             return STATUS_INTEGER_OVERFLOW;
         current += NTASI_AGX_UAT_PAGE_SIZE;
     }
+    /* Flush the run the range ended on. Error paths above return without
+     * flushing on purpose: they fail the whole submit, so pages they did not
+     * sync are pages no GPU work will read. */
+    if (run_pages != 0u) {
+        NTSTATUS run_status = AgxwSyncAllocationShadowRunForGpuLocked(
+            Adapter, run_owner, run_first, run_pages);
+
+        if (!NT_SUCCESS(run_status))
+            return run_status;
+    }
     return STATUS_SUCCESS;
+}
+
+static NTSTATUS AgxwSubmitApplyShadowRangeLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ const struct agxw_dma_copy_source *Source,
+    uint64_t GpuVa, uint64_t Length,
+    enum agxw_submit_shadow_action Action)
+{
+    return AgxwSubmitApplyShadowRangePolicyLocked(
+        Adapter, Source, GpuVa, Length, Action, FALSE, NULL, NULL);
 }
 
 /* The declared read set is a WHOLE-DEVICE advisory set: the UMD walks its
@@ -1664,19 +1963,12 @@ static NTSTATUS AgxwSubmitApplyAdvisoryShadowRangeLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ const struct agxw_dma_copy_source *Source,
     uint64_t GpuVa, uint64_t Length,
-    enum agxw_submit_shadow_action Action)
+    enum agxw_submit_shadow_action Action,
+    _Inout_opt_ struct agxw_submit_shadow_perf *Perf,
+    _Inout_opt_ PAGXW_DIRECT_FLUSH_RUN FlushRun)
 {
-    NTSTATUS status = AgxwSubmitApplyShadowRangeLocked(
-        Adapter, Source, GpuVa, Length, Action);
-
-    if (status == STATUS_CONFLICTING_ADDRESSES) {
-        if (AgxwDiagnosticsCountersEnabled(Adapter)) {
-            (VOID)InterlockedIncrement(
-                &Adapter->SubmitDiagAdvisoryUnmappedCount);
-        }
-        return STATUS_SUCCESS;
-    }
-    return status;
+    return AgxwSubmitApplyShadowRangePolicyLocked(
+        Adapter, Source, GpuVa, Length, Action, TRUE, Perf, FlushRun);
 }
 
 /* Shadow-sync a range derived from the USC exec window.
@@ -1741,11 +2033,14 @@ static NTSTATUS AgxwSubmitApplyAttachmentSetLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ const struct agxw_dma_copy_source *Source,
     _In_ const struct ntasi_agx_submit_attachment_set *Set,
-    enum agxw_submit_shadow_action Action)
+    enum agxw_submit_shadow_action Action,
+    uint32_t CommandIndex, uint32_t SetIndex,
+    _Out_ LONG *FailureStage, _Out_ uint64_t *FailureVa)
 {
     uint32_t index;
 
-    if (Set == NULL || Set->count > NTASI_AGX_SUBMIT_MAX_ATTACHMENTS)
+    if (Set == NULL || Set->count > NTASI_AGX_SUBMIT_MAX_ATTACHMENTS ||
+        FailureStage == NULL || FailureVa == NULL)
         return STATUS_INVALID_PARAMETER;
     for (index = 0u; index < Set->count; index++) {
         uint64_t length = (uint64_t)Set->items[index].cache_lines << 7;
@@ -1753,6 +2048,9 @@ static NTSTATUS AgxwSubmitApplyAttachmentSetLocked(
 
         if (length == 0u)
             continue;
+        *FailureStage = (LONG)(1200u + CommandIndex * 100u +
+                               SetIndex * 20u + index);
+        *FailureVa = Set->items[index].address;
         status = AgxwSubmitApplyShadowRangeLocked(
             Adapter, Source, Set->items[index].address, length, Action);
         if (!NT_SUCCESS(status))
@@ -1769,11 +2067,13 @@ static NTSTATUS AgxwSubmitSyncPlanForGpuLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ const struct agxw_dma_copy_source *Source,
     _In_ const AGXW_SUBMIT_CONTEXT_VIEW *View,
-    _In_ const struct ntasi_agx_submit_plan *Plan)
+    _In_ const struct ntasi_agx_submit_plan *Plan,
+    _Out_ LONG *FailureStage, _Out_ uint64_t *FailureVa)
 {
     uint32_t index;
 
-    if (View == NULL || Plan == NULL)
+    if (View == NULL || Plan == NULL || FailureStage == NULL ||
+        FailureVa == NULL)
         return STATUS_INVALID_PARAMETER;
     for (index = 0u; index < Plan->hardware_command_count; index++) {
         const struct ntasi_agx_submit_hw_command *command =
@@ -1783,7 +2083,8 @@ static NTSTATUS AgxwSubmitSyncPlanForGpuLocked(
         for (set_index = 0u; set_index < 2u; set_index++) {
             NTSTATUS status = AgxwSubmitApplyAttachmentSetLocked(
                 Adapter, Source, &command->attachments[set_index],
-                AGXW_SUBMIT_SHADOW_SYNC_TO_GPU);
+                AGXW_SUBMIT_SHADOW_SYNC_TO_GPU, index, set_index,
+                FailureStage, FailureVa);
             if (!NT_SUCCESS(status))
                 return status;
         }
@@ -1798,17 +2099,23 @@ static NTSTATUS AgxwSubmitSyncPlanForGpuLocked(
                 return STATUS_INVALID_PARAMETER;
             stream_length = compute->cdm_ctrl_stream_end -
                             compute->cdm_ctrl_stream_base;
+            *FailureStage = (LONG)(1300u + index * 100u + 1u);
+            *FailureVa = compute->cdm_ctrl_stream_base;
             status = AgxwSubmitApplyShadowRangeLocked(
                 Adapter, Source, compute->cdm_ctrl_stream_base,
                 stream_length, AGXW_SUBMIT_SHADOW_SYNC_TO_GPU);
             if (!NT_SUCCESS(status))
                 return status;
+            *FailureStage = (LONG)(1300u + index * 100u + 2u);
+            *FailureVa = compute->sampler_heap;
             status = AgxwSubmitApplyOptionalShadowRangeLocked(
                 Adapter, Source, compute->sampler_heap,
                 NTASI_AGX_UAT_PAGE_SIZE,
                 AGXW_SUBMIT_SHADOW_SYNC_TO_GPU);
             if (!NT_SUCCESS(status))
                 return status;
+            *FailureStage = (LONG)(1300u + index * 100u + 3u);
+            *FailureVa = compute->helper.data;
             status = AgxwSubmitApplyOptionalShadowRangeLocked(
                 Adapter, Source, compute->helper.data,
                 NTASI_AGX_UAT_PAGE_SIZE,
@@ -1824,6 +2131,8 @@ static NTSTATUS AgxwSubmitSyncPlanForGpuLocked(
                 BOOLEAN helper_skipped;
 
                 helper = View->UscExecBase + compute->helper.binary;
+                *FailureStage = (LONG)(1300u + index * 100u + 4u);
+                *FailureVa = helper;
                 status = AgxwSubmitApplyUscShadowRangeLocked(
                     Adapter, Source, helper, NTASI_AGX_UAT_PAGE_SIZE,
                     AGXW_SUBMIT_SHADOW_SYNC_TO_GPU, &helper_skipped);
@@ -1833,18 +2142,23 @@ static NTSTATUS AgxwSubmitSyncPlanForGpuLocked(
         } else if (command->cmd_type == NTASI_KMD_UAPI_CMD_RENDER) {
             const struct ntasi_kmd_uapi_cmd_render *render =
                 &command->payload.render;
-            const uint64_t addresses[] = {
-                render->vdm_ctrl_stream_base,
-                render->vertex_helper.data,
-                render->fragment_helper.data,
-                render->isp_scissor_base,
-                render->isp_dbias_base,
-                render->isp_oclqry_base,
-                render->depth.base,
-                render->depth.comp_base,
-                render->stencil.base,
-                render->stencil.comp_base,
-                render->sampler_heap,
+            const struct {
+                uint64_t Address;
+                uint64_t Length;
+            } ranges[] = {
+                { render->vdm_ctrl_stream_base, NTASI_AGX_UAT_PAGE_SIZE },
+                { render->vertex_helper.data, NTASI_AGX_UAT_PAGE_SIZE },
+                { render->fragment_helper.data, NTASI_AGX_UAT_PAGE_SIZE },
+                { render->isp_scissor_base,
+                  AGXW_SUBMIT_SCISSOR_DESCRIPTOR_SIZE },
+                { render->isp_dbias_base,
+                  AGXW_SUBMIT_DEPTH_BIAS_DESCRIPTOR_SIZE },
+                { render->isp_oclqry_base, NTASI_AGX_UAT_PAGE_SIZE },
+                { render->depth.base, NTASI_AGX_UAT_PAGE_SIZE },
+                { render->depth.comp_base, NTASI_AGX_UAT_PAGE_SIZE },
+                { render->stencil.base, NTASI_AGX_UAT_PAGE_SIZE },
+                { render->stencil.comp_base, NTASI_AGX_UAT_PAGE_SIZE },
+                { render->sampler_heap, NTASI_AGX_UAT_PAGE_SIZE },
             };
             const uint32_t usc_offsets[] = {
                 render->vertex_helper.binary,
@@ -1857,12 +2171,17 @@ static NTSTATUS AgxwSubmitSyncPlanForGpuLocked(
             uint32_t address_index;
 
             for (address_index = 0u;
-                 address_index < RTL_NUMBER_OF(addresses);
+                 address_index < RTL_NUMBER_OF(ranges);
                  address_index++) {
-                NTSTATUS status =
+                NTSTATUS status;
+
+                *FailureStage = (LONG)(1400u + index * 100u +
+                                       address_index);
+                *FailureVa = ranges[address_index].Address;
+                status =
                     AgxwSubmitApplyOptionalShadowRangeLocked(
-                        Adapter, Source, addresses[address_index],
-                        NTASI_AGX_UAT_PAGE_SIZE,
+                        Adapter, Source, ranges[address_index].Address,
+                        ranges[address_index].Length,
                         AGXW_SUBMIT_SHADOW_SYNC_TO_GPU);
                 if (!NT_SUCCESS(status))
                     return status;
@@ -1881,6 +2200,9 @@ static NTSTATUS AgxwSubmitSyncPlanForGpuLocked(
                 BOOLEAN usc_skipped;
 
                 usc = View->UscExecBase + usc_offsets[address_index];
+                *FailureStage = (LONG)(1500u + index * 100u +
+                                       address_index);
+                *FailureVa = usc;
                 status = AgxwSubmitApplyUscShadowRangeLocked(
                     Adapter, Source, usc, NTASI_AGX_UAT_PAGE_SIZE,
                     AGXW_SUBMIT_SHADOW_SYNC_TO_GPU, &usc_skipped);
@@ -2144,10 +2466,12 @@ static NTSTATUS AgxwSubmitRetainWritebackRangeLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ const struct agxw_dma_copy_source *Source,
     _Inout_ PAGXW_SUBMIT_BACKING Backing,
-    uint64_t GpuVa, uint64_t Length)
+    uint64_t GpuVa, uint64_t Length,
+    _Inout_opt_ uint64_t *VisitedPages)
 {
     const uint64_t page_mask = NTASI_AGX_UAT_PAGE_SIZE - 1u;
     uint64_t end;
+    struct ntasi_agx_uat_walk_cache walk_cache;
     uint64_t current;
 
     if (Adapter == NULL || Source == NULL || Backing == NULL ||
@@ -2159,15 +2483,23 @@ static NTSTATUS AgxwSubmitRetainWritebackRangeLocked(
                      AGXW_VM_KERNEL_CARVEOUT_SIZE &&
          AGXW_VM_KERNEL_CARVEOUT_BASE < end))
         return STATUS_ACCESS_VIOLATION;
+    /* Same L3 window sharing as the sync pass: without this the retain
+     * pass re-walked every page of the declared set at four physical
+     * reads each, which is the cost the sync pass had already been
+     * taught to avoid. */
+    RtlZeroMemory(&walk_cache, sizeof(walk_cache));
     current = GpuVa & ~page_mask;
     while (current < end) {
         uint64_t physical = 0u;
         uint64_t leaf = 0u;
         NTSTATUS status;
-        int walk_status = ntasi_agx_uat_walk(
+        int walk_status = ntasi_agx_uat_walk_cached(
             &ntasi_agx_uat_params_g13g14, Source->read64,
             Source->context, Source->ttbat_physical, Source->vm_id,
-            current, &physical, &leaf);
+            current, &walk_cache, &physical, &leaf);
+
+        if (VisitedPages != NULL)
+            (*VisitedPages)++;
 
         if (walk_status != NTASI_AGX_UAT_OK) {
             AgxwSubmitDiagNoteWalkFailure(
@@ -2196,7 +2528,16 @@ static NTSTATUS AgxwSubmitRetainAttachmentsWritebackLocked(
     _In_ const struct ntasi_agx_submit_plan *Plan,
     _Inout_ PAGXW_SUBMIT_BACKING Backing)
 {
+    LARGE_INTEGER start;
+    BOOLEAN measure;
+    uint64_t visited_pages = 0u;
     uint32_t command_index;
+    NTSTATUS result = STATUS_SUCCESS;
+
+    if (Adapter == NULL || Source == NULL || Plan == NULL || Backing == NULL)
+        return STATUS_INVALID_PARAMETER;
+    measure = AgxwDiagnosticsCountersEnabled(Adapter);
+    start.QuadPart = measure ? KeQueryPerformanceCounter(NULL).QuadPart : 0;
 
     for (command_index = 0u;
          command_index < Plan->hardware_command_count; command_index++) {
@@ -2210,8 +2551,10 @@ static NTSTATUS AgxwSubmitRetainAttachmentsWritebackLocked(
             /* drm_asahi_attachment is explicitly the shader write set; its
              * flags are MBZ, not an unspecified access mode. Conservatively
              * retain every named page until this token completes. */
-            if (set->count > NTASI_AGX_SUBMIT_MAX_ATTACHMENTS)
-                return STATUS_INVALID_PARAMETER;
+            if (set->count > NTASI_AGX_SUBMIT_MAX_ATTACHMENTS) {
+                result = STATUS_INVALID_PARAMETER;
+                goto finish;
+            }
             for (attachment_index = 0u;
                  attachment_index < set->count; attachment_index++) {
                 uint64_t length =
@@ -2222,13 +2565,29 @@ static NTSTATUS AgxwSubmitRetainAttachmentsWritebackLocked(
                     continue;
                 status = AgxwSubmitRetainWritebackRangeLocked(
                     Adapter, Source, Backing,
-                    set->items[attachment_index].address, length);
-                if (!NT_SUCCESS(status))
-                    return status;
+                    set->items[attachment_index].address, length,
+                    measure ? &visited_pages : NULL);
+                if (!NT_SUCCESS(status)) {
+                    result = status;
+                    goto finish;
+                }
             }
         }
     }
-    return STATUS_SUCCESS;
+finish:
+    if (measure) {
+        LARGE_INTEGER end = KeQueryPerformanceCounter(NULL);
+
+        (void)InterlockedIncrement64(&Adapter->SubmitPerfWriteRetainCalls);
+        (void)InterlockedExchangeAdd64(
+            &Adapter->SubmitPerfWriteRetainPages, (LONG64)visited_pages);
+        if (end.QuadPart >= start.QuadPart) {
+            (void)InterlockedExchangeAdd64(
+                &Adapter->SubmitPerfWriteRetainTicks,
+                end.QuadPart - start.QuadPart);
+        }
+    }
+    return result;
 }
 
 static NTSTATUS AgxwSubmitSyncDeclaredReadSetLocked(
@@ -2237,8 +2596,14 @@ static NTSTATUS AgxwSubmitSyncDeclaredReadSetLocked(
     _In_ const struct agxw_submit_private *Private)
 {
     const struct agxw_submit_read_range *ranges;
+    struct agxw_submit_shadow_perf perf;
+    AGXW_DIRECT_FLUSH_RUN flush_run;
+    LARGE_INTEGER start;
+    BOOLEAN measure;
+    uint64_t bytes = 0u;
     uint32_t read_range_count;
     uint32_t index;
+    NTSTATUS result = STATUS_SUCCESS;
 
     if (Adapter == NULL || Source == NULL || Private == NULL)
         return STATUS_INVALID_PARAMETER;
@@ -2251,25 +2616,78 @@ static NTSTATUS AgxwSubmitSyncDeclaredReadSetLocked(
         read_range_count > AGXW_MAX_READ_RANGES_PER_SUBMIT ||
         (read_range_count != 0u && ranges == NULL))
         return STATUS_INVALID_PARAMETER;
+    measure = AgxwDiagnosticsCountersEnabled(Adapter);
+    RtlZeroMemory(&perf, sizeof(perf));
+    /* One staged run for the WHOLE declared set, not one per range.  The set
+     * is the entire live BO table, so per-range runs would still take one
+     * mapping per ~66 pages; one run takes one per 512. */
+    AgxwDirectFlushRunBegin(Adapter, &flush_run, FALSE);
+    start.QuadPart = measure ? KeQueryPerformanceCounter(NULL).QuadPart : 0;
     for (index = 0u; index < read_range_count; index++) {
-        NTSTATUS status = AgxwSubmitApplyAdvisoryShadowRangeLocked(
-            Adapter, Source, ranges[index].gpu_va,
-            ranges[index].length, AGXW_SUBMIT_SHADOW_SYNC_TO_GPU);
+        NTSTATUS status;
 
-        if (!NT_SUCCESS(status))
-            return status;
+        if ((uint64_t)MAXLONGLONG - bytes < ranges[index].length)
+            bytes = (uint64_t)MAXLONGLONG;
+        else
+            bytes += ranges[index].length;
+        status = AgxwSubmitApplyAdvisoryShadowRangeLocked(
+            Adapter, Source, ranges[index].gpu_va,
+            ranges[index].length, AGXW_SUBMIT_SHADOW_SYNC_TO_GPU,
+            measure ? &perf : NULL, &flush_run);
+
+        if (!NT_SUCCESS(status)) {
+            result = status;
+            break;
+        }
     }
-    return STATUS_SUCCESS;
+    /* Publish the tail even on failure: pages already staged were cleaned for
+     * the device by contract, and leaving them unpublished would silently drop
+     * maintenance the walk promised. */
+    {
+        NTSTATUS flush_status =
+            AgxwDirectFlushRunFinish(Adapter, &flush_run);
+
+        if (NT_SUCCESS(result) && !NT_SUCCESS(flush_status))
+            result = flush_status;
+    }
+    if (measure) {
+        LARGE_INTEGER end = KeQueryPerformanceCounter(NULL);
+
+        (void)InterlockedIncrement64(&Adapter->SubmitPerfReadSetCalls);
+        (void)InterlockedExchangeAdd64(
+            &Adapter->SubmitPerfReadSetRanges, read_range_count);
+        (void)InterlockedExchangeAdd64(
+            &Adapter->SubmitPerfReadSetBytes, (LONG64)bytes);
+        (void)InterlockedExchangeAdd64(
+            &Adapter->SubmitPerfReadSetPages, (LONG64)perf.pages);
+        (void)InterlockedExchangeAdd64(
+            &Adapter->SubmitPerfReadSetShadowPages,
+            (LONG64)perf.shadow_pages);
+        (void)InterlockedExchangeAdd64(
+            &Adapter->SubmitPerfReadSetDirectPages,
+            (LONG64)perf.direct_pages);
+        (void)InterlockedExchangeAdd64(
+            &Adapter->SubmitPerfReadSetUnmappedPages,
+            (LONG64)perf.unmapped_pages);
+        if (end.QuadPart >= start.QuadPart) {
+            (void)InterlockedExchangeAdd64(
+                &Adapter->SubmitPerfReadSetTicks,
+                end.QuadPart - start.QuadPart);
+        }
+    }
+    return result;
 }
 
 static NTSTATUS AgxwSubmitRetainReadRangeLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ const struct agxw_dma_copy_source *Source,
     _Inout_ PAGXW_SUBMIT_BACKING Backing,
-    uint64_t GpuVa, uint64_t Length)
+    uint64_t GpuVa, uint64_t Length,
+    _Inout_opt_ uint64_t *VisitedPages)
 {
     const uint64_t page_mask = NTASI_AGX_UAT_PAGE_SIZE - 1u;
     uint64_t end;
+    struct ntasi_agx_uat_walk_cache walk_cache;
     uint64_t current;
 
     if (Adapter == NULL || Source == NULL || Backing == NULL ||
@@ -2281,16 +2699,42 @@ static NTSTATUS AgxwSubmitRetainReadRangeLocked(
                      AGXW_VM_KERNEL_CARVEOUT_SIZE &&
          AGXW_VM_KERNEL_CARVEOUT_BASE < end))
         return STATUS_ACCESS_VIOLATION;
+    /* Same L3 window sharing as the sync pass: without this the retain
+     * pass re-walked every page of the declared set at four physical
+     * reads each, which is the cost the sync pass had already been
+     * taught to avoid. */
+    RtlZeroMemory(&walk_cache, sizeof(walk_cache));
     current = GpuVa & ~page_mask;
     while (current < end) {
         uint64_t physical = 0u;
         uint64_t leaf = 0u;
         NTSTATUS status;
-        int walk_status = ntasi_agx_uat_walk(
+        int walk_status = ntasi_agx_uat_walk_cached(
             &ntasi_agx_uat_params_g13g14, Source->read64,
             Source->context, Source->ttbat_physical, Source->vm_id,
-            current, &physical, &leaf);
+            current, &walk_cache, &physical, &leaf);
 
+        if (VisitedPages != NULL)
+            (*VisitedPages)++;
+
+        if (walk_status == NTASI_AGX_UAT_ERR_UNMAPPED) {
+            /* The UMD read declaration is a conservative whole-device
+             * coherency census, not the command's validated fetch set.  A BO
+             * may be retired after that census and before this callback.  We
+             * hold DeviceLock here, so an unmapped leaf is a stable snapshot:
+             * there is no page for firmware to read and no lifetime to retain.
+             * Keep walking because a stale range can straddle other mappings.
+             * Command-stream and attachment addresses remain fail-closed in
+             * their strict validators. */
+            if (AgxwDiagnosticsCountersEnabled(Adapter)) {
+                (VOID)InterlockedIncrement(
+                    &Adapter->SubmitDiagAdvisoryUnmappedCount);
+            }
+            if (current > UINT64_MAX - NTASI_AGX_UAT_PAGE_SIZE)
+                return STATUS_INTEGER_OVERFLOW;
+            current += NTASI_AGX_UAT_PAGE_SIZE;
+            continue;
+        }
         if (walk_status != NTASI_AGX_UAT_OK) {
             AgxwSubmitDiagNoteWalkFailure(
                 Adapter, AGXW_SUBMIT_WALK_SITE_RETAIN_READ, Source->vm_id, current);
@@ -2316,8 +2760,12 @@ static NTSTATUS AgxwSubmitRetainDeclaredReadSetLocked(
     _Inout_ PAGXW_SUBMIT_BACKING Backing)
 {
     const struct agxw_submit_read_range *ranges;
+    LARGE_INTEGER start;
+    BOOLEAN measure;
+    uint64_t visited_pages = 0u;
     uint32_t read_range_count;
     uint32_t index;
+    NTSTATUS result = STATUS_SUCCESS;
 
     if (Adapter == NULL || Source == NULL || Private == NULL ||
         Backing == NULL)
@@ -2327,15 +2775,31 @@ static NTSTATUS AgxwSubmitRetainDeclaredReadSetLocked(
         return STATUS_SUCCESS;
     read_range_count = agxw_submit_private_read_range_count(Private);
     ranges = agxw_submit_private_read_ranges(Private);
+    measure = AgxwDiagnosticsCountersEnabled(Adapter);
+    start.QuadPart = measure ? KeQueryPerformanceCounter(NULL).QuadPart : 0;
     for (index = 0u; index < read_range_count; index++) {
         NTSTATUS status = AgxwSubmitRetainReadRangeLocked(
             Adapter, Source, Backing, ranges[index].gpu_va,
-            ranges[index].length);
+            ranges[index].length, measure ? &visited_pages : NULL);
 
-        if (!NT_SUCCESS(status))
-            return status;
+        if (!NT_SUCCESS(status)) {
+            result = status;
+            break;
+        }
     }
-    return STATUS_SUCCESS;
+    if (measure) {
+        LARGE_INTEGER end = KeQueryPerformanceCounter(NULL);
+
+        (void)InterlockedIncrement64(&Adapter->SubmitPerfReadRetainCalls);
+        (void)InterlockedExchangeAdd64(
+            &Adapter->SubmitPerfReadRetainPages, (LONG64)visited_pages);
+        if (end.QuadPart >= start.QuadPart) {
+            (void)InterlockedExchangeAdd64(
+                &Adapter->SubmitPerfReadRetainTicks,
+                end.QuadPart - start.QuadPart);
+        }
+    }
+    return result;
 }
 
 static VOID AgxwSubmitCountAttachmentWriteSet(
@@ -2923,7 +3387,7 @@ static VOID AgxwSubmitDiagCaptureRenderMaterializedLocked(
     _In_ const AGXW_SUBMIT_CONTEXT_VIEW *View,
     _In_ const struct ntasi_agx_submit_plan *Plan,
     _In_ const struct ntasi_agx_submission_memory_plan *Memory,
-    _In_ const AGXW_SUBMIT_BACKING *Backing,
+    _Inout_ PAGXW_SUBMIT_BACKING Backing,
     _In_ const struct agxw_submit_transaction *Transaction,
     uint64_t SchedulerFence, uint32_t InitPredictionValid,
     uint32_t InitPredicted, uint64_t ActualInitMask)
@@ -3403,13 +3867,20 @@ static VOID AgxwSubmitDiagCaptureRenderMaterializedLocked(
             (void)InterlockedExchange(
                 &Adapter->FullscreenRenderTargetWalkStatus,
                 (LONG)target_walk);
-            AgxwSubmitDiagRecordFullscreenRender(
-                Adapter,
-                (uint32_t)InterlockedCompareExchange(
-                    &Adapter->SubmitDiagGeneration, 0, 0),
-                render->width_px, render->height_px, eot_pbe_target,
-                target_walk == NTASI_AGX_UAT_OK ? target_physical : 0u,
-                target_walk);
+            {
+                LONG render_serial = AgxwSubmitDiagRecordFullscreenRender(
+                    Adapter,
+                    (uint32_t)InterlockedCompareExchange(
+                        &Adapter->SubmitDiagGeneration, 0, 0),
+                    render->width_px, render->height_px, eot_pbe_target,
+                    target_walk == NTASI_AGX_UAT_OK ? target_physical : 0u,
+                    target_walk);
+
+                if (target_walk == NTASI_AGX_UAT_OK) {
+                    AgxwQueueSubmitBackingSetFullscreenDiagnosticLocked(
+                        Backing, (uint32_t)render_serial, target_physical);
+                }
+            }
         }
     }
     {
@@ -4009,6 +4480,12 @@ static NTSTATUS AgxwSubmitCddPresentPacket(
                            &record->State, AGXW_CDD_DMA_STATE_FAILED,
                            AGXW_CDD_DMA_STATE_BUILT) ==
                            AGXW_CDD_DMA_STATE_BUILT) {
+                /* Windows uses this bounded copy as a transition after it
+                 * withdraws a direct primary.  The executor now preflights
+                 * the shape, uses a small number of large aperture batches,
+                 * and drops work that exceeds its mapping or time budget;
+                 * admit the packet so Windows can establish the next direct
+                 * presentation chain without reviving the per-row path. */
                 execute_record = TRUE;
             }
         }
@@ -4016,7 +4493,7 @@ static NTSTATUS AgxwSubmitCddPresentPacket(
          * token dxgmms2 emits after a failed Present build.  Retire it exactly
          * as before -- returning INVALID_PARAMETER here is an immediate
          * VIDEO_SCHEDULER_INTERNAL_ERROR (0x119/arg1=2). */
-        if (!record_terminal && !execute_record &&
+        if (!record_terminal && !execute_record && !failure_recorded &&
             Submit->DmaBufferSize == 0u) {
             record_packet = FALSE;
             rollover_packet = TRUE;
@@ -4533,7 +5010,7 @@ static VOID AgxwSubmitFenceDependencyFree(
         return;
     size = FIELD_OFFSET(AGXW_FENCE_DEPENDENCY_SUBMIT, PrivateData) +
            (SIZE_T)Record->Submit.DmaBufferPrivateDataSize;
-    RtlSecureZeroMemory(Record, size);
+    RtlZeroMemory(Record, size);
     ExFreePoolWithTag(Record, AGXW_SUBMIT_FENCE_QUEUE_TAG);
 }
 
@@ -4784,7 +5261,11 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
     CONST HANDLE hAdapter,
     CONST DXGKARG_SUBMITCOMMANDVIRTUAL *pSubmitCommand)
 {
+    AGXW_DIRECT_FLUSH_RUN submit_flush_run;
+    BOOLEAN submit_flush_run_open = FALSE;
+    NTSTATUS plan_sync_status = STATUS_SUCCESS;
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
+    BOOLEAN scratch_owned = FALSE;
     struct agxw_submit_preflight *preflight = NULL;
     struct ntasi_agx_submission_memory_plan *memory = NULL;
     struct agxw_submit_transaction *transaction = NULL;
@@ -4803,6 +5284,7 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
     uint32_t scene_slot[NTASI_AGX_SUBMIT_MAX_HW_COMMANDS];
     bool prior_events[2] = { false, false };
     uint64_t failure_va = 0u;
+    uint64_t diag_plan_failure_va = 0u;
     uint64_t scene_mask = 0u;
     uint64_t rebind_mask = 0u;
     uint64_t actual_init_mask = 0u;
@@ -4827,7 +5309,11 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
     BOOLEAN fallback_gate_fault = FALSE;
     BOOLEAN need_init_buffer = FALSE;
     BOOLEAN tvb_grew = FALSE;
+    BOOLEAN perf_measure = FALSE;
+    LARGE_INTEGER perf_start;
     LONG diag_stage = 1;
+    uint32_t diag_vm_id = UINT32_MAX;
+    uint32_t diag_owner_pid = 0u;
     NTSTATUS status;
     int result;
 
@@ -4840,7 +5326,8 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
             (void)InterlockedExchange(&adapter->CompletionPoisoned, 1);
             (void)InterlockedExchange(&adapter->MailboxPoisoned, 1);
         }
-        AgxwSubmitDiagDdiFinish(adapter, 101, status);
+        AgxwSubmitDiagDdiFinish(
+            adapter, pSubmitCommand, UINT32_MAX, 0u, 0u, 101, status);
         return STATUS_SUCCESS;
     }
     status = AgxwSubmitSchedulerPacket(
@@ -4855,29 +5342,61 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
             (void)InterlockedExchange(&adapter->MailboxPoisoned, 1);
         }
         if (pSubmitCommand == NULL || !pSubmitCommand->Flags.Paging)
-            AgxwSubmitDiagDdiFinish(adapter, 2, status);
+            AgxwSubmitDiagDdiFinish(
+                adapter, pSubmitCommand, UINT32_MAX, 0u, 0u, 2, status);
         return STATUS_SUCCESS;
     }
     status = AgxwSubmitArgumentsValidate(adapter, pSubmitCommand);
     if (!NT_SUCCESS(status)) {
-        AgxwSubmitDiagDdiFinish(adapter, 3, status);
+        AgxwSubmitDiagDdiFinish(
+            adapter, pSubmitCommand, UINT32_MAX, 0u, 0u, 3, status);
         return STATUS_INVALID_PARAMETER;
     }
+    perf_measure = AgxwDiagnosticsCountersEnabled(adapter);
+    perf_start.QuadPart = perf_measure ?
+        KeQueryPerformanceCounter(NULL).QuadPart : 0;
     diag_stage = 4;
     cmdbuf_capacity = pSubmitCommand->DmaBufferSize -
                       sizeof(struct agxw_dma_header);
-    cmdbuf = (uint8_t *)ExAllocatePool2(
-        POOL_FLAG_NON_PAGED, cmdbuf_capacity, AGXW_SUBMIT_CMDBUF_TAG);
-    preflight = (struct agxw_submit_preflight *)ExAllocatePool2(
-        POOL_FLAG_PAGED, sizeof(*preflight), AGXW_SUBMIT_PREFLIGHT_TAG);
-    memory = (struct ntasi_agx_submission_memory_plan *)ExAllocatePool2(
-        POOL_FLAG_PAGED, sizeof(*memory), AGXW_SUBMIT_MEMORY_TAG);
-    transaction = (struct agxw_submit_transaction *)ExAllocatePool2(
-        POOL_FLAG_NON_PAGED, sizeof(*transaction),
-        AGXW_SUBMIT_TRANSACTION_TAG);
-    publication = (PAGXW_SUBMIT_PUBLICATION)ExAllocatePool2(
-        POOL_FLAG_NON_PAGED, sizeof(*publication),
-        AGXW_SUBMIT_PUBLICATION_TAG);
+    /* Claim the preallocated scratch if it is free and large enough,
+     * otherwise allocate exactly as before. The CAS is not a lock: a losing
+     * caller takes the old path rather than waiting, so concurrent submissions
+     * never serialize on it. */
+    if (adapter->SubmitScratchCmdbuf != NULL &&
+        cmdbuf_capacity <= adapter->SubmitScratchCmdbufBytes &&
+        InterlockedCompareExchange(&adapter->SubmitScratchInUse, 1, 0) == 0) {
+        scratch_owned = TRUE;
+        cmdbuf = (uint8_t *)adapter->SubmitScratchCmdbuf;
+        preflight = (struct agxw_submit_preflight *)
+            adapter->SubmitScratchPreflight;
+        memory = (struct ntasi_agx_submission_memory_plan *)
+            adapter->SubmitScratchMemoryPlan;
+        transaction = (struct agxw_submit_transaction *)
+            adapter->SubmitScratchTransaction;
+        publication =
+            (PAGXW_SUBMIT_PUBLICATION)adapter->SubmitScratchPublication;
+        /* Reused, so this replaces the zeroing ExAllocatePool2 used to do. */
+        RtlZeroMemory(cmdbuf, cmdbuf_capacity);
+        RtlZeroMemory(preflight, sizeof(*preflight));
+        RtlZeroMemory(memory, sizeof(*memory));
+        RtlZeroMemory(transaction, sizeof(*transaction));
+        RtlZeroMemory(publication, sizeof(*publication));
+        (void)InterlockedIncrement64(&adapter->SubmitScratchHitCount);
+    } else {
+        (void)InterlockedIncrement64(&adapter->SubmitScratchMissCount);
+        cmdbuf = (uint8_t *)ExAllocatePool2(
+            POOL_FLAG_NON_PAGED, cmdbuf_capacity, AGXW_SUBMIT_CMDBUF_TAG);
+        preflight = (struct agxw_submit_preflight *)ExAllocatePool2(
+            POOL_FLAG_PAGED, sizeof(*preflight), AGXW_SUBMIT_PREFLIGHT_TAG);
+        memory = (struct ntasi_agx_submission_memory_plan *)ExAllocatePool2(
+            POOL_FLAG_PAGED, sizeof(*memory), AGXW_SUBMIT_MEMORY_TAG);
+        transaction = (struct agxw_submit_transaction *)ExAllocatePool2(
+            POOL_FLAG_NON_PAGED, sizeof(*transaction),
+            AGXW_SUBMIT_TRANSACTION_TAG);
+        publication = (PAGXW_SUBMIT_PUBLICATION)ExAllocatePool2(
+            POOL_FLAG_NON_PAGED, sizeof(*publication),
+            AGXW_SUBMIT_PUBLICATION_TAG);
+    }
     if (cmdbuf == NULL || preflight == NULL || memory == NULL ||
         transaction == NULL || publication == NULL) {
         status = STATUS_INSUFFICIENT_RESOURCES;
@@ -4891,8 +5410,9 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
     RtlZeroMemory(&header, sizeof(header));
     RtlZeroMemory(&memory_options, sizeof(memory_options));
     RtlZeroMemory(reserve_command_count, sizeof(reserve_command_count));
-    RtlZeroMemory(transaction, sizeof(*transaction));
-    RtlZeroMemory(publication, sizeof(*publication));
+    /* transaction and publication are NOT re-zeroed here: ExAllocatePool2
+     * zeroes on allocation by contract, and they were allocated a few lines
+     * above. That was about 48 KiB of redundant memset per submit. */
     {
         uint32_t index;
 
@@ -4924,6 +5444,13 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
         pSubmitCommand->hContext, adapter, &view);
     if (!NT_SUCCESS(status))
         goto unlock;
+    diag_vm_id = view.VmId;
+    device = adapter->UserDevices[view.VmId];
+    if (device != NULL && device->Magic == AGXW_DEVICE_MAGIC &&
+        device->Adapter == adapter) {
+        diag_owner_pid = (uint32_t)(ULONG_PTR)AgxwProcessOwnerPidLocked(
+            adapter, device->KmdProcess);
+    }
     diag_stage = 7;
     if (adapter->ResourceInventory.ranges[
             NTASI_AGX_RESOURCE_TTBS].start == 0u ||
@@ -5052,14 +5579,47 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
             goto unlock;
         }
     }
+    diag_stage = 1001;
+    /* One staged clean for the WHOLE submit, covering the declared read set
+     * and the plan/attachment passes that follow it. Without this the plan
+     * pass re-cleaned the same physical pages one at a time, at a multi-CPU
+     * TLB shootdown each. */
+    AgxwDirectFlushRunBegin(adapter, &submit_flush_run, FALSE);
+    adapter->SubmitDirectFlushRun = &submit_flush_run;
+    submit_flush_run_open = TRUE;
     status = AgxwSubmitSyncDeclaredReadSetLocked(
         adapter, &source, submit_private);
     if (!NT_SUCCESS(status))
         goto unlock;
-    status = AgxwSubmitSyncPlanForGpuLocked(
-        adapter, &source, &view, &preflight->plan);
+    diag_stage = 1002;
+    plan_sync_status = AgxwSubmitSyncPlanForGpuLocked(
+        adapter, &source, &view, &preflight->plan,
+        &diag_stage, &diag_plan_failure_va);
+    /* Publish the submit's staged cleans HERE, before anything can kick
+     * firmware.
+     *
+     * This is the rule the declared read set already states: no GPU work may
+     * start between staging a clean and publishing it. Publishing at the
+     * unlock label instead put the cleans AFTER the command was published and
+     * the firmware kicked, so the GPU could read pages whose maintenance had
+     * not landed. Measured on 0.1.742: PAGING_DIAG poison=1, FIRMWARE_DOWN
+     * count=5 out of the TDR in-place recovery path, device lost, and DWM back
+     * on WARP.
+     *
+     * Published on the failure path too: pages already staged were cleaned for
+     * the device by contract, and dropping them would silently discard
+     * maintenance the walk promised. */
+    {
+        NTSTATUS flush_status =
+            AgxwDirectFlushRunFinish(adapter, &submit_flush_run);
+
+        adapter->SubmitDirectFlushRun = NULL;
+        submit_flush_run_open = FALSE;
+        status = NT_SUCCESS(plan_sync_status) ? flush_status : plan_sync_status;
+    }
     if (!NT_SUCCESS(status))
         goto unlock;
+    diag_stage = 1003;
     status = AgxwSubmitSyncComputeExecutablesLocked(
         adapter, &source, &view, &preflight->plan);
     if (!NT_SUCCESS(status))
@@ -5159,6 +5719,29 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
     (void)InterlockedIncrement(&adapter->SubmissionPublicationInFlight);
     publication_in_flight = TRUE;
     diag_stage = 12;
+    /* Shed prior-submission barriers whose source has provably already
+     * terminated.
+     *
+     * This machinery -- the snapshot, the terminal receipts published by the
+     * completion path, the proof core in core/agxw_barrier_elision.c and its
+     * whole diagnostics surface -- was built end to end and then never called.
+     * It had zero callers in the tree, so every submission carried a firmware
+     * barrier on the previous one whether or not that one had already retired,
+     * and the driver serialized itself behind work the GPU had finished.
+     *
+     * It is safe to call unconditionally because it fails closed: a barrier is
+     * dropped only when the source pipe identity matches AND the terminal
+     * receipt matches token, scheduler fence, queue id, queue generation, pipe
+     * and target stamp exactly. Every other case returns a named reason and
+     * leaves the barrier in place, so an unproven source keeps its ordering.
+     *
+     * It runs after the plan is built and before the reservation, which is the
+     * only window where the plan is final and nothing has been published yet.
+     * The retirement wait above still bounds the racing case the .243 run
+     * found; this only removes the barriers that wait would have proven
+     * redundant anyway. */
+    AgxwQueueElideRedundantPriorBarriersLocked(
+        adapter, view.ContextId, view.QueueGeneration, &preflight->plan);
     status = AgxwQueueSubmitTransactionReserveLocked(
         adapter, &view, &preflight->plan, reserve_command_count,
         transaction);
@@ -5306,7 +5889,8 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
             adapter, &source, submit_private);
         if (NT_SUCCESS(status))
             status = AgxwSubmitSyncPlanForGpuLocked(
-                adapter, &source, &view, &preflight->plan);
+                adapter, &source, &view, &preflight->plan,
+                &diag_stage, &diag_plan_failure_va);
         if (NT_SUCCESS(status)) {
             diag_stage = 21;
             status = AgxwSubmitSyncComputeExecutablesLocked(
@@ -5430,8 +6014,10 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
                 break;
             if (KeQueryInterruptTime() >= deadline)
                 break;
-            (void)KeDelayExecutionThread(
-                KernelMode, FALSE, &retry_delay);
+            AgxwSubmitDelayCounted(
+                adapter, &retry_delay,
+                &adapter->SubmitPerfTransportWaitTicks,
+                &adapter->SubmitPerfTransportWaitSleeps, NULL);
         }
         if (!NT_SUCCESS(status))
             goto unlock;
@@ -5564,8 +6150,10 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
                 break;
             if (KeQueryInterruptTime() >= deadline)
                 break;
-            (void)KeDelayExecutionThread(
-                KernelMode, FALSE, &retry_delay);
+            AgxwSubmitDelayCounted(
+                adapter, &retry_delay,
+                &adapter->SubmitPerfTransportWaitTicks,
+                &adapter->SubmitPerfTransportWaitSleeps, NULL);
         }
         if (terminal_faulted) {
             ddi_success = TRUE;
@@ -5592,6 +6180,19 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
         }
     }
 unlock:
+    /* Publish the submit's staged cleans before anything can kick firmware.
+     * Publishing on the failure path too is deliberate: pages already staged
+     * were cleaned for the device by contract, and leaving them unpublished
+     * would silently drop maintenance the walk promised. */
+    if (submit_flush_run_open) {
+        NTSTATUS flush_status =
+            AgxwDirectFlushRunFinish(adapter, &submit_flush_run);
+
+        adapter->SubmitDirectFlushRun = NULL;
+        submit_flush_run_open = FALSE;
+        if (NT_SUCCESS(status) && !NT_SUCCESS(flush_status))
+            status = flush_status;
+    }
     if (ddi_success && queue_published && owner_published &&
         AgxwDiagnosticsCountersEnabled(adapter))
         (void)InterlockedExchange(&adapter->SubmitDiagPhase, 3);
@@ -5692,32 +6293,69 @@ unlock:
     ExReleasePushLockExclusive(&adapter->DeviceLock);
     KeLeaveCriticalRegion();
 out:
-    if (publication != NULL) {
-        RtlSecureZeroMemory(publication, sizeof(*publication));
-        ExFreePoolWithTag(publication, AGXW_SUBMIT_PUBLICATION_TAG);
+    /* Scrub before free with RtlZeroMemory, not RtlSecureZeroMemory.
+     *
+     * These five buffers total roughly 210 KiB per submit (64 KiB cmdbuf plus
+     * the preflight, memory-plan, transaction and publication structures), and
+     * the secure variant lowers to a byte-at-a-time volatile loop on this
+     * target -- measured and disassembled by this driver in
+     * AgxwBackingPoolLeaseLocked. Paying that on every submission is the single
+     * most expensive thing left on the teardown path.
+     *
+     * Nothing is weakened. Every consumer in this driver takes its pool memory
+     * from ExAllocatePool2, which zeroes on allocation by contract, so the
+     * scrub already protects nothing the allocator does not guarantee; it is
+     * kept purely as hygiene against a legacy non-zeroing allocator elsewhere
+     * in the system, and hygiene does not justify an order of magnitude. */
+    if (scratch_owned) {
+        /* Released, not freed, and deliberately NOT scrubbed here: the next
+         * claimant zeroes what it takes, so scrubbing now would zero the same
+         * 210 KiB twice per submission. Nothing outside this DDI can observe
+         * the buffers between release and the next claim. */
+        KeMemoryBarrier();
+        (void)InterlockedExchange(&adapter->SubmitScratchInUse, 0);
+    } else {
+        if (publication != NULL) {
+            RtlZeroMemory(publication, sizeof(*publication));
+            ExFreePoolWithTag(publication, AGXW_SUBMIT_PUBLICATION_TAG);
+        }
+        if (transaction != NULL) {
+            RtlZeroMemory(transaction, sizeof(*transaction));
+            ExFreePoolWithTag(transaction, AGXW_SUBMIT_TRANSACTION_TAG);
+        }
+        if (memory != NULL) {
+            RtlZeroMemory(memory, sizeof(*memory));
+            ExFreePoolWithTag(memory, AGXW_SUBMIT_MEMORY_TAG);
+        }
+        if (preflight != NULL) {
+            RtlZeroMemory(preflight, sizeof(*preflight));
+            ExFreePoolWithTag(preflight, AGXW_SUBMIT_PREFLIGHT_TAG);
+        }
+        if (cmdbuf != NULL) {
+            RtlZeroMemory(cmdbuf, cmdbuf_capacity);
+            ExFreePoolWithTag(cmdbuf, AGXW_SUBMIT_CMDBUF_TAG);
+        }
     }
-    if (transaction != NULL) {
-        RtlSecureZeroMemory(transaction, sizeof(*transaction));
-        ExFreePoolWithTag(transaction, AGXW_SUBMIT_TRANSACTION_TAG);
-    }
-    if (memory != NULL) {
-        RtlSecureZeroMemory(memory, sizeof(*memory));
-        ExFreePoolWithTag(memory, AGXW_SUBMIT_MEMORY_TAG);
-    }
-    if (preflight != NULL) {
-        RtlSecureZeroMemory(preflight, sizeof(*preflight));
-        ExFreePoolWithTag(preflight, AGXW_SUBMIT_PREFLIGHT_TAG);
-    }
-    if (cmdbuf != NULL) {
-        RtlSecureZeroMemory(cmdbuf, cmdbuf_capacity);
-        ExFreePoolWithTag(cmdbuf, AGXW_SUBMIT_CMDBUF_TAG);
+    if (perf_measure) {
+        LARGE_INTEGER perf_end = KeQueryPerformanceCounter(NULL);
+
+        (void)InterlockedIncrement64(&adapter->SubmitPerfCalls);
+        if (perf_end.QuadPart >= perf_start.QuadPart) {
+            (void)InterlockedExchangeAdd64(
+                &adapter->SubmitPerfTicks,
+                perf_end.QuadPart - perf_start.QuadPart);
+        }
     }
     if (ddi_success)
     {
-        AgxwSubmitDiagDdiFinish(adapter, 100, STATUS_SUCCESS);
+        AgxwSubmitDiagDdiFinish(
+            adapter, pSubmitCommand, diag_vm_id, diag_owner_pid,
+            0u, 100, STATUS_SUCCESS);
         return STATUS_SUCCESS;
     }
-    AgxwSubmitDiagDdiFinish(adapter, diag_stage, status);
+    AgxwSubmitDiagDdiFinish(
+        adapter, pSubmitCommand, diag_vm_id, diag_owner_pid,
+        diag_plan_failure_va, diag_stage, status);
     return STATUS_INVALID_PARAMETER;
 }
 

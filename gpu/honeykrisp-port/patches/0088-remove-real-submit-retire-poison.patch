@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aurora Silicon <gpu@aurora.local>
+Date: Fri, 21 Aug 2026 02:06:00 -0400
+Subject: [PATCH] hk: remove disproven real-submit retire poison
+
+Live 0.1.668 triggered the 0087 private-retire timeout in an unrelated client
+even though every logical output in the same signal packet had already reached
+its requested value. The diagnostic then falsely marked that device lost and
+removed its redirected surface. DWM's actual blocked direct fence produced no
+0087 record at all because it never reached Honeykrisp's real-submit boundary.
+
+Remove the intrusive wait and device-loss action. Keep the useful, passive
+signal-current values added to the existing first-wins submission history.
+---
+ src/asahi/lib/agx_device_d3dkmt.c | 51 ---------------------------------------
+ 1 file changed, 51 deletions(-)
+
+diff --git a/src/asahi/lib/agx_device_d3dkmt.c b/src/asahi/lib/agx_device_d3dkmt.c
+--- a/src/asahi/lib/agx_device_d3dkmt.c
++++ b/src/asahi/lib/agx_device_d3dkmt.c
+@@ -1947,57 +1947,6 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
+    if (ws->diag_submits[diag_slot].sequence == diag_sequence)
+       ws->diag_submits[diag_slot].callback_mask |= 4u;
+    simple_mtx_unlock(&ws->lock);
+-
+-   /* A submission with more than the mandatory queue-timeline output carries
+-    * an externally observable completion boundary (for example a D3D11
+-    * fence).  In full diagnostic builds, wait for the same context's retire
+-    * point and then prove every output in the preceding signal packet became
+-    * visible.  Render-only submits retain their asynchronous path. */
+-   if (n_out > 1) {
+-      const volatile uint64_t *retire_current[1] = {ctx->fence_cpu};
+-      const uint64_t retire_wanted[1] = {retire};
+-      uint32_t gap_handle = 0;
+-      uint64_t gap_wanted = 0;
+-      uint64_t gap_current = 0;
+-
+-      if (ctx->fence_cpu == NULL ||
+-          agx_d3dkmt_poll_cpu_fences(retire_current, retire_wanted, 1, false,
+-                                     2000, NULL) != 0) {
+-         const struct drm_asahi_sync *last = &syncs[n_in + n_out - 1];
+-         gap_handle = last->handle;
+-         gap_wanted = signal_values[n_out - 1];
+-         simple_mtx_lock(&ws->lock);
+-         struct agx_d3dkmt_sync *s =
+-            agx_d3dkmt_sync_table_get(&ws->syncs, last->handle);
+-         if (s != NULL)
+-            gap_current = agx_d3dkmt_sync_current(s);
+-         simple_mtx_unlock(&ws->lock);
+-      } else {
+-         simple_mtx_lock(&ws->lock);
+-         for (uint32_t i = 0; i < n_out; ++i) {
+-            const struct drm_asahi_sync *src = &syncs[n_in + i];
+-            struct agx_d3dkmt_sync *s =
+-               agx_d3dkmt_sync_table_get(&ws->syncs, src->handle);
+-            uint64_t current = s != NULL ? agx_d3dkmt_sync_current(s) : 0;
+-
+-            if (s == NULL || current < signal_values[i]) {
+-               gap_handle = src->handle;
+-               gap_wanted = signal_values[i];
+-               gap_current = current;
+-               break;
+-            }
+-         }
+-         simple_mtx_unlock(&ws->lock);
+-      }
+-
+-      if (gap_handle != 0) {
+-         agx_d3dkmt_diag_sync_gap(dev, submit->queue_id, gap_handle,
+-                                  gap_wanted, gap_current);
+-         errno = EIO;
+-         agx_d3dkmt_mark_device_lost(ws, ctx);
+-         goto out;
+-      }
+-   }
+ #endif
+
+    simple_mtx_lock(&ws->lock);
+--
+2.50.1

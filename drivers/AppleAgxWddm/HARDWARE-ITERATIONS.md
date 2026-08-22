@@ -1,0 +1,1362 @@
+# Apple AGX WDDM hardware iterations
+
+This is the append-only record for driver packages that were actually loaded
+on hardware. Each entry identifies the tested artifact, the bounded test, and
+the observed result. A failed experiment remains here when the next version
+supersedes its implementation.
+
+## 0.1.688 — rejected: recursive MSAA capability query
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole AppleAgxWddm package, devnode `CM_PROB_NONE`
+- KMD SHA-256: `C88AAE83E0D5FFC863DF69AD83269E9FBD0DB52930B6E9C0F6D6BFDA65F99E71`
+- Triton SHA-256: `12C28ABEBD9CA437773D5113CE498ABD69C375ABA65FBA60A3A4EA4A5CFE944C`
+- Guest log epoch: `bf7a1a2e-5d3f-4dbc-b961-1fa4906c9da1`
+- Baseline health: DWM responding; no TDR, poison, or bugcheck; four KMD
+  submissions and one complete scanout after startup.
+- Test: the ARM64 `d3d11-format-probe.exe` was run once with a 30-second bound
+  and once with a 60-second bound, using a fresh explicit
+  `C:\aurora\logs\probe688-triton.log`. Both runs timed out and were killed.
+  The second run advanced only through formats 1 and 2.
+- Root cause: Triton's outer D3D device finalization recursively called the
+  nested device's `CheckMultisampleQualityLevels`; the first exact 4x query
+  took roughly one minute. This design was rejected before launching Edge.
+- Preserved host evidence:
+  `build/gputriage/edge-0.1.688/probe-bounded.txt` and
+  `build/gputriage/edge-0.1.688/probe-timeout-state.txt`.
+
+## 0.1.689 — rejected: device finalization still stalls after format 2
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole package `oem281.inf`; devnode `CM_PROB_NONE`; DWM
+  responding
+- KMD SHA-256: `CD279650147ED69CD0BCBC7529A0D13B22520D9D56C73B245F818D081D86BB2E`
+- Triton SHA-256: `1571927E598FFA5D03AA5A6E37216856AFA3096215E6279B1317F6B582D5BDB6`
+- Honeykrisp SHA-256:
+  `144FF88086AA3D3A6E26BEF6FD19DA274ABBFD3096EAB5386A0776449FF78C53`
+- Guest log epoch: `4618bbeb-69ac-46bc-bc4e-b71d927ec43e`
+- Baseline health: diagnostics v101 matched; zero TDR, poison, allocation
+  failure, submit failure, or outstanding fence; initial scanout completed.
+- Test: the expanded ARM64 format probe ran in the interactive session with
+  a dedicated fresh Triton log and a 30-second execution bound. The nested
+  FL11.1 device was created, formats 1 and 2 returned translated masks, and
+  then device finalization stopped making observable progress. The task was
+  terminated at the bound; Edge was not launched.
+- Conclusion: removing recursive multisample queries fixed the known 0.1.688
+  defect but did not close the device-finalization stall. The next iteration
+  must bracket the host format/support2 and DDI multisample entry/exit seams;
+  it must not add another broad logging block.
+- Preserved host evidence:
+  `build/gputriage/edge-0.1.689-format-probe.txt`,
+  `build/gputriage/edge-0.1.689-fresh-logs.txt`, and
+  `build/gputriage/live689-initial-diag.txt`.
+
+## 0.1.690 — rejected: pre-submit timeline wait during device finalization
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole package `oem283.inf`; devnode `CM_PROB_NONE`; guest log
+  epoch `daa17f29-1503-4ac0-811d-390860c2ef48`
+- KMD SHA-256: `BB21D0D7A7B1CBA3C9FEB9527FF4C9548CE7C8514488A534325532F76269251A`
+- Triton SHA-256: `0D0E9A45E321681B923545287BD3CC43F2B3FD4031B4F628C749B3C4B42D146B`
+- Honeykrisp SHA-256:
+  `B0600D3C19F11726D884EFF4EFF3B941710CE0BED127D5D95E7B03CB9A98C63F`
+- Baseline health: diagnostics v101 matched; KMD reported zero TDR, poison,
+  submission failure, or outstanding fence. Five prior submissions completed.
+- Test: the bounded ARM64 format probe reached format 2 and returned exact 2x
+  quality `1`, then made no further Triton call. A ProcDump minidump placed its
+  main thread in Honeykrisp `impl_wait_from_cpu` while DXVK's submission worker
+  was alive and waiting on an empty queue. A second bounded run with only
+  `HONEYKRISP_VA_LOG=1` created the device's synchronization objects but issued
+  no process-local `QUEUE SUBMIT` before blocking.
+- Conclusion: the first proven broken link is a synchronous timeline wait
+  before the matching command reaches Honeykrisp's queue. This rules out the
+  format/MSAA callback body, KMD execution, firmware completion, and a sleeping
+  DXVK submission worker as the initiating fault. The next iteration must log
+  the exact CPU-wait object/value and its producer; it must not change display,
+  CDD, or MSAA behavior.
+- Preserved host evidence: `build/gputriage/probe690-stall.dmp`,
+  `build/gputriage/probe690-stall-lldb.txt`,
+  `build/gputriage/edge-0.1.690-probe-stage.txt`,
+  `build/gputriage/edge-0.1.690-va-log.txt`, and
+  `build/gputriage/live690-post-stall-diag.txt`.
+
+## 0.1.691 — rejected: binary QueueWaitIdle output signalled as timeline 0
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole package `oem284.inf`; devnode `CM_PROB_NONE`; guest log
+  epoch `24e86af3-6a56-4bcf-9e74-5a1eea9b08ae`
+- KMD SHA-256: `303E3E73142DCC2D298833ACC6CAC29C8837BB2E2FA25C2D3F66599B6F8576CF`
+- Triton SHA-256: `6BCB018A8E4B3DF1DC7DA8BC7C6F8B3D7C2753465CB86C74C5A45D011A9011CE`
+- Honeykrisp SHA-256:
+  `4D8FEB78DD55DA4A4513B1754CEA6FF67D786416C710058BEBFBD244639D151F`
+- Test: one interactive format probe ran for 15 seconds with only the bounded
+  DIAG=2 bridge trace enabled. After format 2 returned 2x quality `1`, the
+  trace created sync `0x40001740` at value 0, issued a CPU signal of value 0,
+  then blocked waiting for value 1. No queue submission or sync-gap file was
+  produced. The process was terminated after evidence collection.
+- Root cause: Mesa common `vkQueueWaitIdle` creates a temporary binary sync,
+  queues a signal with API value 0, then waits for the binary signalled epoch.
+  Honeykrisp's Windows signal-only fast path incorrectly called
+  `timeline_signal(..., 0)` for every output. That is a no-op on the monitored
+  fence; the subsequent binary wait correctly translates to epoch 1 and can
+  never complete. This teardown deadlock masked the original nested-device
+  finalization result.
+- Required correction: retain timeline signaling for timeline outputs, but
+  invoke the sync provider's binary `signal` operation for binary outputs.
+  The next hardware gate must first prove `vkQueueWaitIdle` completes, then
+  record whether outer D3D11 finalization succeeds or returns a bounded error.
+- Preserved host evidence: `build/gputriage/probe691-honeykrisp-va.log`,
+  `build/gputriage/probe691-triton.log`,
+  `build/gputriage/probe691-output.txt`, and
+  `build/gputriage/probe691-sync-gap.txt`.
+
+## 0.1.692 — rejected: binary wait fixed; D3D11 rejects first positive MSAA result
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole package `oem289.inf`; devnode `CM_PROB_NONE`; guest log
+  epoch `ce4219fe-356f-4ee9-898b-f497745b927f`
+- KMD SHA-256: `70463A71F72E5E6C1F3DC531BFA7D7A4C39E10CC01F5D649888845786C9851B0`
+- Triton SHA-256: `E5304150B8D0E519F3096BAFEF7FBE8527A6FDE23A5B2D70F7374CB3F2E1341E`
+- Honeykrisp SHA-256:
+  `0F0B0856EE5578960134BC5BB077A2FA63108FCE86D70BA3E8C41AE28D75888D`
+- Test: one interactive format probe ran with a fresh explicit Triton log and
+  the bounded bridge synchronization trace. It exited without a timeout or
+  manual termination and returned `DXGI_ERROR_DRIVER_INTERNAL_ERROR`
+  (`0x887a0020`) from `D3D11CreateDevice`.
+- Proven correction: both temporary binary synchronization objects used by
+  `vkQueueWaitIdle` were signalled to epoch 1 and destroyed immediately. The
+  0.1.690/0.1.691 device-teardown deadlock is closed.
+- Remaining failure: the nested FL11.1 device finalized through format 1; for
+  format 2 Triton returned DDI support `0x0002471f` and exact 2x quality `1`.
+  Windows then destroyed the nested device and rejected the outer device
+  before any resource, submission, present, CDD, or display operation. The
+  first remaining broken link is therefore the D3D11 format/MSAA capability
+  contract, not GPU execution or scanout.
+- Preserved host evidence: `build/gputriage/probe692-output.txt`,
+  `build/gputriage/probe692-exit.txt`,
+  `build/gputriage/probe692-triton.log`, and
+  `build/gputriage/probe692-honeykrisp-va.log`.
+
+## 0.1.693 — rejected: first color cast family fixed; next depth family splits
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole package `oem292.inf`; boot-time bind; devnode
+  `CM_PROB_NONE`; guest log epoch `ce8779fb-6a42-49f9-96ae-b60e7b94ca20`
+- KMD SHA-256: `D6136199B77FF4B93CEEB73FA58EA20BB81248209563F8702181BDCB577DE3F8`
+- Triton SHA-256: `86EBC99C27BCD0A5B3D521099C03F834EFF8E1BAE5856FC1282BC6C02C946D22`
+- Honeykrisp SHA-256:
+  `D8632C09DDEEA751D9EC46EFC8655E2DC87C012CB4CEFF9F9E14A62457915D04`
+- Deployment precondition: 0.1.692 stopped through the production devnode path
+  in 143 ms, DWM remained responsive, and 0.1.693 installed without a no-GPU
+  intermediate boot. The subsequent cold boot loaded 0.1.693 directly.
+- Test: one interactive format probe exited normally with
+  `DXGI_ERROR_DRIVER_INTERNAL_ERROR` (`0x887a0020`); no timeout or manual
+  termination was needed and all Honeykrisp synchronization objects were
+  destroyed cleanly.
+- Proven correction: format 1 (`R32G32B32A32_TYPELESS`) and format 2
+  (`R32G32B32A32_FLOAT`) both returned DDI support `0x0002471f` and matching
+  2x/4x quality `1`. Windows advanced through formats 3-19, closing the
+  0.1.692 rejection at the first typed child.
+- Remaining failure: Honeykrisp reports one public depth-resource capability
+  tuple for formats 19-22. Triton returned format 19 support `0x00004011`,
+  then added only DDI MSAA-target bit 8 for typed depth format 20
+  (`0x00004019`). Windows rejected at that next resource-family split before
+  reaching any resource, submission, presentation, CDD, or display operation.
+- Preserved host evidence: `build/gputriage/probe693-output.txt`,
+  `build/gputriage/probe693-exit.txt`,
+  `build/gputriage/probe693-triton.log`, and
+  `build/gputriage/probe693-honeykrisp-va.log`.
+
+## 0.1.694 — rejected: depth parent/target fixed; read-only view over-advertised
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole package `oem294.inf`; boot-time bind; devnode
+  `CM_PROB_NONE`; guest log epoch `178a9c89-48d9-4ac9-8710-73ef3376911e`
+- KMD SHA-256: `524FADDF013EE0490DDB6CCB8C41AC5F247E4ECB13D918C0F2CB54D3D86B5A6F`
+- Triton SHA-256: `0F45CBE9982F2500E54D1609D01DC038F6AD9CC079593593CC88D3BBB7371D77`
+- Honeykrisp SHA-256:
+  `9967C29903C2193F9C230C18FBB613505F799C1B45CD681689377BCE844B94AF`
+- Deployment precondition: 0.1.693 stopped successfully through the production
+  devnode path, DWM remained responsive, and 0.1.694 installed without a
+  no-GPU intermediate boot. The subsequent cold boot loaded 0.1.694 directly.
+- Test: one interactive format probe exited normally with
+  `DXGI_ERROR_DRIVER_INTERNAL_ERROR` (`0x887a0020`); no timeout or manual
+  termination was needed.
+- Proven correction: formats 19 (`R32G8X24_TYPELESS`) and 20
+  (`D32_FLOAT_S8X24_UINT`) both returned DDI support `0x00004019`. Windows
+  advanced through both, closing the 0.1.693 parent/typed-depth split.
+- Remaining failure: format 21 (`R32_FLOAT_X8X24_TYPELESS`) also returned
+  `0x00004019`, and Windows destroyed the device immediately after that query.
+  The live boundary therefore requires MSAA consistency on the resource parent
+  and typed depth target while excluding the read-only depth/stencil view
+  spellings. No resource, submission, presentation, CDD, or display operation
+  was reached.
+- Preserved host evidence: `build/gputriage/probe694-output.txt`,
+  `build/gputriage/probe694-exit.txt`, and
+  `build/gputriage/probe694-triton.log`.
+
+## 0.1.695 — D3D11 finalization fixed; capability-probe teardown can trigger TDR
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole package `oem295.inf`; boot-time bind; devnode
+  `CM_PROB_NONE`; guest log epoch `2dfbada0-3674-4978-baf7-e324df2edcc9`
+- KMD SHA-256: `1500668B595BBC6D9BF3DBDCA93B052660163D7E4568F0FE1D4CFAC60978FBAC`
+- Triton SHA-256: `F87DCDB99687F30471CF23DB34600F304ABBF812DB0E7D1F985F490BF72CC63A`
+- Honeykrisp SHA-256:
+  `265A0CB68D798773394B1E3F6D96B02A35B1E48B21139955741130FA685D0A8F`
+- Deployment precondition: 0.1.694 stopped successfully through the production
+  devnode path, DWM remained responsive, and 0.1.695 installed without a
+  no-GPU intermediate boot. The subsequent cold boot loaded 0.1.695 directly.
+- Proven correction: the interactive format probe returned `S_OK` from
+  `D3D11CreateDevice` at feature level 11.1. Formats 19/20 kept 2x and 4x
+  quality `1`, formats 21/22 correctly returned zero multisample quality, and
+  the probe created an RGBA typeless texture plus SRV and RTV. It exited zero
+  with balanced Honeykrisp context/synchronization teardown.
+- Broader desktop result: KMD recorded 431 accepted submissions, 109 fullscreen
+  renders, 50 direct flips, and 99 completed DCP presents. The live scanout was
+  fully nonzero (`1450/1450` pages), with no create-allocation or KICK failure.
+- First-run failure: after the interactive capability probe exited, Windows
+  invoked TDR once. The retained firmware restart failed at stage 21 with
+  `STATUS_DEVICE_HARDWARE_ERROR`, leaving the adapter and completion path
+  poisoned; six subsequent `D3DDDIERR_DEVICEREMOVED` records were downstream.
+  The original attribution to render submission 431 was wrong: fence 533 was
+  already the unified completed fence, the TDR-entry census had zero GPU,
+  legacy, and preempt owners outstanding, and all 85 accepted preempts had
+  terminalled. Submission 431 was only the rolling last-render snapshot.
+- Same-binary control: after a clean stop/reinstall/cold boot with no capability
+  probe, the compositor stayed healthy past the first run's failure window and
+  through 242 seconds of uptime. It reached 683 GPU completions, 186 direct
+  flips, and a fully nonzero 1450/1450-page scanout with zero TDR, poison,
+  firmware-down, scheduler-owner, preempt, or fault-report count. This isolates
+  the remaining reset trigger to the capability-probe device/teardown workload,
+  rather than ordinary DWM rendering or direct scanout.
+- Preserved host evidence: `build/gputriage/probe695-output.txt`,
+  `build/gputriage/probe695-exit.txt`,
+  `build/gputriage/probe695-triton.log`, and
+  `build/gputriage/live695-paging-diag.txt`.
+
+## 0.1.696 — backing reserve survives app churn; one primary can remain blank
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole package `oem296.inf`; boot-time bind; devnode
+  `CM_PROB_NONE`; guest log epoch `58c527bf-f614-4f8d-bee4-22e6577c0199`
+- KMD SHA-256:
+  `1DFFBB39C35A3F9DA5B2C2CE62275B53D9BDFA689F2F25EDEC0B5C98A3E851BC`
+- Triton SHA-256:
+  `A2051C82D3A51A8B504C108B771785552713ADCA52D4FA05848465A024A0BF11`
+- Honeykrisp SHA-256:
+  `5D99DCAE62481FA7F61DCE5CE787FA32BD0520C4BF333283C96F84AC7C7ED442`
+- Proven correction: two Terminal open/close cycles and one Notepad cycle
+  produced no allocation-create failure, TDR, poison, KICK failure, or DWM
+  restart. Cached allocations larger than one MDL use per-native-page cached
+  elastic backing, while the noncached scanout reserve stayed available.
+  During Terminal cycle 2, close retired 101 of 107 allocations and 3476 of
+  4108 elastic pages immediately; the subsequent Notepad close retired another
+  250 allocations and reduced elastic use further. Repeated read-only probes
+  did not change either count.
+- Direct-display result: the same DWM process continued submitting and flipping
+  throughout Terminal churn, and full scanout stayed nonzero. During the
+  Notepad-open transition, however, flips `0x8d` and `0x8e` selected primary
+  allocation `0xffffe58dbef2a700` at scanout PA `0x103aa41c000`, which sampled
+  zero on all 1450 pages. After Notepad closed, render diagnostics named each
+  of the three primary PAs and flip `0x92` restored the nonzero buffer at
+  `0x103abacc000`. There was no failed allocation, submit, completion, or flip
+  around the blank interval.
+- Conclusion: the fixed-pool/MDL starvation that crashed DWM in 0.1.695 is
+  closed. The remaining black frame is an independent primary-content bug:
+  either resource rotation directs rendering to the wrong swapchain identity,
+  or one primary's GPU writes are not published into its scanout backing. The
+  next iteration must correlate each fullscreen render target with the exact
+  allocation and completion-time backing content; it must not re-enable CDD or
+  reverse the documented DXGI rotation direction on inference alone.
+- Preserved host evidence: `build/gputriage/live696-baseline.txt`,
+  `build/gputriage/live696-terminal-open.txt`,
+  `build/gputriage/live696-terminal-closed.txt`,
+  `build/gputriage/live696-cycle2-open.txt`,
+  `build/gputriage/live696-cycle2-closed.txt`,
+  `build/gputriage/live696-notepad-open.txt`, and
+  `build/gputriage/live696-notepad-closed.txt`.
+
+## 0.1.697 — rotated render targets match physical flips; retired chains remain leased
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: boot-time bind; devnode `CM_PROB_NONE`; diagnostics level 2.
+- Proven correction: separating the OM render-target snapshot from its
+  non-overlapping pixel-UAV suffix rebound DWM's host RTV to the same resource
+  identity that DXGI rotated and the KMD scanned out. Fullscreen completion
+  records were `state=1` and all 1450 scanout pages were nonzero. The prior
+  alternating all-zero primary was not reproduced.
+- Stability result: Notepad and Windows Terminal opened and closed
+  interactively with no TDR, poison, KICK failure, allocation-create failure,
+  or DWM restart. Production device stop completed in about one second and DWM
+  remained responsive on software rendering.
+- Remaining failure: one app churn cycle increased pool leases from 14901 to
+  19271 pages while noncached free pages fell by 4362. The display cache had
+  mapped seven surfaces but retired none, and four allocation destroys remained
+  pending. The obsolete three-buffer fullscreen chain therefore stayed pinned
+  after the replacement chain was active.
+- Preserved host evidence: `build/gputriage/live697-baseline.txt` and the
+  corresponding fresh app-open/app-close pool snapshots.
+
+## 0.1.698 — scanout retirement works; cached-elastic list races and bugchecks
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole package `oem296.inf`; boot-time bind; devnode
+  `CM_PROB_NONE`; guest log epoch `b007a269-1660-42bb-9c97-2c1ea512bd68`.
+- KMD SHA-256:
+  `29DAFD71D0840B8500C4E38762E041C6971FD4A70D70D64A3236B98A82F0CDBA`
+- Triton SHA-256:
+  `B9F18879E48F0A5C8AA8619F91843A5AF480299732A62DF81D1FBD3110B471D0`
+- Proven correction: the new retirement path executed on hardware before app
+  churn (`retirements=1`, `reaped=1`, pending destroys zero). Direct display
+  remained active with 70 flips, fullscreen completion `state=1`, and all 1450
+  scanout pages nonzero. There was no TDR, poison, KICK failure, or allocation
+  failure in the baseline.
+- Failure: starting Notepad and Terminal triggered bugcheck `0x139`, parameter
+  1=`3` (`FAST_FAIL_CORRUPT_LIST_ENTRY`). EL2 placed the failing BRK at the
+  `InsertTailList` in `AgxwBackingPoolElasticAllocateLocked`; a concurrent CPU
+  in `AgxwOpenAllocationImpl` was incidental. Static reconstruction found the
+  exact race introduced in 0.1.696: cached fallback provisioning called the
+  `Locked` elastic allocator without `DeviceLock`, while queue allocation and
+  deferred display retirement inserted/removed the same list under that lock.
+- Preserved evidence: `build/gputriage/live698-baseline.txt`,
+  `build/gputriage/live698-bugcheck-hv-state.txt`,
+  `build/gputriage/live698-bugcheck-snapshot.txt`, and
+  `build/gputriage/live698-bugcheck-hint.txt`.
+
+## 0.1.699 — elastic-list race closed; stale 640 MiB UMD heap kills DWM
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: boot-time bind; devnode `CM_PROB_NONE`; diagnostics level 2;
+  guest log epoch `fbed59ea-9202-47ab-b45f-c6732948c884`.
+- KMD SHA-256:
+  `42B26616B765362459A0137299BC28CDC4D94A6A36148EA0F96B7555D60918C6`
+- Triton SHA-256:
+  `EBB7EBB6A6B37ED15E11040F23CCB34E9CE064B66F9999C79428A05442362C35`
+- Honeykrisp SHA-256:
+  `A1FDA8CDB549C6CC09656374F0F0D67B083E60A926187B60333F54606D02AEF8`
+- Proven correction: Notepad and Terminal churn no longer corrupted the shared
+  elastic-backing list. The scanout reaper retired two more obsolete surfaces
+  (`retirements 1 -> 3`, `reaped 1 -> 3`), while leased pages fell
+  `13199 -> 6240`, elastic pages fell `33000 -> 14048`, and noncached free
+  pages rose `50604 -> 54109`. There was no bugcheck, KMD allocation-create
+  failure, or KICK failure.
+- Failure: the original DWM process died before the app tasks started with
+  `udwm.dll` status `0xC00001AD` (`STATUS_FATAL_MEMORY_EXHAUSTION`). Windows
+  still had ample physical/commit headroom and KMD recorded no allocation
+  refusal. The initiating refusal was Honeykrisp's obsolete 640 MiB
+  per-process heap policy, inherited from the former fixed-AGBP allocator;
+  cached KMD backing is now elastic system memory. A later stage-21 TDR on the
+  replacement DWM was downstream and does not change that first failure.
+- Preserved evidence: `build/gputriage/live699-baseline.txt`,
+  `build/gputriage/live699-apps-open.txt`,
+  `build/gputriage/live699-dwm-wer.txt`, and fresh logs under
+  `build/gputriage/logs-20260821-114151-live699-apps-open/`.
+
+## 0.1.700 — dynamic UMA budget survives repeated app and Edge churn
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole package `oem297.inf`; boot-time bind; devnode
+  `CM_PROB_NONE`; diagnostics level 2; guest log epoch
+  `4ab4b058-ec8c-417f-a845-1bf211ec65c0`.
+- KMD SHA-256:
+  `9DB605140165F088AEC5A081094D60BBF6A2F7639E391338A31848C69C6FB345`
+- Triton SHA-256:
+  `5F83F3FFED1ABFCE9AFD141FA48BD4B4F1B4D2E9A60D5A49ED83FE4433A3766E`
+- Honeykrisp SHA-256:
+  `E0BCC86817F8E36AB82911B3BA92DA0467F6115B11E946FC30DE075B4F2132A6`
+- Proven correction: removing Honeykrisp's obsolete 640 MiB Windows heap and
+  fixed-pool budget clamp allowed the standard Mesa UMA heap policy and live
+  system-memory budget to govern cached allocations. The original DWM process
+  stayed alive and responsive through three Terminal/Notepad open-close cycles
+  and a complete Edge process-tree close/reopen cycle. No cycle produced a
+  Honeykrisp bridge-failure log, KMD create-allocation failure, TDR, poison,
+  outstanding fence, KICK failure, DWM restart, or current-boot application
+  fault.
+- Lifetime result: after cycle 2 closed, allocations fell `1321 -> 1049`,
+  leased pages fell `15569 -> 14409`, elastic pages fell `70452 -> 51368`, and
+  pending destroys returned to zero. After cycle 3 closed, allocations fell
+  `1310 -> 1067`, leased pages fell `15569 -> 13833`, and pending destroys were
+  again zero. Closing the full Edge process tree returned allocations to 1091
+  and leased pages to 14181 before a clean relaunch. The scanout retirement
+  reaper advanced from one to four retired/reaped surfaces and did not leave a
+  deferred destroy pending.
+- Direct-display result: the same DWM process reached 291 accepted direct
+  flips and 347/347 completed DCP presents. The latest eight fullscreen
+  completion records were all `state=1` with all `1450/1450` pages nonzero.
+  Edge's ordinary GPU process loaded the installed AuroraD3D11Triton,
+  DXVK D3D11/DXGI, Honeykrisp, and Vulkan modules without a backend-forcing
+  launch option. AppleDisplay recorded one successful VidPN commit, source
+  visible, 109 publications with zero failures, and successful brightness
+  get/set/apply operations.
+- Teardown result: stopping 0.1.699 through the production devnode path took
+  1.689 seconds, left DWM responsive, and permitted 0.1.700 deployment before
+  the single required cold boot. Same-boot re-enable remained correctly
+  reboot-required.
+- Preserved evidence: `build/gputriage/live700-baseline.txt`,
+  `build/gputriage/live700-cycle2-open.txt`,
+  `build/gputriage/live700-cycle2-closed.txt`,
+  `build/gputriage/live700-cycle3-open.txt`,
+  `build/gputriage/live700-cycle3-closed.txt`,
+  `build/gputriage/live700-edge-open.txt`,
+  `build/gputriage/live700-edge-closed.txt`,
+  `build/gputriage/live700-edge-reopened.txt`, and fresh logs under
+  `build/gputriage/logs-20260821-121754-live700-cycle3-edge/`.
+
+## 0.1.701 — lightweight paging pool accepted; startup false-timeout poisons GPU
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole package `oem295.inf`; boot-time bind; devnode
+  `CM_PROB_NONE`; diagnostics level 2; guest log epoch
+  `38fffef4-db7e-4014-b7a5-300f494571f9`.
+- KMD SHA-256:
+  `06B3AE593EC4E447C8699BE6773D6C2BDF863D7990B12F2D772B4F44712415B2`
+- Triton SHA-256:
+  `9D5F040E893DA8B1132414ED3A90D0A61AE5F368C1E73724F31B13D049DE7BB0`
+- Honeykrisp SHA-256:
+  `076F44B5BE5B920522701C7D12E26B07C3B6710136856AC12954E708671F5A7A`
+- Proven correction: the exact allocationless 64-KiB paging DMA update that
+  bugchecked 0.1.700 was accepted on hardware. `PagingFailureCount` remained
+  zero and there was no `VIDEO_MEMORY_MANAGEMENT_INTERNAL` 0x10E. This closes
+  the public BuildPagingBuffer-status failure without weakening the exact
+  read-only, segment-zero, process-owned classifier.
+- Failure: during LogonUI/Explorer startup, Windows invoked TDR once. Retained
+  restart failed at stage 21 with `STATUS_DEVICE_HARDWARE_ERROR`, poisoning
+  the adapter and completion path before any stress program ran. DWM then
+  failed in `udwm.dll`; eleven seconds later Explorer faulted in DXVK's
+  `DxvkBuffer` constructor after the allocator returned no usable resource.
+  That Explorer access violation was downstream of device loss.
+- Crucial attribution: the TDR-entry census contained zero GPU, legacy, and
+  preempt scheduler owners. All 23 accepted GPU submissions had terminalled,
+  the unified completed fence was 25, KICK recorded no timeout/failure, and
+  the rendered barrier mask was zero. The rolling generation-22 render record
+  was therefore not a live blocked barrier or retained scheduler submission.
+  This is the empty-ledger false-timeout/reset signature, not evidence that
+  0.1.701's paging twin executed as AGX commands.
+- Preserved evidence:
+  `build/gputriage/logs-20260821-130120-live701-boot-poison/`; the exact
+  diagnostic verdict is recorded above.
+- Same-binary cold-boot control: the next 0.1.701 boot was healthy through
+  399 accepted submissions / 398 completions, 102 fullscreen renders, and 55
+  direct flips. Every sampled completed fullscreen surface was nonzero on all
+  1450 display pages; paging failures, TDR, poison, KICK failures, allocation
+  failures, and pending destroys remained zero. This proves the earlier
+  empty-ledger TDR was nondeterministic rather than a deterministic 0.1.701
+  render regression.
+- Triangle gate failure: starting the exact D3D11 triangle control caused a
+  held `VIDEO_MEMORY_MANAGEMENT_INTERNAL` bugcheck. EL2 read the live record as
+  code `0x10E`, subtype `0xB`, embedded status
+  `0xC01E0102 STATUS_GRAPHICS_ALLOCATION_BUSY`. This target dxgmms2 path treats
+  that status as an invalid `BuildPagingBuffer` result. Therefore 0.1.701 did
+  not close the callback contract generally: another paging request missed the
+  narrow adapter-global/read-only twin classifier. The registry writer had not
+  flushed its failure record, so the rejected PTE access bit was not durable;
+  0.1.702 removes that unsafe restriction by isolating backing per process
+  while preserving every other measured shape predicate.
+- Crash evidence:
+  `build/gputriage/hv-20260821-132102-live701-triangle-10e.txt`, SHA-256
+  `33B4217FD9AA970E48C7E6FAF5321027EAFA0670BAE08CBE7BAD9DD3F4623D1A`.
+
+## 0.1.702 — process-isolated paging twin; pre-context ordering exposed
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole package `oem298.inf`; boot-time bind; devnode
+  `CM_PROB_NONE`; diagnostics level 2.
+- KMD SHA-256:
+  `FB2DDBB1A14F4B684B3F4DFE1F54E98E21AF20F08BA9ABB99ACE57F3B442797C`
+- Initial desktop result: healthy. The checkpoint reached 217 completed GPU
+  submissions, 17 direct flips, 36 fullscreen renders, and 19/19 exact DCP
+  presents/completions. Every retained fullscreen completion and all 1450
+  scanout pages were nonzero. Paging failures, TDR, poison, KICK failures,
+  create-allocation failures, and pending destroys remained zero.
+- Triangle result: failed in about four seconds with the same held bugcheck:
+  `VIDEO_MEMORY_MANAGEMENT_INTERNAL` `0x10E`, subtype `0xB`, embedded
+  `STATUS_GRAPHICS_ALLOCATION_BUSY`. The synchronously flushed first-failure
+  record finally made the internal request authoritative: operation 11,
+  detail 17 / `STATUS_INVALID_HANDLE`, flags `0x2`, level 0, start `0x1ff0`,
+  16 entries, `hAllocation=NULL`, CPU-virtual mode, first VA
+  `0x77ffff0000`.
+- Root cause: all measured geometry matches the private per-process twin. The
+  false predicate is `PagingDmaContextReferences != 0`: VidMm publishes this
+  new process's scheduler pool after `CreateProcess` but before
+  `CreateContext`. The process and its isolated backing already exist and are
+  protected by the process/device lifetime; context callback order is not an
+  ownership invariant.
+- Preserved evidence:
+  `build/gputriage/hv-20260821-134245-live702-triangle.txt`, SHA-256
+  `DB061CAEE881670EA768F078AED318EDFA8E72641B0C6C751B9B52BF6F5E7C58`.
+
+## 0.1.703 — pre-context paging accepted; triangle exposes retained render TDR
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole package `oem295.inf`; boot-time bind; devnode
+  `CM_PROB_NONE`; diagnostics level 2.
+- KMD SHA-256:
+  `6DEB4BF8350478408141BE40B3EC1C31350C7019FD24AE43D21AFCC8B9FF46F0`
+- First boot: failed before the triangle ran with the recurring nondeterministic
+  empty-ledger TDR signature. There were no paging failures or outstanding
+  scheduler owners at TDR entry, but retained restart failed and poisoned the
+  adapter. Fresh logs are preserved in
+  `build/gputriage/logs-20260821-135203-live703-boot-poison/`.
+- Same-binary control boot: healthy before the test. Paging failures, TDR,
+  poison, completion poison, outstanding fences, KICK failures, and
+  create-allocation failures were all zero. DWM and Explorer were responsive;
+  12 direct flip entries reached 63 exact DCP completions, and the retained
+  scanout was nonzero on all 1450 pages.
+- Paging result: fixed. The exact scheduled D3D11 triangle ran for more than a
+  minute without the former `VIDEO_MEMORY_MANAGEMENT_INTERNAL` `0x10E/B`
+  bugcheck. The durable paging failure count remained zero, proving that the
+  process-private twin is valid before `CreateContext` and that removing only
+  the context-reference admission predicate closes the 0.1.702 request.
+- Next failure: the triangle exposed a real retained render stall rather than
+  another paging callback rejection. Scheduler fence 274 on queue 6 remained
+  outstanding for the triangle's 800x600 render. Preemption did not
+  acknowledge; TDR reached stage 19 with `STATUS_DEVICE_HARDWARE_ERROR` and
+  poisoned both the adapter and completion path. DWM restarted, source
+  visibility was withdrawn, and the last retained scanout sampled zero on all
+  1450 pages. The triangle process itself remained responsive, so process
+  liveness is not a GPU-success criterion.
+- Preserved failure logs:
+  `build/gputriage/logs-20260821-135623-live703-triangle-tdr-stage19/`.
+  At capture, `PAGING_DIAG failure=0`, `TDR_FENCE_CENSUS outstanding=1`
+  (`oldest_fence=274`, `oldest_queue=6`), `TDR_RECOVERY attempts=1 stage=19`,
+  `poison=1`, and `completion_poison=1`.
+
+## 0.1.704 — queue UAT reconciliation closes the triangle render stall
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole package `oem299.inf`; boot-time bind; devnode
+  `CM_PROB_NONE`; diagnostics level 2; guest log epoch
+  `130f9ff9-b052-4619-9ecd-fcaa76efa150`.
+- KMD SHA-256:
+  `A68EEDF0991AF678BB1B1BFDD7806E8B4ED9D727DC5E1333EFDA3F876D770A77`
+- Triton SHA-256:
+  `9D3520BA50F1320CBEC095877697984D551DE6C2F260E53CBCD1F2BCD4707D59`
+- Honeykrisp SHA-256:
+  `2996CCFEF84F5909A4A54F0BADAFE431831930B88C77C81C915711A9B518F395`
+- Proven correction: the exact `AuroraD3D11Triangle700` scheduled task ran
+  for more than 110 seconds and returned `0x00000000`. The scheduler advanced
+  from fence 320 to 1426 with no paging failure, TDR, poison, completion
+  poison, KICK failure, submit failure, or outstanding fence. This closes the
+  0.1.703 retained render stall rather than merely avoiding its timeout.
+- UAT result: every sampled generation resolved the formerly orphaned queue
+  allocations before firmware publication. The `tilemap`, `heapmeta`, and
+  `preempt` DVAs all had `walk=0` with nonzero physical addresses at the
+  baseline, 8-second, 60-second, 110-second, and final checkpoints, including
+  after their virtual and physical addresses changed. This is the direct
+  hardware proof for same-root VidMm parent mutation reconciliation.
+- Display result: direct scanout remained active throughout. Exact DCP
+  presents/completions advanced from 31/31 to 114/113 with one normal in-flight
+  present at capture; maps advanced 4 to 8 and exact retirements 1 to 5. All
+  1450 scanout pages and every retained fullscreen completion were nonzero.
+- Lifetime result: after the triangle exited, context teardown was 28/28/0,
+  device teardown 18/18/0, process teardown 4/4/0, deferred destroys were
+  fully reaped, and pending destroys were zero. Leased pages fell from 14679
+  at baseline to 13617 after the task despite a 15213-page high-water mark.
+- Application result: three ordinary Notepad, Windows Terminal, and Edge
+  open-close cycles all kept the original DWM PID responsive. Each application
+  loaded Triton, DXVK D3D11/DXGI, Honeykrisp, and the Vulkan ICD automatically
+  from the installed DriverStore; Edge was launched with only `about:blank`
+  and no GPU/backend flag. Direct flip entries accepted by the physical path
+  advanced from 107 to 251 and exact DCP completions advanced from 113 to 261.
+- App lifetime result: the first fully open state reached 1165 allocations and
+  15855 leased pages. After closing cycle 1, cycle 2, and cycle 3, allocation
+  counts were 757, 801, and 796; the final leased count was 13673 versus 13617
+  before app churn. Live device/context counts returned exactly to 20/34,
+  teardown reached context 93/93/0, device 60/60/0, process 13/13/0, and
+  pending destroys remained zero.
+- No current-boot System or Application error event matched display, DWM,
+  Direct3D, TDR, bugcheck, or AppleAgxWddm failure. This result closes the
+  triangle/UAT regression and the bounded ordinary-app churn gate. Physical
+  panel smoothness over a long interactive session and diagnostics-off
+  performance remain open before declaring the 60 Hz desktop complete.
+- Preserved evidence:
+  `build/gputriage/logs-20260821-142823-live704-triangle-pass/`.
+
+## 0.1.705 — diagnostics-off isolates the remaining UMA handoff cost
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole package `oem300.inf`; boot-time bind; devnode
+  `CM_PROB_NONE`; diagnostics level 0.
+- KMD SHA-256:
+  `6F61B57D4871C7AC8D38D689C44552977056C047697D6B4040AC0CF067E13E33`
+- Triton SHA-256:
+  `7171C5C5D100040162D34022C1F99B21A3A040D46D39F9C3B49A42EE71BD214E`
+- Honeykrisp SHA-256:
+  `541FB4511D1824DAE358BB50D730D23C7FEBCC44BE0B5087BB8236FA8CE5E8A0`
+- Controlled performance result: the exact 600-frame, 800x600
+  `AuroraD3D11Triangle700` run completed in 49.148 seconds, or 12.208 fps.
+  The identical 0.1.704 diagnostics-level-2 run took 111.2 seconds, or 5.40
+  fps. Removing diagnostic work therefore improved this test by 2.26x, but
+  it remains far below the 60 fps acceptance target.
+- Correctness result: the scheduler reached fence 1586 with zero paging
+  failures, TDRs, poison, completion poison, KICK failures, or outstanding
+  submissions. Direct scanout stayed active and all 1450 sampled pages were
+  nonzero. Deferred-destroy count returned to zero.
+- Remaining bottleneck evidence: `AllocationShadowCopyOutBytes` advanced from
+  1,758,003,200 to 5,178,982,400 during the triangle, about 3.42 GiB of
+  fallback copy-out traffic. The conservative per-submit read declaration
+  also still makes KMD walk and hand off every declared page. Diagnostics were
+  therefore a large multiplier, not the remaining root cost; the next build
+  must measure the read-set flush, retain, and writeback stages separately.
+- Deployment-path result: disabling NTAS0024 completed in 1173 ms without a
+  fault, and the stopped device accepted the new package directly. A same-boot
+  restart failed closed with the expected reboot-required PnP state; one cold
+  boot loaded 0.1.705 cleanly. Windows did not expose a separate BasicDisplay
+  devnode and live WARP screen updates were not proven, so software-display
+  takeover remains open even though the shortened deploy workflow works.
+- Preserved evidence:
+  `build/gputriage/live705-baseline-paging.txt` and
+  `build/gputriage/live705-triangle-final-paging.txt`.
+
+## 0.1.706 — stage timing identifies redundant shadow publication
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole package `oem301.inf`; boot-time bind; devnode
+  `CM_PROB_NONE`; diagnostics level 1; paging diagnostics ABI v103/9944.
+- KMD SHA-256:
+  `8DC130119618835AC305667AE3072608B064E7E9AD6B52D96E22BDD880217DF9`
+- Triton SHA-256:
+  `3D66E47B1D4EB7C28A9309E55ED9B3A294E28CB731030747673ABA547453479E`
+- Honeykrisp SHA-256:
+  `4D83778658E81E242EF38A08780A25E670FF6DFA16065736CF225CA4150E2287`
+- Controlled result: the same 600-frame, 800x600
+  `AuroraD3D11Triangle700` task completed successfully in 65.655 seconds
+  (9.14 fps). The counters-only timing tax makes this result unsuitable as a
+  release-performance comparison with diagnostics-off 0.1.705; its purpose is
+  to partition the remaining submit cost.
+- Read-set result: 2,025 additional submit callbacks processed 386,530 read
+  ranges covering 560,117,268,480 bytes and walked 34,186,845 native 16-KiB
+  pages. Read synchronization consumed 449,854,149 QPC ticks (18.744 s at
+  24 MHz). Read-reference retention consumed 59,522,607 ticks (2.480 s).
+- Write result: exact attachment retention consumed only 2,965,150 ticks
+  (0.124 s), but completion finalized 723,550 shadow references and consumed
+  746,807,745 ticks (31.117 s). `AllocationShadowCopyOutBytes` advanced by
+  11,851,776,512 bytes. This proves that per-page alias map/flush/copy/unmap
+  writeback is the largest measured stage, followed by the whole-device read
+  handoff; neither DCP flip nor submission bookkeeping is the bottleneck.
+- Correctness/lifetime result: paging failures, TDR, poison, completion poison,
+  KICK failures, create-allocation failures, and outstanding fences remained
+  zero. The scheduler reached fence 2373, direct scanout reached 529 exact DCP
+  completions, pending destroys returned to zero, all four deferred destroys
+  were reaped, and context/device/process teardown reported no failures.
+- Deployment result: live device stop completed in 1363 ms without a fault;
+  the stopped node accepted 0.1.706, refused its expected same-boot second
+  start, shut down normally in about six seconds, and cold-bound the sole new
+  package.
+- Preserved evidence:
+  `build/gputriage/live706-baseline-paging.txt` and
+  `build/gputriage/live706-triangle-final-paging.txt`.
+
+## 0.1.707 — one-pass hash traversal defeats completion batching
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole package `oem302.inf`; boot-time bind; devnode
+  `CM_PROB_NONE`; diagnostics level 1; paging diagnostics ABI v103/9944.
+- KMD SHA-256:
+  `8876FC190D9DCD420D60F7A664CEE3FEEA80A11E89DD7F813F21DBBFD3117A25`
+- Controlled result: the exact 600-frame task returned success in 64.476
+  seconds (9.31 fps), with zero paging failure, TDR, poison, completion poison,
+  KICK failure, or outstanding fence. Direct scanout completed 93 exact DCP
+  presents, all 27 deferred destroys were reaped, pending destroy returned to
+  zero, and context/device/process teardown had no failures.
+- Performance verdict: completion timing did not improve. The controlled delta
+  finalized 44,950 references in 45,465,849 QPC ticks, or 1,011 ticks / 42.1
+  microseconds per page at 24 MHz, matching the 0.1.706 per-page cost. The
+  0.1.707 loop walks the token table in hash-slot order: when it first visits a
+  middle page it observes an unfinalized predecessor but then immediately
+  falls through and finalizes that middle page. By the time the true run start
+  is visited, the candidate is already fragmented. The byte/cache contract is
+  correct, but the single-pass traversal makes the intended batch effectively
+  unreachable.
+- Required correction: use two completion passes. The first pass handles only
+  true run starts and finalizes every successful batch; the second publishes
+  any residual or stale pages through the existing per-page path. This removes
+  hash-order dependence without weakening failure fallback.
+- Preserved evidence:
+  `build/gputriage/live707-baseline-paging.txt` and
+  `build/gputriage/live707-triangle-final-paging.txt`.
+
+## 0.1.708 — physical-key traversal still does not form writeback runs
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole package `oem303.inf`; boot-time bind; devnode
+  `CM_PROB_NONE`; diagnostics level 1; paging diagnostics ABI v103/9944.
+- KMD SHA-256:
+  `6F3D3AF651C8F6BA1DDCEE29D4D9DC33B2BE08F4419A510ED722902201E9B1C3`
+- First-boot rejection: desktop startup finalized 220,400 references in
+  293,899,932 QPC ticks (12.25 seconds), Windows invoked TDR, and retained
+  firmware restart failed at stage 21 with `STATUS_DEVICE_HARDWARE_ERROR`.
+  The adapter was poisoned before the controlled task, so its immediate
+  `D3D11CreateDeviceAndSwapChain` failure is not a benchmark result.
+- Clean-retry result: the identical binary completed the exact 600-frame task
+  in 52.295 seconds (11.47 fps), with zero paging failure, TDR, poison,
+  completion poison, KICK failure, outstanding fence, or teardown failure.
+  Direct scanout completed 141 exact DCP presents and all six eligible cached
+  display surfaces retired.
+- Performance verdict: the intended batch still did not engage. The controlled
+  delta finalized 166,750 references in 170,961,820 QPC ticks, or 1,025 ticks /
+  42.7 microseconds per page at 24 MHz, statistically the same per-page cost as
+  0.1.706 and 0.1.707. The physical-address hash is a correct deduplication key,
+  but physical adjacency is not a reliable proxy for consecutive allocation
+  page order on this workload. The faster wall time is therefore not evidence
+  for the proposed mechanism.
+- Required correction: preserve an ordered writeback sidecar when references
+  are retained, keep the physical hash for deduplication, and form batches from
+  consecutive allocation/page-index entries. Batch success/fallback counters
+  must prove the fast path on hardware; the per-page publisher remains the
+  exact failure fallback.
+- Preserved evidence:
+  `build/gputriage/live708-baseline-paging.txt` (poisoned first boot),
+  `build/gputriage/live708-retry-baseline-paging.txt`, and
+  `build/gputriage/live708-triangle-final-paging.txt`.
+
+## 0.1.709 — ordered batches work; cache publication remains per-byte cost
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole package `oem302.inf`; boot-time bind; devnode
+  `CM_PROB_NONE`; diagnostics level 1; paging diagnostics ABI v104/9976.
+- KMD SHA-256:
+  `FFF8641B233964C25DE56CD3225BC1BF55620957E296AADFE5BABC30F71CAA43`
+- Controlled result: the exact 600-frame task returned success in 50.931
+  seconds (11.78 fps), with zero paging failure, TDR, poison, completion poison,
+  KICK failure, outstanding fence, allocation failure, or teardown failure.
+  Direct scanout completed 217 exact DCP presents and seven eligible cached
+  display surfaces retired.
+- Mechanism proof: the controlled delta attempted 2,093 ordered batches and
+  all 2,093 succeeded, covering all 131,950 writeback references with zero
+  fallback. The mean batch was 63.0 native pages, so fragmented backing PFNs no
+  longer prevent the intended one-megabyte publication path.
+- Performance verdict: reducing reserved-map calls was not the dominant win.
+  Completion still consumed 135,068,508 QPC ticks for 131,950 references, or
+  1,024 ticks / 42.65 microseconds per page at 24 MHz, unchanged from the
+  0.1.706 through 0.1.708 per-page cost. The path still invalidates every
+  cached backing page, copies every written byte into VidMm's source pages, and
+  cleans every destination page before exposing the fence; those byte/cache
+  operations now dominate rather than mapping call count.
+- Required correction: remove the shadow-to-VidMm publication for ordinary
+  GPU render targets by making one unified-memory allocation authoritative for
+  both GPU and CPU/display consumers. Until that contract is proven end to end,
+  retain this exact batch path as the safe fallback. Do not weaken cache
+  maintenance or publish a fence before authoritative bytes are visible.
+- Preserved evidence:
+  `build/gputriage/live709-baseline-paging.txt` and
+  `build/gputriage/live709-triangle-final-paging.txt`.
+
+## 0.1.710 — canonical direct scanout works; presentation is now limiting
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole package `oem303.inf`; boot-time bind; devnode
+  `CM_PROB_NONE`; diagnostics level 1; paging diagnostics ABI v105/9992.
+- KMD SHA-256:
+  `E4F75A1AEE7887124CD25355D6DE011FCC4AFB0B0C212613449BA67C3DA8B110`
+- Controlled result: the same interactive-session 600-frame task returned
+  success in 47.421 seconds (12.65 fps), versus 50.931 seconds (11.78 fps) on
+  0.1.709. There were zero paging failures, TDRs, poison events, KICK failures,
+  outstanding fences, allocation failures, or CDD presents.
+- Mechanism proof: the controlled delta terminalized 76,954 write references
+  in only 118,147 QPC ticks (4.92 ms total). Of those, 76,850 direct-primary
+  references used canonical backing and only 104 ordinary CPU-visible
+  references copied. The previous 23.7 MiB-per-frame direct-primary publish is
+  gone. Direct DCP scanout remained active and exact; the boot advanced through
+  more than 900 successful fullscreen flips without a reject or uncertain
+  completion.
+- Stability/lifetime result: Windows Terminal and Notepad opened together while
+  Edge remained on its normally registered Aurora D3D11/DXVK/Honeykrisp stack.
+  DWM, Explorer, Terminal, Notepad, and Edge remained responsive. Closing the
+  two test apps reduced active allocations from 1,444 to 1,117, UAT states
+  from 36 to 26, shadow records from 217 to 185, leases from 651 to 519, and
+  leased pages from 16,603 to 14,535. Pending destroy stayed zero; all queue
+  destroys succeeded and no firmware fault appeared.
+- Performance verdict: canonical display completion is proven but is not the
+  remaining frame-rate limit. Across the controlled run, all 900 KMD submits
+  consumed 157,544,501 QPC ticks (6.56 seconds) and read synchronization used
+  56,442,652 ticks (2.35 seconds), leaving about 40.9 seconds outside KMD
+  submission. The 600 redirected app presents produced only 16 new physical
+  compositor flips. The next iteration must attribute and remove the
+  redirected-present/compositor serialization without weakening allocation
+  ordering; reverting canonical backing or re-entering CDD is not justified.
+- Preserved evidence:
+  `build/gputriage/live710-triangle-baseline-paging.txt`,
+  `build/gputriage/live710-triangle-interactive-run.txt`,
+  `build/gputriage/live710-triangle-final-paging.txt`,
+  `build/gputriage/live710-apps-open-paging.txt`, and
+  `build/gputriage/live710-apps-killed-paging.txt`.
+
+## 0.1.711 — vsync retirement was already being sent; hypothesis refuted
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole package `oem307.inf`; boot-time bind; devnode
+  `CM_PROB_NONE`; diagnostics level 1; paging diagnostics ABI v106/10040.
+- KMD SHA-256:
+  `2728BC14C458137A5FDE762AB70D03FCFCC7F874EE147D127A284F1194B158F5`
+- Hypothesis under test: the sub-1 fps desktop was dxgkrnl never receiving a
+  datum that retires a completed flip. `AgxwDisplayVsyncWorker` chose its
+  payload by a fixed ladder (MPO2 > MPO > legacy), so once type 10 had ever
+  been enabled it published `CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2` with
+  `MultiPlaneOverlayVsyncInfoCount = 0` forever. Every flip this driver makes
+  arrives through the legacy `SetVidPnSourceAddress` DDI and is retired only by
+  `CrtcVsync.PhysicalAddress`, so that payload would retire nothing. 0.1.710
+  measured 1,100 accepted flip presents in 1,470 s, 1.336 s each, which is a
+  timeout cadence rather than a damage cadence.
+- Change: report the interrupt type that can retire the flip actually
+  outstanding. MPO3 completions keep their PresentId payload; otherwise the
+  legacy cookie is published whenever dxgkrnl subscribed to it. Added the
+  `VSYNC_NOTIFY` record: the three live subscriptions, a per-type published
+  count, and the address the legacy payload carried.
+- REFUTED, and the new counter is what refutes it. Live on 0.1.711:
+  `VSYNC_NOTIFY enabled=1/0/0 notify=3221/0/0
+  reported_address=0x00000000016b0000`. dxgkrnl had enabled ONLY the legacy
+  type 3; MPO and MPO2 were both off. The old ladder therefore already fell
+  through to its legacy branch, so the driver was already publishing
+  `CrtcVsync.PhysicalAddress`, and it was already a real VidMm cookie rather
+  than the inherited POST framebuffer. The reorder is a behavioural no-op on
+  this configuration. It is retained because it is still the correct selection
+  rule if MPO2 is ever enabled mid-session, and because the evidence it adds is
+  what makes the next iteration cheap.
+- Controlled result: the exact 600-frame, 800x600 windowed D3D11 task took
+  53.023 s (11.32 fps) against 51.965 s (11.55 fps) re-measured on 0.1.710.
+  That is no change. Panel throughput over the same window was 2.07
+  presents/s. Zero paging failures, TDRs, poison, or flip poison.
+- The result that matters is a different counter in the same run.
+  `FLIP_PRESENT entry +700 ready +100 reject +600 reject_reason=2`
+  (`AGXW_FLIP_REJECT_NOT_FLIP`): exactly one rejection per app frame. The
+  sample requests `DXGI_SWAP_EFFECT_DISCARD`, the legacy bitblt model, so its
+  windowed present reaches `AgxwPresent` with `Flags.Blt` and the render-context
+  path answers `STATUS_INVALID_PARAMETER`. The operator confirms the window has
+  never rendered on any build: it is black, and white after a resize.
+- Two consequences. First, the 0.1.705 through 0.1.710 fps series measured a
+  loop whose pixels are discarded in the kernel, so those numbers describe the
+  failure path. Second, this run cannot measure a compositor ceiling at all:
+  the only animating window contributed no damage, so "DWM composited 2.07
+  times per second" may mean there was nothing to composite. A damage source
+  that actually reaches DWM is a prerequisite for any further display
+  measurement.
+- `STATUS_INVALID_PARAMETER` is also not the documented way to decline a
+  present. `STATUS_GRAPHICS_CANNOTCOLORCONVERT` is, and the same function
+  already uses it for its not-ready case.
+- Submit cost is unchanged and remains the standing structural problem: 1,288
+  submits consumed 389,207,522 QPC ticks at 24 MHz, 16.2 s of CPU across a
+  53.0 s window, or 12.6 ms per submit.
+- Preserved evidence: `build/gputriage/bench-tri600-{before,after,delta}.txt`.
+
+## 0.1.712 — batching works and is not the win; the byte cost and a sleep are
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole package `oem308.inf`; boot-time bind; devnode
+  `CM_PROB_NONE`; diagnostics level 1; paging diagnostics ABI v107/10104.
+- KMD SHA-256 recorded in `build/gputriage/` alongside the capture.
+- Change: stage direct (non-shadow) pages into one pre-allocated MDL and clean
+  them in runs of up to 512 instead of one `MmMapLockedPagesSpecifyCache` /
+  `KeFlushIoBuffers` / `MmUnmapLockedPages` cycle per 16 KiB page. An MDL names
+  pages by PFN rather than by physical range, so a run shares one mapping
+  without being physically contiguous. The set of pages cleaned and the
+  direction of the clean are unchanged. Also wrapped all three blocking waits
+  in the submit DDI so their elapsed time is counted apart from real work.
+- Mechanism proof: `SUBMIT_PERF_READ_FLUSH runs=6161 pages=3082899
+  fallback=0`. That is a mean of 500 native pages per run against a 512-page
+  window with no page falling back to the single-page publisher, so the batch
+  engaged exactly as intended and mapping calls fell by about 500x.
+- Performance verdict: the batch is not the win. Read-set sync fell only from
+  about 9.0 ms per submit to 7.98 ms, and `flush ticks` is 38,699,675 of the
+  stage's 45,954,121 -- 84% of the read-set sync is still inside
+  `KeFlushIoBuffers` itself. Per page the clean costs 12.55 QPC ticks (523 ns),
+  and 3,082,899 pages have been cleaned since boot: about 50 GiB of cache
+  maintenance to service 240 submits. `KeFlushIoBuffers` cost is proportional
+  to bytes, so removing mappings could never have removed it. The next
+  reduction has to come from flushing FEWER pages, not from flushing them more
+  efficiently.
+- Sleep verdict, and this is new: `SUBMIT_PERF_WAIT barrier=33460243/171`.
+  The prior-events retirement wait slept 171 times for 1,394 ms total, or
+  **8.15 ms per sleep** against the 1 ms it asked for, because
+  `KeDelayExecutionThread` rounds up to system timer granularity. Averaged over
+  240 submits that is 5.81 ms per submit of pure waiting. `SUBMIT_PERF` ticks
+  is QPC wall-clock, so this was previously indistinguishable from computation
+  and was being counted as driver CPU cost. Transport waits were 0/0.
+- Partition after this build, per submit across 240 submits: 23.83 ms total =
+  7.98 read-set sync (6.72 of it the flush) + 5.81 barrier sleep + 1.12 read
+  retain + 0.08 write + 8.84 ms still unattributed. Absolute totals are
+  inflated by first-boot work; the ratios are the result.
+- Correctness: zero paging failures, TDRs, poison, completion poison, KICK
+  failures, or flip poison. Direct scanout active, `presents=83/82
+  completions=82 abandoned=0`. `VSYNC_NOTIFY enabled=1/0/0 notify=994/0/0`
+  unchanged from 0.1.711.
+- Two targets follow, both now measured rather than inferred. Remove the
+  barrier sleep when the lock-free drain already retired the prior events, and
+  reduce the flushed page set -- which requires settling whether AGX
+  AttrIndex 2 snoops CPU caches at all. The tree currently contradicts itself:
+  `AppleAgxWddmCaps.c` asserts non-coherent, `ZEROCOPY-DESIGN.md` asserts
+  IO-coherent, and Linux runs the same silicon with `bo_sync_for_device` as a
+  no-op. That must be settled by a gated hardware experiment, never assumed.
+
+## 0.1.713 — a never-written primary must not reach the panel
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole package `oem307.inf`; boot-time bind; devnode
+  `CM_PROB_NONE`; diagnostics level 1; paging diagnostics ABI v108/10120.
+- Defect, captured live on 0.1.712 while the panel was stuck black after the
+  operator opened the Start menu: `SCANOUT_FULL byte_or=0x00
+  nonzero_pages=0/1450`. Every page of the buffer DCP was scanning out was
+  zero, while the flip that published it completed normally
+  (`completions=163 completed=163 abandoned=0`, generation == dequeued ==
+  completed). This was never a dropped flip, a poison, or a TDR. The driver
+  published a black buffer and the panel faithfully showed it.
+- Mechanism: `AgxwBackingPoolLeaseLocked` zeroes every new lease, so a primary
+  created for a new swapchain is black until its first render retires. The only
+  content gate on the flip path,
+  `AgxwDisplayAllocationGpuWritePendingLocked`, asks whether a GPU write is in
+  FLIGHT -- which is false for a buffer nobody has drawn into yet. A brand-new
+  primary was therefore publishable the instant `SetVidPnSourceAddress` named
+  it. 0.1.696 measured the same thing during a Notepad open and it was worked
+  around in the UMD; the KMD still had no rule.
+- Change: track, per allocation, whether a GPU write into it has ever
+  COMPLETED, recorded in `AgxwCompleteAllocationShadowReferenceLocked` where
+  `Succeeded && had_gpu_write` is already established, and deliberately not
+  gated on the diagnostics level because it is a functional ordering input.
+  The flip worker holds a flip whose primary has never held a completed write
+  while `DisplayFlipCompletedGeneration != 0`, i.e. while something correct is
+  already on the panel. Publication moves strictly LATER, never earlier: no
+  cache maintenance is skipped and no fence is exposed before its bytes are
+  visible. Bounded at 8 worker passes so a legitimately black primary -- a lock
+  screen, a blanked desktop -- can never wedge the panel.
+- Result: `SCANOUT_FULL byte_or=0xff nonzero_pages=1450/1450`. The panel holds
+  a fully non-zero frame. `DISPLAY_FIRST_FRAME held=8 forced=2`.
+- Defect found by its own counters, fixed in 0.1.714: `held` stopping at
+  exactly the bound with `forced` then climbing is the signature of a latched
+  budget. `DisplayFirstFrameHoldTicks` was reset only on the not-applicable
+  path, so the first forced publication left it above the bound for the rest of
+  the boot and every later never-written primary was published immediately
+  without holding. The gate therefore protected the first app open and nothing
+  after it. Reset the budget when forcing, so each episode gets its own.
+- Unchanged and still open: `VSYNC_NOTIFY reported_address=0x0` with recent
+  `SCANOUT_EVENT` entries carrying `primary=0x0`. The flip retirement cookie we
+  publish is zero. Whether dxgkrnl can retire against a zero cookie, and where
+  `DisplayPendingPresent.PrimaryAddress` becomes zero, is the next display
+  question.
+- Submit cost unchanged as expected: `SUBMIT_PERF_READ_FLUSH runs=12314
+  pages=6155028 fallback=0`, `SUBMIT_PERF_WAIT barrier=46117588/258`.
+
+## 0.1.714 — the hold budget resets per episode; coherency knob added
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole package `oem307.inf`; diagnostics level 1; paging
+  diagnostics ABI v108/10120.
+- Change 1: give each never-written primary its own hold budget. 0.1.713 reset
+  `DisplayFirstFrameHoldTicks` only on the not-applicable path, so the first
+  forced publication left it latched above the bound and every later app open
+  published a black primary immediately. The hardware signature was exact:
+  `DISPLAY_FIRST_FRAME held=8 forced=2` with `held` stopping at precisely the
+  bound. After the fix the same counter reads `held=16 forced=2`, so the budget
+  is being restored per episode as intended, and `SCANOUT_FULL byte_or=0xff
+  nonzero_pages=1450/1450`.
+- Change 2: `AgxwDirectFlushPolicy`, an off-by-default driver-key DWORD that
+  skips ONLY the whole-device advisory read-set clean, leaving shadow copies,
+  attachment retention, writeback publication and the per-page USC and plan
+  syncs untouched. It exists because the question it answers is not answerable
+  from the source: `AppleAgxWddmCaps.c` asserts AttrIndex 2 is not a coherent
+  cache domain, `ZEROCOPY-DESIGN.md` asserts AGX shared mappings are
+  IO-coherent with CPU caches, Linux runs the same silicon with
+  `bo_sync_for_device` registered as a no-op, and this driver's own firmware
+  ring is CPU-cached with GPU AttrIndex 2 and nothing but a memory barrier.
+  0.1.712 measured the stake: 50 GiB of cache maintenance since boot to service
+  240 submits, 84% of the read-set stage.
+- Deployment note worth keeping: `Enable-PnpDevice` after a deploy can fail
+  silently. One boot came up with the devnode still `CM_PROB_DISABLED`, which
+  presents as a very slow boot, a `Win32_VideoController` that still reports the
+  new driver version, and a probe that answers `agxw_not_found`. Always read
+  back the devnode problem code after enabling.
+- Tooling: `tools/gputriage/set-agx-tunable.sh` reads or writes any driver-key
+  DWORD knob, resolving the PLUGPLAY_REGKEY_DRIVER node from the devnode's
+  `Driver` value rather than hardcoding a class index, and flushes the hive so
+  the value survives the reboot it exists to be read on.
+
+## 0.1.715 — a hold that spun; 0.1.716 — interrupt-driven retirement
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz; diagnostics level 1; ABI v108/10120.
+- 0.1.715 replaced the first-frame hold's pass count with a two-second
+  interrupt-time deadline, reasoning that a pass count has no fixed relation to
+  how long a first render takes. The reasoning was right and the change was
+  wrong: holding does not park the flip worker, it breaks the dequeue loop and
+  the worker re-arms immediately, so the pass count was also the only thing
+  bounding the spin.
+- 0.1.715 hardware result, a regression and worth recording in full:
+  `DISPLAY_FIRST_FRAME held=90121` against `held=16` on 0.1.714. That spin
+  starved the completion path until `poison=1` and `completion_poison=1`, and a
+  poisoned firmware gates the ISR, so the level-triggered mailbox FIFO was never
+  drained and re-asserted forever: `ISR entries=1573520 claims=244` against a
+  healthy 8897/8897/0. `SUBMIT_PERF calls=24`. The desktop never drew LogonUI.
+  The lesson is narrow and worth keeping: before changing what bounds a loop,
+  find out what else that bound was load-bearing for.
+- 0.1.716 restores the pass bound and keeps the interrupt work. Clean:
+  `poison=0 completion_poison=0`, `ISR entries=3080 claims=3080`,
+  `DISPLAY_FIRST_FRAME held=16 forced=2`, `SCANOUT_FULL byte_or=0xff
+  nonzero_pages=1450/1450`.
+- Interrupt-driven retirement, measured: `SUBMIT_PERF_WAIT barrier=19023665/221`
+  is 3.59 ms per wait against 8.15 ms on 0.1.712, or 2.3 ms per submit against
+  5.81 ms. The wait now sleeps once until the existing 200 ms deadline and is
+  woken by the completion the firmware doorbell already delivered, instead of
+  re-querying every timer tick. What is left is real GPU latency rather than
+  timer granularity.
+- Context for why this was available at all: the doorbell interrupt was always
+  working. `ISR entries=8897 claims=8897 unclaimed=0` with 18,433 mailbox
+  messages on 0.1.712, while the submit path slept on a timer waiting for what
+  the interrupt had already delivered. Asahi's driver on this silicon has no
+  such wait: the mailbox recv-not-empty IRQ (`devm_request_irq`,
+  `drivers/soc/apple/mailbox.c:371`) delivers `MSG_RX_DOORBELL` and
+  `recv_message` drains the rings immediately, with no `msleep`, `udelay` or
+  `usleep_range` anywhere on the completion path.
+- Also in 0.1.715/0.1.716, from the driver-wide inefficiency audit:
+  `AgxwQueueElideRedundantPriorBarriersLocked` is now called. It was built end
+  to end -- snapshot, terminal receipts, proof core, diagnostics -- and had zero
+  callers, so every submission carried a firmware barrier on the previous one
+  even after it had provably retired. It fails closed: a barrier is shed only
+  when the terminal receipt matches token, scheduler fence, queue id, queue
+  generation, pipe and target stamp exactly. First hardware read was
+  `BARRIER_ELISION attempts=0` because the run never reached a second
+  submission on the same queue; it needs a real workload to exercise.
+- Allocation-DDI registry traces are gated on the diagnostics level, which the
+  driver's own rule already required; the page-table transaction zeroes its used
+  prefix instead of 130 KB twice per paging operation; and the UAT table lookup
+  on the innermost page-walk step stops at the populated count instead of
+  scanning all 256 slots to prove a negative.
+
+## 0.1.717 — unbounded hold spins; 0.1.718 — re-bounded, ledger walk hoisted
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz; diagnostics level 1; ABI v108/10120.
+- 0.1.717 acted on the root cause of the app-open blank, which a dedicated
+  investigation had established: the flipped primary is a freshly created,
+  zero-filled direct-scanout allocation, and dxgkrnl retargets scanout onto it
+  with an address-set that carries no content promise. `FLIP_PRESENT ready=235`
+  against `DISPLAY_SCANOUT presents=317` shows a large share of physical flips
+  have no originating present at all, and the driver's own comment says dxgkrnl
+  programs the source address for a desktop that never presents. DWM is
+  damage-driven, so it does not compose into that buffer until the next damage,
+  which on a static desktop is seconds away. No timeout can fix it; 0.1.713
+  through 0.1.715 only chose how long the panel showed black before showing it
+  anyway.
+- The semantics were right and the implementation was wrong, for the second
+  time in three builds. Holding does not park the flip worker: it breaks the
+  dequeue loop, and the scheduler DPC re-invokes the worker immediately, so
+  whatever bounds the hold is also the only thing bounding the spin. Removing
+  the bound entirely made the spin unbounded.
+- 0.1.717 hardware result: `DISPLAY_FIRST_FRAME held=1138296 forced=0`,
+  `poison=1`, `completion_poison=1`, and the gated ISR storming an undrained
+  level-triggered FIFO at `ISR entries=1262189 claims=224`. The guest never
+  reached LogonUI. Identical failure shape to 0.1.715's `held=90121`.
+- 0.1.718 restores the pass bound for both cases and keeps the address-set
+  flags plumbed through to the flip worker, so the correct semantics can land
+  as soon as the hold actually parks. Parking means the worker must stop
+  re-evaluating a held generation until that allocation's completed-GPU-write
+  count changes; the re-arm on write completion already exists, the suppression
+  in between does not.
+- 0.1.718 also hoists the aperture-ledger walk in
+  `AgxwAllocationSourcePagesMapped` out of its per-subpage loop. The four
+  subpages of a native 16-KiB page belong to one allocation and therefore to the
+  same candidate mappings, so the 4096-slot ledger scan and its inner PFN walk
+  were repeated four times per page; a full-surface copy-out is O(pages x
+  allocation pages) on top of that. The hoist is exactly semantics-preserving:
+  same mappings examined, same PFNs compared, same order.
+- 0.1.718 hardware result, clean: `poison=0`, `completion_poison=0`,
+  `ISR entries=4751 claims=4751` with no unclaimed entries,
+  `DISPLAY_SCANOUT presents=169/169 completions=169 abandoned=0`,
+  `DISPLAY_FIRST_FRAME held=16 forced=2`, `SCANOUT_FULL byte_or=0xff
+  nonzero_pages=1450/1450`. Interrupt-driven retirement improved again:
+  `SUBMIT_PERF_WAIT barrier=22825443/322` is 2.95 ms per wait against 3.59 ms on
+  0.1.716 and 8.15 ms before the event existed. 600 submits consumed
+  277,170,438 QPC ticks, 19.2 ms each at this point in the boot.
+
+## 0.1.719 — parking works, the write signal does not; 0.1.720 — audit batch
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz; diagnostics level 1; ABI v108/10120.
+- 0.1.719 made the flip worker PARK rather than spin, so a content-free
+  address-set could be held with no bound. The worker recorded the adapter-wide
+  completed-GPU-write generation when it held, and the queue gate refused to
+  re-queue while that generation was unchanged.
+- The park itself worked: the spin fell from `held=1138296` on 0.1.717 to
+  `held=6139`. The unbounded hold still wedged the boot, and the counters say
+  why: `held=6139 forced=0`, `poison=1`, `completion_poison=1`,
+  `SUBMIT_PERF calls=23`, `presents=48/48`, and the operator confirms nothing
+  was ever presented, no LogonUI.
+- The signal is the problem, not the bound. `GpuWriteCompletedCount` only counts
+  writes that reach `AgxwCompleteAllocationShadowReferenceLocked` with
+  `Succeeded && had_gpu_write`. The early boot surfaces are not composed through
+  that path, so their count stays zero forever and an unbounded hold waits
+  forever. Publication cannot be gated on that signal without a bound until the
+  signal is provably complete. Recorded rather than retried: three builds have
+  now failed on this gate for three different reasons, and the correct fix for
+  the app-open blank is upstream of it, in what the UMD advertises as
+  scanout-capable.
+- 0.1.720 keeps the bounded gate and ships the driver-wide inefficiency batch.
+  The adapter-global full-sync walkers are deleted: they copied the whole
+  allocation list on every submit, which ZEROCOPY-DESIGN.md measures at 55,000
+  to 75,000 pages per run and calls unusable, and they had no callers left once
+  the per-reference token path landed. `AgxwCaptureUpdate`'s roughly forty-five
+  interlocked full-barrier stores per UPDATE_PAGE_TABLE are gated on the
+  diagnostics level, which the driver's own contract already required and this
+  site predated. `AgxwAllocationSourcePagesMapped` walks the 4096-slot aperture
+  ledger once per native page instead of once per subpage; the four subpages
+  share an allocation and therefore share candidate mappings, so the walk and
+  its inner PFN comparison were running four times over.
+- One host gate needed updating and it is worth saying why it was safe:
+  `check-submission-writeback.py` used the deleted walker purely as a slice
+  delimiter to extract the finalize function's body, not as a contract
+  assertion. Re-anchored to the function that now follows finalize.
+- 0.1.720 hardware result, clean: `poison=0`, `completion_poison=0`,
+  `ISR entries=5496 claims=5496` with none unclaimed,
+  `DISPLAY_SCANOUT presents=130/130 completions=130 abandoned=0`,
+  `SCANOUT_FULL byte_or=0xff nonzero_pages=1450/1450`,
+  `DISPLAY_FIRST_FRAME held=80 forced=10`. Submit cost fell to 16.1 ms per
+  submit across 407 submits, against 19.2 ms on 0.1.718 at the same point in a
+  boot. `SUBMIT_PERF_WAIT barrier=20323646/274` is 3.09 ms per wait.
+
+## 0.1.721 — the shadow gate never waits; submit cost 15.2 ms
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz; diagnostics level 1; ABI v109/10136.
+- Change 1: the leaf-transaction scrub uses `RtlZeroMemory` instead of
+  `RtlSecureZeroMemory`. It runs at the end of every SUCCESSFUL commit, not only
+  on abort, so it is on the paging hot path at roughly 32 KiB per
+  UPDATE_PAGE_TABLE. The secure variant lowers to a byte-at-a-time loop on this
+  target, which this driver measured itself and recorded the disassembly for in
+  `AgxwBackingPoolLeaseLocked`. The buffer is adapter-owned scratch that is
+  reused and never freed and every field is written before it is read again, so
+  the secure variant bought nothing; the page-table transaction next door
+  already plain-zeroes the identical shape.
+- Change 2: publish the fallback shadow submission gate's counters, which
+  already existed in adapter memory and were never exposed.
+- Result, and it is a refutation worth having: `SHADOW_GATE bypass=241
+  acquire=76 wait=0 high_water=1`. The gate never blocked once. It was the
+  leading candidate for the roughly 8.8 ms per submit that the stage partition
+  still cannot attribute, and it is now ruled out rather than merely
+  unmeasured. The remaining dark stages are pool allocation and zeroing, the
+  DMA-buffer fetch, the plan and USC syncs whose walk half is uninstrumented,
+  backing prepare, materialize, transport, and the initial `DeviceLock`
+  acquire. That last one is now the leading suspect: the submit DDI takes the
+  global lock exclusively at entry and the completion worker holds it to retire
+  events, so a submit can stall behind exactly the work that would let it
+  proceed.
+- Submit cost continues to fall: 115,568,624 QPC ticks over 317 submits is
+  15.2 ms each, against 16.1 ms on 0.1.720 and 19.2 ms on 0.1.718 at comparable
+  points in a boot. `SUBMIT_PERF_WAIT barrier=15890604/218` is 3.04 ms per wait.
+- Clean otherwise: `poison=0`, `completion_poison=0`, `ISR entries=3035
+  claims=3035` with none unclaimed, `SCANOUT_FULL byte_or=0xff
+  nonzero_pages=1450/1450`, `DISPLAY_FIRST_FRAME held=16 forced=2`.
+- The app-open blank is unchanged and untouched by this build. `forced=2` is it:
+  the bounded gate publishes the never-written primary once per episode. The
+  fix cannot come from the UMD side alone, because refusing scanout for
+  app-owned chains pushes them to blt-model presents that `AgxwPresent` rejects
+  outright, which would black out every application rather than one flip.
+
+## 0.1.722 — scanout seeding, and a 210 KiB byte-at-a-time scrub removed
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz; diagnostics level 1; ABI v110/10168.
+- Change 1: `AgxwDisplaySeedScanoutPagesLocked` copies the image currently on
+  the panel into a freshly created, never-written primary before it is
+  published, behind `AgxwDisplaySeedPolicy` (shipped OFF, set to 1 for this
+  boot). It maps source and destination in 64-page windows, copies, and flushes
+  the destination for the device before the surface can reach DCP. A seed is
+  all-or-nothing: a partial frame reads as corruption, which is worse than a
+  missing one.
+- Why a knob and not a behaviour: a production miniport seeds nothing. It
+  programs the scanout address when told to, and the OS does not ask it to
+  display an uncomposed buffer. Whether seeding removes the blank is therefore
+  the measurement. If it does, the buffer really is uncomposed and we are being
+  asked to show it, which is a modelling difference from a real miniport worth
+  chasing. If it does not, the composition is landing in the other storage
+  domain -- the hazard `AppleAgxWddmMemory.c` records from 0.1.615, where
+  resolving through the VidMm alias copied zero bytes over completed GPU
+  output -- and the defect is resolution, not a missing copy.
+- Ruled out cheaply before writing any of it: source visibility. If DWM hid the
+  source across its chain rebuild, a correct driver would show the old image
+  throughout, and our visibility-off path actively blanks while visibility-on
+  only sets a flag. But `VIDPN_VISIBILITY on=4 off=2` across an entire boot,
+  which is boot-time transitions and not per app open. The theory is dead.
+- Also corrected: an earlier claim in this log that Blt support gates the blank
+  fix. It does not. `tritonIsDirectScanoutCandidate` already requires the
+  allocation to equal the mode size, so a windowed app swapchain can never be a
+  scanout candidate and the mode-sized chains are DWM's own. Blt matters for
+  legacy bitblt-model apps rendering black; it is orthogonal to this defect.
+- Change 2: the submit teardown scrubbed roughly 210 KiB per submission with
+  `RtlSecureZeroMemory`, which lowers to a byte-at-a-time volatile loop on this
+  target. Every consumer here allocates through `ExAllocatePool2`, which zeroes
+  on allocation by contract, so the scrub guaranteed nothing the allocator did
+  not. Two buffers were additionally re-zeroed immediately after
+  `ExAllocatePool2` had already zeroed them, about 48 KiB of redundant memset
+  per submit.
+- Hardware result: `DISPLAY_SEED policy=1 seeds=8 pages=11600 failures=0`,
+  which is exactly 8 x 1450 pages with no partial or refused seed.
+  `DISPLAY_FIRST_FRAME held=128 forced=16`: half the forced publications had a
+  displayed surface to copy from and half did not, which is the correct split
+  rather than a miss -- early boot has nothing displayed yet.
+  `SCANOUT_FULL byte_or=0xff nonzero_pages=1450/1450`, `poison=0`,
+  `completion_poison=0`, `ISR entries=6817 claims=6817` with none unclaimed,
+  `DISPLAY_SCANOUT presents=129/129 completions=129 abandoned=0`. Submit cost
+  15.0 ms across 476 submits, in line with 0.1.721's 15.2 ms.
+
+## 0.1.723 — presentation is the frame-rate limit, measured at 41.6 ms
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz; diagnostics level 1; ABI v111/10208.
+- Change 1: preallocate the five per-submission buffers. Every submission
+  allocated roughly 210 KiB across five pool buffers, had the allocator zero
+  all of it, then freed all of it. One set is now preallocated and claimed with
+  a CAS; a losing caller falls back to the old pool path rather than waiting,
+  so nothing serializes on it.
+- Change 2: measure how long `PresentScanout` actually blocks.
+- **The measurement is the result.** `PRESENT_SCANOUT ticks=221539778 count=222
+  max=2188722`. At 24 MHz that is **41.6 ms of blocking in every present**, with
+  a 91.2 ms worst case, against a 16.7 ms frame period. Only one present is
+  outstanding at a time (`AGXW_DISPLAY_MAX_OUTSTANDING_PRESENTS` is 1), so that
+  IS the frame time. Add the 18.3 ms submit and a frame costs about 60 ms,
+  which is 16.6 fps, and the operator independently reports the desktop feeling
+  like 15 fps or less while noting that applications themselves render quickly.
+- This explains why the submit work did not show up as frame rate. Submit cost
+  fell from 23.8 ms to 15 ms across 0.1.712 to 0.1.722 and none of it was
+  visible, because presentation costs more than twice submission. Rendering was
+  never the limit.
+- Cause, and it is the same defect already removed from the submit path:
+  `PresentScanout` waits for DCP's swap-complete message by polling, and
+  `AppleDisplayDcpepPump` sleeps between polls with
+  `KeDelayExecutionThread(100 us)`. That runs on the standard kernel timer,
+  which fires only on the system clock tick, so a delay shorter than a tick
+  rounds up to a whole one. Two or three of those per swap lands precisely on
+  41.6 ms. The same function already carries a `KeStallExecutionProcessor` spin
+  mode reserved for bring-up, which is evidence the original author hit this.
+- Preallocation proof: `SUBMIT_SCRATCH hits=998 misses=0`. Every submission in
+  the window claimed the preallocated set and none fell back.
+- Otherwise clean: `poison=0`, `completion_poison=0`,
+  `DISPLAY_SCANOUT presents=222/222 completions=222 abandoned=0`,
+  `SCANOUT_FULL byte_or=0xff nonzero_pages=1450/1450`,
+  `DISPLAY_SEED policy=1 seeds=13 pages=18850 failures=0`.
+- Operator observation with seeding on, which sharpens the blank diagnosis: the
+  panel no longer blanks, it freezes on the last frame for as long as the Start
+  menu is open and resumes the instant it closes. The menu is unquestionably
+  being composed during that time, so DWM's composition is landing somewhere
+  the driver is not scanning out. That is a resolution defect rather than an
+  uncomposed buffer, and it matches the hazard `AppleAgxWddmMemory.c` records
+  from 0.1.615.
+
+## 0.1.775 -- the vector-46 storm, and why four fixes before it were wrong
+
+Frames are back. The whole outage was ONE bug, and it was not in the swap path.
+
+| | broken (0.1.774) | fixed (0.1.775) |
+| --- | --- | --- |
+| ISR entries / claims | 446135 / 680 | 12749 / 3979 |
+| `ISR_GATE` | mask=0x94 gated=439504 | mask=0x0c gated=1 |
+| presents | 1/1, completions=0 | 100/100, completions=100 |
+| flip queue | gen 0x04, dequeued 0x01 | gen 0x64 = dequeued = completed |
+| TDR / firmware | attempts=1, DOWN=5, poisoned | attempts=0, DOWN=0, clean |
+| display seeds | 0 | 1, pages=1450 |
+
+`swap_start` 5.15 us avg, `PresentScanout` 7.74 us avg -- 0.1.770's pushed-A407
+numbers intact.
+
+### The bug
+
+Vector 46 is the AGX ASC doorbell, LEVEL triggered, asserted while the I2A FIFO
+is non-empty. Failed in-place TDR recovery stops the ASC CPU with the FIFO still
+non-empty. `AgxwMailboxReceiveRaw` refuses to read a stopped ASC, so the ISR
+drained nothing, claimed nothing, and the line stayed asserted at ~22k/s
+forever. The drain site's own comment asserted that such a state "asserts
+nothing". That premise was false and it cost the machine.
+
+`AscCpuStarted` is a liveness claim about the FIRMWARE, not about power or
+mapping. `PowerDomainsAcquired` and `GpuPower.active` are what make an MMIO read
+unsafe, and both are still checked. `AgxwMailboxReceiveForSilence` drops only
+the liveness check and discards what it reads.
+
+The submit timeout that fired the TDR was a CONSEQUENCE, not a separate bug: the
+DIRQL storm starved the completion DPC. With the drain fixed, `TDR_RECOVERY
+attempts=0`.
+
+### Four wrong fixes, and what each cost
+
+Every one shipped with a counter that then proved the code never executed. That
+is the only reason the search converged at all.
+
+- 0.1.771, stranded-present synthesis. `SWAP_START_FAIL count=0`. Real latent
+  bug, kept; not this one.
+- 0.1.772, ISR ring-full drain. `isr_ring_backpressure=0`. The ring never
+  filled.
+- 0.1.773, gate bounded by ENTRY COUNT. **Bugchecked the machine at boot.** The
+  boot handshake holds the gate while the line is asserted, so the ISR is
+  re-entered tens of thousands of times per second and blew a 4096 bound in
+  under a second, then ate the handshake's own replies.
+- 0.1.774, same valve bounded by WALL CLOCK. Correct, and dormant:
+  `DISPLAY_ISR_GATE gated=0`.
+
+Two dead ends worth recording so they are not re-run: the ASL's five-vector DCP
+block is superseded -- the live node grants only 935, confirmed on the guest as
+exactly {46, 935} -- and the failure reproduced after a full VDM power cycle, so
+it was never stale coprocessor state.
+
+### The lesson
+
+`ISR_GATE mask=0x94` named the cause exactly, and it was in every capture from
+the first one. It went unread for four builds because the probe line was not
+printed. Diagnosis was blocked on output formatting, not on evidence.
+
+
+## 0.1.770 -- A407 swap_start pushed; the present path is fully asynchronous
+
+`SWAP_PHASE start=11318/99/563`, `PRESENT_SCANOUT ticks=16220 count=97 max=654`.
+At 24 MHz:
+
+| phase | 0.1.769 | 0.1.770 |
+| --- | --- | --- |
+| `swap_start` | 11.76 ms | 4.76 us avg, 23.5 us max |
+| `PresentScanout` | 12.01 ms | 6.97 us avg, 27.3 us max |
+
+A407 was the last blocking call on the per-present path and it was essentially
+all of the cost. `presents=97/97 uncertain=0 completions=97 completed=97
+abandoned=0`, `DISPLAY_FLIP completed=0x61 status=0x00000000`,
+`FIRMWARE_DOWN count=0 mailbox_poisoned=0 mailbox_overflow=0`.
+
+The obstacle was never the push. A407's reply carries DCP's swap id, and
+`PresentScanoutV3` has to return a swap id to its caller before the wire has
+answered. The display now mints a monotonic token, returns that, and translates
+back at the one point where D589 `swap_complete` arrives
+(`AppleDisplaySwapTokenForDcpId`).
+
+Everything needing the real swap id moved into `AppleDisplaySwapStartDone`: the
+payload validation, `asi_disp_swap_reserve`, and the A408 push. That is 0.1.761's
+lesson applied deliberately -- a push cannot be separated from the consumers of
+its reply. Both reply buffers moved into the file-scope submit context, since a
+stack buffer is freed before the ACK lands.
+
+`SWAP_PHASE submit=0/0/0` is instrumentation, not a stall: the A408 push now runs
+inside the A407 completion and no longer passes the phase counter.
+`completions=97 completed=97` is the proof it runs.
+

@@ -30,6 +30,35 @@ def require(condition: bool, message: str) -> None:
 
 checks = 0
 
+visibility = APPLE_DISPLAY[
+    APPLE_DISPLAY.index("static NTSTATUS AppleDisplaySetSourceVisibilityLocked"):
+    APPLE_DISPLAY.index("/* ---- device lifecycle ---- */")
+]
+show = visibility[:visibility.index("/* Visibility FALSE is an ownership handoff.")]
+hide = visibility[visibility.index("/* Visibility FALSE is an ownership handoff."):]
+require("Device->FullscreenPresentPending = TRUE;" in show and
+        show.index("Device->FullscreenPresentPending = TRUE;") <
+        show.index("Device->SourceVisible = TRUE;"),
+        "visibility ON does not require a full repaint after a hidden source")
+checks += 1
+for token in (
+    "AppleDisplayRtkitPlatformPublishSurface(",
+    "Device->DcpPlatform.InheritedFramebufferDva",
+    "asi_disp_scanout_state_restore_inherited(&Device->ScanoutState)",
+    "Device->SourceVisible = FALSE;",
+):
+    require(token in hide, f"visibility OFF omits {token}")
+    checks += 1
+require("AppleDisplayBlackInheritedFrameBuffer(Device)" not in hide and
+        hide.index("AppleDisplayRtkitPlatformPublishSurface(") <
+        hide.index("asi_disp_scanout_state_restore_inherited(") <
+        hide.index("Device->SourceVisible = FALSE;"),
+        "visibility OFF does not preserve pixels through inherited publish and retirement")
+checks += 1
+require("Device->SourceVisible = TRUE;" not in hide,
+        "visibility OFF still lies that the withdrawn source is visible")
+checks += 1
+
 for token in (
     "APPLE_DISPLAY_GPU_KERNEL_INTERFACE_V3 DisplayScanoutInterface;",
     "AGXW_DISPLAY_SCANOUT_SURFACE_COUNT 8u",
@@ -164,10 +193,53 @@ require(reference_stage < reference_call < map_attempt < map_call < map_result,
         "map diagnostics do not bracket physical-page and MapScanout calls")
 checks += 1
 
+destroy_reaper = DISPLAY[
+    DISPLAY.index("static VOID AgxwDisplayReapDestroyedRetiredSurfaces"):
+    DISPLAY.index("static NTSTATUS AgxwDisplayGetOrMapResult")
+]
+require("AgxwDisplayAllocationDestroyPending" in destroy_reaper and
+        "QuerySurfaceRetired" in destroy_reaper and
+        "UnmapScanout" in destroy_reaper and
+        "AgxwDisplayReleaseSurfacePages" in destroy_reaper and
+        "AgxwReapPendingDestroyAllocations" in destroy_reaper,
+        "destroyed cached scanout surfaces are not exactly retired and reaped")
+checks += 1
+
+destroy_single = MEMORY[
+    MEMORY.index("static NTSTATUS AgxwDestroyAllocationSingle"):
+    MEMORY.index("NTSTATUS AgxwDestroyAllocation(")
+]
+queue_worker = DISPLAY[
+    DISPLAY.index("VOID AgxwQueueDisplayFlipWorker"):
+]
+require("DisplayRetirementReapRequested" in destroy_single and
+        "AgxwQueueDisplayFlipWorker(adapter)" in destroy_single and
+        "DisplayRetirementReapRequested" in queue_worker,
+        "deferred display destruction does not wake the retirement worker")
+checks += 1
+require(destroy_reaper.index("QuerySurfaceRetired") <
+            destroy_reaper.index("UnmapScanout") <
+            destroy_reaper.index("AgxwDisplayReleaseSurfacePages") <
+            destroy_reaper.index("AgxwReapPendingDestroyAllocations"),
+        "destroyed scanout teardown is not proof -> unmap -> drop -> reap")
+checks += 1
+
 reference_pages = MEMORY[
     MEMORY.index("NTSTATUS AgxwReferenceDisplayPhysicalPagesLocked(") :
     MEMORY.index("VOID AgxwDereferenceDisplayPhysicalPagesLocked(")
 ]
+direct_ready = MEMORY[
+    MEMORY.index("static NTSTATUS AgxwMemoryDirectBackingReadyLocked(") :
+    MEMORY.index("static NTSTATUS AgxwBackingPoolLease(")
+]
+require("Allocation->Plan.cpu_visible != 0u" in direct_ready and
+        "Allocation->DirectScanout" in direct_ready and
+        "record->Page.gpu_dirty != 0u" in direct_ready and
+        "record->Backing.PhysicalPages" in direct_ready and
+        "AgxwFindAllocationShadowPhysicalLocked(" in direct_ready and
+        "record->Alias" not in direct_ready,
+        "non-CPU direct primary readiness still depends on a CDD alias")
+checks += 1
 direct_primary = reference_pages[
     reference_pages.index("if (allocation->DirectScanout)") :
     reference_pages.index("else if (allocation->ContentDonor != NULL)")
@@ -176,12 +248,20 @@ require("allocation->Plan.direct_scanout == 0u" in direct_primary and
         "allocation->Plan.primary == 0u" in direct_primary and
         "allocation->Plan.shareable == 0u" in direct_primary and
         "allocation->Plan.cached != 0u" in direct_primary and
-        "allocation->Plan.cpu_visible == 0u" in direct_primary and
+        "allocation->Plan.cpu_visible != 0u" in direct_primary and
         "supplied_offset = 0u;" in direct_primary and
         "ApertureOffset = 0u;" in direct_primary and
         "adopted = TRUE;" in direct_primary,
         "one-handle scanout primary does not resolve and sample its own "
         "DCP-safe pages")
+checks += 1
+direct_route_start = reference_pages.index("if (direct_backing) {")
+direct_route = reference_pages[
+    direct_route_start : reference_pages.index("} else {", direct_route_start)
+]
+require("AgxwMemoryDirectBackingReadyLocked(" in direct_route and
+        "AgxwMemoryCompleteFallbackReadyLocked(" not in direct_route,
+        "direct DCP mapping still enters the CPU-visible CDD readiness gate")
 checks += 1
 require("direct_backing = TRUE;" in direct_primary and
         "if (direct_backing) {" in reference_pages and
@@ -267,9 +347,14 @@ require(present_v3.index("AppleDisplayRtkitPlatformHasCrashed") <
         present_v3.index("AppleDisplayRtkitPlatformPublishSurfaceV3"),
         "panel-off discriminator bypasses crash handling or powered validate")
 checks += 1
+validator_start = RTKIT_PLATFORM.index(
+    "static NTSTATUS AppleDisplayRtkitPlatformValidateSurface"
+)
 validator = RTKIT_PLATFORM[
-    RTKIT_PLATFORM.index("static NTSTATUS AppleDisplayRtkitPlatformValidateSurface"):
-    RTKIT_PLATFORM.index("static VOID AppleDisplayRtkitPlatformNotifySwap")
+    validator_start:
+    RTKIT_PLATFORM.index(
+        "static VOID AppleDisplayRtkitPlatformNotifySwap", validator_start
+    )
 ]
 require("!Platform->PanelPowered" in validator,
         "powered Present no longer runs the complete platform validator")
@@ -591,8 +676,8 @@ for token in (
     require(f"diagnostics.{token}" in CAPS,
             f"QueryAdapterInfo does not export {token}")
     checks += 2
-require("#define AGXW_PAGING_DIAGNOSTICS_VERSION 99u" in CONTRACT and
-        "sizeof(struct agxw_paging_diagnostics) == 9472" in CONTRACT,
+require("#define AGXW_PAGING_DIAGNOSTICS_VERSION 116u" in CONTRACT and
+        "sizeof(struct agxw_paging_diagnostics) == 10360" in CONTRACT,
         "direct-scanout bridge diagnostics do not match the current ABI")
 checks += 1
 require('printf("DISPLAY_FLIP generation=%"' in PROBE and

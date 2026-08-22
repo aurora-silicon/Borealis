@@ -105,62 +105,6 @@ for pid in $(pgrep -f 'proxyclient/tools/run_guest.py' || true); do kill "$pid" 
 sleep 3
 for pid in $(pgrep -f 'proxyclient/tools/run_guest.py' || true); do kill -9 "$pid" 2>/dev/null || true; done
 
-echo "==> re-enabling the GPU devnode for the next boot"
-if timeout 10 ssh -o ConnectTimeout=5 -o BatchMode=yes "$GUEST" 'exit' 2>/dev/null; then
-  AURORA_GUEST_TIMEOUT=90 "$HERE/guest-ps.sh" '
-    $d = Get-PnpDevice -InstanceId "ACPI\NTAS0024\0" -ErrorAction SilentlyContinue
-    if ($d -and $d.Problem -eq "CM_PROB_DISABLED") {
-      try { Enable-PnpDevice -InstanceId "ACPI\NTAS0024\0" -Confirm:$false -ErrorAction Stop; "    gpu devnode re-enabled" }
-      catch { "    enable failed: " + $_.Exception.Message }
-    } else { "    gpu devnode not disabled" }' 2>/dev/null || true
-fi
-
-# ROTATE the guest logs so the coming boot gets a CLEAN epoch of its own.
-#
-# The deploy already clears these, but we boot several times per deploy, and the
-# guest-side logs do NOT reset per boot: DXVK truncates <proc>_d3d11.log per
-# PROCESS start, and honeykrisp-va.log / triton.log only append. Without this a
-# single file mixes boots, and stale lines answer confidently and wrongly --
-# measured 2026-08-15, when 52 "BOOTSTRAP COLLISION" entries from a previous
-# build were read as current and sent an agent chasing a bug that no longer
-# existed.
-#
-# ROTATE, do not delete: the previous boot stays available as .prev for
-# comparison, so this can never destroy evidence that has not been read yet.
-# The volume flush is mandatory -- we end sessions with an m1n1-level reset, so
-# unflushed NTFS metadata is discarded and the rotation silently does nothing
-# (measured: files "cleared" at 14:26 were still present after a 14:42 boot).
-if timeout 10 ssh -o ConnectTimeout=5 -o BatchMode=yes "$GUEST" 'exit' 2>/dev/null; then
-  echo "==> rotating guest logs for a clean boot epoch"
-  AURORA_GUEST_TIMEOUT=120 "$HERE/guest-ps.sh" '
-    $ErrorActionPreference = "Stop"
-    $paths = @("C:\dxvklogs\*.log",
-               "C:\aurora\logs\triton.log",
-               "C:\aurora\logs\triton-abort.log",
-               "C:\aurora\logs\agx_d3dkmt_fail.log",
-               "C:\aurora\logs\agx-pack-assert.log",
-               "C:\aurora\logs\autoprobe.txt",
-               "C:\ProgramData\AuroraSilicon\honeykrisp-va.log",
-               "C:\ProgramData\AuroraSilicon\honeykrisp-gpuva-guard.log",
-               "C:\ProgramData\AuroraSilicon\kif-probe.log")
-    $n = 0
-    foreach ($p in $paths) {
-      Get-Item $p -EA SilentlyContinue | ForEach-Object {
-        Move-Item $_.FullName ($_.FullName + ".prev") -Force
-        $n++
-      }
-    }
-    $epochPath = "C:\aurora\logs\gpu-log-epoch.txt"
-    if (Test-Path -LiteralPath $epochPath) {
-      Move-Item $epochPath ($epochPath + ".prev") -Force
-    }
-    $epoch = [guid]::NewGuid().ToString("D")
-    @("kind=boot", ("utc=" + [DateTime]::UtcNow.ToString("o")), ("epoch=" + $epoch)) |
-      Set-Content -LiteralPath $epochPath -Encoding Ascii
-    Write-VolumeCache -DriveLetter C
-    "    rotated $n log file(s) to .prev; epoch=$epoch (volume flushed)"' 2>/dev/null
-fi
-
 echo "==> booting profile: $profile $*"
 # Never swallow this: when the boot refuses (a resident launcher still owns
 # m1n1, artifacts fail validation, the daemon is stale) the only evidence is on

@@ -135,9 +135,15 @@ fi
 
 python3 "$here/test_triton_feature_level_fallback.py"
 python3 "$here/test_triton_external_present_contract.py"
+python3 "$here/test_triton_mpo_contract.py"
+python3 "$here/test_triton_device_callbacks_contract.py"
+python3 "$here/test_triton_video_subobject_contract.py"
+python3 "$here/test_triton_msaa_contract.py"
 python3 "$here/test_triton_alloc_pair_probe_contract.py"
 python3 "$here/test_triton_rotate_views_contract.py"
 python3 "$here/test_gpu_diag_contract.py"
 python3 "$here/test_hybrid_dlist_contract.py"
+python3 "$umd/../gpu/dxvk-port/tests/test_worker_sync_contract.py"
+python3 "$umd/../gpu/dxvk-port/tests/test_d3d11_signal_submission_contract.py"
 
 echo "aurora-umd host tests: OK"

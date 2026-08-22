@@ -13,6 +13,7 @@ PROBE = (ROOT / "tools/agxw-memory-probe.c").read_text()
 CONTEXT = (ROOT / "km/AppleAgxWddmContext.c").read_text()
 COMPLETION = (ROOT / "km/AppleAgxWddmCompletion.c").read_text()
 SUBMIT = (ROOT / "km/AppleAgxWddmSubmit.c").read_text()
+DISPLAY = (ROOT / "km/AppleAgxWddmDisplay.c").read_text()
 
 
 def require(condition: bool, message: str) -> None:
@@ -106,6 +107,21 @@ require("AGXW_WDDM_LARGE_PAGE_SIZE / PAGE_SIZE" in MEMORY,
 require("KeFlushIoBuffers(source_span.Mdl, FALSE, TRUE);" in MEMORY and
         "KeFlushIoBuffers(destination_span.Mdl, FALSE, TRUE);" in MEMORY,
         "CDD BLT lacks source/destination cache ownership boundaries")
+aperture_batch = MEMORY[
+    MEMORY.index("static NTSTATUS AgxwCddCopyLinearApertureLocked(") :
+    MEMORY.index("static BOOLEAN AgxwCddRectInside(")
+]
+require("agxw_cdd_linear_plan_offsets(" in aperture_batch and
+        "AgxwCddMapApertureBatchLocked(" in aperture_batch and
+        "AllocationCddDestinationBatchScratch" in MEMORY and
+        "AGXW_CDD_BATCH_DESTINATION_SLOT" in MEMORY and
+        "MmMapLockedPagesSpecifyCache(" not in aperture_batch and
+        "AgxwCddCopyRowLocked(" not in aperture_batch and
+        "if (Source->Plan.cached != 0u)" in aperture_batch and
+        "if (Destination->Plan.cached != 0u)" in aperture_batch and
+        "AGXW_CDD_COPY_LOCK_BUDGET_US" in aperture_batch and
+        "STATUS_IO_TIMEOUT" in aperture_batch,
+        "fullscreen direct CDD copy is not bounded to reserved batch maps")
 require("AgxwCddAllocationReadyAtOffsetLocked(" in MEMORY and
         "Adapter->AperturePagePfns[first_page + page]" in MEMORY and
         "UseResidentOffsets" in MEMORY,
@@ -142,6 +158,42 @@ require("RectCount == 1u" in linear_dispatch and
         "AgxwCddCopyLinearFromGpuVaLocked(\n                Adapter, CopySource, SourceVirtualAddress, source," in
         linear_dispatch,
         "congruent valid-source CDD BLT cannot reach the linear authority helper")
+require("AgxwCddCopyLinearApertureLocked(" in linear_dispatch and
+        "!source_va_route && !source_fallback && !destination_fallback" in
+            linear_dispatch and
+        execute.index("AgxwCddCopyLinearApertureLocked(") <
+            execute.index("agxw_cdd_row_map_count_add("),
+        "congruent aperture CDD BLT can still fall into the row mapper")
+require("AGXW_CDD_COPY_MAX_ROW_MAPS" in
+            (Path(__file__).parents[1] / "core" /
+             "agxw_cdd_copy.h").read_text() and
+        "agxw_cdd_row_map_count_add(" in execute and
+        "status = STATUS_NOT_SUPPORTED;" in execute,
+        "non-congruent CDD work is not preflight-bounded before mutation")
+require("AgxwCddCopyFallbackRectFromGpuVaLocked(" in MEMORY and
+        "AgxwCddCopyApertureRectFromGpuVaLocked(" in MEMORY and
+        "AgxwCddMapApertureDestinationBatchLocked(" in MEMORY and
+        "agxw_cdd_rect_plan(" in MEMORY and
+        "destination fallback\n     * mapped once across the bounding span" in execute and
+        "destination_fallback\n                     ? AgxwCddCopyFallbackRectFromGpuVaLocked(" in execute and
+        ": AgxwCddCopyApertureRectFromGpuVaLocked(" in execute and
+        execute.index("AgxwCddCopyApertureRectFromGpuVaLocked(") <
+            execute.index("agxw_cdd_row_map_count_add("),
+        "GPU-VA dirty rectangles do not batch either destination class before rows")
+source_batch = MEMORY[
+    MEMORY.index("static SIZE_T AgxwMemorySourceAliasBatchMapLocked(") :
+    MEMORY.index("static VOID AgxwMemorySourceAliasBatchUnmapLocked(")
+]
+source_batch_unmap = MEMORY[
+    MEMORY.index("static VOID AgxwMemorySourceAliasBatchUnmapLocked(") :
+    MEMORY.index("static NTSTATUS AgxwMemoryFallbackRecordsProvision(")
+]
+require("Batch->BackingAlias.Mdl" in source_batch and
+        "AGXW_CDD_BATCH_DESTINATION_SLOT" in source_batch and
+        "Batch->BackingCpuAddress = Batch->BackingMapping;" in source_batch and
+        "Backing.CpuAddress !=" not in source_batch and
+        "&Batch->BackingAlias, Batch->BackingMapping" in source_batch_unmap,
+        "fallback batches still require contiguous backing CPU virtual addresses")
 linear_helper = MEMORY[
     MEMORY.index("static NTSTATUS AgxwCddCopyLinearFromGpuVaLocked(") :
     MEMORY.index("static NTSTATUS AgxwCddFillFallbackRowLocked(")
@@ -248,6 +300,13 @@ virtual_submit = SUBMIT[
     SUBMIT.rindex("static NTSTATUS AgxwSubmitCommandVirtualInner(") :
     SUBMIT.index("NTSTATUS AgxwSubmitCommandVirtual(")
 ]
+require("Windows uses this bounded copy as a transition" in virtual_cdd and
+        "execute_record = TRUE;" in virtual_cdd and
+        "&record->State, AGXW_CDD_DMA_STATE_FAILED" in virtual_cdd and
+        "!failure_recorded &&" in virtual_cdd and
+        virtual_cdd.index("execute_record = TRUE;") <
+        virtual_cdd.index("if (execute_record) {"),
+        "bounded virtual CDD transition is not admitted before execution")
 for token in (
     "Submit->Flags.Value == UINT32_C(0x2)",
     "Submit->DmaBufferSize == 0u",
@@ -284,6 +343,16 @@ require("AgxwCopyDisplayAllocationToFrameBuffer(" not in virtual_cdd and
         "AgxwDisplayQueueFlipForBlt(" in virtual_cdd and
         "No CPU publish, ever." in virtual_cdd,
         "virtual CDD can still copy into the actively scanned framebuffer")
+flip_worker = DISPLAY[
+    DISPLAY.index("static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)", 100) :
+    DISPLAY.index("VOID AgxwQueueDisplayFlipWorker(")
+]
+release_pos = flip_worker.index("AgxwDisplayReleaseFlipSlot(slot);")
+pending_pos = flip_worker.index(
+    "DisplayBltFlipPendingAllocation", release_pos)
+require(release_pos < pending_pos and
+        "AgxwDisplayQueueFlipForBlt(" in flip_worker[pending_pos:],
+        "queue-full CDD retry is not consumed after the worker frees a slot")
 require("AgxwCompletionEnqueueImmediateFence(\n        Adapter, Submit->SubmissionFenceId, FALSE)" in virtual_cdd and
         "dropped frame, not evidence of a GPU MMU/engine fault" in virtual_cdd,
         "CPU-only CDD failure can still manufacture a GPU page-fault terminal")
@@ -305,7 +374,8 @@ require("return STATUS_SUCCESS;" in cdd_dispatch and
 
 def virtual_cdd_outcome(flags: int, node: int, engine: int, dma_size: int,
                         umd_private: int, private_size: int,
-                        executable_record: bool) -> tuple[bool, bool, bool]:
+                        executable_record: bool,
+                        terminal_record: bool = False) -> tuple[bool, bool, bool]:
     """Return (executes, records_failure, scheduler_fault)."""
     exact_zero = (flags == 0x2 and node == 0 and engine == 0 and
                   dma_size == 0 and umd_private in (0, 1136) and
@@ -313,8 +383,12 @@ def virtual_cdd_outcome(flags: int, node: int, engine: int, dma_size: int,
     exact_record = ((flags & ~(0x2 | 0x80)) == 0 and node == 0 and
                     engine == 0 and dma_size == 32 and
                     umd_private in (0, 1136) and
-                    private_size == 1136 and executable_record)
-    return exact_record, not (exact_zero or exact_record), False
+                    private_size == 1136)
+    if exact_zero and not executable_record:
+        return False, False, False
+    if exact_record:
+        return False, not terminal_record, False
+    return False, True, False
 
 
 require(virtual_cdd_outcome(0x2, 0, 0, 0, 0, 1136, False) ==
@@ -324,13 +398,13 @@ require(virtual_cdd_outcome(0x2, 0, 0, 0, 1136, 1136, False) ==
         (False, False, False),
         "full/full-private zero-length GDI rollover does not retire normally")
 require(virtual_cdd_outcome(0x2, 0, 0, 32, 0, 1136, True) ==
-        (True, False, False),
-        "built/executable CDD packet does not retire normally")
+        (False, True, False),
+        "built CDD packet is not dropped without a scheduler fault")
 require(virtual_cdd_outcome(0x2, 0, 0, 32, 1136, 1136, True) ==
-        (True, False, False),
-        ".304 exact 0x460/0x460 GDI private record is rejected")
-require(virtual_cdd_outcome(0x82, 0, 0, 32, 0, 1136, True) ==
-        (True, False, False),
+        (False, True, False),
+        "exact 0x460/0x460 GDI private record is not dropped safely")
+require(virtual_cdd_outcome(0x82, 0, 0, 32, 0, 1136, True, True) ==
+        (False, False, False),
         "patched CDD resubmission does not retire normally")
 for malformed in (
     (0x2, 0, 0, 32, 0, 1136, False),
@@ -403,11 +477,11 @@ tail = HEADER[HEADER.index("struct agxw_lifecycle_state Lifecycle;") :
 for counter in counters:
     require(f"volatile LONG {counter};" in tail,
             f"{counter} is absent from the append-only adapter tail")
-require("sizeof(AGXW_ADAPTER) == 0x57b08u" in HEADER,
+require("sizeof(AGXW_ADAPTER) == 0x582d0u" in HEADER,
         "adapter size gate was not updated for append-only diagnostics")
 
-require("#define AGXW_PAGING_DIAGNOSTICS_VERSION 99u" in CONTRACT and
-        "sizeof(struct agxw_paging_diagnostics) == 9472" in CONTRACT,
+require("#define AGXW_PAGING_DIAGNOSTICS_VERSION 116u" in CONTRACT and
+        "sizeof(struct agxw_paging_diagnostics) == 10360" in CONTRACT,
         "CDD execution telemetry did not advance the append-only contract")
 require(CONTRACT.index("cdd_present_last_multipass_offset") <
         CONTRACT.index("reserved_v39_tail") <

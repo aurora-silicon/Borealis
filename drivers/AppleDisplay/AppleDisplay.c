@@ -272,7 +272,10 @@ static VOID AppleDisplayRtkitSwapEvent(
         return;
     }
     RtlZeroMemory(&Completion, sizeof(Completion));
-    Completion.swap_id = Event->swap_id;
+    /* Report the token PresentScanout returned, not DCP's internal id. With
+     * A407 pushed those differ, and the interface contract says swap_id is
+     * "the value present_scanout returned". */
+    Completion.swap_id = AppleDisplaySwapTokenForDcpId(Event->swap_id);
     Completion.status = Event->outcome == ASI_DISP_SWAP_OUTCOME_COMPLETED
                             ? APPLE_DISPLAY_PRESENT_COMPLETED
                             : APPLE_DISPLAY_PRESENT_ABANDONED;
@@ -1127,6 +1130,8 @@ static NTSTATUS AppleDisplayRestoreInheritedForHandoffLocked(
 static NTSTATUS AppleDisplaySetSourceVisibilityLocked(
     _Inout_ PAPPLE_DISPLAY_DEVICE Device, _In_ BOOLEAN Visible)
 {
+    NTSTATUS Status;
+
     Visible = Visible != FALSE ? TRUE : FALSE;
     if (Visible) {
         if (!Device->Committed ||
@@ -1156,49 +1161,44 @@ static NTSTATUS AppleDisplaySetSourceVisibilityLocked(
         Device->SourceVisible = TRUE;
         return STATUS_SUCCESS;
     }
-    /* Do NOT blank the fallback here.  dxgkrnl hides the source across every
-     * mode set, and on this bring-up it does not hide-then-show: measured
-     * 0.1.373, SetVidPnSourceVisibility on x1 / off x12 with source_visible=0
-     * while DWM was healthy and idle (4 devices, none destroyed, 42 resource
-     * creates, 10 SetDisplayMode).  Blanking on each hide is what makes the
-     * panel black -- it erases exactly the pixels the CDD publish path just
-     * wrote.  Keeping the last published frame is strictly better here: the
-     * worst case is briefly stale pixels, which is what the original comment
-     * was avoiding, versus a black screen every time.  Re-introduce the blank
-     * behind a real hide/show handshake once presents drive the source. */
-    /* 0.1.424: do NOT republish the INHERITED framebuffer here.
+    /* Visibility FALSE is an ownership handoff. Publish the driver-owned
+     * inherited surface before allowing dxgkrnl to retire the withdrawn user
+     * primary, then record the source hidden. Returning success while leaving
+     * the old primary active violates the DDI and strands its scanout refs.
      *
-     * This block contradicted the comment directly above it.  It claimed to
-     * "keep the last published frame", then pointed DCP back at the
-     * pre-takeover inherited surface -- which is BLACK (measured by
-     * tools/gputriage/fb-capture.sh: 801 of 23,756,544 bytes non-zero).  With
-     * dxgkrnl hiding the source repeatedly and never issuing the matching show
-     * (measured 0.1.423: SetVidPnSourceVisibility on x2 / off x9, last=OFF),
-     * the first hide switched scanout from the composed WDDM primary to that
-     * black buffer and nothing ever switched it back: 72/72 successful
-     * full-frame CDD copies and a LogonUI presenting 29 times all landed on a
-     * surface the panel was no longer scanning out.
+     * Do NOT black it on the way. Blacking here is what makes a taskbar flyout
+     * darken the whole panel: Windows hides the source while Search or Start is
+     * up, we hand the panel a zeroed framebuffer, and presents are refused
+     * further down (STATUS_DEVICE_NOT_READY while !SourceVisible), so the
+     * screen stays dark for exactly as long as the flyout is open. Search holds
+     * the source hidden throughout, which is why it never rendered once; Start
+     * is intermittent because whether it hides the source depends on how it
+     * opens.
      *
-     * Leaving the active surface published is safe: AppleDisplayUnmapScanout
-     * refuses (STATUS_DEVICE_BUSY) while asi_disp_scanout_state_can_unmap
-     * reports the surface is the active one, so the allocation cannot be
-     * pulled out from under DCP by a hide.  Recording the hide without acting
-     * on it keeps the last composed frame on the panel, which is exactly the
-     * trade the comment above already chose for SourceVisible. */
-    /* Keep the source marked VISIBLE even though dxgkrnl asked to hide it.
-     *
-     * dxgkrnl hides the source across every mode set and, on this bring-up,
-     * never issues the matching show: measured 0.1.382,
-     * SetVidPnSourceVisibility on x1 / off x22 with source_visible=0, against
-     * CommitVidPn x1 for 20 SetDisplayMode calls.  Honouring the hide makes
-     * AppleDisplayPresent drop every present ("hidden-source presents are
-     * intentionally dropped"), so a compositor that DOES present still shows
-     * nothing and the panel stays black forever.  Recording the state but not
-     * acting on it keeps the last frame on screen and lets presents through;
-     * the cost is that a deliberate blank (screen off) will not blank, which
-     * is the right trade while bringing the desktop up.  Revert this once the
-     * hide/show handshake actually round-trips. */
-    Device->SourceVisible = TRUE;
+     * The handoff itself is still required and still happens -- the inherited
+     * surface is published below, so the withdrawn primary's scanout refs are
+     * released exactly as the DDI demands. Only the erase is dropped, so the
+     * panel keeps the last image it was given instead of going black. This is
+     * the same correction as StopDevice in 0.1.755: on this platform nothing
+     * else is bound to the head, so erasing the framebuffer does not hand the
+     * screen over, it destroys it. */
+    if (Device->ScanoutState.active_handle != NULL) {
+        if (!Device->DcpTakeoverActive ||
+            !Device->DcpPlatform.InheritedFramebufferReady) {
+            return STATUS_DEVICE_NOT_READY;
+        }
+        Status = AppleDisplayRtkitPlatformPublishSurface(
+            &Device->DcpPlatform.Rtkit,
+            Device->DcpPlatform.InheritedFramebufferDva,
+            Device->FrameBuffer.stride, Device->FrameBuffer.width,
+            Device->FrameBuffer.height);
+        if (!NT_SUCCESS(Status)) {
+            return Status;
+        }
+        AppleDisplayBrightnessRecordAcceptedLocked(Device);
+        asi_disp_scanout_state_restore_inherited(&Device->ScanoutState);
+    }
+    Device->SourceVisible = FALSE;
     return STATUS_SUCCESS;
 }
 
@@ -1434,6 +1434,10 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
     asi_disp_scanout_state_restore_inherited(&Device->ScanoutState);
     ExReleaseFastMutex(&Device->DcpRuntimeLock);
     Device->DxgkInterface = *DxgkInterface;
+    /* Disarmed until the boot handshake is done. That handshake is a sequence
+     * of synchronous request/reply exchanges driven from PASSIVE, and it owns
+     * the FIFO for its duration. */
+    AppleDisplayDcpepRingAttach(NULL);
     if (Device->EmbeddedResourceInventoryReady) {
         /* The unified AppleAgxWddm owner has already called
          * DxgkCbGetDeviceInformation and validated/copied the complete
@@ -2072,14 +2076,26 @@ static NTSTATUS AppleDisplayStopDevice(_In_ const PVOID MiniportDeviceContext)
         ExReleaseFastMutex(&Device->DcpRuntimeLock);
         return Status;
     }
+    /* Do NOT black the panel on StopDevice.
+     *
+     * On a normal PC a stopping display miniport hands the head to Basic
+     * Display, which keeps drawing. Nothing does that here: this is a unified
+     * GPU-and-display miniport on ACPI\NTAS0024, and when it stops there is no
+     * other driver bound to that node. So blanking the inherited framebuffer
+     * does not hand the screen over, it destroys it -- the panel stays black
+     * until something re-starts the devnode, which is exactly what a user sees
+     * as "the display never came back".
+     *
+     * The inherited surface has already been restored for handoff just above,
+     * so leaving it alone means the firmware keeps scanning the last frame the
+     * desktop composed. A stale frame is strictly better than no frame: it is
+     * the user's own desktop on their own machine, and the alternative is an
+     * unusable screen.
+     *
+     * SourceVisible still goes false, because dxgkrnl must be told the source
+     * is gone whether or not the pixels remain lit. */
     if (Device->FrameBuffer.base != NULL) {
         Device->SourceVisible = FALSE;
-        Status = AppleDisplayBlackInheritedFrameBuffer(Device);
-        if (!NT_SUCCESS(Status)) {
-            ExReleaseFastMutex(&Device->DcpRuntimeLock);
-            return Status;
-        }
-        Device->SourceVisible = TRUE;
     }
     Status = AppleDisplayDcpPlatformRelease(&Device->DcpPlatform);
     if (NT_SUCCESS(Status)) {
@@ -2212,6 +2228,10 @@ static NTSTATUS AppleDisplayRemoveDeviceCommon(
         ExReleaseFastMutex(&Device->DcpRuntimeLock);
         AppleDisplayQuiesceChildConnect(Device);
         AppleDisplayUnmapFrameBuffer(Device);
+        /* Detach before the storage goes away. A stale ring pointer would
+         * outlive the device and the next mailbox read would follow it into
+         * freed or zeroed memory. */
+        AppleDisplayDcpepRingAttach(NULL);
         if (FreeStorage) {
             ExFreePoolWithTag(Device, APPLE_DISPLAY_POOL_TAG);
         } else {
@@ -5225,6 +5245,15 @@ static NTSTATUS AppleDisplayDispatchIoRequest(
  * FALSE and this returns FALSE immediately. See
  * docs/j414s-display-driver.md SS7.
  */
+/* File scope rather than an APPLE_DISPLAY_DEVICE field: that struct is
+ * embedded in AGXW_ADAPTER ahead of every crash-decoder anchor, and one more
+ * ULONG moves all of them. One DCP complex, one counter. */
+volatile LONG AppleDisplayIsrRingBackpressure;
+volatile LONG AppleDisplayIsrGatedEntries;
+volatile LONG AppleDisplayIsrGateDiscards;
+volatile LONG AppleDisplayIsrGateReason;
+volatile LONG64 AppleDisplayIsrGateSinceTime;
+
 static BOOLEAN AppleDisplayInterruptRoutine(_In_ const PVOID MiniportDeviceContext,
                                             _In_ ULONG MessageNumber)
 {
@@ -5232,17 +5261,92 @@ static BOOLEAN AppleDisplayInterruptRoutine(_In_ const PVOID MiniportDeviceConte
         AppleDisplayFromContext((PVOID)MiniportDeviceContext);
     PAPPLE_DISPLAY_RTKIT_PLATFORM Rtkit;
     uint32_t Drained = 0;
+    uint32_t Gate = 0;
     BOOLEAN MorePending;
     enum asi_disp_isr_action Action;
 
     UNREFERENCED_PARAMETER(MessageNumber);
-    if (Device == NULL || !Device->DcpPlatform.InterruptsReady) {
+    if (Device == NULL) {
         return FALSE;
     }
     Rtkit = &Device->DcpPlatform.Rtkit;
-    if (Rtkit->MailboxRegisters == NULL) {
-        return FALSE;
+
+    /* Why a declined DCP interrupt cannot simply return FALSE.
+     *
+     * Vector 935 is dcp0's ASC recv-not-empty line and it is LEVEL triggered:
+     * it stays asserted for exactly as long as the I2A FIFO is non-empty. This
+     * routine is the only consumer of that FIFO -- the AGX half skips its own
+     * drain entirely when MessageNumber is non-zero -- so a gate that declines
+     * the interrupt leaves a line nothing on the machine will ever deassert.
+     *
+     * Measured on 0.1.772, dead adapter and frozen desktop: ISR entries went
+     * 670369 -> 1560505 in 40 s (~22k/s) with claims, mailbox_messages and
+     * display_claims all frozen, isr_ring_backpressure=0, and two CPUs parked
+     * in HalExtAppleInterruptController.dll right after its AIC_EVENT read.
+     * presents=1/1 completions=0: the very first present's A407 reply was
+     * sitting in that FIFO the whole time.
+     *
+     * The gates themselves are legitimate. Until the DCPEP ring is armed the
+     * PASSIVE reader owns the FIFO -- that is how the firmware boot handshake
+     * runs -- and draining underneath it would eat its replies. What was
+     * missing is that nothing BOUNDED them. A gate is only ever correct while
+     * its owner is making progress; once the line has been declined tens of
+     * thousands of times, the owner is not coming back and the machine is
+     * being killed by the refusal. So the gate is honoured, then overridden. */
+    if (!Device->DcpPlatform.InterruptsReady) {
+        Gate = APPLE_DISPLAY_ISR_GATE_NOT_READY;
+    } else if (Rtkit->MailboxRegisters == NULL) {
+        Gate = APPLE_DISPLAY_ISR_GATE_NO_REGISTERS;
+    } else if (!AppleDisplayDcpepRingIsArmed()) {
+        Gate = APPLE_DISPLAY_ISR_GATE_RING_UNARMED;
     }
+    if (Gate != 0u) {
+        ULONG64 Now = KeQueryInterruptTime();
+        ULONG64 Since;
+
+        (VOID)InterlockedExchange(&AppleDisplayIsrGateReason, (LONG)Gate);
+        (VOID)InterlockedIncrement(&AppleDisplayIsrGatedEntries);
+        /* WALL CLOCK, not a count. 0.1.773 bounded this at 4096 consecutive
+         * declines and that broke boot: while the PASSIVE reader legitimately
+         * owns the FIFO the line is asserted the whole time, so the ISR is
+         * re-entered at tens of thousands per second and blows any count
+         * bound in well under a second -- then eats the handshake's own
+         * replies and bring-up never finishes.
+         *
+         * A handshake completes in milliseconds. Only a gate still up seconds
+         * later is a livelock. Time is the property that actually separates
+         * them; entry count does not. KeQueryInterruptTime is safe at DIRQL
+         * and does not depend on the very interrupt that is storming. */
+        Since = InterlockedCompareExchange64(
+            (volatile LONG64 *)&AppleDisplayIsrGateSinceTime, 0, 0);
+        if (Since == 0u) {
+            (VOID)InterlockedCompareExchange64(
+                (volatile LONG64 *)&AppleDisplayIsrGateSinceTime,
+                (LONG64)Now, 0);
+            return FALSE;
+        }
+        if (Rtkit->MailboxRegisters == NULL ||
+            Now - Since < APPLE_DISPLAY_ISR_GATE_DRAIN_DELAY_100NS) {
+            return FALSE;
+        }
+        /* Past the threshold the gate has stopped being a handshake and
+         * started being a livelock. Drain and discard so the line drops. A
+         * discarded reply costs one swap, which the tracker abandons on its
+         * deadline; a line nobody deasserts costs the machine. */
+        while (Drained < ASI_DISP_ISR_DRAIN_BUDGET &&
+               AppleDisplayRtkitPlatformIsrPeek(Rtkit)) {
+            uint64_t Payload;
+            uint32_t Endpoint;
+
+            AppleDisplayRtkitPlatformIsrReceive(Rtkit, &Payload, &Endpoint);
+            (VOID)InterlockedIncrement(&AppleDisplayIsrGateDiscards);
+            Drained++;
+        }
+        return Drained != 0u ? TRUE : FALSE;
+    }
+    (VOID)InterlockedExchange(&AppleDisplayIsrGatedEntries, 0);
+    (VOID)InterlockedExchange64(
+        (volatile LONG64 *)&AppleDisplayIsrGateSinceTime, 0);
     Device->IsrEntries++;
 
     while (Drained < ASI_DISP_ISR_DRAIN_BUDGET) {
@@ -5253,6 +5357,32 @@ static BOOLEAN AppleDisplayInterruptRoutine(_In_ const PVOID MiniportDeviceConte
             break;
         }
         AppleDisplayRtkitPlatformIsrReceive(Rtkit, &Payload, &Endpoint);
+        /* Pop FIRST, then find room. The reverse -- check for room and leave a
+         * message in the FIFO when the ring is full -- deadlocks the machine.
+         *
+         * The old comment reasoned that the level line would keep re-entering
+         * "after the consumer catches up". The consumer is
+         * AppleDisplayRingWorker, a PASSIVE work item. An asserted level line
+         * re-enters this routine at DIRQL, and DIRQL starves PASSIVE work, so
+         * the consumer never runs, the ring never drains, and the line stays
+         * asserted. Once the ring fills, it cannot recover by construction.
+         *
+         * Measured on 0.1.771: ISR entries=1091373 against claims=777 and
+         * display_claims frozen at 31, with mailbox_messages=1115 draining
+         * normally on the doorbell path. The DCP line screamed 1.09 million
+         * times, the adapter died and the desktop froze. A non-zero
+         * MessageNumber also skips the AGX FIFO drain entirely, so this
+         * routine is the ONLY thing that can deassert that line.
+         *
+         * Dropping a message costs at most one lost completion, and the swap
+         * tracker already abandons an overdue swap on its deadline
+         * (ASI_DISP_SWAP_ABANDON_DEADLINE). A livelocked machine costs
+         * everything, and it cannot be measured from inside itself. */
+        if (asi_disp_isr_ring_full(&Device->IsrRing)) {
+            (VOID)InterlockedIncrement(&AppleDisplayIsrRingBackpressure);
+            Drained++;
+            continue;
+        }
         /* The slot must be visible before the index that publishes it. */
         (VOID)asi_disp_isr_ring_push(&Device->IsrRing, Payload, Endpoint);
         KeMemoryBarrier();
@@ -5269,27 +5399,118 @@ static BOOLEAN AppleDisplayInterruptRoutine(_In_ const PVOID MiniportDeviceConte
 }
 
 /*
- * Drains what the ISR captured. Runs at DISPATCH_LEVEL, so it may not touch
- * the polling dcpep runtime -- that path takes a fast mutex and issues bounded
- * waits at PASSIVE_LEVEL. Decoding a captured message into a swap completion
- * therefore belongs here only once the runtime has a DISPATCH-safe entry
- * point; until then the DPC accounts for the traffic and leaves it, which is
- * honest and cannot deadlock. See docs/j414s-display-driver.md SS7 for what
- * still has to be proven before this path carries D589.
+ * Runs at DISPATCH_LEVEL, so it may not touch the dcpep runtime: that path
+ * takes a fast mutex and issues bounded waits at PASSIVE_LEVEL.
+ *
+ * It therefore does NOT drain the ISR ring. It used to, and that is what broke
+ * presents the moment interrupts engaged: the ISR takes messages off the
+ * mailbox FIFO, the DPC popped them, counted them and threw them away, so the
+ * D589 swap-complete that is a present's only retirement signal was consumed
+ * and discarded. Measured on 0.1.729: completion_source=DCPEP_D589,
+ * presents=2, completions=0, DISPLAY_FLIP status=STATUS_IO_TIMEOUT.
+ *
+ * The ring's consumer is the PASSIVE-level dcpep pump, which reads it through
+ * the mailbox read ops and feeds it into exactly the decode path the polled
+ * source already proved. There must be only ONE consumer: this is a
+ * single-producer single-reader ring, and two poppers would steal messages
+ * from each other. So the DPC's job here is to wake that consumer, nothing
+ * more. This is the same split Asahi uses, where the IRQ hands off to a worker
+ * rather than decoding in interrupt context.
  */
+/* Ring consumer: the PASSIVE half of Asahi's IRQ-to-worker split.
+ *
+ * The ISR drains the mailbox into the ring at DIRQL. Something at PASSIVE has
+ * to feed those messages into the dcpep runtime so DCP-initiated callbacks --
+ * D589 swap-complete above all -- are dispatched. While a present is running
+ * its own dcpep traffic does that. This covers every other moment, which is
+ * what makes it safe to stop blocking a present on D589.
+ *
+ * QUEUED FROM THE DPC, ONLY WHEN THE ISR ACTUALLY PUSHED. That distinction is
+ * the whole reason this is safe where earlier attempts were not: 0.1.747
+ * queued from the vsync tick unconditionally at 60 Hz and starved the critical
+ * work queue into hanging the machine, and 0.1.764 kept the 60 Hz cadence but
+ * made the work heavy, which starved the AGX completion drain until its ring
+ * overflowed (mailbox_overflow=1, FIRMWARE_DOWN at AgxwApplicationRingPush).
+ * Work that only exists when a message really arrived cannot do either: no
+ * traffic, no worker.
+ *
+ * Single instance, CAS-guarded, so it can never pile up -- the same discipline
+ * AgxwQueueDisplayFlipWorker uses. File scope because APPLE_DISPLAY_DEVICE is
+ * embedded in AGXW_ADAPTER ahead of every crash-decoder anchor. */
+static WORK_QUEUE_ITEM AppleDisplayRingWorkItem;
+static volatile LONG AppleDisplayRingWorkQueued;
+static PAPPLE_DISPLAY_DEVICE AppleDisplayRingWorkDevice;
+
+static VOID AppleDisplayRingWorker(_In_ PVOID Context)
+{
+    PAPPLE_DISPLAY_DEVICE Device = (PAPPLE_DISPLAY_DEVICE)Context;
+    uint32_t budget;
+
+    if (Device == NULL)
+        goto Done;
+    ExAcquireFastMutex(&Device->DcpRuntimeLock);
+    {
+        uint32_t pushed = asi_dcp_dcpep_runtime_outstanding(
+            &Device->DcpPlatform.Rtkit.Dcpep);
+        /* Refuse only under a BLOCKING call. A blocking call consumes its own
+         * ACK inside its wait, so draining underneath it would steal that ACK.
+         * A PUSHED call does the opposite: it consumes nothing, and service()
+         * here is the only thing that will ever complete it.
+         *
+         * Testing call_pending == 0 conflated the two and deadlocked the
+         * transport. A pushed A408 leaves call_pending at 1 forever, this
+         * worker then refused to run, nothing drained the mailbox, and the
+         * level-triggered line stayed asserted: measured 948,927 ISR entries
+         * against 990 messages, with presents=54/0 and not one frame. */
+        BOOLEAN blocking_call_active =
+            Device->DcpPlatform.Rtkit.Dcpep.call_pending > pushed;
+
+        if (Device->Started && !Device->ScanoutQuiescing &&
+            Device->DcpPlatform.Rtkit.DcpepReady && !blocking_call_active) {
+            /* Bounded only against a peer that never stops talking; the normal
+             * exit is the first empty poll. service() both dispatches
+             * DCP-initiated callbacks and completes pushed calls, which
+             * runtime_poll does not do -- poll only handles the callback
+             * direction, so a pushed ACK would sit forever. */
+            for (budget = 0u; budget < 64u; budget++) {
+                if (asi_dcp_dcpep_runtime_service(
+                        &Device->DcpPlatform.Rtkit.Dcpep) !=
+                    ASI_DCP_DCPEP_RUNTIME_OK)
+                    break;
+            }
+        }
+    }
+    ExReleaseFastMutex(&Device->DcpRuntimeLock);
+    AppleDisplayDrainPresentCallbacks(Device);
+Done:
+    (VOID)InterlockedExchange(&AppleDisplayRingWorkQueued, 0);
+}
+
+static VOID AppleDisplayQueueRingWorker(_Inout_ PAPPLE_DISPLAY_DEVICE Device)
+{
+    if (Device == NULL || !Device->Started)
+        return;
+    if (InterlockedCompareExchange(&AppleDisplayRingWorkQueued, 1, 0) != 0)
+        return;
+    AppleDisplayRingWorkDevice = Device;
+    ExInitializeWorkItem(&AppleDisplayRingWorkItem, AppleDisplayRingWorker,
+                         Device);
+    ExQueueWorkItem(&AppleDisplayRingWorkItem, DelayedWorkQueue);
+}
+
 static VOID AppleDisplayDpcRoutine(_In_ const PVOID MiniportDeviceContext)
 {
     PAPPLE_DISPLAY_DEVICE Device =
         AppleDisplayFromContext((PVOID)MiniportDeviceContext);
-    struct asi_disp_isr_message Message;
 
     if (Device == NULL) {
         return;
     }
-    while (asi_disp_isr_ring_pop(&Device->IsrRing, &Message)) {
-        Device->IsrMessagesObserved++;
-        Device->IsrLastEndpoint = Message.endpoint;
-    }
+    AppleDisplayDcpepPumpWake();
+    /* Hand what the ISR captured to a PASSIVE consumer. Only fires when the
+     * ISR actually pushed, so an idle desktop queues nothing. */
+    if (!asi_disp_isr_ring_empty(&Device->IsrRing))
+        AppleDisplayQueueRingWorker(Device);
     AppleDisplayDrainPresentCallbacks(Device);
     if (!Device->EmbeddedSuppressNotifyDpc) {
         Device->DxgkInterface.DxgkCbNotifyDpc(
@@ -6394,14 +6615,41 @@ static NTSTATUS AppleDisplayPresentScanout(
         Status = STATUS_DEVICE_HARDWARE_ERROR;
         goto PresentExit;
     }
-    if (Handle != NULL &&
-        (!Device->Committed || !Device->SourceVisible)) {
+    /* A hidden source reports OCCLUDED, not NOT_READY.
+     *
+     * Both refuse the present, but they mean different things to the caller
+     * and only one of them is true here. NOT_READY says the device cannot
+     * present; OCCLUDED says the present had nowhere visible to land, which is
+     * exactly the case when Windows has hidden the source for a taskbar
+     * flyout. The miniport retires an occluded flip immediately, so dxgkrnl
+     * gets its completion and moves on instead of stalling -- that stall is
+     * the frozen desktop, and it is why Search never rendered: it holds the
+     * source hidden for as long as it is open.
+     *
+     * 0.1.757 tried to fix the same stall by returning SUCCESS, which strands
+     * the caller on a swap id that never completes and TDRs the adapter. This
+     * invents no swap: it names the real outcome and lets the miniport retire
+     * the flip without one. */
+    if (Handle != NULL && !Device->Committed) {
         Status = STATUS_DEVICE_NOT_READY;
+        goto PresentExit;
+    }
+    if (Handle != NULL && !Device->SourceVisible) {
+        Device->FullscreenPresentPending = TRUE;
+        Status = STATUS_GRAPHICS_PRESENT_OCCLUDED;
         goto PresentExit;
     }
     if (Handle == NULL) {
         if (!Device->DcpPlatform.InheritedFramebufferReady) {
             Status = STATUS_DEVICE_NOT_READY;
+            goto PresentExit;
+        }
+        /* A NULL scanout is a physical plane-off request from the unified
+         * miniport.  DCP has no independent blanking plane, so publishing the
+         * inherited DVA without clearing it would expose stale boot/desktop
+         * pixels while dxgkrnl is told the plane is disabled. */
+        Status = AppleDisplayBlackInheritedFrameBuffer(Device);
+        if (!NT_SUCCESS(Status)) {
             goto PresentExit;
         }
         Dva = Device->DcpPlatform.InheritedFramebufferDva;
@@ -6632,7 +6880,22 @@ static NTSTATUS AppleDisplayPresentScanoutV3(
         return STATUS_INVALID_PARAMETER;
     }
     *OutSwapId = 0;
-    ExAcquireFastMutex(&Device->DcpRuntimeLock);
+    /* Bracket the two segments that are NOT the DCPEP round trips.
+     *
+     * PresentScanout is 40.74 ms mean; swap_start and the A408 swap_submit
+     * account for 24.51 ms of it, leaving 16.22 ms unexplained -- almost
+     * exactly one 16.7 ms frame, so it is not noise. The only two candidates
+     * either side of the RPCs are the runtime mutex, if something else holds
+     * it, and the callback drain after the release. Measuring both is the only
+     * way to know which, and guessing at this present has already cost boots. */
+    {
+        LONG64 lock_start = KeQueryPerformanceCounter(NULL).QuadPart;
+
+        ExAcquireFastMutex(&Device->DcpRuntimeLock);
+        AppleDisplayAccountSwapPhase(
+            &AppleDisplayPresentLockTicks, &AppleDisplayPresentLockCount,
+            &AppleDisplayPresentLockMax, lock_start);
+    }
     if (!Device->Started || Device->ScanoutQuiescing ||
         !Device->DcpTakeoverActive ||
         !Device->DcpPlatform.Rtkit.IbootReady) {
@@ -6653,13 +6916,40 @@ static NTSTATUS AppleDisplayPresentScanoutV3(
         Status = STATUS_GRAPHICS_PRESENT_OCCLUDED;
         goto PresentV3Exit;
     }
-    if (Handle != NULL && (!Device->Committed || !Device->SourceVisible)) {
+    /* A hidden source reports OCCLUDED, not NOT_READY.
+     *
+     * Both refuse the present, but they mean different things to the caller
+     * and only one of them is true here. NOT_READY says the device cannot
+     * present; OCCLUDED says the present had nowhere visible to land, which is
+     * exactly the case when Windows has hidden the source for a taskbar
+     * flyout. The miniport retires an occluded flip immediately, so dxgkrnl
+     * gets its completion and moves on instead of stalling -- that stall is
+     * the frozen desktop, and it is why Search never rendered: it holds the
+     * source hidden for as long as it is open.
+     *
+     * 0.1.757 tried to fix the same stall by returning SUCCESS, which strands
+     * the caller on a swap id that never completes and TDRs the adapter. This
+     * invents no swap: it names the real outcome and lets the miniport retire
+     * the flip without one. */
+    if (Handle != NULL && !Device->Committed) {
         Status = STATUS_DEVICE_NOT_READY;
+        goto PresentV3Exit;
+    }
+    if (Handle != NULL && !Device->SourceVisible) {
+        Device->FullscreenPresentPending = TRUE;
+        Status = STATUS_GRAPHICS_PRESENT_OCCLUDED;
         goto PresentV3Exit;
     }
     if (Handle == NULL) {
         if (!Device->DcpPlatform.InheritedFramebufferReady) {
             Status = STATUS_DEVICE_NOT_READY;
+            goto PresentV3Exit;
+        }
+        /* NULL is the unified driver's plane-off token.  Clear the retained
+         * framebuffer before token 0 is submitted so the physical latch and
+         * the later MPO disabled completion describe the same black output. */
+        Status = AppleDisplayBlackInheritedFrameBuffer(Device);
+        if (!NT_SUCCESS(Status)) {
             goto PresentV3Exit;
         }
         Dva = Device->DcpPlatform.InheritedFramebufferDva;
@@ -6693,7 +6983,14 @@ static NTSTATUS AppleDisplayPresentScanoutV3(
 
 PresentV3Exit:
     ExReleaseFastMutex(&Device->DcpRuntimeLock);
-    AppleDisplayDrainPresentCallbacks(Device);
+    {
+        LONG64 drain_start = KeQueryPerformanceCounter(NULL).QuadPart;
+
+        AppleDisplayDrainPresentCallbacks(Device);
+        AppleDisplayAccountSwapPhase(
+            &AppleDisplayPresentDrainTicks, &AppleDisplayPresentDrainCount,
+            &AppleDisplayPresentDrainMax, drain_start);
+    }
     return Status;
 }
 
@@ -7640,12 +7937,12 @@ NTSTATUS AppleDisplayLibrarySetResourceInventory(
     if (Inventory->boot_framebuffer_present) {
         memory[memory_count++] = Inventory->boot_framebuffer;
     }
-    interrupt_count = Inventory->interrupts_ready
-                          ? ASI_DISP_DCP_INTERRUPT_COUNT
-                          : 0u;
-    for (index = 0u; index < interrupt_count; index++) {
-        interrupts[index] = Inventory->interrupts[index];
-    }
+    /* Rebuild the granted vectors densely. Inventory->interrupts[] is indexed
+     * by ROLE, so a 935-only grant leaves slots 0..3 zero; copying five slots
+     * verbatim fed {0,0,0,0,935} back in and the by-value match rejected the
+     * zeros. */
+    interrupt_count = asi_disp_dcp_resources_granted_interrupts(
+        Inventory, interrupts, ARRAYSIZE(interrupts));
     if (asi_disp_dcp_resources_validate(
             memory, memory_count, interrupts, interrupt_count,
             &validated) != ASI_DISP_DCP_RESOURCE_OK ||
@@ -7655,6 +7952,38 @@ NTSTATUS AppleDisplayLibrarySetResourceInventory(
     Device->EmbeddedResourceInventory = validated;
     Device->EmbeddedResourceInventoryReady = TRUE;
     return STATUS_SUCCESS;
+}
+
+/*
+ * Hand the hardware I2A FIFO to the ISR, or take it back.
+ *
+ * This is deliberately NOT called from AppleDisplayStartDevice. The owning
+ * miniport's interrupt routine only begins forwarding to ours once IT marks
+ * the display started, and that happens after our start returns. Arming any
+ * earlier leaves a window where this side is ring-only and nothing is pushing:
+ * measured on 0.1.732, AppleDisplayProbeSwapCompletion runs in exactly that
+ * window, starved, and the whole devnode failed with STATUS_DEVICE_NOT_READY
+ * and CM_PROB_FAILED_POST_START.
+ *
+ * Disarming is equally load bearing on teardown, so the reader takes the FIFO
+ * back the moment the ISR stops being called.
+ */
+VOID AppleDisplayLibraryObserveIsrDelivery(VOID)
+{
+    AppleDisplayDcpepRingObserveDelivery();
+}
+
+VOID AppleDisplayLibraryArmIsrRing(const PVOID Context, BOOLEAN Arm)
+{
+    PAPPLE_DISPLAY_DEVICE Device = AppleDisplayFromContext(Context);
+
+    if (Device == NULL)
+        return;
+    AppleDisplayDcpepRingAttach(
+        Arm && Device->DcpPlatform.InterruptsReady &&
+                !Device->DcpPlatform.PollingOnly
+            ? &Device->IsrRing
+            : NULL);
 }
 
 #define APPLE_DISPLAY_LIBRARY_FORWARD_STATUS(Name, Target, Params, Args) \

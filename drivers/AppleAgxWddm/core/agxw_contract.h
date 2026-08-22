@@ -153,7 +153,7 @@ _Static_assert(sizeof(struct agxw_adapter_identity) == 48, "sizeof adapter_ident
  * public paging failure actionable without logging or registry I/O from the
  * paging callback. */
 #define AGXW_PAGING_DIAGNOSTICS_MAGIC   0x44504741u /* 'AGPD' */
-#define AGXW_PAGING_DIAGNOSTICS_VERSION 99u
+#define AGXW_PAGING_DIAGNOSTICS_VERSION 116u
 
 /* v96: small crash-resilient event rings for the first desktop frames.  A
  * compositor can fill several full-screen buffers before its first flip is
@@ -172,6 +172,18 @@ struct agxw_fullscreen_render_event {
     uint32_t target_pa_low;
     uint32_t target_pa_high;
     int32_t walk_status;
+    /* v102: completion-time identity/content proof. completion_serial is
+     * published last and must equal serial before these fields are consumed.
+     * State 1 is a successful writeback-set match, 2 means the PBE target was
+     * absent from that set, and 3 records a failed GPU completion. */
+    uint32_t completion_serial;
+    uint32_t allocation_low;
+    uint32_t allocation_high;
+    uint32_t allocation_page_index;
+    uint32_t completion_sample_pages;
+    uint32_t completion_nonzero_pages;
+    uint32_t completion_byte_or;
+    uint32_t completion_state;
 };
 
 enum agxw_scanout_event_phase {
@@ -1812,18 +1824,15 @@ struct agxw_paging_diagnostics {
     uint32_t mpo_check21_count;
     uint32_t mpo_set_address21_count;
     uint32_t display_scanout_stride;
+    /* v101 reuses the reserved word without changing the escape ABI: exact
+     * MPO3 PresentId completions successfully notified to dxgkrnl. */
     uint32_t reserved_v89_tail;
 
-    /* v90: MPO flip policy + display interrupt-control evidence.
+    /* v90: MPO policy history + display interrupt-control evidence.
      *
-     * mpo_flip_policy mirrors the AgxwMpoAllowFlip devnode knob (default 0).
-     * While 0 the base-revision MPO Check refuses every plane with
-     * mpo_check_last_reject=7, so the flip gate stays measurable
-     * (mpo_check21_count) while dxgkrnl can never switch a source to MPO
-     * flips -- which this driver cannot complete yet: vsync is a synthesized
-     * timer reporting only plain CRTC_VSYNC, never the
-     * ..._WITH_MULTIPLANE_OVERLAY type MPO flip retirement requires.
-     *
+     * mpo_flip_policy retains the old AgxwMpoAllowFlip registry snapshot for
+     * ABI/forensics compatibility. v101 no longer gates on it: exact type-7
+     * and type-10 retirement makes the one-plane path safe by construction.
      * The control_interrupt fields record what dxgkrnl last asked of
      * DxgkDdiControlInterrupt so a boot that goes globally idle shows whether
      * the one synthesized vsync source was disarmed before the silence:
@@ -1837,6 +1846,7 @@ struct agxw_paging_diagnostics {
     uint32_t control_interrupt_last_enable;
     uint32_t control_interrupt_refused_count;
     uint32_t control_interrupt_vsync_disable_count;
+    /* v101: failed attempts to publish an MPO3 PresentId completion. */
     uint32_t reserved_v90_tail;
 
     /* v91: the LIVE panel-source identity plus CDD alias-map failure locus.
@@ -2033,6 +2043,239 @@ struct agxw_paging_diagnostics {
     uint32_t completion_post_notify_resume_attempts;
     uint32_t completion_post_notify_retire_failures;
     uint32_t completion_post_notify_retire_status;
+
+    /* v100: sticky identity of the first rejected user submission. Callback
+     * PID names the dxgkrnl caller and is not necessarily the owning app. The
+     * ordinary SUBMIT_DDI fields are last-writer telemetry and cannot
+     * attribute a single early failure after hundreds of later successes. */
+    uint32_t submit_ddi_first_failure_entry;
+    uint32_t submit_ddi_first_failure_pid;
+    uint32_t submit_ddi_first_failure_context_low;
+    uint32_t submit_ddi_first_failure_context_high;
+    uint32_t submit_ddi_first_failure_fence_low;
+    uint32_t submit_ddi_first_failure_fence_high;
+    uint32_t submit_ddi_first_failure_vm;
+    uint32_t submit_ddi_first_failure_owner_pid;
+
+    /* v101: exact GPU VA selected by the strict plan synchronizer. */
+    uint32_t submit_ddi_first_failure_plan_va_low;
+    uint32_t submit_ddi_first_failure_plan_va_high;
+
+    /* v103: count-only submission cost census. All time values are raw QPC
+     * ticks in the shared qpc_frequency domain. Timing is taken once around
+     * each complete stage, never once per page, so counters-only builds can
+     * identify the dominant UMA handoff without recreating the diagnostic
+     * overhead this probe is intended to remove. */
+    uint64_t submit_perf_qpc_frequency;
+    uint64_t submit_perf_calls;
+    uint64_t submit_perf_ticks;
+    uint64_t submit_perf_read_set_calls;
+    uint64_t submit_perf_read_set_ranges;
+    uint64_t submit_perf_read_set_bytes;
+    uint64_t submit_perf_read_set_pages;
+    uint64_t submit_perf_read_set_shadow_pages;
+    uint64_t submit_perf_read_set_direct_pages;
+    uint64_t submit_perf_read_set_unmapped_pages;
+    uint64_t submit_perf_read_set_ticks;
+    uint64_t submit_perf_read_retain_calls;
+    uint64_t submit_perf_read_retain_pages;
+    uint64_t submit_perf_read_retain_refs;
+    uint64_t submit_perf_read_retain_ticks;
+    uint64_t submit_perf_write_retain_calls;
+    uint64_t submit_perf_write_retain_pages;
+    uint64_t submit_perf_write_retain_refs;
+    uint64_t submit_perf_write_retain_ticks;
+    uint64_t submit_perf_writeback_calls;
+    uint64_t submit_perf_writeback_refs;
+    uint64_t submit_perf_writeback_ticks;
+
+    /* v104: prove that ordered completion batches actually replace per-page
+     * publication. Attempts count runs of at least two references; successes
+     * and refs count only completed batch publications; fallback records the
+     * first rejected batch before the exact per-page path takes over. */
+    uint64_t submit_perf_writeback_batch_attempts;
+    uint64_t submit_perf_writeback_batch_successes;
+    uint64_t submit_perf_writeback_batch_refs;
+    uint64_t submit_perf_writeback_batch_fallbacks;
+
+    /* v105: completed shadow writes that remained authoritative in a
+     * CPU-inaccessible DEFAULT resource, versus canonical direct-scanout
+     * writes that only cleared their in-flight ownership bit.  The existing
+     * writeback_refs total minus these two values is the exact number of refs
+     * that still required source-alias publication. */
+    uint64_t submit_perf_writeback_deferred_refs;
+    uint64_t submit_perf_writeback_canonical_refs;
+
+    /* v106: which vsync interrupt type the worker actually published, and the
+     * address the legacy payload carried.
+     *
+     * display_vsync_notify_count alone cannot distinguish a tick that named a
+     * retired buffer from one that named nothing, and only the former retires
+     * a flip.  legacy_enabled/mpo_enabled/mpo2_enabled are dxgkrnl's live
+     * subscriptions, so a dump shows both what was asked for and what was
+     * sent.  last_reported_address is the cookie echoed on the legacy payload;
+     * it must reach the PrimaryAddress of a completed flip, not stay at the
+     * inherited POST framebuffer. */
+    uint64_t display_vsync_notify_legacy_count;
+    uint64_t display_vsync_notify_mpo_count;
+    uint64_t display_vsync_notify_mpo2_count;
+    uint64_t display_vsync_last_reported_address;
+    uint32_t display_vsync_legacy_enabled;
+    uint32_t display_vsync_mpo_enabled;
+    uint32_t display_vsync_mpo2_enabled;
+    uint32_t display_vsync_reserved0;
+
+    /* v107: partition the submit DDI's two remaining unmeasured costs.
+     *
+     * read_set_flush_* isolates direct-page cache maintenance from the page
+     * table walk that precedes it.  read_set_ticks minus flush_ticks is the
+     * walk plus the shadow probe.  Without the split a walk problem and a
+     * cache-maintenance problem are indistinguishable, and they have opposite
+     * fixes: one wants fewer declared pages, the other fewer mappings.
+     *
+     * runs/pages/fallback_pages prove the batched publisher engaged.  A build
+     * where runs stays low while fallback_pages tracks the page count has
+     * silently reverted to the per-page window and must not be read as a win.
+     *
+     * barrier_* and transport_* count the blocking waits.  SUBMIT_PERF ticks
+     * is QPC wall-clock, so a 1 ms KeDelayExecutionThread lands in it exactly
+     * like real CPU work and is invisible in the total.  Counting the sleeps
+     * separately is the only way to tell a driver that is computing too much
+     * from one that is waiting on the previous submit. */
+    uint64_t submit_perf_read_set_flush_ticks;
+    uint64_t submit_perf_read_set_flush_runs;
+    uint64_t submit_perf_read_set_flush_pages;
+    uint64_t submit_perf_read_set_flush_fallback_pages;
+    uint64_t submit_perf_barrier_wait_ticks;
+    uint64_t submit_perf_barrier_wait_sleeps;
+    uint64_t submit_perf_transport_wait_ticks;
+    uint64_t submit_perf_transport_wait_sleeps;
+
+    /* v108: the first-frame publication gate. held counts flips deferred
+     * because the named primary had never held a completed GPU write while a
+     * good frame was already on the panel; forced counts the bounded escape,
+     * which exists so a legitimately black primary cannot wedge the panel.
+     * A boot where held climbs and forced stays near zero is the intended
+     * shape; forced climbing means the bound is too short or something never
+     * renders into its primary at all. */
+    uint64_t display_first_frame_held_count;
+    uint64_t display_first_frame_forced_count;
+
+    /* v109: the fallback shadow submission gate, which already counted itself
+     * in adapter memory but was never published.
+     *
+     * This is the prime suspect for the roughly 8.8 ms per submit that the
+     * stage partition still cannot account for. The gate waits on the PREVIOUS
+     * submission's completion copy-out, and like every other wait in this
+     * driver it was quantized to system timer granularity. If wait_count
+     * tracks the submit count, that is where the time went; if it stays near
+     * zero, the remainder is elsewhere and this rules out a whole branch of
+     * the search for free. */
+    uint32_t allocation_shadow_gate_bypass_count;
+    uint32_t allocation_shadow_gate_acquire_count;
+    uint32_t allocation_shadow_gate_wait_count;
+    uint32_t allocation_shadow_gate_high_water;
+
+    /* v110: scanout seeding. count/pages record seeds performed, failures
+     * record a refused seed (a partial frame is worse than a missing one, so
+     * the seed is all-or-nothing). With the policy off these stay zero and the
+     * bounded hold is unchanged. */
+    uint64_t display_seed_count;
+    uint64_t display_seed_pages;
+    uint64_t display_seed_failure_count;
+    uint32_t display_seed_policy;
+    uint32_t display_seed_reserved0;
+
+    /* v111: PresentScanout wall time, and whether the preallocated submit
+     * scratch is being claimed.
+     *
+     * present ticks divided by count is the per-frame floor the compositor
+     * cannot beat: PresentScanout blocks until DCP confirms the swap, and only
+     * one present is outstanding at a time. If that mean approaches a frame
+     * period the desktop is blocked, not starved, and no amount of submit-side
+     * work will raise the frame rate. */
+    uint64_t display_present_scanout_ticks;
+    uint64_t display_present_scanout_count;
+    uint64_t display_present_scanout_max_ticks;
+    uint64_t submit_scratch_hit_count;
+    uint64_t submit_scratch_miss_count;
+
+    /* v112: what dxgkrnl actually supplied on the last SetVidPnSourceAddress,
+     * latched at DDI entry and never derived.
+     *
+     * VSYNC_NOTIFY reports a zero flip-retirement cookie on every boot, and a
+     * legacy SetVidPnSourceAddress flip is retired ONLY by that address. If
+     * dxgkrnl cannot match zero, the source's flips retire by timeout, which
+     * is the 1.336 s per flip cadence measured on 0.1.710. These fields
+     * separate the two possibilities that matter: dxgkrnl handed us zero (the
+     * aperture segment descriptor never gets a BaseAddress, so aperture
+     * addresses legitimately start at zero), or it handed us an address and we
+     * lost it somewhere between the DDI and the vsync payload. Those have
+     * completely different fixes and nothing published so far can tell them
+     * apart.
+     *
+     * flags is the raw DXGK_SETVIDPNSOURCEADDRESS_FLAGS word, recorded rather
+     * than masked: dxgkrnl commonly sets FlipImmediate together with
+     * SharedPrimaryTransition, so any promise-gate keyed on the flip bits
+     * alone would misclassify a transition as content-bearing. */
+    uint32_t set_address_primary_segment;
+    uint32_t set_address_primary_address_low;
+    uint32_t set_address_primary_address_high;
+    uint32_t set_address_flags;
+
+    /* v113: where a present's 39 ms actually goes.
+     *
+     * PresentScanout measures 39.37 ms mean over 105 presents, max 75.38 ms,
+     * which alone caps the desktop at 25 fps -- and because there is no
+     * hardware cursor plane (SetPointerShape returns STATUS_NOT_SUPPORTED)
+     * every cursor move needs a full present, so this is the cursor lag too.
+     *
+     * A present is two synchronous DCPEP round trips: swap_start, then the
+     * A408 swap_submit. About 20 ms each is implausible for a mailbox RPC,
+     * since macOS drives 120 Hz through this same coprocessor. Either DCP
+     * really is that slow to answer or our wait is adding the time, and those
+     * have completely different fixes. Splitting the measurement is the only
+     * way to tell them apart. */
+    uint32_t display_swap_phase_reserved;
+    uint64_t display_swap_start_ticks;
+    uint64_t display_swap_start_count;
+    uint64_t display_swap_start_max_ticks;
+    uint64_t display_swap_submit_ticks;
+    uint64_t display_swap_submit_count;
+    uint64_t display_swap_submit_max_ticks;
+
+    /* v114: the two segments of a present that are NOT the DCPEP round trips.
+     * 24.51 ms of the 40.74 ms is swap_start plus A408; the remaining 16.22 ms
+     * is either the runtime fast mutex or the callback drain, and those have
+     * different fixes. */
+    uint64_t display_present_lock_ticks;
+    uint64_t display_present_lock_count;
+    uint64_t display_present_lock_max_ticks;
+    uint64_t display_present_drain_ticks;
+    uint64_t display_present_drain_count;
+    uint64_t display_present_drain_max_ticks;
+
+    /* v115: why a pushed A407 gave up, and how often.
+     *
+     * All three of swap_start's failure paths used to return silently after
+     * clearing the token, which stranded the present PresentScanout had already
+     * accepted and wedged the single outstanding-present slot. A frozen desktop
+     * therefore carried no counter naming its own cause. Reason values are
+     * APPLE_DISPLAY_SWAP_START_FAIL_* and the field is last-wins. */
+    uint64_t display_swap_start_failures;
+    uint32_t display_swap_start_fail_reason;
+    /* DCP messages the ISR dropped because the software ring was full. */
+    uint32_t display_isr_ring_backpressure;
+
+    /* v116: why the display ISR declined vector 935, and how badly.
+     * gate_reason is APPLE_DISPLAY_ISR_GATE_*; gated_entries is the current
+     * consecutive run; gate_discards counts FIFO entries drained after the
+     * bound was exceeded. A non-zero discard count means a gate livelocked
+     * and the safety valve saved the machine. */
+    uint32_t display_isr_gate_reason;
+    uint32_t display_isr_gated_entries;
+    uint32_t display_isr_gate_discards;
+    uint32_t display_isr_gate_reserved;
 };
 
 /* Why AgxwCreateAllocation refused at stage AGXW_CREATE_ALLOCATION_FAILURE_ENTRY
@@ -2054,7 +2297,7 @@ struct agxw_paging_diagnostics {
 #define AGXW_SUBMIT_WALK_SITE_RETAIN_WRITE   2u
 #define AGXW_SUBMIT_WALK_SITE_RETAIN_READ    3u
 
-_Static_assert(sizeof(struct agxw_paging_diagnostics) == 9472,
+_Static_assert(sizeof(struct agxw_paging_diagnostics) == 10360,
                "sizeof paging_diagnostics");
 
 /* Why an AGXW_ALLOC_ADOPT_EXISTING CreateAllocation was refused (v51

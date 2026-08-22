@@ -147,6 +147,10 @@ static NTSTATUS AgxwQueryDriverCaps(PAGXW_ADAPTER Adapter,
      * the allocation-owned aperture ledger rather than conflating VidMm's
      * section backing segment with the hardware aperture segment. */
     caps->MemoryManagementCaps.SectionBackedPrimary = 1;
+    /* Direct-scanout DEFAULT resources are GPU/DCP-only. Standard shared/GDI
+     * primaries remain CPU-visible, but WDDM must permit this explicit class
+     * to reject Lock instead of manufacturing a second stale CPU domain. */
+    caps->MemoryManagementCaps.NonCpuVisiblePrimary = 1;
     /* Shared resources are used by Vulkan/DXGI interop even though display
      * and render now live on this same physical adapter. */
     caps->MemoryManagementCaps.CrossAdapterResource = 1;
@@ -162,15 +166,9 @@ static NTSTATUS AgxwQueryDriverCaps(PAGXW_ADAPTER Adapter,
     /* --- engine topology: one node, 3D and compute (CONTRACT.md SS5.3) --- */
     caps->GpuEngineTopology.NbAsymetricProcessingNodes = AGXW_NODE_COUNT;
 
-    /* DCP has no MMIO cursor register, but its atomic A408 transaction has a
-     * second usable blend surface. Advertise the color cursor only after the
-     * IOMFB client (and therefore that transaction) is proven live. The
-     * IBOOT one-surface fallback keeps software cursor caps. */
-    if (AppleDisplayLibraryHardwareCursorReady(&Adapter->Display)) {
-        caps->MaxPointerWidth = ASI_DISP_CURSOR_MAX_WIDTH;
-        caps->MaxPointerHeight = ASI_DISP_CURSOR_MAX_HEIGHT;
-        caps->PointerCaps.Color = 1;
-    }
+    /* The hardware-cursor implementation is not part of this diagnostic
+     * iteration. Keep pointer caps zero so dxgkrnl retains the software
+     * cursor until the complete DCP cursor transaction is integrated. */
     caps->MaxOverlays = 1;
     caps->MaxOverlayPlanes = 1;
     caps->SupportNonVGA = TRUE; /* there is no VGA on this platform, ever */
@@ -231,25 +229,18 @@ static NTSTATUS AgxwQueryDriverCaps(PAGXW_ADAPTER Adapter,
      * IRQL_UNEXPECTED_VALUE and a boot that never reached ssh), where 0.1.590
      * booted reliably. An unjustified change that buys nothing does not stay. */
     caps->SupportMultiPlaneOverlay = TRUE;
-    /* WDDM 2.1 additions to this structure.  DxgkDdiSetVidPnSourceAddress
-     * programs DCP by MMIO the moment it is called, so an MPO flip really is
-     * immediate -- the same statement FlipCaps.FlipImmediateMmIo already makes
-     * for the legacy path, and the one GetMultiPlaneOverlayCaps repeats as
-     * OverlayCaps.Immediate once the 2.2 uplift makes it reachable.
-     *
-     * MaxQueuedMultiPlaneOverlayFlipVSync must agree with MaxQueuedFlipOnVSync
-     * below: both are answered by the same physical structure, the
-     * AGXW_DISPLAY_FLIP_SLOT_COUNT (8) reservation ring, and MPO flips are
-     * translated into exactly the legacy flips that ring already holds.  A
-     * smaller number here would cap the flip-model swapchain depth DWM is
-     * allowed to build on top of the very path we are trying to make it use.
+    /* The DCP request runs on the PASSIVE flip worker and completes at the
+     * panel latch, so it is VSync-only—not an MMIO-immediate MPO engine.
+     * Keep one MPO present outstanding until PresentId/type-10 retirement is
+     * live-proven; the eight software slots are buffering, not proof that
+     * dxgkrnl may safely run eight unretired MPO flips ahead.
      *
      * CursorScaledWithMultiPlaneOverlayPlane0 stays FALSE: the cursor is drawn
      * by software into the primary, so no hardware cursor is scaled with the
      * plane.  HybridAcpiChainingRequired stays FALSE for the same reason
      * HybridDiscrete/HybridIntegrated do -- there is one adapter. */
-    caps->SupportMultiPlaneOverlayImmediateFlip = TRUE;
-    caps->MaxQueuedMultiPlaneOverlayFlipVSync = 3;
+    caps->SupportMultiPlaneOverlayImmediateFlip = FALSE;
+    caps->MaxQueuedMultiPlaneOverlayFlipVSync = 1;
 
     /* DXGK_PRESENTATIONCAPS dimensions are 2^(shift + 11).  Leaving this
      * structure zero advertised a 2048x2048 ceiling, smaller than the native
@@ -976,6 +967,258 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
         diagnostics.submit_ddi_last_success_entry =
             (uint32_t)InterlockedCompareExchange(
                 &Adapter->SubmitDiagDdiLastSuccessEntry, 0, 0);
+        diagnostics.submit_ddi_first_failure_entry =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->SubmitDiagDdiFirstFailureEntry, 0, 0);
+        diagnostics.submit_ddi_first_failure_pid =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->SubmitDiagDdiFirstFailurePid, 0, 0);
+        diagnostics.submit_ddi_first_failure_context_low =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->SubmitDiagDdiFirstFailureContextLow, 0, 0);
+        diagnostics.submit_ddi_first_failure_context_high =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->SubmitDiagDdiFirstFailureContextHigh, 0, 0);
+        diagnostics.submit_ddi_first_failure_fence_low =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->SubmitDiagDdiFirstFailureFenceLow, 0, 0);
+        diagnostics.submit_ddi_first_failure_fence_high =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->SubmitDiagDdiFirstFailureFenceHigh, 0, 0);
+        diagnostics.submit_ddi_first_failure_vm =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->SubmitDiagDdiFirstFailureVm, 0, 0);
+        diagnostics.submit_ddi_first_failure_owner_pid =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->SubmitDiagDdiFirstFailureOwnerPid, 0, 0);
+        diagnostics.submit_ddi_first_failure_plan_va_low =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->SubmitDiagDdiFirstFailurePlanVaLow, 0, 0);
+        diagnostics.submit_ddi_first_failure_plan_va_high =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->SubmitDiagDdiFirstFailurePlanVaHigh, 0, 0);
+        {
+            LARGE_INTEGER frequency;
+
+            (void)KeQueryPerformanceCounter(&frequency);
+            diagnostics.submit_perf_qpc_frequency =
+                (uint64_t)frequency.QuadPart;
+        }
+#define AGXW_COPY_PERF_U64(Field, Member)                                \
+        diagnostics.Field = (uint64_t)InterlockedCompareExchange64(      \
+            &Adapter->Member, 0, 0)
+        AGXW_COPY_PERF_U64(submit_perf_calls, SubmitPerfCalls);
+        AGXW_COPY_PERF_U64(submit_perf_ticks, SubmitPerfTicks);
+        AGXW_COPY_PERF_U64(
+            submit_perf_read_set_calls, SubmitPerfReadSetCalls);
+        AGXW_COPY_PERF_U64(
+            submit_perf_read_set_ranges, SubmitPerfReadSetRanges);
+        AGXW_COPY_PERF_U64(
+            submit_perf_read_set_bytes, SubmitPerfReadSetBytes);
+        AGXW_COPY_PERF_U64(
+            submit_perf_read_set_pages, SubmitPerfReadSetPages);
+        AGXW_COPY_PERF_U64(
+            submit_perf_read_set_shadow_pages,
+            SubmitPerfReadSetShadowPages);
+        AGXW_COPY_PERF_U64(
+            submit_perf_read_set_direct_pages,
+            SubmitPerfReadSetDirectPages);
+        AGXW_COPY_PERF_U64(
+            submit_perf_read_set_unmapped_pages,
+            SubmitPerfReadSetUnmappedPages);
+        AGXW_COPY_PERF_U64(
+            submit_perf_read_set_ticks, SubmitPerfReadSetTicks);
+        AGXW_COPY_PERF_U64(
+            submit_perf_read_retain_calls, SubmitPerfReadRetainCalls);
+        AGXW_COPY_PERF_U64(
+            submit_perf_read_retain_pages, SubmitPerfReadRetainPages);
+        AGXW_COPY_PERF_U64(
+            submit_perf_read_retain_refs, SubmitPerfReadRetainRefs);
+        AGXW_COPY_PERF_U64(
+            submit_perf_read_retain_ticks, SubmitPerfReadRetainTicks);
+        AGXW_COPY_PERF_U64(
+            submit_perf_write_retain_calls, SubmitPerfWriteRetainCalls);
+        AGXW_COPY_PERF_U64(
+            submit_perf_write_retain_pages, SubmitPerfWriteRetainPages);
+        AGXW_COPY_PERF_U64(
+            submit_perf_write_retain_refs, SubmitPerfWriteRetainRefs);
+        AGXW_COPY_PERF_U64(
+            submit_perf_write_retain_ticks, SubmitPerfWriteRetainTicks);
+        AGXW_COPY_PERF_U64(
+            submit_perf_writeback_calls, SubmitPerfWritebackCalls);
+        AGXW_COPY_PERF_U64(
+            submit_perf_writeback_refs, SubmitPerfWritebackRefs);
+        AGXW_COPY_PERF_U64(
+            submit_perf_writeback_ticks, SubmitPerfWritebackTicks);
+        AGXW_COPY_PERF_U64(
+            submit_perf_writeback_batch_attempts,
+            SubmitPerfWritebackBatchAttempts);
+        AGXW_COPY_PERF_U64(
+            submit_perf_writeback_batch_successes,
+            SubmitPerfWritebackBatchSuccesses);
+        AGXW_COPY_PERF_U64(
+            submit_perf_writeback_batch_refs,
+            SubmitPerfWritebackBatchRefs);
+        AGXW_COPY_PERF_U64(
+            submit_perf_writeback_batch_fallbacks,
+            SubmitPerfWritebackBatchFallbacks);
+        AGXW_COPY_PERF_U64(
+            submit_perf_writeback_deferred_refs,
+            SubmitPerfWritebackDeferredRefs);
+        AGXW_COPY_PERF_U64(
+            submit_perf_writeback_canonical_refs,
+            SubmitPerfWritebackCanonicalRefs);
+        /* v106: what the vsync worker published, against what dxgkrnl asked
+         * for.  These are not gated on the diagnostics level the way the
+         * submit stage timings are -- they are three interlocked reads on a
+         * 60 Hz path, and a boot that cannot answer "did we ever name a
+         * retired buffer" costs another boot to re-take. */
+        AGXW_COPY_PERF_U64(
+            display_vsync_notify_legacy_count,
+            DisplayVsyncNotifyLegacyCount);
+        AGXW_COPY_PERF_U64(
+            display_vsync_notify_mpo_count, DisplayVsyncNotifyMpoCount);
+        AGXW_COPY_PERF_U64(
+            display_vsync_notify_mpo2_count, DisplayVsyncNotifyMpo2Count);
+        AGXW_COPY_PERF_U64(
+            display_vsync_last_reported_address,
+            DisplayVsyncLastReportedAddress);
+        AGXW_COPY_PERF_U64(
+            submit_perf_read_set_flush_ticks, SubmitPerfReadSetFlushTicks);
+        AGXW_COPY_PERF_U64(
+            submit_perf_read_set_flush_runs, SubmitPerfReadSetFlushRuns);
+        AGXW_COPY_PERF_U64(
+            submit_perf_read_set_flush_pages, SubmitPerfReadSetFlushPages);
+        AGXW_COPY_PERF_U64(
+            submit_perf_read_set_flush_fallback_pages,
+            SubmitPerfReadSetFlushFallbackPages);
+        AGXW_COPY_PERF_U64(
+            submit_perf_barrier_wait_ticks, SubmitPerfBarrierWaitTicks);
+        AGXW_COPY_PERF_U64(
+            submit_perf_barrier_wait_sleeps, SubmitPerfBarrierWaitSleeps);
+        AGXW_COPY_PERF_U64(
+            submit_perf_transport_wait_ticks, SubmitPerfTransportWaitTicks);
+        AGXW_COPY_PERF_U64(
+            submit_perf_transport_wait_sleeps, SubmitPerfTransportWaitSleeps);
+        AGXW_COPY_PERF_U64(
+            display_first_frame_held_count, DisplayFirstFrameHeldCount);
+        AGXW_COPY_PERF_U64(
+            display_first_frame_forced_count, DisplayFirstFrameForcedCount);
+#undef AGXW_COPY_PERF_U64
+        diagnostics.allocation_shadow_gate_bypass_count =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->AllocationShadowGateBypassCount, 0, 0);
+        diagnostics.allocation_shadow_gate_acquire_count =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->AllocationShadowGateAcquireCount, 0, 0);
+        diagnostics.allocation_shadow_gate_wait_count =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->AllocationShadowGateWaitCount, 0, 0);
+        diagnostics.set_address_primary_segment =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->SetAddressTrace.SetAddressPrimarySegment, 0, 0);
+        diagnostics.set_address_primary_address_low =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->SetAddressTrace.SetAddressPrimaryAddressLow, 0, 0);
+        diagnostics.set_address_primary_address_high =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->SetAddressTrace.SetAddressPrimaryAddressHigh, 0, 0);
+        diagnostics.display_swap_start_failures =
+            (uint64_t)InterlockedCompareExchange64(
+                &AppleDisplaySwapStartFailures, 0, 0);
+        diagnostics.display_swap_start_fail_reason =
+            (uint32_t)InterlockedCompareExchange(
+                &AppleDisplaySwapStartFailReason, 0, 0);
+        diagnostics.display_isr_ring_backpressure =
+            (uint32_t)InterlockedCompareExchange(
+                &AppleDisplayIsrRingBackpressure, 0, 0);
+        diagnostics.display_isr_gate_reason =
+            (uint32_t)InterlockedCompareExchange(
+                &AppleDisplayIsrGateReason, 0, 0);
+        diagnostics.display_isr_gated_entries =
+            (uint32_t)InterlockedCompareExchange(
+                &AppleDisplayIsrGatedEntries, 0, 0);
+        diagnostics.display_isr_gate_discards =
+            (uint32_t)InterlockedCompareExchange(
+                &AppleDisplayIsrGateDiscards, 0, 0);
+        diagnostics.display_swap_start_ticks =
+            (uint64_t)InterlockedCompareExchange64(
+                &AppleDisplaySwapStartTicks, 0, 0);
+        diagnostics.display_swap_start_count =
+            (uint64_t)InterlockedCompareExchange64(
+                &AppleDisplaySwapStartCount, 0, 0);
+        diagnostics.display_swap_start_max_ticks =
+            (uint64_t)InterlockedCompareExchange64(
+                &AppleDisplaySwapStartMax, 0, 0);
+        diagnostics.display_swap_submit_ticks =
+            (uint64_t)InterlockedCompareExchange64(
+                &AppleDisplaySwapSubmitTicks, 0, 0);
+        diagnostics.display_swap_submit_count =
+            (uint64_t)InterlockedCompareExchange64(
+                &AppleDisplaySwapSubmitCount, 0, 0);
+        diagnostics.display_swap_submit_max_ticks =
+            (uint64_t)InterlockedCompareExchange64(
+                &AppleDisplaySwapSubmitMax, 0, 0);
+        diagnostics.display_present_lock_ticks =
+            (uint64_t)InterlockedCompareExchange64(
+                &AppleDisplayPresentLockTicks, 0, 0);
+        diagnostics.display_present_lock_count =
+            (uint64_t)InterlockedCompareExchange64(
+                &AppleDisplayPresentLockCount, 0, 0);
+        diagnostics.display_present_lock_max_ticks =
+            (uint64_t)InterlockedCompareExchange64(
+                &AppleDisplayPresentLockMax, 0, 0);
+        diagnostics.display_present_drain_ticks =
+            (uint64_t)InterlockedCompareExchange64(
+                &AppleDisplayPresentDrainTicks, 0, 0);
+        diagnostics.display_present_drain_count =
+            (uint64_t)InterlockedCompareExchange64(
+                &AppleDisplayPresentDrainCount, 0, 0);
+        diagnostics.display_present_drain_max_ticks =
+            (uint64_t)InterlockedCompareExchange64(
+                &AppleDisplayPresentDrainMax, 0, 0);
+        diagnostics.set_address_flags =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->SetAddressTrace.SetAddressFlags, 0, 0);
+        diagnostics.display_present_scanout_ticks =
+            (uint64_t)InterlockedCompareExchange64(
+                &Adapter->DisplayPresentScanoutTicks, 0, 0);
+        diagnostics.display_present_scanout_count =
+            (uint64_t)InterlockedCompareExchange64(
+                &Adapter->DisplayPresentScanoutCount, 0, 0);
+        diagnostics.display_present_scanout_max_ticks =
+            (uint64_t)InterlockedCompareExchange64(
+                &Adapter->DisplayPresentScanoutMaxTicks, 0, 0);
+        diagnostics.submit_scratch_hit_count =
+            (uint64_t)InterlockedCompareExchange64(
+                &Adapter->SubmitScratchHitCount, 0, 0);
+        diagnostics.submit_scratch_miss_count =
+            (uint64_t)InterlockedCompareExchange64(
+                &Adapter->SubmitScratchMissCount, 0, 0);
+        diagnostics.display_seed_count =
+            (uint64_t)InterlockedCompareExchange64(
+                &Adapter->DisplaySeedCount, 0, 0);
+        diagnostics.display_seed_pages =
+            (uint64_t)InterlockedCompareExchange64(
+                &Adapter->DisplaySeedPages, 0, 0);
+        diagnostics.display_seed_failure_count =
+            (uint64_t)InterlockedCompareExchange64(
+                &Adapter->DisplaySeedFailureCount, 0, 0);
+        diagnostics.display_seed_policy =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->TunableDisplaySeedPolicy, 0, 0);
+        diagnostics.allocation_shadow_gate_high_water =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->AllocationShadowGateHighWater, 0, 0);
+        diagnostics.display_vsync_legacy_enabled =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->DisplayVsyncLegacyEnabled, 0, 0);
+        diagnostics.display_vsync_mpo_enabled =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->DisplayVsyncMpoEnabled, 0, 0);
+        diagnostics.display_vsync_mpo2_enabled =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->DisplayVsyncMpo2Enabled, 0, 0);
         diagnostics.queue_destroy_live_records =
             (uint32_t)InterlockedCompareExchange(
                 &Adapter->QueueDestroyLiveRecords, 0, 0);
@@ -1077,7 +1320,9 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
         diagnostics.display_scanout_stride =
             (uint32_t)InterlockedCompareExchange(
                 &Adapter->DisplayScanoutLastStride, 0, 0);
-        diagnostics.reserved_v89_tail = 0u;
+        diagnostics.reserved_v89_tail =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->DisplayMpoTypedNotifyCount, 0, 0);
         /* v90: flip policy + interrupt-control evidence. */
         diagnostics.mpo_flip_policy =
             (uint32_t)InterlockedCompareExchange(
@@ -1094,7 +1339,9 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
         diagnostics.control_interrupt_vsync_disable_count =
             (uint32_t)InterlockedCompareExchange(
                 &Adapter->ControlInterruptVsyncDisableCount, 0, 0);
-        diagnostics.reserved_v90_tail = 0u;
+        diagnostics.reserved_v90_tail =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->DisplayMpoTypedNotifyFailureCount, 0, 0);
         /* v91: CDD alias-map failure locus.  The scanout_base_* fields are
          * filled by AgxwDiagScanoutFullScan (Memory.c) from the retained
          * reference list itself, under the same lock that guards it. */

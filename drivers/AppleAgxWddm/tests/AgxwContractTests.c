@@ -42,10 +42,30 @@ static void test_layout(void)
     check(sizeof(struct agxw_sync) == 16, "agxw_sync is 16 bytes");
     check(sizeof(struct agxw_submit_private) == 24, "submit_private is 24 bytes");
     check(sizeof(struct agxw_escape_header) == 24, "escape_header is 24 bytes");
-    check(sizeof(struct agxw_paging_diagnostics) == 9472,
-          "paging diagnostics v99 is 9472 bytes");
-    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 99,
-          "paging diagnostics version 99");
+    check(sizeof(struct agxw_paging_diagnostics) == 10360,
+          "paging diagnostics v116 is 10360 bytes");
+    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 116,
+          "paging diagnostics version 116");
+    /* v108 appended the first-frame publication gate census. */
+    check(offsetof(struct agxw_paging_diagnostics,
+                   display_first_frame_held_count) == 10104,
+          "display_first_frame_held_count appends v108 at +10104");
+    /* v107 appended the submit-stage partition: the direct-page flush stage
+     * and the two blocking waits QPC ticks could not distinguish from work. */
+    check(offsetof(struct agxw_paging_diagnostics,
+                   submit_perf_read_set_flush_ticks) == 10040,
+          "submit_perf_read_set_flush_ticks appends v107 at +10040");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   submit_perf_barrier_wait_ticks) == 10072,
+          "submit_perf_barrier_wait_ticks at +10072");
+    /* v106 appended the vsync-retirement evidence: which interrupt type the
+     * worker published, and the address the legacy payload carried. */
+    check(offsetof(struct agxw_paging_diagnostics,
+                   display_vsync_notify_legacy_count) == 9992,
+          "display_vsync_notify_legacy_count appends v106 at +9992");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   display_vsync_legacy_enabled) == 10024,
+          "display_vsync_legacy_enabled at +10024");
     /* v94 appended the adoption-chain discriminators and the flip-retirement
      * PA after the v93 tail. */
     check(offsetof(struct agxw_paging_diagnostics,
@@ -64,29 +84,56 @@ static void test_layout(void)
                    fullscreen_render_event_count) == 8720,
           "fullscreen_render_event_count appends v96 at +8720");
     check(offsetof(struct agxw_paging_diagnostics,
-                   scanout_event_count) == 9016,
-          "scanout_event_count follows the v96 render ring at +9016");
+                   scanout_event_count) == 9272,
+          "scanout_event_count follows the extended render ring at +9272");
     check(offsetof(struct agxw_paging_diagnostics,
-                   scanout_events) == 9024,
-          "scanout event ring terminates v96 from +9024");
+                   scanout_events) == 9280,
+          "scanout event ring follows the render ring at +9280");
     check(offsetof(struct agxw_paging_diagnostics,
-                   scanout_writeback_sample_pages) == 9376,
-          "scanout writeback samples append v97 at +9376");
+                   scanout_writeback_sample_pages) == 9632,
+          "scanout writeback samples append at +9632");
     check(offsetof(struct agxw_paging_diagnostics,
-                   scanout_writeback_last_page_or) == 9388,
-          "scanout writeback last page terminates v97 at +9388");
+                   scanout_writeback_last_page_or) == 9644,
+          "scanout writeback last page terminates at +9644");
     check(offsetof(struct agxw_paging_diagnostics,
-                   preempt_immediate_attempts) == 9392,
-          "preempt immediate census appends v98 at +9392");
+                   preempt_immediate_attempts) == 9648,
+          "preempt immediate census appends at +9648");
     check(offsetof(struct agxw_paging_diagnostics,
-                   preempt_deferred_successes) == 9452,
-          "preempt deferred successes terminate v98 at +9452");
+                   preempt_deferred_successes) == 9708,
+          "preempt deferred successes terminate at +9708");
     check(offsetof(struct agxw_paging_diagnostics,
-                   completion_post_notify_marked) == 9456,
-          "post-notify cleanup appends v99 at +9456");
+                   completion_post_notify_marked) == 9712,
+          "post-notify cleanup appends at +9712");
     check(offsetof(struct agxw_paging_diagnostics,
-                   completion_post_notify_retire_status) == 9468,
-          "post-notify cleanup status terminates v99 at +9468");
+                   completion_post_notify_retire_status) == 9724,
+          "post-notify cleanup status terminates at +9724");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   submit_ddi_first_failure_entry) == 9728,
+          "first rejected-submit identity appends at +9728");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   submit_ddi_first_failure_owner_pid) == 9756,
+          "first rejected-submit identity terminates at +9756");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   submit_ddi_first_failure_plan_va_low) == 9760,
+          "strict-plan failure VA appends at +9760");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   submit_perf_qpc_frequency) == 9768,
+          "count-only submission performance census appends at +9768");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   submit_perf_writeback_ticks) == 9936,
+          "count-only submission performance census terminates at +9936");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   submit_perf_writeback_batch_attempts) == 9944,
+          "ordered writeback batch proof appends at +9944");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   submit_perf_writeback_batch_fallbacks) == 9968,
+          "ordered writeback batch proof terminates at +9968");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   submit_perf_writeback_deferred_refs) == 9976,
+          "deferred write authority appends at +9976");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   submit_perf_writeback_canonical_refs) == 9984,
+          "canonical write authority terminates at +9984");
     /* v92 appended the CreateAllocation scanout-candidate census after the
      * v91 tail; v93 appended the unbound-alias NULL counter after that. */
     check(offsetof(struct agxw_paging_diagnostics,
@@ -560,9 +607,13 @@ static void test_standard_allocation_descriptor(void)
           "simultaneous donor and adopter rejected");
 
     allocation.flags = AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_PRIMARY |
-                       AGXW_ALLOC_DIRECT_SCANOUT;
+                       AGXW_ALLOC_DIRECT_SCANOUT | AGXW_ALLOC_NO_CPU_MAP;
     check(agxw_alloc_private_validate(&allocation, sizeof(allocation)) == 0,
-          "one-allocation direct scanout primary accepted");
+          "non-CPU-visible one-allocation direct scanout primary accepted");
+    allocation.flags = AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_PRIMARY |
+                       AGXW_ALLOC_DIRECT_SCANOUT;
+    check(agxw_alloc_private_validate(&allocation, sizeof(allocation)) == -1,
+          "CPU-visible direct scanout duplicate domain rejected");
     allocation.flags = AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_DIRECT_SCANOUT;
     check(agxw_alloc_private_validate(&allocation, sizeof(allocation)) == -1,
           "direct scanout without primary rejected");
@@ -570,16 +621,17 @@ static void test_standard_allocation_descriptor(void)
     check(agxw_alloc_private_validate(&allocation, sizeof(allocation)) == -1,
           "direct scanout without resource sharing rejected");
     allocation.flags = AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_PRIMARY |
-                       AGXW_ALLOC_DIRECT_SCANOUT | AGXW_ALLOC_WRITEBACK;
+                       AGXW_ALLOC_DIRECT_SCANOUT | AGXW_ALLOC_NO_CPU_MAP |
+                       AGXW_ALLOC_WRITEBACK;
     check(agxw_alloc_private_validate(&allocation, sizeof(allocation)) == -1,
           "cached direct scanout rejected");
     allocation.flags = AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_PRIMARY |
-                       AGXW_ALLOC_DIRECT_SCANOUT |
+                       AGXW_ALLOC_DIRECT_SCANOUT | AGXW_ALLOC_NO_CPU_MAP |
                        AGXW_ALLOC_SCANOUT_DONOR;
     check(agxw_alloc_private_validate(&allocation, sizeof(allocation)) == -1,
           "direct scanout cannot participate in donor pairing");
     allocation.flags = AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_PRIMARY |
-                       AGXW_ALLOC_DIRECT_SCANOUT |
+                       AGXW_ALLOC_DIRECT_SCANOUT | AGXW_ALLOC_NO_CPU_MAP |
                        AGXW_ALLOC_ADOPT_EXISTING;
     check(agxw_alloc_private_validate(&allocation, sizeof(allocation)) == -1,
           "direct scanout cannot adopt another allocation");

@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aurora Silicon <gpu@aurora.local>
+Date: Fri, 21 Aug 2026 01:05:00 -0400
+Subject: [PATCH] hk: complete signal-only empty submits authoritatively
+
+DXVK implements an ID3D11Fence signal as a Vulkan submit with no command
+buffers and no waits.  The generic empty-submit path represented its output
+signal as WaitForSynchronizationObjectFromGpu followed by
+SignalSynchronizationObjectFromGpu on a lightweight VM-only context.  Live
+0.1.665 proved that both callbacks can return success while the destination
+monitored fence remains at zero: 741 real KMD submissions completed, no KMD
+fence remained outstanding, but every new DWM device's first D3D11 fence
+stayed at 0 and was torn down.
+
+A signal-only submit has a simpler, fully observable contract.  All earlier
+work on this queue has already been submitted, so wait on the queue timeline's
+current point from the CPU and then signal each output timeline from the CPU.
+This preserves queue order, reports actual wait/signal failures, and avoids
+pretending a VM-only GPU context executed work it never received.  Empty
+submits that contain waits retain the general transfer graph.
+---
+ src/asahi/vulkan/hk_queue.c | 32 ++++++++++++++++++++++++++++++++
+ 1 file changed, 32 insertions(+)
+
+diff --git a/src/asahi/vulkan/hk_queue.c b/src/asahi/vulkan/hk_queue.c
+index 52d51f8..aeb4a56 100644
+--- a/src/asahi/vulkan/hk_queue.c
++++ b/src/asahi/vulkan/hk_queue.c
+@@ -47,5 +47,37 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
+                    struct vk_queue_submit *submit)
+ {
++   /* DXVK's ID3D11DeviceContext4::Signal reaches this exact shape.  A GPU
++    * wait/signal callback pair on a context with no DMA buffer is not an
++    * execution guarantee on WDDM: live callbacks returned success while the
++    * output fence never advanced.  Prior queue work is already submitted, so
++    * make the ordering point observable before publishing the output. */
++   if (submit->wait_count == 0 && submit->signal_count != 0) {
++      uint32_t queue_syncobj = queue->drm.syncobj;
++      uint64_t queue_point = queue->drm.timeline_value;
++
++      if (dev->vk.sync->timeline_wait(
++             dev->vk.sync, &queue_syncobj, &queue_point, 1, INT64_MAX,
++             DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL |
++                DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
++             NULL))
++         return vk_error(dev, VK_ERROR_DEVICE_LOST);
++
++      for (unsigned i = 0; i < submit->signal_count; ++i) {
++         struct vk_sync_signal *signal = &submit->signals[i];
++         assert(vk_sync_type_is_drm_syncobj(signal->sync->type));
++         const struct vk_drm_syncobj *syncobj =
++            vk_sync_as_drm_syncobj(signal->sync);
++         uint32_t output_syncobj = syncobj->syncobj;
++         uint64_t output_point = signal->signal_value;
++
++         if (dev->vk.sync->timeline_signal(
++                dev->vk.sync, &output_syncobj, &output_point, 1))
++            return vk_error(dev, VK_ERROR_DEVICE_LOST);
++      }
++
++      return VK_SUCCESS;
++   }
++
+    /* Transfer the waits into the queue timeline. */
+    for (unsigned i = 0; i < submit->wait_count; ++i) {
+       struct vk_sync_wait *wait = &submit->waits[i];
+-- 
+2.50.1

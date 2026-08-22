@@ -65,7 +65,10 @@ tritonPresentEnsureFenceLocked(PTRITON_DEVICE pD)
     if (FAILED(hr) || context4 == NULL)
         goto fail;
     hr = ID3D11Device5_CreateFence(
-        device5, 0u, D3D11_FENCE_FLAG_NONE,
+        /* DXVK's pinned native header incorrectly spells NONE as 1; the
+         * Microsoft D3D11 ABI value is zero. Keep the wire value explicit so
+         * this ordinary fence is never misclassified as an unsupported flag. */
+        device5, 0u, (D3D11_FENCE_FLAG)0u,
         &TRITON_IID_ID3D11Fence, (void **)&fence);
     if (FAILED(hr) || fence == NULL)
         goto fail;
@@ -76,7 +79,7 @@ tritonPresentEnsureFenceLocked(PTRITON_DEVICE pD)
     pD->presentFenceValue = 0u;
     pD->presentFenceDisabled = FALSE;
     pD->presentFenceReady = TRUE;
-    TR_LOG("present-fence: redirected-surface completion gate ready");
+    TR_LOG("present-fence: completion gate ready");
     return TRUE;
 
 fail:
@@ -125,24 +128,40 @@ tritonPresentReturnEventLocked(PTRITON_DEVICE pD, HANDLE event, BOOL armed)
 }
 
 static HRESULT
-tritonPresentFlushDirect(PTRITON_DEVICE pD)
+tritonPresentPublishDirect(PTRITON_DEVICE pD)
 {
-    if (pD == NULL || pD->pCtx1 == NULL)
+    UINT64 value;
+    HRESULT hr;
+
+    if (pD == NULL || pD->pCtx1 == NULL || !pD->presentLockInit)
         return DXGI_ERROR_UNSUPPORTED;
 
-    /* Flush establishes submission order: by the time it returns, KMD submit
-     * validation has marked the shared direct-primary backing gpu_dirty. The
-     * display worker defers that exact allocation until completion clears the
-     * ownership, so user mode neither stalls a CPU thread nor depends on a
-     * monitored fence crossing two independent runtime devices. */
-    ID3D11DeviceContext1_Flush(pD->pCtx1);
-    return S_OK;
+    EnterCriticalSection(&pD->presentLock);
+    if (!tritonPresentEnsureFenceLocked(pD)) {
+        LeaveCriticalSection(&pD->presentLock);
+        return DXGI_ERROR_UNSUPPORTED;
+    }
+
+    value = ++pD->presentFenceValue;
+    /* DXVK patch 0011 makes D3D11 Signal wait only until its command list has
+     * crossed vkQueueSubmit2. This is not a GPU-completion wait: it merely
+     * guarantees Honeykrisp/KMD submission validation has marked the exact
+     * direct allocation gpu_dirty before PresentCb can reach dxgkrnl. KMD's
+     * display worker then waits for real completion and wakes on gpu_dirty
+     * clear, without blocking the compositor thread on rendering. */
+    hr = ID3D11DeviceContext4_Signal(
+        pD->pCtx4, pD->pPresentFence, value);
+    if (FAILED(hr)) {
+        TR_LOG("present-fence: direct publication failed hr=0x%08lx value=%llu",
+               (unsigned long)hr, (unsigned long long)value);
+    }
+    LeaveCriticalSection(&pD->presentLock);
+    return hr;
 }
 
-/* Redirected surfaces have no display-worker ownership defer. Their render
- * queue must finish before PresentCb publishes the allocation to DWM. This
- * CPU wait is the correctness fallback; the steady-state replacement is a
- * same-queue Present or a GPU-to-GPU fence dependency. */
+/* Redirected surfaces do not have the KMD display worker's allocation-scoped
+ * gpu_dirty defer. Complete their render queue before publishing them to DWM.
+ * Direct primaries deliberately do not take this CPU wait. */
 static HRESULT
 tritonPresentFlushAndWait(PTRITON_DEVICE pD)
 {
@@ -164,7 +183,14 @@ tritonPresentFlushAndWait(PTRITON_DEVICE pD)
     }
 
     value = ++pD->presentFenceValue;
-    ID3D11DeviceContext4_Signal(pD->pCtx4, pD->pPresentFence, value);
+    hr = ID3D11DeviceContext4_Signal(
+        pD->pCtx4, pD->pPresentFence, value);
+    if (FAILED(hr)) {
+        TR_LOG("present-fence: redirected signal failed hr=0x%08lx value=%llu",
+               (unsigned long)hr, (unsigned long long)value);
+        LeaveCriticalSection(&pD->presentLock);
+        return hr;
+    }
     ID3D11DeviceContext1_Flush(pD->pCtx1);
     if (ID3D11Fence_GetCompletedValue(pD->pPresentFence) >= value) {
         LeaveCriticalSection(&pD->presentLock);
@@ -225,13 +251,21 @@ tritonPresentFlushAndWait(PTRITON_DEVICE pD)
 
     if (SUCCEEDED(hr) && ID3D11Fence_GetCompletedValue(fence) < value)
         hr = DXGI_ERROR_DEVICE_HUNG;
-    ID3D11Fence_Release(fence);
     EnterCriticalSection(&pD->presentLock);
     tritonPresentReturnEventLocked(pD, event, armed);
     LeaveCriticalSection(&pD->presentLock);
-    if (FAILED(hr))
-        TR_LOG("present-fence: redirected surface blocked hr=0x%08lx value=%llu",
-               (unsigned long)hr, (unsigned long long)value);
+#if AGX_GPU_DIAG >= 2
+    if (FAILED(hr)) {
+        UINT64 completed = ID3D11Fence_GetCompletedValue(fence);
+        HRESULT removed = ID3D11Device1_GetDeviceRemovedReason(pD->pDev1);
+
+        TR_LOG("present-fence: redirected surface blocked hr=0x%08lx value=%llu "
+               "completed=%llu removed=0x%08lx",
+               (unsigned long)hr, (unsigned long long)value,
+               (unsigned long long)completed, (unsigned long)removed);
+    }
+#endif
+    ID3D11Fence_Release(fence);
     return hr;
 }
 
@@ -494,18 +528,13 @@ tritonSubmitPresent(PTRITON_DEVICE pD, PTRITON_RESOURCE src,
         InterlockedDecrement(&pD->presentInFlight);
         return hr;
     }
-    if (src->IsLinearScanout) {
-        hr = tritonPresentFlushDirect(pD);
-        if (FAILED(hr)) {
-            InterlockedDecrement(&pD->presentInFlight);
-            return hr;
-        }
-    } else {
+    if (src->IsLinearScanout)
+        hr = tritonPresentPublishDirect(pD);
+    else
         hr = tritonPresentFlushAndWait(pD);
-        if (FAILED(hr)) {
-            InterlockedDecrement(&pD->presentInFlight);
-            return hr;
-        }
+    if (FAILED(hr)) {
+        InterlockedDecrement(&pD->presentInFlight);
+        return hr;
     }
     memset(&cb, 0, sizeof(cb));
     cb.hSrcAllocation = src->hKMAllocation;
@@ -615,7 +644,7 @@ tritonDxgiRotateResourceIdentities(
     ID3D11Texture2D *presentStaging;
     SIZE_T presentAllocationSize;
     SIZE_T scanoutRowPitch;
-    BOOL shared, presentable, ownsKmResource;
+    BOOL shared, presentable, ownsKmResource, holdsDeviceRef;
     BOOL usesCpuPresentCopy;
     BOOL linearScanout;
     BOOL deallocateByRuntimeResource;
@@ -644,6 +673,7 @@ tritonDxgiRotateResourceIdentities(
     shared = first->IsShared;
     presentable = first->IsPresentable;
     ownsKmResource = first->OwnsKmResource;
+    holdsDeviceRef = first->HoldsDeviceRef;
     usesCpuPresentCopy = first->UsesCpuPresentCopy;
     linearScanout = first->IsLinearScanout;
     deallocateByRuntimeResource = first->DeallocateByRuntimeResource;
@@ -662,6 +692,7 @@ tritonDxgiRotateResourceIdentities(
         a->IsShared = b->IsShared;
         a->IsPresentable = b->IsPresentable;
         a->OwnsKmResource = b->OwnsKmResource;
+        a->HoldsDeviceRef = b->HoldsDeviceRef;
         a->UsesCpuPresentCopy = b->UsesCpuPresentCopy;
         a->IsLinearScanout = b->IsLinearScanout;
         a->DeallocateByRuntimeResource =
@@ -682,6 +713,7 @@ tritonDxgiRotateResourceIdentities(
         last->IsShared = shared;
         last->IsPresentable = presentable;
         last->OwnsKmResource = ownsKmResource;
+        last->HoldsDeviceRef = holdsDeviceRef;
         last->UsesCpuPresentCopy = usesCpuPresentCopy;
         last->IsLinearScanout = linearScanout;
         last->DeallocateByRuntimeResource =
@@ -953,13 +985,14 @@ static HRESULT APIENTRY
 tritonDxgiGetMultiplaneOverlayCaps(DXGI_DDI_ARG_GETMULTIPLANEOVERLAYCAPS *args)
 {
     TR_LOG("DXGI DDI: DxgiGetMultiplaneOverlayCaps");
-    /* No multiplane overlay support is exposed until the KMD can retire MPO
-     * presents with the matching typed-vsync contract. */
-    if (args != NULL) {
-        memset(&args->MultiplaneOverlayCaps, 0,
-               sizeof(args->MultiplaneOverlayCaps));
-        args->MultiplaneOverlayCaps.MaxPlanes = 0u;
-    }
+    if (args == NULL || args->VidPnSourceId != 0u)
+        return E_INVALIDARG;
+    memset(&args->MultiplaneOverlayCaps, 0,
+           sizeof(args->MultiplaneOverlayCaps));
+    args->MultiplaneOverlayCaps.MaxPlanes = 1u;
+    args->MultiplaneOverlayCaps.NumCapabilityGroups = 1u;
+    TR_LOG("MPO caps: source=%u max_planes=1 groups=1",
+           (unsigned)args->VidPnSourceId);
     return S_OK;
 }
 
@@ -968,9 +1001,18 @@ tritonDxgiGetMultiplaneOverlayGroupCaps(
     DXGI_DDI_ARG_GETMULTIPLANEOVERLAYGROUPCAPS *args)
 {
     TR_LOG("DXGI DDI: DxgiGetMultiplaneOverlayGroupCaps");
-    if (args != NULL)
-        memset(&args->MultiplaneOverlayGroupCaps, 0,
-               sizeof(args->MultiplaneOverlayGroupCaps));
+    if (args == NULL || args->VidPnSourceId != 0u ||
+        args->GroupIndex != 0u)
+        return E_INVALIDARG;
+    memset(&args->MultiplaneOverlayGroupCaps, 0,
+           sizeof(args->MultiplaneOverlayGroupCaps));
+    args->MultiplaneOverlayGroupCaps.NumPlanes = 1u;
+    args->MultiplaneOverlayGroupCaps.MaxStretchFactor = 1.0f;
+    args->MultiplaneOverlayGroupCaps.MaxShrinkFactor = 1.0f;
+    args->MultiplaneOverlayGroupCaps.OverlayCaps =
+        DXGI_DDI_MULTIPLANE_OVERLAY_FEATURE_CAPS_RGB;
+    TR_LOG("MPO group: source=%u group=0 planes=1 stretch=1 shrink=1 rgb=1",
+           (unsigned)args->VidPnSourceId);
     return S_OK;
 }
 
@@ -979,27 +1021,173 @@ tritonDxgiCheckMultiplaneOverlayColorSpaceSupport(
     DXGI_DDI_ARG_CHECKMULTIPLANEOVERLAYCOLORSPACESUPPORT *args)
 {
     TR_LOG("DXGI DDI: DxgiCheckMultiplaneOverlayColorSpaceSupport");
-    if (args != NULL)
-        args->Supported = FALSE;
+    if (args == NULL || args->VidPnSourceId != 0u)
+        return E_INVALIDARG;
+    args->Supported =
+        (args->Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
+         args->Format == DXGI_FORMAT_B8G8R8X8_UNORM ||
+         args->Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) &&
+        args->ColorSpace == D3DDDI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    TR_LOG("MPO colorspace: source=%u format=%u colorspace=%u supported=%u",
+           (unsigned)args->VidPnSourceId, (unsigned)args->Format,
+           (unsigned)args->ColorSpace, args->Supported ? 1u : 0u);
     return S_OK;
+}
+
+static BOOL
+tritonMpoRectMatchesResource(const RECT *rect, PTRITON_RESOURCE resource)
+{
+    return rect != NULL && resource != NULL && rect->left == 0 &&
+        rect->top == 0 && rect->right == (LONG)resource->Width &&
+        rect->bottom == (LONG)resource->Height &&
+        rect->right > rect->left && rect->bottom > rect->top;
+}
+
+static HRESULT
+tritonSubmitMpo(PTRITON_DEVICE pD, PTRITON_RESOURCE resource,
+                UINT subresource, BOOL enabled, void *context)
+{
+    DXGIDDICB_PRESENT_MULTIPLANE_OVERLAY cb;
+    HRESULT hr = S_OK;
+
+    if (pD == NULL)
+        return E_INVALIDARG;
+    InterlockedIncrement(&pD->presentInFlight);
+    if (pD->hKMContext == NULL)
+        tritonPresentEnsureKernelContext(pD);
+    if (pD->hKMContext == NULL || pD->pfnPresentMpoCb == NULL) {
+        hr = DXGI_ERROR_UNSUPPORTED;
+        goto Done;
+    }
+    if (enabled) {
+        if (resource == NULL || !resource->IsLinearScanout ||
+            resource->hKMAllocation == 0 || subresource != 0u) {
+            hr = E_INVALIDARG;
+            goto Done;
+        }
+#if AGX_GPU_DIAG >= 2
+        tritonPresentProbeContent(pD, resource);
+#endif
+        hr = tritonCopyPresentToRuntimeAllocation(pD, resource);
+        if (SUCCEEDED(hr))
+            hr = tritonPresentPublishDirect(pD);
+        if (FAILED(hr))
+            goto Done;
+    }
+    memset(&cb, 0, sizeof(cb));
+    cb.pDXGIContext = context;
+    cb.hContext = pD->hKMContext;
+    if (enabled) {
+        cb.AllocationInfoCount = 1u;
+        cb.AllocationInfo[0].PresentAllocation = resource->hKMAllocation;
+        cb.AllocationInfo[0].SubResourceIndex = subresource;
+    }
+    if (pD->presentLockInit)
+        EnterCriticalSection(&pD->kmCtxLock);
+    TR_LOG("MPO: PresentCb begin enabled=%u allocation=%u context=%p",
+           enabled ? 1u : 0u,
+           enabled ? (unsigned)resource->hKMAllocation : 0u,
+           pD->hKMContext);
+    hr = pD->pfnPresentMpoCb(pD->hRTDevice.handle, &cb);
+    TR_LOG("MPO: PresentCb end enabled=%u allocation=%u hr=0x%08lx",
+           enabled ? 1u : 0u,
+           enabled ? (unsigned)resource->hKMAllocation : 0u,
+           (unsigned long)hr);
+    if (pD->presentLockInit)
+        LeaveCriticalSection(&pD->kmCtxLock);
+Done:
+    InterlockedDecrement(&pD->presentInFlight);
+    return hr;
 }
 
 static HRESULT APIENTRY
 tritonDxgiPresentMultiplaneOverlay(DXGI_DDI_ARG_PRESENTMULTIPLANEOVERLAY *args)
 {
+    DXGI_DDI_PRESENT_MULTIPLANE_OVERLAY *plane;
+    PTRITON_RESOURCE resource;
+
     TR_LOG("DXGI DDI: DxgiPresentMultiplaneOverlay");
-    (void)args;
-    TR_LOG("DXGI DDI: DxgiPresentMultiplaneOverlay unsupported");
-    return DXGI_ERROR_UNSUPPORTED;
+    if (args == NULL || args->VidPnSourceId != 0u)
+        return E_INVALIDARG;
+    if (args->PresentPlaneCount == 0u)
+        return tritonSubmitMpo(
+            (PTRITON_DEVICE)(uintptr_t)args->hDevice,
+            NULL, 0u, FALSE, args->pDXGIContext);
+    if (args->PresentPlaneCount != 1u || args->pPresentPlanes == NULL)
+        return E_INVALIDARG;
+    plane = &args->pPresentPlanes[0];
+    if (plane->LayerIndex != 0u)
+        return E_INVALIDARG;
+    if (!plane->Enabled)
+        return tritonSubmitMpo(
+            (PTRITON_DEVICE)(uintptr_t)args->hDevice,
+            NULL, 0u, FALSE, args->pDXGIContext);
+    resource = (PTRITON_RESOURCE)(uintptr_t)plane->hResource;
+    if (resource == NULL || plane->PlaneAttributes.Flags != 0u ||
+        plane->PlaneAttributes.Rotation != DXGI_DDI_MODE_ROTATION_IDENTITY ||
+        plane->PlaneAttributes.Blend != DXGI_DDI_MULTIPLANE_OVERLAY_BLEND_OPAQUE ||
+        plane->PlaneAttributes.VideoFrameFormat !=
+            DXGI_DDI_MULIIPLANE_OVERLAY_VIDEO_FRAME_FORMAT_PROGRESSIVE ||
+        plane->PlaneAttributes.YCbCrFlags != 0u ||
+        plane->PlaneAttributes.StereoFormat !=
+            DXGI_DDI_MULTIPLANE_OVERLAY_STEREO_FORMAT_MONO ||
+        !tritonMpoRectMatchesResource(
+            &plane->PlaneAttributes.SrcRect, resource) ||
+        !tritonMpoRectMatchesResource(
+            &plane->PlaneAttributes.DstRect, resource) ||
+        !tritonMpoRectMatchesResource(
+            &plane->PlaneAttributes.ClipRect, resource)) {
+        return E_INVALIDARG;
+    }
+    return tritonSubmitMpo(
+        (PTRITON_DEVICE)(uintptr_t)args->hDevice, resource,
+        plane->SubResourceIndex, TRUE, args->pDXGIContext);
 }
 
 static HRESULT APIENTRY
 tritonDxgiPresentMultiplaneOverlay1(
     DXGI_DDI_ARG_PRESENTMULTIPLANEOVERLAY1 *args)
 {
+    DXGI_DDI_PRESENT_MULTIPLANE_OVERLAY1 *plane;
+    PTRITON_RESOURCE resource;
+
     TR_LOG("DXGI DDI: DxgiPresentMultiplaneOverlay1");
-    (void)args;
-    return DXGI_ERROR_UNSUPPORTED;
+    if (args == NULL || args->VidPnSourceId != 0u)
+        return E_INVALIDARG;
+    if (args->PresentPlaneCount == 0u)
+        return tritonSubmitMpo(
+            (PTRITON_DEVICE)(uintptr_t)args->hDevice,
+            NULL, 0u, FALSE, args->pDXGIContext);
+    if (args->PresentPlaneCount != 1u || args->pPresentPlanes == NULL)
+        return E_INVALIDARG;
+    plane = &args->pPresentPlanes[0];
+    if (plane->LayerIndex != 0u)
+        return E_INVALIDARG;
+    if (!plane->Enabled)
+        return tritonSubmitMpo(
+            (PTRITON_DEVICE)(uintptr_t)args->hDevice,
+            NULL, 0u, FALSE, args->pDXGIContext);
+    resource = (PTRITON_RESOURCE)(uintptr_t)plane->hResource;
+    if (resource == NULL || plane->PlaneAttributes.Flags != 0u ||
+        plane->PlaneAttributes.Rotation != DXGI_DDI_MODE_ROTATION_IDENTITY ||
+        plane->PlaneAttributes.Blend != DXGI_DDI_MULTIPLANE_OVERLAY_BLEND_OPAQUE ||
+        plane->PlaneAttributes.VideoFrameFormat !=
+            DXGI_DDI_MULIIPLANE_OVERLAY_VIDEO_FRAME_FORMAT_PROGRESSIVE ||
+        plane->PlaneAttributes.ColorSpace !=
+            D3DDDI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 ||
+        plane->PlaneAttributes.StereoFormat !=
+            DXGI_DDI_MULTIPLANE_OVERLAY_STEREO_FORMAT_MONO ||
+        !tritonMpoRectMatchesResource(
+            &plane->PlaneAttributes.SrcRect, resource) ||
+        !tritonMpoRectMatchesResource(
+            &plane->PlaneAttributes.DstRect, resource) ||
+        !tritonMpoRectMatchesResource(
+            &plane->PlaneAttributes.ClipRect, resource)) {
+        return E_INVALIDARG;
+    }
+    return tritonSubmitMpo(
+        (PTRITON_DEVICE)(uintptr_t)args->hDevice, resource,
+        plane->SubResourceIndex, TRUE, args->pDXGIContext);
 }
 
 static void
@@ -1068,8 +1256,12 @@ tritonInstallDXGIFuncs(PTRITON_DEVICE pD,
            args ? args->Interface : 0u, args ? args->Version : 0u);
     if (args == NULL || args->DXGIBaseDDI.pDXGIDDIBaseFunctions == NULL)
         return;
-    if (pD != NULL && args->DXGIBaseDDI.pDXGIBaseCallbacks != NULL)
+    if (pD != NULL && args->DXGIBaseDDI.pDXGIBaseCallbacks != NULL) {
         pD->pfnPresentCb = args->DXGIBaseDDI.pDXGIBaseCallbacks->pfnPresentCb;
+        pD->pfnPresentMpoCb =
+            args->DXGIBaseDDI.pDXGIBaseCallbacks
+                ->pfnPresentMultiplaneOverlayCb;
+    }
 
     if (IS_DXGI1_5_BASE_FUNCTIONS(args->Interface, args->Version)) {
         TR_LOG("DXGI table: 1_5 (iface=0x%08x ver=0x%08x)",

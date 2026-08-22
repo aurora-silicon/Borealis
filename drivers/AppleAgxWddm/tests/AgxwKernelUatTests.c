@@ -461,6 +461,143 @@ static void test_unconfigure_reclaims_root_orphans(void)
           "unconfigure invalidates and reclaims unreachable owned subtree");
 }
 
+static void test_reconcile_repairs_external_parent_replacement(void)
+{
+    struct agxw_kernel_uat_mapper mapper;
+    struct agxw_kernel_uat_ops ops;
+    struct agxw_kernel_uat_page roots[2];
+    struct ntasi_agx_uat_path_snapshot journal[1];
+    uint64_t physical_pages[2] = {
+        UINT64_C(0xc20000), UINT64_C(0xc24000),
+    };
+    uint64_t second_dva = TEST_DVA_BASE + UINT64_C(0x8000);
+    uint64_t translated = 0u;
+    uint64_t leaf = 0u;
+    uint64_t l2_physical;
+    uint64_t l3_physical;
+    uint64_t conflicting_leaf;
+    unsigned select;
+    unsigned l1;
+    unsigned l2;
+    unsigned l3;
+    uint32_t page_index;
+    int reconcile_first;
+    int reconcile_second;
+
+    initialize(&mapper, &ops, roots);
+    ops.resolve_page = resolve_page;
+    agxw_kernel_uat_init(&mapper, &ops);
+    check(agxw_kernel_uat_configure(
+              &mapper, &roots[0], &roots[1], TEST_DVA_BASE,
+              TEST_DVA_LIMIT) == AGXW_KERNEL_UAT_OK &&
+              agxw_kernel_uat_map_pages(
+                  &mapper, TEST_DVA_BASE, &physical_pages[0], 1u,
+                  &g_fw_shared_rw, journal, 1u) == AGXW_KERNEL_UAT_OK &&
+              agxw_kernel_uat_map_pages(
+                  &mapper, second_dva, &physical_pages[1], 1u,
+                  &g_fw_shared_rw, journal, 1u) == AGXW_KERNEL_UAT_OK,
+          "reconcile setup owns two mappings under one parent subtree");
+    select = ntasi_agx_uat_ttbr_sel(
+        &ntasi_agx_uat_params_g13g14, TEST_DVA_BASE);
+    l1 = ntasi_agx_uat_index(
+        &ntasi_agx_uat_params_g13g14, TEST_DVA_BASE, 1u);
+    /* VidMm replaces the parent with a different live table, not merely zero.
+     * The new table is externally owned and intentionally unknown to mapper. */
+    memset(&g_fake.pages[4], 0, sizeof(g_fake.pages[4]));
+    g_fake.pages[4].in_use = 1u;
+    g_fake.pages[4].physical =
+        UINT64_C(0x100000) + 4u * NTASI_AGX_UAT_PAGE_SIZE;
+    g_fake.pages[roots[select].cpu_cookie - 1u].entries[l1] =
+        g_fake.pages[4].physical |
+        NTASI_AGX_UAT_PTE_TYPE | NTASI_AGX_UAT_PTE_VALID;
+    check(fake_translate(
+              &mapper, TEST_DVA_BASE, &translated, &leaf) != 0 &&
+              mapper.mapping_count == 2u,
+          "external parent replacement orphans leaves but not ownership");
+    reconcile_first = agxw_kernel_uat_reconcile_pages(
+        &mapper, TEST_DVA_BASE, &physical_pages[0], 1u,
+        &g_fw_shared_rw, journal, 1u);
+    reconcile_second = agxw_kernel_uat_reconcile_pages(
+        &mapper, second_dva, &physical_pages[1], 1u,
+        &g_fw_shared_rw, journal, 1u);
+    if (reconcile_first != AGXW_KERNEL_UAT_OK ||
+        reconcile_second != AGXW_KERNEL_UAT_OK) {
+        printf("reconcile results: first=%d second=%d tables=%u maps=%u\n",
+               reconcile_first, reconcile_second,
+               mapper.table_count, mapper.mapping_count);
+    }
+    check(reconcile_first == AGXW_KERNEL_UAT_OK &&
+              reconcile_second == AGXW_KERNEL_UAT_OK,
+          "reconcile rebuilds every exact declared mapping");
+    check(fake_translate(
+              &mapper, TEST_DVA_BASE, &translated, &leaf) == 0 &&
+              translated == physical_pages[0] &&
+              fake_translate(
+                  &mapper, second_dva,
+                  &translated, &leaf) == 0 &&
+              translated == physical_pages[1] &&
+              mapper.mapping_count == 2u &&
+              g_fake.allocate_count == 3u && g_fake.free_count == 2u,
+          "reconcile frees unreachable tables and preserves ownership count");
+
+    l2 = ntasi_agx_uat_index(
+        &ntasi_agx_uat_params_g13g14, second_dva, 2u);
+    l3 = ntasi_agx_uat_index(
+        &ntasi_agx_uat_params_g13g14, second_dva, 3u);
+    l2_physical = g_fake.pages[4].entries[l2] & NTASI_AGX_UAT_OFFSET_MASK;
+    for (page_index = 0u; page_index < TEST_PAGE_COUNT; page_index++) {
+        if (g_fake.pages[page_index].in_use != 0u &&
+            g_fake.pages[page_index].physical == l2_physical)
+            break;
+    }
+    check(page_index < TEST_PAGE_COUNT,
+          "reconcile conflict test resolves the live L3 table");
+    l3_physical = g_fake.pages[page_index].physical;
+    check(ntasi_agx_uat_pte_encode(
+              &ntasi_agx_uat_params_g13g14, UINT64_C(0xd00000),
+              &g_fw_shared_rw, &conflicting_leaf) == NTASI_AGX_UAT_OK,
+          "reconcile conflict test encodes a valid foreign leaf");
+    g_fake.pages[page_index].entries[l3] = conflicting_leaf;
+    check(agxw_kernel_uat_reconcile_pages(
+              &mapper, second_dva, &physical_pages[1], 1u,
+              &g_fw_shared_rw, journal, 1u) ==
+              AGXW_KERNEL_UAT_ERR_CONFLICT &&
+              fake_translate(
+                  &mapper, second_dva, &translated, &leaf) == 0 &&
+              translated == UINT64_C(0xd00000) &&
+              g_fake.pages[page_index].physical == l3_physical,
+          "reconcile refuses and preserves a conflicting live leaf");
+    g_fake.pages[page_index].entries[l3] = 0u;
+    check(agxw_kernel_uat_reconcile_pages(
+              &mapper, second_dva, &physical_pages[1], 1u,
+              &g_fw_shared_rw, journal, 1u) == AGXW_KERNEL_UAT_OK,
+          "reconcile can retry after a non-destructive conflict");
+
+    memset(&g_fake.pages[5], 0, sizeof(g_fake.pages[5]));
+    g_fake.pages[5].in_use = 1u;
+    g_fake.pages[5].physical =
+        UINT64_C(0x100000) + 5u * NTASI_AGX_UAT_PAGE_SIZE;
+    g_fake.pages[roots[select].cpu_cookie - 1u].entries[l1] =
+        g_fake.pages[5].physical |
+        NTASI_AGX_UAT_PTE_TYPE | NTASI_AGX_UAT_PTE_VALID;
+    g_fake.fail_write_number = g_fake.write_count + 1u;
+    g_fake.fail_write_once = 1u;
+    check(agxw_kernel_uat_reconcile_pages(
+              &mapper, TEST_DVA_BASE, &physical_pages[0], 1u,
+              &g_fw_shared_rw, journal, 1u) ==
+              AGXW_KERNEL_UAT_ERR_PLATFORM &&
+              mapper.recovery_required == 0u &&
+              agxw_kernel_uat_reconcile_pages(
+                  &mapper, TEST_DVA_BASE, &physical_pages[0], 1u,
+                  &g_fw_shared_rw, journal, 1u) == AGXW_KERNEL_UAT_OK,
+          "reconcile rolls back an injected write failure and retries");
+    check(agxw_kernel_uat_reconcile_pages(
+              &mapper, TEST_DVA_BASE + NTASI_AGX_UAT_PAGE_SIZE,
+              physical_pages, 1u, &g_fw_shared_rw, journal, 1u) ==
+              AGXW_KERNEL_UAT_ERR_NOT_FOUND,
+          "reconcile cannot invent a different ownership range");
+}
+
 static void test_unconfigure_preserves_reachable_owned_table(void)
 {
     struct agxw_kernel_uat_mapper mapper;
@@ -705,6 +842,7 @@ int main(void)
     test_borrowed_vidmm_tables();
     test_borrowed_l2_owned_l3_absent_leaf_cleanup();
     test_unconfigure_reclaims_root_orphans();
+    test_reconcile_repairs_external_parent_replacement();
     test_unconfigure_preserves_reachable_owned_table();
     test_borrowed_import_rollback();
     test_transaction_rollback();

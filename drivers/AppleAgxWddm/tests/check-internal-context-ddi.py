@@ -59,6 +59,7 @@ for predicate in (
             f"internal context admission omits {predicate}")
 require("context->InternalContext = TRUE;" in internal and
         "device->InternalContextCount++;" in internal and
+        "AgxwProcessPagingDmaContextReferenceLocked(" in internal and
         "AgxwFillLightweightContextInfo" in internal,
         "internal context is not independently published")
 require("DXGK_ALLOCATION_LIST_SIZE_GDICONTEXT" in internal and
@@ -81,7 +82,8 @@ require("ContextInfo->DmaBufferPrivateDataSize = 0u;" in CONTEXT and
         "4-KiB alignment" in CONTEXT,
         "lightweight paging contexts still depend on private packet state")
 require("if (context->InternalContext)" in CONTEXT and
-        "context->Device->InternalContextCount--;" in CONTEXT,
+        "context->Device->InternalContextCount--;" in CONTEXT and
+        "AgxwProcessPagingDmaContextDereferenceLocked(" in CONTEXT,
         "internal context destroy is not paired")
 require("BOOLEAN GdiContext;" in HEADER and
         "HANDLE GdiKmdProcess;" in HEADER and

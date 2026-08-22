@@ -319,6 +319,58 @@ int asi_dcp_dcpep_runtime_call(
     const void *input, uint32_t input_len, uint32_t output_len,
     uint8_t *output, size_t output_capacity);
 
+/*
+ * ASYNCHRONOUS CALLS -- Asahi's model, and the one this transport should have
+ * had from the start.
+ *
+ * Every DCP call in Asahi is `static void func(..., dcp_callback_t cb, void
+ * *cookie)` forwarding to dcp_push(), which queues the packet and RETURNS.
+ * The ACK is matched later from the receive path and the callback runs then
+ * (drivers/gpu/drm/apple/iomfb_internal.h DCP_THUNK_INOUT). Asahi never blocks
+ * on swap_start, on swap_submit, or on anything else, which is why it sustains
+ * 60 and 120 Hz on this same coprocessor.
+ *
+ * Blocking is what costs us a present. Measured on this machine: swap_start
+ * 9.4 ms, A408 swap_submit 15.2 ms, then a 15.4 ms wait for D589 -- three
+ * serialised waits of about one frame each, 40 ms per present, a 25 fps
+ * ceiling with the CPU 0% busy the whole time. None of that is DCP being slow;
+ * it is us waiting where Asahi queues.
+ *
+ * push() sends and returns. The reply lands through service(), which is also
+ * where DCP-initiated callbacks are dispatched, so one drain point handles
+ * both directions exactly as Asahi's receive path does.
+ *
+ * Completion order is LIFO, matching the existing command_offset stack and
+ * m1n1's DCPCallChannel: the innermost outstanding call is the one an ACK
+ * completes. That is a property of the wire protocol, not of the old blocking
+ * implementation, so it is preserved.
+ */
+typedef void (*asi_dcp_dcpep_runtime_done_fn)(
+    void *cookie, int status, const uint8_t *output, uint32_t output_len);
+
+/*
+ * Queue a call and return immediately. `output` must stay valid until the
+ * completion runs. On a non-zero return nothing was queued and `done` will not
+ * be called.
+ */
+int asi_dcp_dcpep_runtime_push(
+    struct asi_dcp_dcpep_runtime *runtime, const char tag[4],
+    uint32_t input_len, uint32_t output_len, uint8_t *output,
+    size_t output_capacity, asi_dcp_dcpep_runtime_input_builder builder,
+    void *builder_opaque, asi_dcp_dcpep_runtime_done_fn done, void *cookie);
+
+/*
+ * Drain at most one message, dispatching a DCP-initiated callback or
+ * completing the innermost outstanding pushed call. Never waits and never
+ * pumps: the caller owns pacing. Returns ASI_DCP_DCPEP_RUNTIME_NO_MESSAGE
+ * when the mailbox had nothing.
+ */
+int asi_dcp_dcpep_runtime_service(struct asi_dcp_dcpep_runtime *runtime);
+
+/* How many pushed calls have not completed yet. */
+uint32_t asi_dcp_dcpep_runtime_outstanding(
+    const struct asi_dcp_dcpep_runtime *runtime);
+
 int asi_dcp_dcpep_runtime_call_build(
     struct asi_dcp_dcpep_runtime *runtime, const char tag[4],
     uint32_t input_len, uint32_t output_len, uint8_t *output,

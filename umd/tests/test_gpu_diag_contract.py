@@ -20,6 +20,9 @@ UMD_BUILD = (ROOT / "umd/build-macos.sh").read_text(encoding="utf-8")
 HK_BUILD = (ROOT / "gpu/honeykrisp-port/build-windows.sh").read_text(
     encoding="utf-8"
 )
+PACKAGE_BUILD = (
+    ROOT / "tools/internal/driver/build-apple-agx-wddm-package.sh"
+).read_text(encoding="utf-8")
 HK_DIAG_PATCH = (
     ROOT
     / "gpu/honeykrisp-port/patches/0082-compile-gate-Windows-forensics.patch"
@@ -66,11 +69,23 @@ class GpuDiagContract(unittest.TestCase):
         self.assertGreaterEqual(HK_BRIDGE_APPLY.count("#if AGX_GPU_DIAG >= 2"), 2)
         for source in (UMD_BUILD, HK_BUILD):
             self.assertRegex(source, r"0\|1\|2\)\s*;;")
+            self.assertIn('print "GPU diagnostics: $gpu_diag"', source)
+        self.assertIn("gpu_diag=${AGX_GPU_DIAG:-0}", PACKAGE_BUILD)
+        self.assertIn(
+            'grep -Fxq "GPU diagnostics: $gpu_diag" "$manifest"',
+            PACKAGE_BUILD,
+        )
+        self.assertIn("$umd_build/TRITON-BUILD-MANIFEST.txt", PACKAGE_BUILD)
 
-    def test_kmd_and_package_default_off(self) -> None:
+    def test_kmd_defaults_off_and_counter_package_is_explicit(self) -> None:
         self.assertRegex(
             INF,
-            r"(?m)^HKR,,AgxwDiagnosticsLevel,0x00010001,0\s*$",
+            r"(?m)^HKR,,AgxwDiagnosticsLevel,0x00010001,1\s*$",
+        )
+        self.assertIn(
+            "0.1.706 keeps full file/capture diagnostics disabled and enables only a\n"
+            "; bounded scalar performance census.",
+            INF,
         )
         self.assertIn(
             "adapter->TunableDiagnosticsLevel = (LONG)AGXW_DIAG_LEVEL_OFF;",

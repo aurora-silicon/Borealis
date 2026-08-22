@@ -118,7 +118,7 @@ for token in (
     "typedef struct _AGXW_QUEUE_CREATE_WORKSPACE",
     "AGXW_QUEUE_WORKSPACE_TAG",
     "POOL_FLAG_NON_PAGED, sizeof(*workspace), AGXW_QUEUE_WORKSPACE_TAG",
-    "RtlSecureZeroMemory(workspace, sizeof(*workspace));",
+    "RtlZeroMemory(workspace, sizeof(*workspace));",
 ):
     require(token, "CreateContext stack workspace")
 for forbidden in (

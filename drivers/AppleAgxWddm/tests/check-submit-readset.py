@@ -47,6 +47,40 @@ assert "agxw_submit_private_read_range_count(Private)" in submit
 assert "Private->version != AGXW_SUBMIT_PRIVATE_VERSION_V3 &&" in submit
 assert "Private->version != AGXW_SUBMIT_PRIVATE_VERSION_V4" in submit
 
+# A whole-device census can race a BO retirement before SubmitCommandVirtual.
+# Retention must skip only a leaf proven unmapped in the locked VM snapshot,
+# while preserving fail-closed handling for every other walk error and strict
+# command/attachment validation.
+retain_start = submit.index("static NTSTATUS AgxwSubmitRetainReadRangeLocked")
+retain_end = submit.index(
+    "static NTSTATUS AgxwSubmitRetainDeclaredReadSetLocked", retain_start
+)
+retain = submit[retain_start:retain_end]
+assert "walk_status == NTASI_AGX_UAT_ERR_UNMAPPED" in retain
+assert "current += NTASI_AGX_UAT_PAGE_SIZE;\n            continue;" in retain
+assert "if (walk_status != NTASI_AGX_UAT_OK)" in retain
+assert retain.index("walk_status == NTASI_AGX_UAT_ERR_UNMAPPED") < retain.index(
+    "if (walk_status != NTASI_AGX_UAT_OK)"
+)
+assert "AgxwQueueSubmitBackingRetainReadPhysicalLocked" in retain
+
+sync_start = submit.index("static NTSTATUS AgxwSubmitApplyShadowRangePolicyLocked")
+sync_end = submit.index(
+    "static NTSTATUS AgxwSubmitApplyShadowRangeLocked", sync_start
+)
+sync = submit[sync_start:sync_end]
+assert "walk_status == NTASI_AGX_UAT_ERR_UNMAPPED && SkipUnmapped" in sync
+assert "current += NTASI_AGX_UAT_PAGE_SIZE;\n            continue;" in sync
+advisory_start = submit.index(
+    "static NTSTATUS AgxwSubmitApplyAdvisoryShadowRangeLocked"
+)
+advisory_end = submit.index(
+    "static NTSTATUS AgxwSubmitApplyUscShadowRangeLocked", advisory_start
+)
+advisory = submit[advisory_start:advisory_end]
+assert "AgxwSubmitApplyShadowRangePolicyLocked(" in advisory
+assert "Action, TRUE" in advisory
+
 # Both abort and token-retire paths must release read-only shadow references;
 # they must never be marked GPU-dirty or copied back as outputs.
 assert queue.count("AgxwQueueSubmitReadReleaseLocked(Adapter, Backing);") >= 2

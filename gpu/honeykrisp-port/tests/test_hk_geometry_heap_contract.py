@@ -77,12 +77,14 @@ class GeometryHeapContractTests(unittest.TestCase):
         )
         p82 = self.build.index("0082-compile-gate-Windows-forensics.patch")
         p83 = self.build.index("0083-cache-submit-readset-membership.patch")
+        p84 = self.build.index("0084-fix-empty-submit-sync-transfer.patch")
         bridge = self.build.index('"$port/bridge/apply-bridge.sh"')
         self.assertLess(p80, p81)
         self.assertLess(p81, p82)
         self.assertLess(p82, bridge)
         self.assertLess(bridge, p83)
-        self.assertIn("0030 through 0083", self.build)
+        self.assertLess(p83, p84)
+        self.assertIn("0030 through 0090", self.build)
 
 
 if __name__ == "__main__":

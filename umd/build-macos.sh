@@ -244,6 +244,7 @@ done
 triton_sources=(
     "$project_dir/drivers/AppleAgxWddm/core/agxw_contract.c"
     "$port/vendor/triton/tritonDDI.c"
+    "$port/vendor/triton/tritonVideo.c"
     "$port/vendor/triton/tritonState.c"
     "$port/vendor/triton/tritonView.c"
     "$port/vendor/triton/tritonQuery.c"
@@ -301,6 +302,10 @@ dxvk_umd_manifest=${AURORA_DXVK_UMD_MANIFEST:-${dxvk_umd_dir:h}/BUILD-MANIFEST.t
 }
 grep -Fq '0004-windows-lost-wake-fallback.patch' "$dxvk_umd_manifest" || {
     print -u2 'renamed DXVK UMD backend lacks the Windows lost-wake fallback'
+    exit 3
+}
+grep -Fq '0011-wait-for-d3d11-signal-submission.patch' "$dxvk_umd_manifest" || {
+    print -u2 'renamed DXVK UMD backend lacks the D3D11 Signal submission gate'
     exit 3
 }
 for backend in dxvk_d3d11.dll dxvk_dxgi.dll; do
@@ -539,6 +544,7 @@ backend_line=$(python3 "$port/tools/verify-backend-provenance.py" \
     print "Bridge:       vendored Triton D3D11 DDI -> D3D11 API"
     print "Backend:      dxvk_d3d11.dll + dxvk_dxgi.dll (renamed UMD-safe pair)"
     print "Allocator:    DXVK -> Vulkan ICD; Honeykrisp Windows uses D3DKMT/dxgkrnl"
+    print "GPU diagnostics: $gpu_diag"
     print "Proof level:  links; ARM64/export/import/symbol/backend pair audited"
     print "Present:      strict linear local alias + KMD write-completion ordering"
 } > "$out/TRITON-BUILD-MANIFEST.txt"

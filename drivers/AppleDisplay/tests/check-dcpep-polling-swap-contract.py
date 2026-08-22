@@ -46,25 +46,47 @@ for token in (
     require(token in poll, f"nonblocking runtime poll omits {token}")
     checks += 1
 
-await_swap = block(
-    PLATFORM,
-    "static NTSTATUS AppleDisplayAwaitPollingSwap(",
-    "static int AppleDisplayDcpepCallback(",
+# The present MUST NOT wait for D589, and something MUST drain the mailbox.
+#
+# These two go together. The blocking wait was also the transport's pump, so
+# removing it alone stopped every frame (0.1.763: mailbox_overflow=1, flip queue
+# stalled at generation=0xc dequeued=0x4). It is only safe to delete once the
+# receive path drains the mailbox on its own, which is what the armed DCP
+# interrupt plus the PASSIVE ring worker do -- Asahi's IRQ-to-worker split.
+require("AppleDisplayAwaitPollingSwap" not in PLATFORM,
+        "the blocking D589 wait is back; a present must not wait for scanout")
+checks += 1
+
+ring_worker = block(
+    DISPLAY,
+    "static VOID AppleDisplayRingWorker(",
+    "static VOID AppleDisplayDpcRoutine(",
 )
 for token in (
-    "APPLE_DISPLAY_POLLING_SWAP_DEADLINE_FRAMES",
-    "asi_disp_swap_outcome(&Platform->Swap, SwapId",
-    "asi_dcp_dcpep_runtime_poll(&Platform->Dcpep)",
-    "ASI_DCP_DCPEP_RUNTIME_NO_MESSAGE",
-    "AppleDisplayDcpepPump(Platform)",
-    "asi_disp_swap_expire(&Platform->Swap",
-    "STATUS_IO_TIMEOUT",
+    # service(), not poll(). poll() dispatches DCP-initiated callbacks only and
+    # cannot complete a PUSHED call, so a pushed ACK would sit in the mailbox
+    # forever -- measured on 0.1.768 as 948,927 ISR entries against 990
+    # messages, an interrupt storm with presents=54/0.
+    "asi_dcp_dcpep_runtime_service(",
+    "ExAcquireFastMutex(&Device->DcpRuntimeLock)",
+    "ExReleaseFastMutex(&Device->DcpRuntimeLock)",
+    "AppleDisplayDrainPresentCallbacks(Device)",
+    # Refuse only under a BLOCKING call, which consumes its own ACK. A pushed
+    # call consumes nothing and depends on this worker; testing call_pending == 0
+    # conflated the two and deadlocked the transport against itself.
+    "blocking_call_active",
 ):
-    require(token in await_swap, f"bounded PASSIVE swap wait omits {token}")
+    require(token in ring_worker, f"ring worker omits {token}")
     checks += 1
-require(await_swap.index("asi_dcp_dcpep_runtime_poll") <
-        await_swap.index("AppleDisplayDcpepPump(Platform)"),
-        "polling wait sleeps before attempting to service endpoint 0x37")
+
+# Queued only when the ISR actually pushed. An unconditional periodic queue is
+# what hung the machine in 0.1.747 and overflowed the AGX ring in 0.1.764.
+require("if (!asi_disp_isr_ring_empty(&Device->IsrRing))" in DISPLAY,
+        "ring worker is queued without checking the ISR actually pushed")
+checks += 1
+require("InterlockedCompareExchange(&AppleDisplayRingWorkQueued, 1, 0) != 0"
+        in DISPLAY,
+        "ring worker is not CAS-guarded against piling up")
 checks += 1
 
 transaction = block(
@@ -74,9 +96,8 @@ transaction = block(
 )
 accept = transaction.index("asi_disp_swap_accept(&Platform->Swap, SwapId)")
 surface = transaction.index("AppleDisplayRtkitPlatformAcceptSurface(", accept)
-wait = transaction.index("AppleDisplayAwaitPollingSwap(Platform, SwapId)")
-require(accept < surface < wait,
-        "accepted A408 is not pumped only after surface state is committed")
+require(accept < surface,
+        "surface state is committed before the swap is accepted")
 checks += 1
 
 caps = block(

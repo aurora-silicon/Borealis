@@ -61,6 +61,8 @@ require("if (pCreateContext->Flags.SystemContext)" in CONTEXT and
         "context->SystemContext = TRUE;" in CONTEXT and
         "device->SystemContextCount++" in CONTEXT and
         "context->Device->SystemContextCount--" in CONTEXT and
+        "AgxwProcessPagingDmaContextReferenceLocked(" in CONTEXT and
+        "AgxwProcessPagingDmaContextDereferenceLocked(" in CONTEXT and
         "agxw_context_create(" in CONTEXT,
         "system and UMD context lifetimes are not distinct")
 

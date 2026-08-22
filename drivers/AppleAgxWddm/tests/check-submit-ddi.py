@@ -12,6 +12,7 @@ QUEUE = (ROOT / "km" / "AppleAgxWddmQueue.c").read_text(encoding="utf-8")
 SUBMIT = (ROOT / "km" / "AppleAgxWddmSubmit.c").read_text(encoding="utf-8")
 CORE = (ROOT / "core" / "agxw_submit.c").read_text(encoding="utf-8")
 PROBE = (ROOT / "tools" / "agxw-memory-probe.c").read_text(encoding="utf-8")
+PROCESS = (ROOT / "km" / "AppleAgxWddmProcess.c").read_text(encoding="utf-8")
 MATERIALIZE_HEADER = (
     ROOT.parent
     / "AppleAgxGpu"
@@ -59,6 +60,37 @@ tokens = (
 )
 for token in tokens:
     require(token in SUBMIT, f"missing submit boundary token: {token}")
+
+for token in (
+    "1200u + CommandIndex * 100u",
+    "1300u + index * 100u",
+    "1400u + index * 100u",
+    "1500u + index * 100u",
+    "*FailureVa =",
+    "SubmitDiagDdiFirstFailureOwnerPid",
+    "SubmitDiagDdiFirstFailurePlanVaLow",
+    "SubmitDiagDdiFirstFailurePlanVaHigh",
+    "#define AGXW_SUBMIT_SCISSOR_DESCRIPTOR_SIZE 16u",
+    "#define AGXW_SUBMIT_DEPTH_BIAS_DESCRIPTOR_SIZE 12u",
+    "render->isp_scissor_base,\n                  AGXW_SUBMIT_SCISSOR_DESCRIPTOR_SIZE",
+    "render->isp_dbias_base,\n                  AGXW_SUBMIT_DEPTH_BIAS_DESCRIPTOR_SIZE",
+):
+    require(token in SUBMIT, f"strict-plan failure attribution missing: {token}")
+require(
+    SUBMIT.count("AGXW_SUBMIT_SCISSOR_DESCRIPTOR_SIZE") == 2
+    and "ranges[address_index].Length" in SUBMIT,
+    "render plan still invents a page-sized scissor-table extent",
+)
+require(
+    SUBMIT.count("AGXW_SUBMIT_DEPTH_BIAS_DESCRIPTOR_SIZE") == 2,
+    "render plan still invents a page-sized depth-bias-table extent",
+)
+require(
+    "process->OwnerProcessId = PsGetCurrentProcessId();" in PROCESS
+    and "HANDLE AgxwProcessOwnerPidLocked(" in PROCESS
+    and "return process->OwnerProcessId;" in PROCESS,
+    "submit attribution does not preserve the owning DXGPROCESS PID",
+)
 
 ddi = SUBMIT[
     SUBMIT.rindex("static NTSTATUS AgxwSubmitCommandVirtualInner(") :

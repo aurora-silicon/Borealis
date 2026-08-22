@@ -453,6 +453,12 @@ static NTSTATUS AgxwRollbackFailedFullStart(
         return STATUS_INVALID_PARAMETER;
     Adapter->Started = FALSE;
     Adapter->Stopping = TRUE;
+    /* Readiness is published before the display start now, so a rollback
+     * has to retract it here. Started/Stopping alone would already close
+     * every gate, but leaving these set would make the adapter describe
+     * firmware it is in the middle of tearing down. */
+    Adapter->HardwarePrepared = FALSE;
+    Adapter->FirmwareBooted = FALSE;
     (VOID)InterlockedExchange(&Adapter->PagingPoisoned, 1);
     (VOID)InterlockedExchange(&Adapter->CompletionPoisoned, 1);
     (VOID)InterlockedExchange(&Adapter->MailboxPoisoned, 1);
@@ -1167,6 +1173,32 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
             return startStatus;
         }
 
+        /* Publish hardware/firmware readiness HERE, the moment it becomes
+         * true, not after the display half has also started.
+         *
+         * The hardware start above completed every stage through
+         * FIRMWARE_HANDOFF, so firmware is running by this line. Setting the
+         * flag only after AppleDisplayLibraryStartDevice left a window in
+         * which the adapter reported "no firmware" while firmware was up, and
+         * DxgkDdiCreateAllocation refuses outright in that state.
+         *
+         * That is not a cosmetic ordering bug. CreateAllocation is not
+         * retried: a refusal is permanent for that surface, so the flip-model
+         * primaries DXGI creates in this window are lost and the compositor
+         * falls back to the CDD blt path for the life of the session.
+         * Measured on 0.1.734: CREATE_ALLOCATION_FAILURE count=8, stage=ENTRY,
+         * status=STATUS_INVALID_PARAMETER, entry reason 0x10 with ONLY the
+         * no-firmware bit set (Started, HardwarePrepared, UAT and the backing
+         * pool were all ready), then CREATE_SCANOUT shareable=0 candidate=0
+         * primary=0 and FLIP_PRESENT entry=0 for the rest of the boot while
+         * DWM ran and presented nothing.
+         *
+         * Nothing is weakened. The gate still refuses caps-probe and disabled
+         * adapters, which genuinely never boot firmware; it just stops lying
+         * about a FULL adapter whose firmware is already alive. */
+        adapter->HardwarePrepared = TRUE;
+        adapter->FirmwareBooted = TRUE;
+
         /* A render-only AGX FDO plus a separate KMDOD was proven unusable:
          * LogonUI selected AGX while DWM remained on WARP.  FULL mode is now
          * one adapter.  The same translated resource transaction must carry
@@ -1246,9 +1278,19 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
             return startStatus;
         }
 
+        /* Already published before the display start, deliberately. Kept as
+         * an idempotent restatement so the successful-start path still reads
+         * as a complete statement of the adapter's terminal state. */
         adapter->HardwarePrepared = TRUE;
         adapter->FirmwareBooted = TRUE;
         adapter->DisplayStarted = TRUE;
+        /* Our interrupt routine starts forwarding to the display's the instant
+         * the flag above is set, so this is the exact point at which the ISR
+         * becomes the mailbox's consumer. Arming any earlier starves the
+         * display's own PASSIVE reader, which is still finishing its start:
+         * measured on 0.1.732 as STATUS_DEVICE_NOT_READY out of the display
+         * start admission stage and CM_PROB_FAILED_POST_START on the devnode. */
+        AppleDisplayLibraryArmIsrRing(&adapter->Display, TRUE);
         adapter->Started = TRUE;
         if (!retainedRestart) {
             (VOID)InterlockedExchange(
@@ -1695,6 +1737,9 @@ static NTSTATUS AgxwStopDevice(const PVOID MiniportDeviceContext)
                 &adapter->LifecycleRestartStatus, (LONG)status);
             return status;
         }
+        /* Take the FIFO back before we stop forwarding, or nothing drains
+         * it and a level-triggered line has no consumer at all. */
+        AppleDisplayLibraryArmIsrRing(&adapter->Display, FALSE);
         adapter->DisplayStarted = FALSE;
         KeEnterCriticalRegion();
         ExAcquirePushLockExclusive(&adapter->DeviceLock);
@@ -1839,6 +1884,11 @@ static BOOLEAN AgxwInterruptRoutine(const PVOID MiniportDeviceContext,
     (VOID)InterlockedIncrement(
         &adapter->IsrMessageCounts[MessageNumber < 7u ? MessageNumber : 7u]);
     (VOID)InterlockedExchange(&adapter->IsrLastMessage, (LONG)MessageNumber);
+    /* A message other than the doorbell is the DCP line firing on its own,
+     * which is the only proof that granting the vector bought anything. The
+     * display half waits for this before it will take the mailbox. */
+    if (MessageNumber != 0u)
+        AppleDisplayLibraryObserveIsrDelivery();
     if (adapter->DisplayStarted &&
         AppleDisplayLibraryInterruptRoutine(
             &adapter->Display, MessageNumber)) {
@@ -1900,12 +1950,21 @@ static BOOLEAN AgxwInterruptRoutine(const PVOID MiniportDeviceContext,
     if (MessageNumber == 0u && adapter->MailboxRing != NULL) {
         /* A poisoned stream has no consumer left; drain to silence the line
          * and discard, exactly as the dead-firmware path used to. */
+        BOOLEAN silence = !adapter->AscCpuStarted;
+
         discard = InterlockedCompareExchange(
                       &adapter->MailboxPoisoned, 0, 0) != 0;
+        /* A stopped ASC still asserts vector 46 while its FIFO is non-empty,
+         * and AgxwMailboxReceiveRaw will not read a stopped ASC -- so without
+         * this the line screams until the machine is unusable. Anything read
+         * in that state is discarded: there is no firmware to answer it. */
+        if (silence)
+            discard = TRUE;
         for (count = 0; count < AGXW_MAILBOX_DRAIN_LIMIT; count++) {
             struct ntasi_asc_message message;
 
-            if (!AgxwMailboxReceiveRaw(adapter, &message)) {
+            if (!(silence ? AgxwMailboxReceiveForSilence(adapter, &message)
+                          : AgxwMailboxReceiveRaw(adapter, &message))) {
                 break;
             }
             claimed = TRUE;
@@ -3676,6 +3735,9 @@ static NTSTATUS AgxwStopDeviceAndReleasePostDisplayOwnership(
     status = AppleDisplayLibraryStopDeviceAndReleasePostDisplayOwnership(
         &adapter->Display, TargetId, DisplayInfo);
     if (NT_SUCCESS(status)) {
+        /* Take the FIFO back before we stop forwarding, or nothing drains
+         * it and a level-triggered line has no consumer at all. */
+        AppleDisplayLibraryArmIsrRing(&adapter->Display, FALSE);
         adapter->DisplayStarted = FALSE;
         KeEnterCriticalRegion();
         ExAcquirePushLockExclusive(&adapter->DeviceLock);
@@ -3806,10 +3868,9 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
      * measurement so far has shown (FLIP_PRESENT entry=0, CDD_PRESENT blt=N).
      * The implementation accepts exactly one unscaled RGB plane and routes it
      * to the same scanout flip queue the legacy DDI uses. */
-    init.DxgkDdiCheckMultiPlaneOverlaySupport2 =
-        AgxwCheckMultiPlaneOverlaySupport2;
-    init.DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay2 =
-        AgxwSetVidPnSourceAddressWithMultiPlaneOverlay2;
+    /* Do not publish the WDDM 2.0 *2 revision on this WDDM 2.1 adapter.  That
+     * ABI has no PresentId and our exact retirement implementation is the
+     * base type-7 path plus the WDDM 2.1 MPO3/type-10 path below. */
     /* The BASE revision is the pair a 0x6003 table actually exposes to
      * dxgkrnl below the rev-2/rev-3 revisions, and it was NULL while the caps
      * claimed SupportMultiPlaneOverlay: measured 0.1.590, mpo_check_count 0
@@ -3823,8 +3884,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         AgxwSetVidPnSourceAddressWithMultiPlaneOverlay;
     /* MPO3 is the revision modern dxgkrnl actually calls, and it exists only
      * from WDDM 2.1 -- which is the entire reason AGXW_DDI_INTERFACE_VERSION
-     * is 0x6003.  Both revisions stay registered: the 2 pair is what an older
-     * dxgkrnl asks for, and neither costs anything when unused. */
+     * is 0x6003. */
     init.DxgkDdiCheckMultiPlaneOverlaySupport3 =
         AgxwCheckMultiPlaneOverlaySupport3;
     init.DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay3 =

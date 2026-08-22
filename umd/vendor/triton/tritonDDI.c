@@ -20,6 +20,7 @@
 #include "tritonDxgi.h"
 #include "tritonKif.h"
 #include "tritonPresent.h"
+#include "tritonVideo.h"
 
 /* Statically linked from src/virtio/neptune/npt_entry_d3d11.c.  The
  * function pulls in the protocol-generated COM machinery internally;
@@ -299,6 +300,27 @@ HRESULT APIENTRY tritonRetrieveShaderComment(D3D10DDI_HDEVICE, D3D10DDI_HSHADER,
                                              WCHAR *, SIZE_T *);
 
 
+/* Device-table relocation is a real lifetime callback, not an ignorable
+ * placeholder.  The runtime may move the table at any time and hands the UMD
+ * its new storage.  Keep tier-specific prototypes here; their definitions
+ * follow the table fillers they republish. */
+static void tritonFillD3D11DeviceFuncs(D3D11DDI_DEVICEFUNCS *p);
+static void tritonFillD3D11_1DeviceFuncs(D3D11_1DDI_DEVICEFUNCS *p);
+static void tritonFillWDDM1_3DeviceFuncs(D3DWDDM1_3DDI_DEVICEFUNCS *p);
+static void tritonFillWDDM2_0DeviceFuncs(D3DWDDM2_0DDI_DEVICEFUNCS *p);
+static void tritonFillWDDM2_1DeviceFuncs(D3DWDDM2_1DDI_DEVICEFUNCS *p);
+static void APIENTRY tritonDestroyDevice(D3D10DDI_HDEVICE hDevice);
+static void APIENTRY tritonRelocateD3D11(
+    D3D10DDI_HDEVICE hDevice, D3D11DDI_DEVICEFUNCS *pFuncs);
+static void APIENTRY tritonRelocateD3D11_1(
+    D3D10DDI_HDEVICE hDevice, D3D11_1DDI_DEVICEFUNCS *pFuncs);
+static void APIENTRY tritonRelocateWDDM1_3(
+    D3D10DDI_HDEVICE hDevice, D3DWDDM1_3DDI_DEVICEFUNCS *pFuncs);
+static void APIENTRY tritonRelocateWDDM2_0(
+    D3D10DDI_HDEVICE hDevice, D3DWDDM2_0DDI_DEVICEFUNCS *pFuncs);
+static void APIENTRY tritonRelocateWDDM2_1(
+    D3D10DDI_HDEVICE hDevice, D3DWDDM2_1DDI_DEVICEFUNCS *pFuncs);
+
 /* ---------- Per-return-type stub helpers ----------
  *
  * x64 Windows uses a single calling convention and unused parameters
@@ -317,6 +339,72 @@ static void APIENTRY tritonStubVoid(D3D10DDI_HDEVICE hDevice)
 #pragma GCC diagnostic ignored "-Wcast-function-type"
 
 #define TR_STUB_V    ((void *)tritonStubVoid)
+
+static void APIENTRY tritonSetTextFilterSizeDiagnostic(
+    D3D10DDI_HDEVICE hDevice, UINT Width, UINT Height)
+{
+    (void)hDevice;
+    TR_LOG("DDI UNIMPLEMENTED: SetTextFilterSize width=%u height=%u",
+           Width, Height);
+}
+
+static void APIENTRY tritonResourceConvertDiagnostic(
+    D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDst,
+    D3D10DDI_HRESOURCE hSrc)
+{
+    PTRITON_DEVICE pD = (PTRITON_DEVICE)hDevice.pDrvPrivate;
+
+    TR_LOG("DDI UNIMPLEMENTED: ResourceConvert dst=%p src=%p",
+           hDst.pDrvPrivate, hSrc.pDrvPrivate);
+    tritonSetError(pD, E_NOTIMPL);
+}
+
+static void APIENTRY tritonResourceConvertRegionDiagnostic(
+    D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDst,
+    UINT DstSubresource, UINT DstX, UINT DstY, UINT DstZ,
+    D3D10DDI_HRESOURCE hSrc, UINT SrcSubresource,
+    const D3D10_DDI_BOX *pSrcBox)
+{
+    PTRITON_DEVICE pD = (PTRITON_DEVICE)hDevice.pDrvPrivate;
+
+    TR_LOG("DDI UNIMPLEMENTED: ResourceConvertRegion dst=%p/%u "
+           "xyz=%u,%u,%u src=%p/%u box=%p",
+           hDst.pDrvPrivate, DstSubresource, DstX, DstY, DstZ,
+           hSrc.pDrvPrivate, SrcSubresource, (const void *)pSrcBox);
+    tritonSetError(pD, E_NOTIMPL);
+}
+
+/* Dynamic-linkage class instances require a mapping Triton does not yet
+ * expose.  The zero-instance form is exactly the ordinary shader bind and is
+ * common runtime plumbing, so handle it correctly instead of silently
+ * retaining the previous shader.  A real class-instance request fails
+ * explicitly and names the stage in the log. */
+#define TRITON_SHADER_WITH_IFACES(stage, bind)                              \
+static void APIENTRY triton ## stage ## SetShaderWithIfaces(                \
+    D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader,                    \
+    UINT NumClassInstances, const UINT *pInterfaceIds,                      \
+    const D3D11DDIARG_POINTERDATA *pPointerData)                            \
+{                                                                           \
+    PTRITON_DEVICE pD = (PTRITON_DEVICE)hDevice.pDrvPrivate;                \
+    (void)pInterfaceIds;                                                     \
+    (void)pPointerData;                                                      \
+    TR_LOG("DDI: " #stage "SetShaderWithIfaces shader=%p instances=%u",    \
+           hShader.pDrvPrivate, NumClassInstances);                         \
+    if (NumClassInstances == 0u) {                                           \
+        bind(hDevice, hShader);                                              \
+        return;                                                              \
+    }                                                                       \
+    tritonSetError(pD, E_NOTIMPL);                                          \
+}
+
+TRITON_SHADER_WITH_IFACES(Ps, tritonPsSetShader)
+TRITON_SHADER_WITH_IFACES(Vs, tritonVsSetShader)
+TRITON_SHADER_WITH_IFACES(Gs, tritonGsSetShader)
+TRITON_SHADER_WITH_IFACES(Hs, tritonHsSetShader)
+TRITON_SHADER_WITH_IFACES(Ds, tritonDsSetShader)
+TRITON_SHADER_WITH_IFACES(Cs, tritonCsSetShader)
+
+#undef TRITON_SHADER_WITH_IFACES
 
 /* ---------- D3D11_0 device-funcs table ---------- */
 
@@ -382,7 +470,7 @@ static void tritonFillD3D11DeviceFuncs(D3D11DDI_DEVICEFUNCS *p)
     p->pfnResourceMap                               = tritonResourceMap;
     p->pfnResourceUnmap                             = tritonResourceUnmap;
     p->pfnResourceIsStagingBusy                     = tritonResourceIsStagingBusy;
-    p->pfnRelocateDeviceFuncs                       = (PFND3D11DDI_RELOCATEDEVICEFUNCS)TR_STUB_V;
+    p->pfnRelocateDeviceFuncs                       = tritonRelocateD3D11;
     p->pfnCalcPrivateResourceSize                   = tritonCalcPrivateResourceSize;
     p->pfnCalcPrivateOpenedResourceSize             = tritonCalcPrivateOpenedResourceSize;
     p->pfnCreateResource                            = tritonCreateResource;
@@ -433,11 +521,11 @@ static void tritonFillD3D11DeviceFuncs(D3D11DDI_DEVICEFUNCS *p)
     p->pfnCheckCounter                              = tritonCheckCounter;
 
     p->pfnDestroyDevice                             = (PFND3D10DDI_DESTROYDEVICE)TR_STUB_V;
-    p->pfnSetTextFilterSize                         = (PFND3D10DDI_SETTEXTFILTERSIZE)TR_STUB_V;
+    p->pfnSetTextFilterSize                         = tritonSetTextFilterSizeDiagnostic;
 
     /* 10.1 entries */
-    p->pfnResourceConvert                           = (PFND3D10DDI_RESOURCECOPY)TR_STUB_V;
-    p->pfnResourceConvertRegion                     = (PFND3D10DDI_RESOURCECOPYREGION)TR_STUB_V;
+    p->pfnResourceConvert                           = tritonResourceConvertDiagnostic;
+    p->pfnResourceConvertRegion                     = tritonResourceConvertRegionDiagnostic;
 
     /* 11.0 entries */
     p->pfnDrawIndexedInstancedIndirect              = tritonDrawIndexedInstancedIndirect;
@@ -462,12 +550,12 @@ static void tritonFillD3D11DeviceFuncs(D3D11DDI_DEVICEFUNCS *p)
     p->pfnCreateCommandList                         = (PFND3D11DDI_CREATECOMMANDLIST)0;
     p->pfnDestroyCommandList                        = (PFND3D11DDI_DESTROYCOMMANDLIST)0;
     p->pfnCalcPrivateTessellationShaderSize         = (PFND3D11DDI_CALCPRIVATETESSELLATIONSHADERSIZE)tritonCalcPrivateTessellationShaderSize;
-    p->pfnPsSetShaderWithIfaces                     = (PFND3D11DDI_SETSHADER_WITH_IFACES)TR_STUB_V;
-    p->pfnVsSetShaderWithIfaces                     = (PFND3D11DDI_SETSHADER_WITH_IFACES)TR_STUB_V;
-    p->pfnGsSetShaderWithIfaces                     = (PFND3D11DDI_SETSHADER_WITH_IFACES)TR_STUB_V;
-    p->pfnHsSetShaderWithIfaces                     = (PFND3D11DDI_SETSHADER_WITH_IFACES)TR_STUB_V;
-    p->pfnDsSetShaderWithIfaces                     = (PFND3D11DDI_SETSHADER_WITH_IFACES)TR_STUB_V;
-    p->pfnCsSetShaderWithIfaces                     = (PFND3D11DDI_SETSHADER_WITH_IFACES)TR_STUB_V;
+    p->pfnPsSetShaderWithIfaces                     = tritonPsSetShaderWithIfaces;
+    p->pfnVsSetShaderWithIfaces                     = tritonVsSetShaderWithIfaces;
+    p->pfnGsSetShaderWithIfaces                     = tritonGsSetShaderWithIfaces;
+    p->pfnHsSetShaderWithIfaces                     = tritonHsSetShaderWithIfaces;
+    p->pfnDsSetShaderWithIfaces                     = tritonDsSetShaderWithIfaces;
+    p->pfnCsSetShaderWithIfaces                     = tritonCsSetShaderWithIfaces;
     p->pfnCreateComputeShader                       = tritonCreateComputeShader;
     p->pfnCsSetShader                               = tritonCsSetShader;
     p->pfnCsSetShaderResources                      = tritonCsSetShaderResources;
@@ -526,6 +614,7 @@ static void tritonFillD3D11_1DeviceFuncs(D3D11_1DDI_DEVICEFUNCS *p)
     p->pfnDiscard                                   = tritonDiscard;
     p->pfnAssignDebugBinary                         = tritonAssignDebugBinary;
     p->pfnDynamicConstantBufferMapNoOverwrite       = tritonResourceMap;
+    p->pfnRelocateDeviceFuncs                       = tritonRelocateD3D11_1;
     p->pfnCheckDirectFlipSupport                    = tritonCheckDirectFlipSupport;
     p->pfnClearView                                 = tritonClearView;
 }
@@ -541,7 +630,7 @@ static void tritonFillWDDM1_3DeviceFuncs(D3DWDDM1_3DDI_DEVICEFUNCS *p)
 {
     tritonFillD3D11_1DeviceFuncs((D3D11_1DDI_DEVICEFUNCS *)(p));
 
-    p->pfnRelocateDeviceFuncs           = (PFND3DWDDM1_3DDI_RELOCATEDEVICEFUNCS)TR_STUB_V;
+    p->pfnRelocateDeviceFuncs           = tritonRelocateWDDM1_3;
     p->pfnCheckMultisampleQualityLevels = tritonCheckMultisampleQualityLevels_1_3;
 
     p->pfnUpdateTileMappings   = tritonUpdateTileMappings;
@@ -566,7 +655,7 @@ static void tritonFillWDDM2_0DeviceFuncs(D3DWDDM2_0DDI_DEVICEFUNCS *p)
 {
     tritonFillWDDM1_3DeviceFuncs((D3DWDDM1_3DDI_DEVICEFUNCS *)(p));
 
-    p->pfnRelocateDeviceFuncs                   = (PFND3DWDDM2_0DDI_RELOCATEDEVICEFUNCS)TR_STUB_V;
+    p->pfnRelocateDeviceFuncs                   = tritonRelocateWDDM2_0;
 
     /* The WDDM2.0 table carries BOTH the legacy entrypoints and new
      * WDDM2_0-SUFFIXED ones, and the runtime calls the suffixed set at this
@@ -604,9 +693,56 @@ static void tritonFillWDDM2_1DeviceFuncs(D3DWDDM2_1DDI_DEVICEFUNCS *p)
 {
     tritonFillWDDM2_0DeviceFuncs((D3DWDDM2_0DDI_DEVICEFUNCS *)(p));
 
-    p->pfnRelocateDeviceFuncs = (PFND3DWDDM2_1DDI_RELOCATEDEVICEFUNCS)TR_STUB_V;
+    p->pfnRelocateDeviceFuncs = tritonRelocateWDDM2_1;
     p->pfnAcquireResource     = (PFND3DWDDM2_1DDI_SYNC_TOKEN)tritonAcquireResource;
     p->pfnReleaseResource     = (PFND3DWDDM2_1DDI_SYNC_TOKEN)tritonReleaseResource;
+}
+
+/* The runtime owns and populates the device-function table.  Relocation only
+ * tells a UMD that retains the table pointer where the runtime moved it; it is
+ * not a request to refill or modify the new storage.  Triton retains no such
+ * pointer, so every typed callback is intentionally a no-op.  Rewriting the
+ * table here violates the callback contract.  Live 0.1.681 ordering showed
+ * relocation only after DWM had already begun resource teardown, so this is
+ * an ABI correction rather than a claimed fix for that teardown. */
+static void APIENTRY tritonRelocateD3D11(
+    D3D10DDI_HDEVICE hDevice, D3D11DDI_DEVICEFUNCS *pFuncs)
+{
+    TR_LOG("DDI: RelocateDeviceFuncs D3D11 table=%p", (void *)pFuncs);
+    (void)hDevice;
+    (void)pFuncs;
+}
+
+static void APIENTRY tritonRelocateD3D11_1(
+    D3D10DDI_HDEVICE hDevice, D3D11_1DDI_DEVICEFUNCS *pFuncs)
+{
+    TR_LOG("DDI: RelocateDeviceFuncs D3D11.1 table=%p", (void *)pFuncs);
+    (void)hDevice;
+    (void)pFuncs;
+}
+
+static void APIENTRY tritonRelocateWDDM1_3(
+    D3D10DDI_HDEVICE hDevice, D3DWDDM1_3DDI_DEVICEFUNCS *pFuncs)
+{
+    TR_LOG("DDI: RelocateDeviceFuncs WDDM1.3 table=%p", (void *)pFuncs);
+    (void)hDevice;
+    (void)pFuncs;
+}
+
+static void APIENTRY tritonRelocateWDDM2_0(
+    D3D10DDI_HDEVICE hDevice, D3DWDDM2_0DDI_DEVICEFUNCS *pFuncs)
+{
+    TR_LOG("DDI: RelocateDeviceFuncs WDDM2.0 table=%p", (void *)pFuncs);
+    (void)hDevice;
+    (void)pFuncs;
+}
+
+static void APIENTRY tritonRelocateWDDM2_1(
+    D3D10DDI_HDEVICE hDevice, D3DWDDM2_1DDI_DEVICEFUNCS *pFuncs)
+{
+    TR_LOG("DDI: RelocateDeviceFuncs WDDM2.1 table=%p", (void *)pFuncs);
+    (void)hDevice;
+    (void)pFuncs;
 }
 
 /* ---------- DestroyDevice ---------- */
@@ -839,6 +975,9 @@ static HRESULT APIENTRY tritonCreateDevice(D3D10DDI_HADAPTER hAdapter,
         return E_FAIL;
     }
 
+    if (pArgs->ppfnRetrieveSubObject)
+        *pArgs->ppfnRetrieveSubObject = tritonRetrieveSubObject;
+
     p->hRTDevice    = pArgs->hRTDevice;
     p->uIfVersion   = pArgs->Interface;
     p->pAdapter     = pAdapter;
@@ -862,6 +1001,7 @@ static HRESULT APIENTRY tritonCreateDevice(D3D10DDI_HADAPTER hAdapter,
     p->pUMCallbacks   = pArgs->p11UMCallbacks;
     p->hKMContext     = NULL;
     p->pfnPresentCb   = NULL;
+    p->pfnPresentMpoCb = NULL;
     p->RuntimeCtxInited = FALSE;
     /* Present-fence state (see triton.h): spelled out as the documented
      * starting state, though the memset above already covers it. */

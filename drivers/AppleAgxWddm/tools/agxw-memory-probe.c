@@ -234,6 +234,7 @@ main(int argc, char **argv)
     int honeykrisp_vm = 0;
     int get_params_only = 0;
     int get_pool_only = 0;
+    int display_config_only = 0;
     int scheduler_stats_only = 0;
     int paging_diagnostics_only = 0;
     int registry_paging_diagnostics_only = 0;
@@ -251,6 +252,8 @@ main(int argc, char **argv)
         get_params_only = 1;
     } else if (argc == 2 && strcmp(argv[1], "--get-pool") == 0) {
         get_pool_only = 1;
+    } else if (argc == 2 && strcmp(argv[1], "--display-config") == 0) {
+        display_config_only = 1;
     } else if (argc == 2 && strcmp(argv[1], "--scheduler-stats") == 0) {
         scheduler_stats_only = 1;
     } else if (argc == 2 && strcmp(argv[1], "--paging-diagnostics") == 0) {
@@ -275,7 +278,8 @@ main(int argc, char **argv)
     } else if (argc != 1) {
         fprintf(stderr,
                 "usage: agxw-memory-probe "
-                "[--honeykrisp-vm|--get-params|--get-pool|--scheduler-stats|"
+                "[--honeykrisp-vm|--get-params|--get-pool|--display-config|"
+                "--scheduler-stats|"
                 "--paging-diagnostics|--watch-fullscreen|"
                 "--registry-paging-diagnostics|"
                 "--reserve-range BASE SIZE]\n");
@@ -284,6 +288,66 @@ main(int argc, char **argv)
 
     if (registry_paging_diagnostics_only)
         goto paging_diagnostics;
+
+    if (display_config_only) {
+        DISPLAYCONFIG_PATH_INFO *paths = NULL;
+        DISPLAYCONFIG_MODE_INFO *modes = NULL;
+        UINT32 path_count = 0;
+        UINT32 mode_count = 0;
+        DWORD session_id = 0;
+        LONG display_status;
+
+        (VOID)ProcessIdToSessionId(GetCurrentProcessId(), &session_id);
+        display_status = GetDisplayConfigBufferSizes(
+            QDC_ONLY_ACTIVE_PATHS, &path_count, &mode_count);
+        printf("DISPLAY_CONFIG session=%" PRIu32
+               " size_status=%ld paths=%" PRIu32 " modes=%" PRIu32 "\n",
+               (uint32_t)session_id, (long)display_status,
+               (uint32_t)path_count, (uint32_t)mode_count);
+        if (display_status != ERROR_SUCCESS) {
+            return 3;
+        }
+        if (path_count == 0 || mode_count == 0) {
+            fprintf(stderr,
+                    "FAIL stage=display_config reason=no_active_paths\n");
+            return 3;
+        }
+        paths = (DISPLAYCONFIG_PATH_INFO *)calloc(path_count, sizeof(*paths));
+        modes = (DISPLAYCONFIG_MODE_INFO *)calloc(mode_count, sizeof(*modes));
+        if (paths == NULL || modes == NULL) {
+            free(paths);
+            free(modes);
+            fprintf(stderr,
+                    "FAIL stage=display_config reason=out_of_memory\n");
+            return 3;
+        }
+        display_status = QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS, &path_count, paths, &mode_count, modes,
+            NULL);
+        printf("DISPLAY_CONFIG query_status=%ld paths=%" PRIu32
+               " modes=%" PRIu32 "\n",
+               (long)display_status, (uint32_t)path_count,
+               (uint32_t)mode_count);
+        if (display_status == ERROR_SUCCESS) {
+            UINT32 i;
+
+            for (i = 0; i < path_count; ++i) {
+                printf("DISPLAY_PATH index=%" PRIu32
+                       " source=%" PRIu32 " target=%" PRIu32
+                       " flags=0x%08" PRIx32 " active=%u\n",
+                       (uint32_t)i,
+                       (uint32_t)paths[i].sourceInfo.id,
+                       (uint32_t)paths[i].targetInfo.id,
+                       (uint32_t)paths[i].flags,
+                       (unsigned)((paths[i].flags &
+                                   DISPLAYCONFIG_PATH_ACTIVE) != 0));
+            }
+            printf("AGXW_DISPLAY_CONFIG_PROBE_PASS\n");
+        }
+        free(paths);
+        free(modes);
+        return display_status == ERROR_SUCCESS ? 0 : 3;
+    }
 
     status = D3DKMTEnumAdapters2(&enumeration);
     if (status < 0) {
@@ -617,6 +681,171 @@ paging_diagnostics:
                diagnostics.hardware_completion_poll_arm_count,
                diagnostics.hardware_completion_poll_fire_count,
                diagnostics.hardware_completion_poll_drain_count);
+        if (diagnostics.version >= 103u) {
+            printf("SUBMIT_PERF qpc=%" PRIu64
+                   " calls=%" PRIu64 " ticks=%" PRIu64 "\n",
+                   diagnostics.submit_perf_qpc_frequency,
+                   diagnostics.submit_perf_calls,
+                   diagnostics.submit_perf_ticks);
+            printf("SUBMIT_PERF_READ sync=%" PRIu64 "/%" PRIu64
+                   "/%" PRIu64 "/%" PRIu64
+                   " shadow=%" PRIu64 " direct=%" PRIu64
+                   " unmapped=%" PRIu64 " ticks=%" PRIu64
+                   " retain=%" PRIu64 "/%" PRIu64 "/%" PRIu64
+                   " ticks=%" PRIu64 "\n",
+                   diagnostics.submit_perf_read_set_calls,
+                   diagnostics.submit_perf_read_set_ranges,
+                   diagnostics.submit_perf_read_set_bytes,
+                   diagnostics.submit_perf_read_set_pages,
+                   diagnostics.submit_perf_read_set_shadow_pages,
+                   diagnostics.submit_perf_read_set_direct_pages,
+                   diagnostics.submit_perf_read_set_unmapped_pages,
+                   diagnostics.submit_perf_read_set_ticks,
+                   diagnostics.submit_perf_read_retain_calls,
+                   diagnostics.submit_perf_read_retain_pages,
+                   diagnostics.submit_perf_read_retain_refs,
+                   diagnostics.submit_perf_read_retain_ticks);
+            printf("SUBMIT_PERF_WRITE retain=%" PRIu64 "/%" PRIu64
+                   "/%" PRIu64 " ticks=%" PRIu64
+                   " finalize=%" PRIu64 "/%" PRIu64
+                   " ticks=%" PRIu64 "\n",
+                   diagnostics.submit_perf_write_retain_calls,
+                   diagnostics.submit_perf_write_retain_pages,
+                   diagnostics.submit_perf_write_retain_refs,
+                   diagnostics.submit_perf_write_retain_ticks,
+                   diagnostics.submit_perf_writeback_calls,
+                   diagnostics.submit_perf_writeback_refs,
+                   diagnostics.submit_perf_writeback_ticks);
+            if (diagnostics.version >= 104u) {
+                printf("SUBMIT_PERF_WRITE_BATCH attempts=%" PRIu64
+                       " successes=%" PRIu64 " refs=%" PRIu64
+                       " fallbacks=%" PRIu64 "\n",
+                       diagnostics.submit_perf_writeback_batch_attempts,
+                       diagnostics.submit_perf_writeback_batch_successes,
+                       diagnostics.submit_perf_writeback_batch_refs,
+                       diagnostics.submit_perf_writeback_batch_fallbacks);
+            }
+            if (diagnostics.version >= 105u) {
+                printf("SUBMIT_PERF_WRITE_AUTHORITY deferred=%" PRIu64
+                       " canonical=%" PRIu64 " copied=%" PRIu64 "\n",
+                       diagnostics.submit_perf_writeback_deferred_refs,
+                       diagnostics.submit_perf_writeback_canonical_refs,
+                       diagnostics.submit_perf_writeback_refs >=
+                               diagnostics.submit_perf_writeback_deferred_refs +
+                               diagnostics.submit_perf_writeback_canonical_refs
+                           ? diagnostics.submit_perf_writeback_refs -
+                                 diagnostics.submit_perf_writeback_deferred_refs -
+                                 diagnostics.submit_perf_writeback_canonical_refs
+                           : 0u);
+            }
+            if (diagnostics.version >= 106u) {
+                /* enabled= is what dxgkrnl subscribed to; notify= is what the
+                 * worker actually published.  Only the legacy payload can
+                 * retire a SetVidPnSourceAddress flip, so legacy enabled with
+                 * legacy notify at zero is the sub-1 fps desktop. */
+                printf("VSYNC_NOTIFY enabled=%u/%u/%u notify=%" PRIu64
+                       "/%" PRIu64 "/%" PRIu64
+                       " reported_address=0x%016" PRIx64 "\n",
+                       diagnostics.display_vsync_legacy_enabled,
+                       diagnostics.display_vsync_mpo_enabled,
+                       diagnostics.display_vsync_mpo2_enabled,
+                       diagnostics.display_vsync_notify_legacy_count,
+                       diagnostics.display_vsync_notify_mpo_count,
+                       diagnostics.display_vsync_notify_mpo2_count,
+                       diagnostics.display_vsync_last_reported_address);
+            }
+            if (diagnostics.version >= 107u) {
+                /* flush ticks against the read-set total says whether the cost
+                 * is cache maintenance or the page-table walk in front of it.
+                 * runs/pages prove the batch engaged; fallback counts pages
+                 * that still took the single-page window. */
+                printf("SUBMIT_PERF_READ_FLUSH ticks=%" PRIu64
+                       " runs=%" PRIu64 " pages=%" PRIu64
+                       " fallback=%" PRIu64 "\n",
+                       diagnostics.submit_perf_read_set_flush_ticks,
+                       diagnostics.submit_perf_read_set_flush_runs,
+                       diagnostics.submit_perf_read_set_flush_pages,
+                       diagnostics.submit_perf_read_set_flush_fallback_pages);
+                printf("SUBMIT_PERF_WAIT barrier=%" PRIu64 "/%" PRIu64
+                       " transport=%" PRIu64 "/%" PRIu64 " (ticks/sleeps)\n",
+                       diagnostics.submit_perf_barrier_wait_ticks,
+                       diagnostics.submit_perf_barrier_wait_sleeps,
+                       diagnostics.submit_perf_transport_wait_ticks,
+                       diagnostics.submit_perf_transport_wait_sleeps);
+            }
+            if (diagnostics.version >= 108u) {
+                printf("DISPLAY_FIRST_FRAME held=%" PRIu64
+                       " forced=%" PRIu64 "\n",
+                       diagnostics.display_first_frame_held_count,
+                       diagnostics.display_first_frame_forced_count);
+            }
+            if (diagnostics.version >= 109u) {
+                /* wait tracking the submit count means the unaccounted submit
+                 * time is this gate blocking on the previous submission's
+                 * copy-out. */
+                printf("SHADOW_GATE bypass=%" PRIu32 " acquire=%" PRIu32
+                       " wait=%" PRIu32 " high_water=%" PRIu32 "\n",
+                       diagnostics.allocation_shadow_gate_bypass_count,
+                       diagnostics.allocation_shadow_gate_acquire_count,
+                       diagnostics.allocation_shadow_gate_wait_count,
+                       diagnostics.allocation_shadow_gate_high_water);
+            }
+            if (diagnostics.version >= 110u) {
+                printf("PRESENT_PHASE lock=%" PRIu64 "/%" PRIu64
+                       "/%" PRIu64 " drain=%" PRIu64 "/%" PRIu64
+                       "/%" PRIu64 "\n",
+                       diagnostics.display_present_lock_ticks,
+                       diagnostics.display_present_lock_count,
+                       diagnostics.display_present_lock_max_ticks,
+                       diagnostics.display_present_drain_ticks,
+                       diagnostics.display_present_drain_count,
+                       diagnostics.display_present_drain_max_ticks);
+                printf("SWAP_PHASE start=%" PRIu64 "/%" PRIu64
+                       "/%" PRIu64 " submit=%" PRIu64 "/%" PRIu64
+                       "/%" PRIu64 "\n",
+                       diagnostics.display_swap_start_ticks,
+                       diagnostics.display_swap_start_count,
+                       diagnostics.display_swap_start_max_ticks,
+                       diagnostics.display_swap_submit_ticks,
+                       diagnostics.display_swap_submit_count,
+                       diagnostics.display_swap_submit_max_ticks);
+                printf("SWAP_START_FAIL count=%" PRIu64 " reason=%" PRIu32
+                       " (1=reply 2=validate 3=reserve)"
+                       " isr_ring_backpressure=%" PRIu32 "\n",
+                       diagnostics.display_swap_start_failures,
+                       diagnostics.display_swap_start_fail_reason,
+                       diagnostics.display_isr_ring_backpressure);
+                printf("DISPLAY_ISR_GATE reason=%" PRIu32
+                       " (1=not_ready 2=no_regs 3=ring_unarmed)"
+                       " gated=%" PRIu32 " discards=%" PRIu32 "\n",
+                       diagnostics.display_isr_gate_reason,
+                       diagnostics.display_isr_gated_entries,
+                       diagnostics.display_isr_gate_discards);
+                printf("DISPLAY_SEED policy=%" PRIu32 " seeds=%" PRIu64
+                       " pages=%" PRIu64 " failures=%" PRIu64 "\n",
+                       diagnostics.display_seed_policy,
+                       diagnostics.display_seed_count,
+                       diagnostics.display_seed_pages,
+                       diagnostics.display_seed_failure_count);
+            }
+            if (diagnostics.version >= 111u) {
+                printf("PRESENT_SCANOUT ticks=%" PRIu64 " count=%" PRIu64
+                       " max=%" PRIu64 "\n",
+                       diagnostics.display_present_scanout_ticks,
+                       diagnostics.display_present_scanout_count,
+                       diagnostics.display_present_scanout_max_ticks);
+                printf("SET_ADDRESS segment=%" PRIu32
+                       " primary=0x%08" PRIx32 "%08" PRIx32
+                       " flags=0x%08" PRIx32 "\n",
+                       diagnostics.set_address_primary_segment,
+                       diagnostics.set_address_primary_address_high,
+                       diagnostics.set_address_primary_address_low,
+                       diagnostics.set_address_flags);
+                printf("SUBMIT_SCRATCH hits=%" PRIu64 " misses=%" PRIu64 "\n",
+                       diagnostics.submit_scratch_hit_count,
+                       diagnostics.submit_scratch_miss_count);
+            }
+        }
         if (diagnostics.version >= 36u) {
             printf("COMPLETION_POLL_WORK request=%" PRIu32
                    " enqueue=%" PRIu32 " coalesced=%" PRIu32
@@ -1623,10 +1852,25 @@ paging_diagnostics:
                diagnostics.submit_ddi_context_low);
         printf("SUBMIT_DDI_FAIL failures=%" PRIu32
                " first_stage=%" PRIu32 " first_status=0x%08" PRIx32
+               " first_entry=%" PRIu32 " pid=%" PRIu32
+               " context=0x%08" PRIx32 "%08" PRIx32
+               " fence=%" PRIu32 ":%" PRIu32 " vm=%" PRIu32
+               " owner_pid=%" PRIu32
+               " plan_va=0x%08" PRIx32 "%08" PRIx32
                " last_success_entry=%" PRIu32 "\n",
                diagnostics.submit_ddi_failure_count,
                diagnostics.submit_ddi_first_failure_stage,
                (uint32_t)diagnostics.submit_ddi_first_failure_status,
+               diagnostics.submit_ddi_first_failure_entry,
+               diagnostics.submit_ddi_first_failure_pid,
+               diagnostics.submit_ddi_first_failure_context_high,
+               diagnostics.submit_ddi_first_failure_context_low,
+               diagnostics.submit_ddi_first_failure_fence_high,
+               diagnostics.submit_ddi_first_failure_fence_low,
+               diagnostics.submit_ddi_first_failure_vm,
+               diagnostics.submit_ddi_first_failure_owner_pid,
+               diagnostics.submit_ddi_first_failure_plan_va_high,
+               diagnostics.submit_ddi_first_failure_plan_va_low,
                diagnostics.submit_ddi_last_success_entry);
         printf("BLT_FLIP queued=%" PRIu32 " no_slot=%" PRIu32
                " refused=%" PRIu32 "\n",
@@ -1982,20 +2226,24 @@ paging_diagnostics:
                diagnostics.scanout_accum_generations);
         if (diagnostics.version >= 89u) {
             printf("FLIP_GATE21 checks=%" PRIu32 " setaddr=%" PRIu32
-                   " scanout_stride=%" PRIu32 "\n",
+                   " scanout_stride=%" PRIu32
+                   " mpo3_completed=%" PRIu32 "\n",
                    diagnostics.mpo_check21_count,
                    diagnostics.mpo_set_address21_count,
-                   diagnostics.display_scanout_stride);
+                   diagnostics.display_scanout_stride,
+                   diagnostics.reserved_v89_tail);
         }
         if (diagnostics.version >= 90u) {
             printf("MPO_POLICY allow_flip=%" PRIu32
                    " ctrl_int_last=0x%" PRIx32 "/%" PRIu32
-                   " refused=%" PRIu32 " vsync_disables=%" PRIu32 "\n",
+                   " refused=%" PRIu32 " vsync_disables=%" PRIu32
+                   " typed_failures=%" PRIu32 "\n",
                    diagnostics.mpo_flip_policy,
                    diagnostics.control_interrupt_last_type,
                    diagnostics.control_interrupt_last_enable,
                    diagnostics.control_interrupt_refused_count,
-                   diagnostics.control_interrupt_vsync_disable_count);
+                   diagnostics.control_interrupt_vsync_disable_count,
+                   diagnostics.reserved_v90_tail);
         }
         if (diagnostics.version >= 91u) {
             /* THE live panel source: the exact retained 16 KiB pages the
@@ -2089,6 +2337,28 @@ paging_diagnostics:
                            event->target_dva_high, event->target_dva_low,
                            event->target_pa_high, event->target_pa_low,
                            event->walk_status);
+                    if (diagnostics.version >= 102u) {
+                        if (event->completion_serial == event->serial) {
+                            printf("FULLSCREEN_COMPLETION serial=%" PRIu32
+                                   " state=%" PRIu32
+                                   " allocation=0x%08" PRIx32 "%08" PRIx32
+                                   " page=%" PRIu32
+                                   " sample=%" PRIu32
+                                   " nonzero=%" PRIu32
+                                   " byte_or=0x%02" PRIx32 "\n",
+                                   event->serial, event->completion_state,
+                                   event->allocation_high,
+                                   event->allocation_low,
+                                   event->allocation_page_index,
+                                   event->completion_sample_pages,
+                                   event->completion_nonzero_pages,
+                                   event->completion_byte_or);
+                        } else {
+                            printf("FULLSCREEN_COMPLETION serial=%" PRIu32
+                                   " state=pending\n",
+                                   event->serial);
+                        }
+                    }
                 }
                 first = diagnostics.scanout_event_count >
                                 AGXW_SCANOUT_EVENT_RING_COUNT

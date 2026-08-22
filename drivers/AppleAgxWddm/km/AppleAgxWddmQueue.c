@@ -173,8 +173,11 @@ struct _AGXW_SUBMIT_BACKING {
     PAGXW_QUEUE_VM_HEAP_RUNTIME VmRuntime;
     PAGXW_DEVICE Device;
     PAGXW_SUBMISSION_SHADOW_REFERENCE WritebackReferences;
+    uint64_t *WritebackOrderPhysical;
     uint32_t WritebackCount;
     uint32_t WritebackCapacity;
+    uint32_t DiagFullscreenRenderSerial;
+    uint64_t DiagFullscreenTargetPhysical;
     PAGXW_SUBMISSION_SHADOW_REFERENCE ReadReferences;
     uint32_t ReadCount;
     uint32_t ReadCapacity;
@@ -273,6 +276,9 @@ struct _AGXW_QUEUE_BACKEND_STATE {
 static PAGXW_QUEUE_RUNTIME AgxwQueueSubmitRuntimeLocked(
     _In_ PAGXW_QUEUE_BACKEND_STATE State,
     _In_ const struct agxw_submit_transaction *Transaction);
+static NTSTATUS AgxwQueueVmHeapReconcileStateLocked(
+    _Inout_ PAGXW_QUEUE_VM_HEAP_RUNTIME Runtime,
+    _Inout_ PAGXW_USER_UAT_STATE State);
 
 static VOID AgxwQueuePagesRelease(
     PAGXW_ADAPTER Adapter, PAGXW_KERNEL_ALLOCATION Allocation)
@@ -376,6 +382,13 @@ static NTSTATUS AgxwQueueVmHeapEnsureLocked(
                 *FailureStep = 113u;
             return STATUS_DEVICE_HARDWARE_ERROR;
         }
+        status = AgxwQueueVmHeapReconcileStateLocked(
+            runtime, Device->UserUatState);
+        if (!NT_SUCCESS(status)) {
+            if (FailureStep != NULL)
+                *FailureStep = 118u;
+            return status;
+        }
         *Runtime = runtime;
         return STATUS_SUCCESS;
     }
@@ -405,6 +418,13 @@ static NTSTATUS AgxwQueueVmHeapEnsureLocked(
                 *FailureStep = 115u;
             return STATUS_INSUFFICIENT_RESOURCES;
         }
+        status = AgxwQueueVmHeapReconcileStateLocked(
+            candidate, Device->UserUatState);
+        if (!NT_SUCCESS(status)) {
+            if (FailureStep != NULL)
+                *FailureStep = 119u;
+            return status;
+        }
         candidate->AliasCount++;
         state->VmHeaps[Device->VmId] = candidate;
         *Runtime = candidate;
@@ -431,6 +451,7 @@ static NTSTATUS AgxwQueueVmHeapEnsureLocked(
     runtime->KmdProcess = Device->KmdProcess;
     runtime->Pasid = Device->Pasid;
     runtime->AliasCount = 1u;
+    AgxwUserUatStateMarkQueueReconciledLocked(Device->UserUatState);
     state->VmHeaps[Device->VmId] = runtime;
     *Runtime = runtime;
     return STATUS_SUCCESS;
@@ -569,6 +590,10 @@ static NTSTATUS AgxwQueueVmHeapBlockUnmapAllGenerationsLocked(
         if (AgxwQueueVmHeapStateSeenBeforeLocked(
                 Runtime, generation, vm_id))
             continue;
+        status = AgxwQueueVmHeapReconcileStateLocked(
+            Runtime, generation);
+        if (!NT_SUCCESS(status))
+            break;
         status = AgxwUserUatStateUnmapPagesLocked(
             generation, Block->Dva, Block->Backing.PageCount);
         if (!NT_SUCCESS(status))
@@ -603,6 +628,53 @@ static NTSTATUS AgxwQueueVmHeapBlockUnmapAllGenerationsLocked(
         }
     }
     return status;
+}
+
+/* VidMm can replace a borrowed parent table after a queue block was mapped.
+ * The heap allocator still owns the DVA/backing tuple, so reconcile that exact
+ * tuple through the current process hierarchy before firmware publication.
+ * A per-generation mutation serial makes the steady-state submit path O(1). */
+static NTSTATUS AgxwQueueVmHeapReconcileStateLocked(
+    _Inout_ PAGXW_QUEUE_VM_HEAP_RUNTIME Runtime,
+    _Inout_ PAGXW_USER_UAT_STATE State)
+{
+    uint32_t heap_class;
+    uint32_t block_index;
+
+    if (Runtime == NULL || Runtime->Adapter == NULL || State == NULL ||
+        !AgxwUserUatStateMatchesProcessLocked(
+            State, Runtime->Adapter, Runtime->KmdProcess, Runtime->Pasid))
+        return STATUS_INVALID_PARAMETER;
+    if (!AgxwUserUatStateNeedsQueueReconcileLocked(State))
+        return STATUS_SUCCESS;
+
+    for (heap_class = 0u; heap_class < NTASI_AGX_VM_HEAP_CLASS_COUNT;
+         heap_class++) {
+        const struct ntasi_agx_uat_prot *protection =
+            AgxwQueueVmHeapProtection(Runtime->Set.info[heap_class].access);
+
+        if (protection == NULL)
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        for (block_index = 0u;
+             block_index < NTASI_AGX_HEAP_MAX_BLOCKS; block_index++) {
+            PAGXW_QUEUE_VM_HEAP_BLOCK block =
+                &Runtime->Blocks[heap_class][block_index];
+            NTSTATUS status;
+
+            if (!block->Mapped)
+                continue;
+            if (block->Dva == 0u || block->Backing.PhysicalPages == NULL ||
+                block->Backing.PageCount == 0u)
+                return STATUS_DEVICE_CONFIGURATION_ERROR;
+            status = AgxwUserUatStateReconcilePagesLocked(
+                State, block->Dva, block->Backing.PhysicalPages,
+                block->Backing.PageCount, protection);
+            if (!NT_SUCCESS(status))
+                return status;
+        }
+    }
+    AgxwUserUatStateMarkQueueReconciledLocked(State);
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS AgxwQueueFindProcessVmRuntimeLocked(
@@ -716,6 +788,9 @@ NTSTATUS AgxwQueueUnmapProcessRootGenerationLocked(
     status = AgxwQueueFindProcessVmRuntimeLocked(
         Adapter, KmdProcess, Pasid, &runtime);
     if (!NT_SUCCESS(status) || runtime == NULL)
+        return status;
+    status = AgxwQueueVmHeapReconcileStateLocked(runtime, State);
+    if (!NT_SUCCESS(status))
         return status;
     for (heap_class = 0u; heap_class < NTASI_AGX_VM_HEAP_CLASS_COUNT;
          heap_class++) {
@@ -1491,7 +1566,7 @@ static NTSTATUS AgxwQueueEnsureTvbLocked(
         goto fail;
     Runtime->BufferMaterialized.tvb_block_count =
         Runtime->BufferGrowth.current_blocks;
-    RtlSecureZeroMemory(transaction, sizeof(*transaction));
+    RtlZeroMemory(transaction, sizeof(*transaction));
     ExFreePoolWithTag(transaction, AGXW_QUEUE_GROWTH_TAG);
     *Grew = TRUE;
     return STATUS_SUCCESS;
@@ -1536,7 +1611,7 @@ fail:
     if (retained || Runtime->BufferGrowth.faulted)
         AGXW_QUEUE_NOTE_POISON(Adapter->QueueBackendState, 23);
     if (transaction != NULL) {
-        RtlSecureZeroMemory(transaction, sizeof(*transaction));
+        RtlZeroMemory(transaction, sizeof(*transaction));
         ExFreePoolWithTag(transaction, AGXW_QUEUE_GROWTH_TAG);
     }
     return status;
@@ -1778,7 +1853,7 @@ fail:
         return status;
     }
     state->Events = NULL;
-    RtlSecureZeroMemory(runtime, sizeof(*runtime));
+    RtlZeroMemory(runtime, sizeof(*runtime));
     ExFreePoolWithTag(runtime, AGXW_QUEUE_RUNTIME_TAG);
     return status;
 }
@@ -2064,7 +2139,7 @@ static int32_t AgxwQueueCreate(
     runtime->QueueGeneration = generation;
     runtime->LedgerCreated = TRUE;
     *OutBackendCookie = generation;
-    RtlSecureZeroMemory(workspace, sizeof(*workspace));
+    RtlZeroMemory(workspace, sizeof(*workspace));
     ExFreePoolWithTag(workspace, AGXW_QUEUE_WORKSPACE_TAG);
     return 0;
 
@@ -2074,7 +2149,7 @@ abort:
 
         if (!NT_SUCCESS(cleanup)) {
             AGXW_QUEUE_NOTE_POISON(state, 28);
-            RtlSecureZeroMemory(workspace, sizeof(*workspace));
+            RtlZeroMemory(workspace, sizeof(*workspace));
             ExFreePoolWithTag(workspace, AGXW_QUEUE_WORKSPACE_TAG);
             return AgxwQueueCreateResult(adapter, 19u, cleanup);
         }
@@ -2087,23 +2162,23 @@ fail:
         runtime->BufferVmTransaction.state ==
             NTASI_AGX_VM_HEAP_TX_PUBLISHED) {
         AGXW_QUEUE_NOTE_POISON(state, 29);
-        RtlSecureZeroMemory(workspace, sizeof(*workspace));
+        RtlZeroMemory(workspace, sizeof(*workspace));
         ExFreePoolWithTag(workspace, AGXW_QUEUE_WORKSPACE_TAG);
         return AgxwQueueCreateResult(
             adapter, failure_step != 0u ? failure_step : 20u, status);
     }
     state->Queues[ContextId - 1u] = NULL;
-    RtlSecureZeroMemory(runtime, sizeof(*runtime));
+    RtlZeroMemory(runtime, sizeof(*runtime));
     ExFreePoolWithTag(runtime, AGXW_QUEUE_RUNTIME_TAG);
-    RtlSecureZeroMemory(workspace, sizeof(*workspace));
+    RtlZeroMemory(workspace, sizeof(*workspace));
     ExFreePoolWithTag(workspace, AGXW_QUEUE_WORKSPACE_TAG);
     return AgxwQueueCreateResult(
         adapter, failure_step != 0u ? failure_step : 20u, status);
 
 free_runtime:
-    RtlSecureZeroMemory(runtime, sizeof(*runtime));
+    RtlZeroMemory(runtime, sizeof(*runtime));
     ExFreePoolWithTag(runtime, AGXW_QUEUE_RUNTIME_TAG);
-    RtlSecureZeroMemory(workspace, sizeof(*workspace));
+    RtlZeroMemory(workspace, sizeof(*workspace));
     ExFreePoolWithTag(workspace, AGXW_QUEUE_WORKSPACE_TAG);
     return AgxwQueueCreateResult(
         adapter, failure_step != 0u ? failure_step : 20u, status);
@@ -2767,7 +2842,7 @@ static int32_t AgxwQueueDestroy(
         adapter->BarrierTerminalReceipts[ContextId - 1u],
         sizeof(adapter->BarrierTerminalReceipts[ContextId - 1u]));
     state->Queues[ContextId - 1u] = NULL;
-    RtlSecureZeroMemory(runtime, sizeof(*runtime));
+    RtlZeroMemory(runtime, sizeof(*runtime));
     ExFreePoolWithTag(runtime, AGXW_QUEUE_RUNTIME_TAG);
     return AgxwQueueDestroyResult(adapter, ContextId, 100u, 0);
 }
@@ -3040,7 +3115,7 @@ NTSTATUS AgxwQueueRebuildRetainedFirmwareEpochLocked(
      * one final publication only after ASC, RTKit, UAT magic and initdata are
      * all proven live. */
 out:
-    RtlSecureZeroMemory(workspace, sizeof(*workspace));
+    RtlZeroMemory(workspace, sizeof(*workspace));
     ExFreePoolWithTag(workspace, AGXW_QUEUE_WORKSPACE_TAG);
     return status;
 }
@@ -3284,7 +3359,7 @@ NTSTATUS AgxwQueueBackendReleaseHeaps(PAGXW_ADAPTER Adapter)
             }
         }
         state->Queues[queue] = NULL;
-        RtlSecureZeroMemory(runtime, sizeof(*runtime));
+        RtlZeroMemory(runtime, sizeof(*runtime));
         ExFreePoolWithTag(runtime, AGXW_QUEUE_RUNTIME_TAG);
     }
     for (vm_id = 1u; vm_id < AGXW_VM_CONTEXT_COUNT; vm_id++) {
@@ -3329,7 +3404,7 @@ NTSTATUS AgxwQueueBackendReleaseHeaps(PAGXW_ADAPTER Adapter)
                 goto out;
         }
         state->Events = NULL;
-        RtlSecureZeroMemory(events, sizeof(*events));
+        RtlZeroMemory(events, sizeof(*events));
         ExFreePoolWithTag(events, AGXW_QUEUE_RUNTIME_TAG);
     }
     for (heap_class = 0; heap_class < NTASI_AGX_HEAP_CLASS_COUNT;
@@ -3371,7 +3446,7 @@ VOID AgxwDestroyQueueBackend(PAGXW_ADAPTER Adapter)
     state = Adapter->QueueBackendState;
     if (state->Enabled || state->Events != NULL)
         return;
-    RtlSecureZeroMemory(state, sizeof(*state));
+    RtlZeroMemory(state, sizeof(*state));
     ExFreePoolWithTag(state, AGXW_QUEUE_STATE_TAG);
     Adapter->QueueBackendState = NULL;
 }
@@ -4654,6 +4729,16 @@ int AgxwQueueCompletionNotificationCommitLocked(
         &state->SubmissionStore, CompletionStore, Notification);
     if (result == AGXW_COMPLETION_ERR_POISONED)
         AGXW_QUEUE_NOTE_POISON(state, 47);
+    else if (result == AGXW_COMPLETION_OK) {
+        /* This is where a pipe's event slot is actually released, so it is the
+         * exact edge a submit blocked on prior-event retirement is waiting
+         * for. Signalling here replaces an 8.15 ms timer round-trip with a
+         * wake on the completion the doorbell interrupt already delivered.
+         * KeSetEvent is legal at <= DISPATCH_LEVEL; this path runs at PASSIVE
+         * holding DeviceLock. */
+        (VOID)KeSetEvent(
+            &Adapter->PriorEventRetirementEvent, IO_NO_INCREMENT, FALSE);
+    }
     return result;
 }
 
@@ -5482,7 +5567,7 @@ fail:
         AGXW_QUEUE_NOTE_POISON(Adapter->QueueBackendState, 55);
         return STATUS_DEVICE_HARDWARE_ERROR;
     }
-    RtlSecureZeroMemory(backing, sizeof(*backing));
+    RtlZeroMemory(backing, sizeof(*backing));
     ExFreePoolWithTag(backing, AGXW_QUEUE_SUBMIT_TAG);
     return status;
 }
@@ -5505,10 +5590,33 @@ static uint32_t AgxwQueueWritebackHash(uint64_t PhysicalAddress)
     return (uint32_t)(page * UINT64_C(11400714819323198485));
 }
 
+static PAGXW_SUBMISSION_SHADOW_REFERENCE
+AgxwQueueSubmitWritebackFindLocked(
+    PAGXW_SUBMIT_BACKING Backing, uint64_t PhysicalAddress)
+{
+    uint32_t slot;
+
+    if (Backing == NULL || Backing->WritebackReferences == NULL ||
+        Backing->WritebackCapacity == 0u)
+        return NULL;
+    slot = AgxwQueueWritebackHash(PhysicalAddress) &
+           (Backing->WritebackCapacity - 1u);
+    while (Backing->WritebackReferences[slot].Allocation != NULL) {
+        PAGXW_SUBMISSION_SHADOW_REFERENCE reference =
+            &Backing->WritebackReferences[slot];
+
+        if (reference->PhysicalAddress == PhysicalAddress)
+            return reference;
+        slot = (slot + 1u) & (Backing->WritebackCapacity - 1u);
+    }
+    return NULL;
+}
+
 static NTSTATUS AgxwQueueSubmitWritebackGrowLocked(
     _Inout_ PAGXW_SUBMIT_BACKING Backing)
 {
     PAGXW_SUBMISSION_SHADOW_REFERENCE references;
+    uint64_t *order;
     uint32_t old_capacity;
     uint32_t new_capacity;
     uint32_t index;
@@ -5523,7 +5631,8 @@ static NTSTATUS AgxwQueueSubmitWritebackGrowLocked(
             return STATUS_INTEGER_OVERFLOW;
         new_capacity = old_capacity * 2u;
     }
-    if ((SIZE_T)new_capacity > MAXSIZE_T / sizeof(*references))
+    if ((SIZE_T)new_capacity > MAXSIZE_T / sizeof(*references) ||
+        (SIZE_T)new_capacity > MAXSIZE_T / sizeof(*order))
         return STATUS_INTEGER_OVERFLOW;
     references = (PAGXW_SUBMISSION_SHADOW_REFERENCE)ExAllocatePool2(
         POOL_FLAG_NON_PAGED,
@@ -5531,8 +5640,23 @@ static NTSTATUS AgxwQueueSubmitWritebackGrowLocked(
         AGXW_QUEUE_WRITEBACK_TAG);
     if (references == NULL)
         return STATUS_INSUFFICIENT_RESOURCES;
+    order = (uint64_t *)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED,
+        (SIZE_T)new_capacity * sizeof(*order),
+        AGXW_QUEUE_WRITEBACK_TAG);
+    if (order == NULL) {
+        ExFreePoolWithTag(references, AGXW_QUEUE_WRITEBACK_TAG);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
     RtlZeroMemory(
         references, (SIZE_T)new_capacity * sizeof(*references));
+    RtlZeroMemory(order, (SIZE_T)new_capacity * sizeof(*order));
+    if (Backing->WritebackOrderPhysical != NULL &&
+        Backing->WritebackCount != 0u) {
+        RtlCopyMemory(
+            order, Backing->WritebackOrderPhysical,
+            (SIZE_T)Backing->WritebackCount * sizeof(*order));
+    }
     for (index = 0u; index < old_capacity; index++) {
         AGXW_SUBMISSION_SHADOW_REFERENCE current;
         uint32_t slot;
@@ -5547,13 +5671,21 @@ static NTSTATUS AgxwQueueSubmitWritebackGrowLocked(
         references[slot] = current;
     }
     if (Backing->WritebackReferences != NULL) {
-        RtlSecureZeroMemory(
+        RtlZeroMemory(
             Backing->WritebackReferences,
             (SIZE_T)old_capacity * sizeof(*references));
         ExFreePoolWithTag(
             Backing->WritebackReferences, AGXW_QUEUE_WRITEBACK_TAG);
     }
+    if (Backing->WritebackOrderPhysical != NULL) {
+        RtlZeroMemory(
+            Backing->WritebackOrderPhysical,
+            (SIZE_T)old_capacity * sizeof(*order));
+        ExFreePoolWithTag(
+            Backing->WritebackOrderPhysical, AGXW_QUEUE_WRITEBACK_TAG);
+    }
     Backing->WritebackReferences = references;
+    Backing->WritebackOrderPhysical = order;
     Backing->WritebackCapacity = new_capacity;
     return STATUS_SUCCESS;
 }
@@ -5579,14 +5711,23 @@ static VOID AgxwQueueSubmitWritebackReleaseLocked(
         }
     }
     if (Backing->WritebackReferences != NULL) {
-        RtlSecureZeroMemory(
+        RtlZeroMemory(
             Backing->WritebackReferences,
             (SIZE_T)Backing->WritebackCapacity *
                 sizeof(*Backing->WritebackReferences));
         ExFreePoolWithTag(
             Backing->WritebackReferences, AGXW_QUEUE_WRITEBACK_TAG);
     }
+    if (Backing->WritebackOrderPhysical != NULL) {
+        RtlZeroMemory(
+            Backing->WritebackOrderPhysical,
+            (SIZE_T)Backing->WritebackCapacity *
+                sizeof(*Backing->WritebackOrderPhysical));
+        ExFreePoolWithTag(
+            Backing->WritebackOrderPhysical, AGXW_QUEUE_WRITEBACK_TAG);
+    }
     Backing->WritebackReferences = NULL;
+    Backing->WritebackOrderPhysical = NULL;
     Backing->WritebackCount = 0u;
     Backing->WritebackCapacity = 0u;
 }
@@ -5637,12 +5778,22 @@ NTSTATUS AgxwQueueSubmitBackingRetainWritebackPhysicalLocked(
             return status;
         }
     }
+    if (Backing->WritebackOrderPhysical == NULL ||
+        Backing->WritebackCount >= Backing->WritebackCapacity) {
+        AgxwDereferenceAllocationShadowForSubmissionLocked(
+            Adapter, &reference);
+        return STATUS_INVALID_DEVICE_STATE;
+    }
     slot = AgxwQueueWritebackHash(reference.PhysicalAddress) &
            (Backing->WritebackCapacity - 1u);
     while (Backing->WritebackReferences[slot].Allocation != NULL)
         slot = (slot + 1u) & (Backing->WritebackCapacity - 1u);
     Backing->WritebackReferences[slot] = reference;
+    Backing->WritebackOrderPhysical[Backing->WritebackCount] =
+        reference.PhysicalAddress;
     Backing->WritebackCount++;
+    if (AgxwDiagnosticsCountersEnabled(Adapter))
+        (void)InterlockedIncrement64(&Adapter->SubmitPerfWriteRetainRefs);
     return STATUS_SUCCESS;
 }
 
@@ -5651,6 +5802,19 @@ BOOLEAN AgxwQueueSubmitBackingHasWritebackLocked(
     const AGXW_SUBMIT_BACKING *Backing)
 {
     return Backing != NULL && Backing->WritebackCount != 0u;
+}
+
+_Use_decl_annotations_
+VOID AgxwQueueSubmitBackingSetFullscreenDiagnosticLocked(
+    PAGXW_SUBMIT_BACKING Backing, uint32_t RenderSerial,
+    uint64_t TargetPhysical)
+{
+    if (Backing == NULL || RenderSerial == 0u || TargetPhysical == 0u ||
+        Backing->GlobalPublished || Backing->VmPublished ||
+        Backing->Token != 0u)
+        return;
+    Backing->DiagFullscreenRenderSerial = RenderSerial;
+    Backing->DiagFullscreenTargetPhysical = TargetPhysical;
 }
 
 _Use_decl_annotations_
@@ -5732,7 +5896,7 @@ static NTSTATUS AgxwQueueSubmitReadGrowLocked(
         references[slot] = current;
     }
     if (Backing->ReadReferences != NULL) {
-        RtlSecureZeroMemory(
+        RtlZeroMemory(
             Backing->ReadReferences,
             (SIZE_T)old_capacity * sizeof(*references));
         ExFreePoolWithTag(
@@ -5758,7 +5922,7 @@ static VOID AgxwQueueSubmitReadReleaseLocked(
             Adapter, &Backing->ReadReferences[index]);
     }
     if (Backing->ReadReferences != NULL) {
-        RtlSecureZeroMemory(
+        RtlZeroMemory(
             Backing->ReadReferences,
             (SIZE_T)Backing->ReadCapacity *
                 sizeof(*Backing->ReadReferences));
@@ -5819,6 +5983,8 @@ NTSTATUS AgxwQueueSubmitBackingRetainReadPhysicalLocked(
         slot = (slot + 1u) & (Backing->ReadCapacity - 1u);
     Backing->ReadReferences[slot] = reference;
     Backing->ReadCount++;
+    if (AgxwDiagnosticsCountersEnabled(Adapter))
+        (void)InterlockedIncrement64(&Adapter->SubmitPerfReadRetainRefs);
     return STATUS_SUCCESS;
 }
 
@@ -5895,12 +6061,92 @@ NTSTATUS AgxwQueueSubmitBackingMarkWritebackDirtyLocked(
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS AgxwQueueSubmitWritebackBatchFromStartLocked(
+    PAGXW_ADAPTER Adapter, PAGXW_SUBMIT_BACKING Backing,
+    uint32_t StartOrderIndex)
+{
+    enum { AGXW_COMPLETION_BATCH_REFERENCES = 64u };
+    PAGXW_SUBMISSION_SHADOW_REFERENCE run[
+        AGXW_COMPLETION_BATCH_REFERENCES];
+    PAGXW_SUBMISSION_SHADOW_REFERENCE current;
+    uint32_t order_index;
+    uint32_t run_count = 0u;
+    NTSTATUS status;
+
+    if (Adapter == NULL || Backing == NULL ||
+        Backing->WritebackOrderPhysical == NULL ||
+        StartOrderIndex >= Backing->WritebackCount)
+        return STATUS_INVALID_PARAMETER;
+    current = AgxwQueueSubmitWritebackFindLocked(
+        Backing, Backing->WritebackOrderPhysical[StartOrderIndex]);
+    if (current == NULL)
+        return STATUS_INVALID_DEVICE_STATE;
+    if (current->Finalized != 0u)
+        return STATUS_SUCCESS;
+    /* GPU-only DEFAULT resources deliberately retain completed bytes in the
+     * native backing, and canonical direct primaries are already the display
+     * backing.  Neither class has anything to publish through a VidMm alias;
+     * leave the ordered walker to finalize it without a batch copy. */
+    if (!AgxwAllocationShadowReferenceNeedsCpuPublishLocked(
+            Adapter, current))
+        return STATUS_SUCCESS;
+    run[run_count++] = current;
+    for (order_index = StartOrderIndex + 1u;
+         order_index < Backing->WritebackCount &&
+         run_count < AGXW_COMPLETION_BATCH_REFERENCES;
+         order_index++) {
+        PAGXW_SUBMISSION_SHADOW_REFERENCE next =
+            AgxwQueueSubmitWritebackFindLocked(
+                Backing, Backing->WritebackOrderPhysical[order_index]);
+
+        if (next == NULL)
+            return STATUS_INVALID_DEVICE_STATE;
+        if (next->Finalized != 0u ||
+            next->Allocation != current->Allocation ||
+            next->PageIndex != current->PageIndex + 1u)
+            break;
+        run[run_count++] = next;
+        current = next;
+    }
+    if (run_count < 2u)
+        return STATUS_SUCCESS;
+    if (AgxwDiagnosticsCountersEnabled(Adapter))
+        (void)InterlockedIncrement64(
+            &Adapter->SubmitPerfWritebackBatchAttempts);
+    status = AgxwCopyAllocationShadowReferenceRunForCpuLocked(
+        Adapter, run, run_count);
+    if (!NT_SUCCESS(status)) {
+        if (AgxwDiagnosticsCountersEnabled(Adapter))
+            (void)InterlockedIncrement64(
+                &Adapter->SubmitPerfWritebackBatchFallbacks);
+        /* Stop the ordered pass after the first cache/lifetime refusal. The
+         * exact per-page publisher below owns every still-live reference. */
+        return STATUS_NOT_SUPPORTED;
+    }
+    if (AgxwDiagnosticsCountersEnabled(Adapter)) {
+        (void)InterlockedIncrement64(
+            &Adapter->SubmitPerfWritebackBatchSuccesses);
+        (void)InterlockedExchangeAdd64(
+            &Adapter->SubmitPerfWritebackBatchRefs, (LONG64)run_count);
+    }
+    for (uint32_t index = 0u; index < run_count; index++) {
+        status = AgxwDiscardAllocationShadowReferenceGpuDirtyLocked(
+            Adapter, run[index]);
+        if (!NT_SUCCESS(status))
+            return status;
+    }
+    return STATUS_SUCCESS;
+}
+
 _Use_decl_annotations_
 NTSTATUS AgxwQueueSubmitBackingFinalizeWritebackTokenLocked(
     PAGXW_ADAPTER Adapter, uint64_t Token, BOOLEAN Succeeded)
 {
     PAGXW_QUEUE_BACKEND_STATE state;
     PAGXW_SUBMIT_BACKING backing = NULL;
+    LARGE_INTEGER perf_start;
+    BOOLEAN perf_measure;
+    uint64_t finalized_refs = 0u;
     uint32_t index;
 
     if (Adapter == NULL || Token == 0u)
@@ -5922,20 +6168,118 @@ NTSTATUS AgxwQueueSubmitBackingFinalizeWritebackTokenLocked(
             STATUS_SUCCESS : STATUS_INVALID_DEVICE_STATE;
     if (!backing->WritebackDirty ||
         (backing->WritebackCount != 0u &&
-         !backing->WritebackGateOwned))
+         (!backing->WritebackGateOwned ||
+          backing->WritebackOrderPhysical == NULL)))
         return STATUS_INVALID_DEVICE_STATE;
+    perf_measure = AgxwDiagnosticsCountersEnabled(Adapter);
+    perf_start.QuadPart = perf_measure ?
+        KeQueryPerformanceCounter(NULL).QuadPart : 0;
+
+    /* The physical hash remains the exact deduplication/identity authority,
+     * while the sidecar preserves first-seen allocation-page order. Form
+     * batches from that order before touching individual pages. Any batch
+     * refusal leaves every remaining reference for the exact legacy publisher
+     * below. */
+    if (Succeeded && !AgxwDiagnosticsCaptureEnabled(Adapter)) {
+        for (index = 0u; index < backing->WritebackCount; index++) {
+            PAGXW_SUBMISSION_SHADOW_REFERENCE reference;
+            NTSTATUS status;
+
+            reference = AgxwQueueSubmitWritebackFindLocked(
+                backing, backing->WritebackOrderPhysical[index]);
+            if (reference == NULL)
+                return STATUS_INVALID_DEVICE_STATE;
+            if (reference->Finalized != 0u)
+                continue;
+            status = AgxwQueueSubmitWritebackBatchFromStartLocked(
+                Adapter, backing, index);
+            if (status == STATUS_NOT_SUPPORTED)
+                break;
+            if (!NT_SUCCESS(status))
+                return status;
+        }
+    }
     for (index = 0u; index < backing->WritebackCapacity; index++) {
+        PAGXW_SUBMISSION_SHADOW_REFERENCE reference;
         NTSTATUS status;
 
         if (backing->WritebackReferences[index].Allocation == NULL)
             continue;
-        status = Succeeded ?
-            AgxwCopyAllocationShadowReferenceForCpuLocked(
-                Adapter, &backing->WritebackReferences[index]) :
-            AgxwDiscardAllocationShadowReferenceGpuDirtyLocked(
-                Adapter, &backing->WritebackReferences[index]);
+        finalized_refs++;
+        reference = &backing->WritebackReferences[index];
+        status = AgxwCompleteAllocationShadowReferenceLocked(
+            Adapter, reference, Succeeded);
         if (!NT_SUCCESS(status))
             return status;
+    }
+    if (perf_measure) {
+        LARGE_INTEGER perf_end = KeQueryPerformanceCounter(NULL);
+
+        (void)InterlockedIncrement64(&Adapter->SubmitPerfWritebackCalls);
+        (void)InterlockedExchangeAdd64(
+            &Adapter->SubmitPerfWritebackRefs, (LONG64)finalized_refs);
+        if (perf_end.QuadPart >= perf_start.QuadPart) {
+            (void)InterlockedExchangeAdd64(
+                &Adapter->SubmitPerfWritebackTicks,
+                perf_end.QuadPart - perf_start.QuadPart);
+        }
+    }
+    if (backing->DiagFullscreenRenderSerial != 0u) {
+        struct agxw_fullscreen_render_event *event;
+        PAGXW_SUBMISSION_SHADOW_REFERENCE target = NULL;
+        PAGXW_ALLOCATION allocation = NULL;
+        uint64_t allocation_value = 0u;
+        uint64_t target_page =
+            backing->DiagFullscreenTargetPhysical &
+            ~(uint64_t)(NTASI_AGX_BO_UAT_PAGE_SIZE - 1u);
+        uint32_t sample_pages = 0u;
+        uint32_t nonzero_pages = 0u;
+        uint32_t byte_or = 0u;
+
+        for (index = 0u; index < backing->WritebackCapacity; index++) {
+            PAGXW_SUBMISSION_SHADOW_REFERENCE reference =
+                &backing->WritebackReferences[index];
+
+            if (reference->Allocation != NULL &&
+                reference->PhysicalAddress == target_page) {
+                target = reference;
+                allocation = reference->Allocation;
+                break;
+            }
+        }
+        if (allocation != NULL) {
+            allocation_value = (uint64_t)(ULONG_PTR)allocation;
+            for (index = 0u; index < backing->WritebackCapacity; index++) {
+                PAGXW_SUBMISSION_SHADOW_REFERENCE reference =
+                    &backing->WritebackReferences[index];
+
+                if (reference->Allocation != allocation ||
+                    reference->DiagnosticSampled == 0u)
+                    continue;
+                sample_pages++;
+                byte_or |= reference->DiagnosticByteOr;
+                if (reference->DiagnosticByteOr != 0u)
+                    nonzero_pages++;
+            }
+        }
+        event = &Adapter->FullscreenRenderEvents[
+            (backing->DiagFullscreenRenderSerial - 1u) %
+                AGXW_SCANOUT_EVENT_RING_COUNT];
+        if (event->serial == backing->DiagFullscreenRenderSerial) {
+            event->allocation_low = (uint32_t)allocation_value;
+            event->allocation_high = (uint32_t)(allocation_value >> 32);
+            event->allocation_page_index =
+                target != NULL ? (uint32_t)target->PageIndex : UINT32_MAX;
+            event->completion_sample_pages = sample_pages;
+            event->completion_nonzero_pages = nonzero_pages;
+            event->completion_byte_or = byte_or;
+            event->completion_state =
+                Succeeded ? (target != NULL ? 1u : 2u) : 3u;
+            KeMemoryBarrier();
+            (void)InterlockedExchange(
+                (volatile LONG *)&event->completion_serial,
+                (LONG)backing->DiagFullscreenRenderSerial);
+        }
     }
     backing->CompletionSucceeded = Succeeded ? TRUE : FALSE;
     backing->WritebackFinalized = TRUE;
@@ -6158,7 +6502,7 @@ NTSTATUS AgxwQueueSubmitBackingAbortLocked(
     }
     AgxwQueueSubmitWritebackReleaseLocked(Adapter, Backing);
     AgxwQueueSubmitReadReleaseLocked(Adapter, Backing);
-    RtlSecureZeroMemory(Backing, sizeof(*Backing));
+    RtlZeroMemory(Backing, sizeof(*Backing));
     ExFreePoolWithTag(Backing, AGXW_QUEUE_SUBMIT_TAG);
     return STATUS_SUCCESS;
 }
@@ -6447,7 +6791,7 @@ NTSTATUS AgxwQueueSubmitBackingRetireLocked(
     }
     AgxwQueueSubmitWritebackReleaseLocked(Adapter, Backing);
     AgxwQueueSubmitReadReleaseLocked(Adapter, Backing);
-    RtlSecureZeroMemory(Backing, sizeof(*Backing));
+    RtlZeroMemory(Backing, sizeof(*Backing));
     ExFreePoolWithTag(Backing, AGXW_QUEUE_SUBMIT_TAG);
     return STATUS_SUCCESS;
 }
@@ -7266,7 +7610,7 @@ NTSTATUS AgxwQueueVmHeapDestroyLocked(PAGXW_DEVICE Device)
     runtime->Device = NULL;
     runtime->Adapter = NULL;
     runtime->KmdProcess = NULL;
-    RtlSecureZeroMemory(runtime, sizeof(*runtime));
+    RtlZeroMemory(runtime, sizeof(*runtime));
     ExFreePoolWithTag(runtime, AGXW_QUEUE_VM_HEAP_TAG);
     return STATUS_SUCCESS;
 }

@@ -89,10 +89,14 @@ static void mock_mem_set(struct mock_mem *m, uint64_t addr, uint64_t val)
     m->count++;
 }
 
+/* Counts every physical read so a test can assert how much work a walk did. */
+static unsigned long mock_read_count;
+
 /* Unmapped physical addresses fail the read, like a real bad-address fault. */
 static int mock_read64(void *ctxp, uint64_t pa, uint64_t *out)
 {
     struct mock_mem *m = (struct mock_mem *)ctxp;
+    mock_read_count++;
     for (size_t i = 0; i < m->count; i++) {
         if (m->entries[i].addr == pa) {
             *out = m->entries[i].val;
@@ -496,6 +500,108 @@ static void test_rejects(void)
     check(ntasi_agx_uat_ttbr_sel(NULL, 0) == ~0u, "reject ttbr_sel null params");
 }
 
+/* The cached walker must agree with the uncached one page for page, and must
+ * do strictly less work when the pages share an L3 table. That second half is
+ * the entire reason it exists: a read-set sync walks thousands of pages per
+ * submit and was paying four physical reads for each of them. */
+static void test_walk_cache(void)
+{
+    struct mock_mem mem = {0};
+    const uint64_t ttbat_base = 0x1000ull;
+    const uint32_t vm_ctx = 3;
+    const uint64_t l1_base = 0x20000000ull;
+    const uint64_t l2_base = 0x20004000ull;
+    const uint64_t l3_base = 0x20008000ull;
+    const uint64_t leaf_pa = 0x2000c000ull;
+    const uint64_t va_base = 0x300a01c000ull;   /* L3 idx 7 within its table */
+    struct ntasi_agx_uat_prot prot = {.os = 1, .ap = 1, .uxn = 1, .pxn = 0,
+                                      .attridx = 0};
+    uint64_t pte_l1 = 0, pte_l2 = 0;
+    struct ntasi_agx_uat_walk_cache cache;
+    unsigned long uncached_reads;
+    unsigned long cached_reads;
+    unsigned i;
+
+    mock_mem_set(&mem, ttbat_base + ntasi_agx_uat_ttbat_off(vm_ctx,
+                                                            NTASI_AGX_UAT_TTBR0),
+                 ntasi_agx_uat_ttbr_encode(l1_base, 3));
+    check(ntasi_agx_uat_pte_encode(&ntasi_agx_uat_params_g13g14, l2_base,
+                                   &prot, &pte_l1) == NTASI_AGX_UAT_OK,
+          "walk-cache encode l1");
+    check(ntasi_agx_uat_pte_encode(&ntasi_agx_uat_params_g13g14, l3_base,
+                                   &prot, &pte_l2) == NTASI_AGX_UAT_OK,
+          "walk-cache encode l2");
+    mock_mem_set(&mem, l1_base + 3u * 8u, pte_l1);
+    mock_mem_set(&mem, l2_base + 5u * 8u, pte_l2);
+    /* Four consecutive leaves in the SAME L3 table. */
+    for (i = 0; i < 4u; i++) {
+        uint64_t pte_l3 = 0;
+
+        check(ntasi_agx_uat_pte_encode(
+                  &ntasi_agx_uat_params_g13g14,
+                  leaf_pa + (uint64_t)i * NTASI_AGX_UAT_PAGE_SIZE,
+                  &prot, &pte_l3) == NTASI_AGX_UAT_OK,
+              "walk-cache encode l3");
+        mock_mem_set(&mem, l3_base + (7u + i) * 8u, pte_l3);
+    }
+
+    mock_read_count = 0;
+    for (i = 0; i < 4u; i++) {
+        uint64_t pa = 0, leaf = 0;
+
+        check(ntasi_agx_uat_walk(
+                  &ntasi_agx_uat_params_g13g14, mock_read64, &mem, ttbat_base,
+                  vm_ctx, va_base + (uint64_t)i * NTASI_AGX_UAT_PAGE_SIZE,
+                  &pa, &leaf) == NTASI_AGX_UAT_OK,
+              "walk-cache uncached walk succeeds");
+        check(pa == leaf_pa + (uint64_t)i * NTASI_AGX_UAT_PAGE_SIZE,
+              "walk-cache uncached pa");
+    }
+    uncached_reads = mock_read_count;
+
+    memset(&cache, 0, sizeof(cache));
+    mock_read_count = 0;
+    for (i = 0; i < 4u; i++) {
+        uint64_t pa = 0, leaf = 0;
+
+        check(ntasi_agx_uat_walk_cached(
+                  &ntasi_agx_uat_params_g13g14, mock_read64, &mem, ttbat_base,
+                  vm_ctx, va_base + (uint64_t)i * NTASI_AGX_UAT_PAGE_SIZE,
+                  &cache, &pa, &leaf) == NTASI_AGX_UAT_OK,
+              "walk-cache cached walk succeeds");
+        check(pa == leaf_pa + (uint64_t)i * NTASI_AGX_UAT_PAGE_SIZE,
+              "walk-cache cached pa matches uncached");
+    }
+    cached_reads = mock_read_count;
+
+    check(uncached_reads == 16ul, "walk-cache uncached costs four reads a page");
+    check(cached_reads == 7ul,
+          "walk-cache cached pays the upper levels once");
+
+    /* A NULL cache must behave exactly like the uncached walk. */
+    mock_read_count = 0;
+    {
+        uint64_t pa = 0, leaf = 0;
+
+        check(ntasi_agx_uat_walk_cached(
+                  &ntasi_agx_uat_params_g13g14, mock_read64, &mem, ttbat_base,
+                  vm_ctx, va_base, NULL, &pa, &leaf) == NTASI_AGX_UAT_OK,
+              "walk-cache NULL cache succeeds");
+        check(mock_read_count == 4ul, "walk-cache NULL cache does the full walk");
+    }
+
+    /* A different context must not be answered from a stale cached table. */
+    {
+        uint64_t pa = 0, leaf = 0;
+
+        check(ntasi_agx_uat_walk_cached(
+                  &ntasi_agx_uat_params_g13g14, mock_read64, &mem, ttbat_base,
+                  vm_ctx + 1u, va_base, &cache, &pa, &leaf) !=
+                  NTASI_AGX_UAT_OK,
+              "walk-cache refuses a foreign context from the cached table");
+    }
+}
+
 static void test_walk(void)
 {
     struct mock_mem mem = {0};
@@ -761,6 +867,7 @@ int main(void)
     test_perm_matrices();
     test_rejects();
     test_walk();
+    test_walk_cache();
     test_mutable_page_tables();
     test_absent_leaf_reclaims_owned_path();
     test_path_journal();

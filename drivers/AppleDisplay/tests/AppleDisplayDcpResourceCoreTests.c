@@ -73,10 +73,15 @@ static void test_complete_interrupt_inventory(void)
           "accept complete shuffled interrupt set");
     check(!inventory.polling_only && inventory.interrupts_ready,
           "complete interrupt set enables ISR inventory");
-    check(inventory.interrupts[0] == 911 &&
-              inventory.interrupts[1] == 932 &&
-              inventory.interrupts[4] == 935,
-          "normalize interrupts by hardware role");
+    /* Grant order, not role order. Vectors arrive translated (GSIV 935 shows
+     * up as 2305 on this machine), so there is no role to normalise to, and
+     * dense storage is what makes the nonzero-scan rebuild exact. */
+    check(inventory.interrupts[0] == 934 &&
+              inventory.interrupts[1] == 911 &&
+              inventory.interrupts[2] == 935 &&
+              inventory.interrupts[3] == 932 &&
+              inventory.interrupts[4] == 933,
+          "store interrupts in grant order");
 }
 
 static void test_boot_framebuffer_inventory(void)
@@ -114,6 +119,11 @@ static void test_fail_closed_rejections(void)
     struct asi_disp_dcp_memory_resource bad_memory
         [ASI_DISP_DCP_RESOURCE_COUNT];
     const uint32_t partial_interrupts[] = {932, 933};
+    const uint32_t single_interrupt[] = {935};
+    const uint32_t translated_interrupt[] = {2305};
+    const uint32_t zero_interrupt[] = {0};
+    const uint32_t foreign_interrupts[] = {935, 940};
+    const uint32_t overlong_interrupts[] = {911, 932, 933, 934, 935, 935};
     const uint32_t duplicate_interrupts[] = {911, 932, 933, 934, 934};
 
     memcpy(bad_memory, shuffled_memory, sizeof(bad_memory));
@@ -128,12 +138,80 @@ static void test_fail_closed_rejections(void)
               bad_memory, ASI_DISP_DCP_RESOURCE_COUNT, NULL, 0,
               &inventory) == ASI_DISP_DCP_RESOURCE_ERR_MEMORY,
           "reject duplicate MMIO role");
+    /* A partial grant is ACCEPTED now, and must be: DISP.asl grants 935
+     * alone on purpose, and demanding all five rejected the only publication
+     * the firmware ever makes, failing StartDevice. What must still fail
+     * closed is a vector that is not one of the five, a repeat, and an over
+     * long list. Those are checked below. */
     check(asi_disp_dcp_resources_validate(
               shuffled_memory, ASI_DISP_DCP_RESOURCE_COUNT,
               partial_interrupts,
               sizeof(partial_interrupts) / sizeof(partial_interrupts[0]),
+              &inventory) == ASI_DISP_DCP_RESOURCE_OK &&
+              inventory.interrupts_ready && !inventory.polling_only,
+          "accept a partial interrupt publication");
+    check(asi_disp_dcp_resources_validate(
+              shuffled_memory, ASI_DISP_DCP_RESOURCE_COUNT,
+              single_interrupt, 1u, &inventory) ==
+                  ASI_DISP_DCP_RESOURCE_OK &&
+              inventory.interrupts_ready &&
+              inventory.interrupts[0] == 935u &&
+              inventory.interrupts[1] == 0u,
+          "accept the shipping 935-only grant");
+    /* The vector the miniport is actually handed for GSIV 935 on this
+     * machine. Rejecting it is what killed the devnode. */
+    check(asi_disp_dcp_resources_validate(
+              shuffled_memory, ASI_DISP_DCP_RESOURCE_COUNT,
+              translated_interrupt, 1u, &inventory) ==
+                  ASI_DISP_DCP_RESOURCE_OK &&
+              inventory.interrupts_ready &&
+              inventory.interrupts[0] == 2305u,
+          "accept a HAL-translated vector, not just a raw GSIV");
+    check(asi_disp_dcp_resources_validate(
+              shuffled_memory, ASI_DISP_DCP_RESOURCE_COUNT,
+              zero_interrupt, 1u, &inventory) ==
+                  ASI_DISP_DCP_RESOURCE_ERR_INTERRUPT,
+          "reject a zero vector");
+    {
+        /* The role-indexed array must round-trip through the dense rebuild,
+         * which is exactly what the two re-validation callers do. Reading it
+         * as a dense prefix fed {0,0,0,0,935} back in and failed. */
+        uint32_t dense[ASI_DISP_DCP_INTERRUPT_COUNT];
+        struct asi_disp_dcp_resource_inventory again;
+        size_t dense_count;
+
+        /* Re-establish the 935-only inventory: the checks above reused
+         * `inventory` and the last of them deliberately failed. */
+        check(asi_disp_dcp_resources_validate(
+                  shuffled_memory, ASI_DISP_DCP_RESOURCE_COUNT,
+                  single_interrupt, 1u, &inventory) ==
+                      ASI_DISP_DCP_RESOURCE_OK,
+              "re-validate the 935-only grant before the rebuild");
+        dense_count = asi_disp_dcp_resources_granted_interrupts(
+            &inventory, dense, ASI_DISP_DCP_INTERRUPT_COUNT);
+
+        check(dense_count == 1u && dense[0] == 935u,
+              "dense rebuild yields exactly the granted vector");
+        check(asi_disp_dcp_resources_validate(
+                  shuffled_memory, ASI_DISP_DCP_RESOURCE_COUNT,
+                  dense, dense_count, &again) == ASI_DISP_DCP_RESOURCE_OK &&
+                  again.interrupts[0] == 935u,
+              "a validated inventory re-validates through the rebuild");
+    }
+    /* A vector outside the raw table is ACCEPTED and must be: every real grant
+     * is translated. Provenance comes from the list, which is our own _CRS. */
+    check(asi_disp_dcp_resources_validate(
+              shuffled_memory, ASI_DISP_DCP_RESOURCE_COUNT,
+              foreign_interrupts,
+              sizeof(foreign_interrupts) / sizeof(foreign_interrupts[0]),
+              &inventory) == ASI_DISP_DCP_RESOURCE_OK,
+          "accept vectors outside the raw GSIV table");
+    check(asi_disp_dcp_resources_validate(
+              shuffled_memory, ASI_DISP_DCP_RESOURCE_COUNT,
+              overlong_interrupts,
+              sizeof(overlong_interrupts) / sizeof(overlong_interrupts[0]),
               &inventory) == ASI_DISP_DCP_RESOURCE_ERR_COUNT,
-          "reject partial interrupt publication");
+          "reject more vectors than the five that exist");
     check(asi_disp_dcp_resources_validate(
               shuffled_memory, ASI_DISP_DCP_RESOURCE_COUNT,
               duplicate_interrupts,

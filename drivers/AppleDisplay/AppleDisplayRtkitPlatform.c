@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "AppleDisplayRtkitPlatform.h"
 #include "AppleDisplayDcpResourceCore.h"
+#include "AppleDisplayIsrCore.h"
 #include "AppleDisplayModeCore.h"
 
 #define APPLE_DISPLAY_RTKIT_POOL_TAG 'ktRD'
@@ -72,10 +73,108 @@ static void AppleDisplayAscCpuWrite32(void *Opaque, uint32_t Offset,
     }
 }
 
+/* ---------------------------------------------------------------------------
+ * Where inbound messages come from once the DCP interrupt is granted.
+ *
+ * The ISR owns the hardware FIFO: a level-triggered recv-not-empty line stays
+ * asserted until the FIFO drains, so the ISR has to take messages or the
+ * machine storms at DIRQL. That makes the FIFO empty by the time any
+ * PASSIVE-level reader looks at it, and the dcpep runtime is a PASSIVE reader.
+ * Left alone, every D589 swap-complete is captured by the ISR and never seen
+ * by the code that retires presents.
+ *
+ * So the ring the ISR fills becomes the mailbox, for reads only. These shims
+ * sit under ntasi_asc_receive, which reads i2a_control, then i2a_recv0, then
+ * i2a_recv1, in that order and nowhere else. recv0 pops; recv1 returns the
+ * endpoint that came with the popped payload. Everything above this point --
+ * the dcpep dispatch, the D589 decode, present retirement -- is untouched and
+ * still runs at PASSIVE under the runtime fast mutex.
+ *
+ * There is exactly one consumer by construction: the DPC no longer pops, and
+ * the runtime serialises its readers behind that mutex. A second popper would
+ * silently steal messages.
+ *
+ * Hardware stays authoritative whenever the ring is empty, so the boot
+ * handshake (which runs before the ISR is armed) is unchanged.
+ * ------------------------------------------------------------------------- */
+static struct asi_disp_isr_ring *AppleDisplayDcpepRing;
+static uint32_t AppleDisplayDcpepRingEndpoint;
+static BOOLEAN AppleDisplayDcpepRingEndpointValid;
+
+/* Has the granted DCP line ever delivered an interrupt of its own?
+ *
+ * Arming on the GRANT alone was wrong, and measurably so. The vector is
+ * published, the arbiter allocates it and the resource contract accepts it,
+ * yet every interrupt this machine actually takes arrives on message 0, the
+ * AGX doorbell: measured msg0=5533, msg1=0. The display ISR therefore runs
+ * only when the GPU rings, about 2.4 times a second, and handing it exclusive
+ * ownership of the mailbox throttled every DCP exchange to that rate.
+ *
+ * So arm on EVIDENCE. Until the line delivers, the PASSIVE reader keeps the
+ * FIFO and the driver behaves exactly as it did before any of this, which is
+ * the configuration known to work. The moment a real delivery is observed the
+ * ISR takes over and the reader becomes a pure ring consumer. */
+static volatile LONG AppleDisplayDcpepRingDelivered;
+
+VOID AppleDisplayDcpepRingAttach(struct asi_disp_isr_ring *Ring)
+{
+    AppleDisplayDcpepRingEndpointValid = FALSE;
+    if (Ring == NULL)
+        (VOID)InterlockedExchange(&AppleDisplayDcpepRingDelivered, 0);
+    /* Publish last: the endpoint latch must be reset before any reader can
+     * observe an armed ring. */
+    KeMemoryBarrier();
+    AppleDisplayDcpepRing = Ring;
+}
+
+VOID AppleDisplayDcpepRingObserveDelivery(VOID)
+{
+    (VOID)InterlockedExchange(&AppleDisplayDcpepRingDelivered, 1);
+}
+
+BOOLEAN AppleDisplayDcpepRingIsArmed(VOID)
+{
+    /* Armed whenever the ring exists. It must NOT wait to observe a delivery
+     * on a distinct message number.
+     *
+     * 0.1.736 gated arming on seeing an interrupt with MessageNumber != 0, on
+     * the theory that msg1=0 across 141,771 interrupts proved the DCP line
+     * never fired. That reading was wrong. MessageNumber only distinguishes
+     * MSI vectors; for LINE-based interrupts dxgkrnl reports 0 for every line,
+     * so msg1=0 says nothing about whether the DCP line fires -- it says
+     * dxgkrnl cannot tell us which line did. The gate could therefore never
+     * open, and the interrupt path has been dead ever since.
+     *
+     * Nothing needed enabling on the hardware side either: Asahi's ASC mailbox
+     * descriptor sets has_irq_controls = false, meaning this mailbox has no
+     * mailbox-level interrupt enable at all and the line is controlled purely
+     * at the AIC, which dxgkrnl already connected from the granted resource.
+     *
+     * Draining is safe regardless of which line woke the ISR, because the ISR
+     * checks the FIFO before taking anything: an interrupt that was not ours
+     * finds it empty and claims nothing. That is exactly Asahi's shape -- the
+     * IRQ handler drains the mailbox and hands the messages to a worker. */
+    return AppleDisplayDcpepRing != NULL ? TRUE : FALSE;
+}
+
 static uint32_t AppleDisplayAscMailboxRead32(void *Opaque, uint32_t Offset)
 {
     PAPPLE_DISPLAY_RTKIT_PLATFORM Platform = Opaque;
 
+    if (Offset == NTASI_ASC_MBOX_I2A_CONTROL &&
+        AppleDisplayDcpepRingIsArmed()) {
+        /* Armed means ring-ONLY, never a peek at hardware.
+         *
+         * Consulting the FIFO here is what wedged the display: the reader saw
+         * not-empty, the ISR took that very message into the ring before the
+         * reader got to recv0, and the reader then popped a FIFO that had just
+         * been emptied. Two consumers on one FIFO cannot be made safe by
+         * ordering, only by there being one consumer. While armed that is the
+         * ISR, and this side is a pure ring reader. */
+        return asi_disp_isr_ring_empty(AppleDisplayDcpepRing)
+                   ? NTASI_ASC_MBOX_CONTROL_EMPTY
+                   : 0;
+    }
     if (!AppleDisplayRangeValid(Platform->MailboxRegisterLength, Offset,
                                 sizeof(ULONG))) {
         return NTASI_ASC_MBOX_CONTROL_EMPTY;
@@ -88,6 +187,30 @@ static uint64_t AppleDisplayAscMailboxRead64(void *Opaque, uint32_t Offset)
 {
     PAPPLE_DISPLAY_RTKIT_PLATFORM Platform = Opaque;
 
+    if (Offset == NTASI_ASC_MBOX_I2A_RECV0 &&
+        AppleDisplayDcpepRingIsArmed()) {
+        struct asi_disp_isr_message Message;
+
+        if (!asi_disp_isr_ring_pop(AppleDisplayDcpepRing, &Message)) {
+            /* Cannot happen: control reported not-empty and this reader is
+             * the only popper. Return 0 rather than fall through to a FIFO
+             * this side does not own while armed. */
+            return 0;
+        }
+        AppleDisplayDcpepRingEndpoint = Message.endpoint;
+        AppleDisplayDcpepRingEndpointValid = TRUE;
+        return Message.payload;
+    }
+    if (Offset == NTASI_ASC_MBOX_I2A_RECV1 &&
+        AppleDisplayDcpepRingIsArmed()) {
+        /* Paired with the recv0 pop immediately above; consumed once. */
+        uint32_t endpoint = AppleDisplayDcpepRingEndpointValid
+                                ? AppleDisplayDcpepRingEndpoint
+                                : 0u;
+
+        AppleDisplayDcpepRingEndpointValid = FALSE;
+        return endpoint;
+    }
     if (!AppleDisplayRangeValid(Platform->MailboxRegisterLength, Offset,
                                 sizeof(ULONG64))) {
         return 0;
@@ -523,6 +646,89 @@ static const struct asi_dcp_iboot_runtime_ops AppleDisplayIbootOps = {
  * steady-state swap wait keeps its tick-sleep behaviour byte for byte.
  */
 #define APPLE_DISPLAY_IOMFB_SPIN_STALL_US 10u
+/* Backstop interval once the DCP interrupt is the primary wake. Long enough
+ * that the timer stops dominating the wait, short enough that a missed wake
+ * costs well under one 16.7 ms frame. */
+#define APPLE_DISPLAY_DCPEP_ARMED_BACKSTOP_US 2000u
+
+/* Sub-tick wait state for the DCPEP pump, kept at file scope on purpose.
+ *
+ * It cannot live in APPLE_DISPLAY_RTKIT_PLATFORM: that struct is embedded in
+ * AGXW_ADAPTER ahead of every crash-decoder anchor, and AppleAgxWddm.h states
+ * the rule plainly, that fields are appended at the tail and anchors remain
+ * unmoved. Growing the platform would move all of them.
+ *
+ * One instance is correct here because there is exactly one DCP display
+ * complex on this part: ASI_DISP_DCP_INTERRUPT_COUNT is 5, one DART fault line
+ * and four mailbox lines, and the driver constructs one platform for it. The
+ * timer is created on first use and destroyed by the platform release. */
+/* The IRQL contract is one named helper per question, never a raw
+ * KeGetCurrentIrql() at a decision site. The pump asks a different question
+ * from the transport ceiling: it needs exactly PASSIVE_LEVEL, because
+ * KeWaitForSingleObject on a timer event is a PASSIVE-only wait, whereas
+ * AppleDisplayRtkitPlatformIrqlTooHigh answers "above APC_LEVEL" for helpers
+ * that legitimately run under the runtime fast mutex. */
+static BOOLEAN AppleDisplayDcpepPumpIrqlCanWait(VOID)
+{
+    return KeGetCurrentIrql() == PASSIVE_LEVEL;
+}
+
+static PEX_TIMER AppleDisplayDcpepPumpTimer;
+static KEVENT AppleDisplayDcpepPumpEvent;
+static volatile LONG AppleDisplayDcpepPumpTimerState;
+
+static VOID AppleDisplayDcpepPumpTimerCallback(
+    PEX_TIMER Timer, PVOID Context)
+{
+    UNREFERENCED_PARAMETER(Timer);
+    UNREFERENCED_PARAMETER(Context);
+    (VOID)KeSetEvent(&AppleDisplayDcpepPumpEvent, IO_NO_INCREMENT, FALSE);
+}
+
+/* 0 = never tried, 1 = creating, 2 = ready, 3 = unavailable. */
+static BOOLEAN AppleDisplayDcpepPumpTimerReady(VOID)
+{
+    LONG state = InterlockedCompareExchange(
+        &AppleDisplayDcpepPumpTimerState, 1, 0);
+
+    if (state == 2)
+        return TRUE;
+    if (state != 0)
+        return FALSE;
+    KeInitializeEvent(&AppleDisplayDcpepPumpEvent, SynchronizationEvent,
+                      FALSE);
+    AppleDisplayDcpepPumpTimer = ExAllocateTimer(
+        AppleDisplayDcpepPumpTimerCallback, NULL,
+        EX_TIMER_HIGH_RESOLUTION);
+    (VOID)InterlockedExchange(
+        &AppleDisplayDcpepPumpTimerState,
+        AppleDisplayDcpepPumpTimer != NULL ? 2 : 3);
+    return AppleDisplayDcpepPumpTimer != NULL;
+}
+
+/* Called from the DPC after the ISR has pushed. A pump parked on the timer
+ * event wakes immediately instead of serving out its sleep, which is the whole
+ * point of having the interrupt. Harmless when no pump is waiting: the event
+ * is a synchronization event and the next wait consumes the signal. */
+VOID AppleDisplayDcpepPumpWake(VOID)
+{
+    if (InterlockedCompareExchange(
+            &AppleDisplayDcpepPumpTimerState, 0, 0) != 2)
+        return;
+    (VOID)KeSetEvent(&AppleDisplayDcpepPumpEvent, IO_NO_INCREMENT, FALSE);
+}
+
+VOID AppleDisplayDcpepPumpTimerTeardown(VOID)
+{
+    if (InterlockedCompareExchange(
+            &AppleDisplayDcpepPumpTimerState, 3, 2) != 2)
+        return;
+    if (AppleDisplayDcpepPumpTimer != NULL) {
+        /* Cancel and wait: the callback touches file-scope state. */
+        (VOID)ExDeleteTimer(AppleDisplayDcpepPumpTimer, TRUE, TRUE, NULL);
+        AppleDisplayDcpepPumpTimer = NULL;
+    }
+}
 
 static int AppleDisplayDcpepPump(void *Opaque)
 {
@@ -536,11 +742,57 @@ static int AppleDisplayDcpepPump(void *Opaque)
         KeStallExecutionProcessor(APPLE_DISPLAY_IOMFB_SPIN_STALL_US);
         return 0;
     }
-    Delay.QuadPart = -(LONGLONG)ASI_DCP_DCPEP_WAIT_INTERVAL_US * 10;
+    /* How long to sleep before looking again, and what may cut it short.
+     *
+     * KeDelayExecutionThread cannot sleep for less than the system timer
+     * granularity: it rounds up. That turned this 100 us request into a full
+     * tick, and since PresentScanout cannot return until DCP reports the swap
+     * terminal, the rounding landed directly on the frame time. Measured on
+     * 0.1.723 across 222 presents: 41.6 ms mean, 91.2 ms max, against a 16.7 ms
+     * frame period. An EX_TIMER_HIGH_RESOLUTION timer signalling an event
+     * honours the requested interval, so the loop converges on real latency.
+     *
+     * Once the DCP interrupt owns the mailbox the timer stops being the thing
+     * that ends the wait and becomes a backstop, because the display DPC
+     * signals this event the instant the ISR has pushed. Polling every 100 us
+     * then buys nothing and costs a great deal: an A408 acknowledgement
+     * measured at ~40 ms is about 400 arm-and-wait cycles per present, all of
+     * them finding nothing. The backstop stretches to 2 ms while armed, which
+     * is still well inside a 16.7 ms frame if a wake is ever missed.
+     *
+     * PASSIVE_LEVEL only, which every caller of this pump already is. */
+    Delay.QuadPart =
+        -(LONGLONG)(AppleDisplayDcpepRingIsArmed()
+                        ? APPLE_DISPLAY_DCPEP_ARMED_BACKSTOP_US
+                        : ASI_DCP_DCPEP_WAIT_INTERVAL_US) * 10;
+    if (AppleDisplayDcpepPumpIrqlCanWait() &&
+        AppleDisplayDcpepPumpTimerReady()) {
+        /* Deliberately NOT cleared first.
+         *
+         * The event is a synchronization event, so a wait consumes exactly one
+         * signal and re-arms it. Clearing here would discard a signal the DPC
+         * raised while this thread was busy processing the previous message,
+         * and that is a lost wake, not a spurious one: the message is already
+         * in the ring and nothing will signal again for it. At worst a stale
+         * signal costs one extra trip round the poll loop, which is free. */
+        if (ExSetTimer(AppleDisplayDcpepPumpTimer, Delay.QuadPart, 0,
+                       NULL)) {
+            /* Already queued: cancel and fall through rather than wait on a
+             * completion that belongs to an earlier request. */
+            (VOID)ExCancelTimer(AppleDisplayDcpepPumpTimer, NULL);
+        } else {
+            (VOID)KeWaitForSingleObject(
+                &AppleDisplayDcpepPumpEvent, Executive, KernelMode, FALSE,
+                NULL);
+            (VOID)ExCancelTimer(AppleDisplayDcpepPumpTimer, NULL);
+            return 0;
+        }
+    }
     return NT_SUCCESS(KeDelayExecutionThread(KernelMode, FALSE, &Delay))
                ? 0
                : -1;
 }
+
 
 static uint64_t AppleDisplayDcpepNowUs(void *Opaque)
 {
@@ -593,71 +845,15 @@ static uint64_t AppleDisplayNowNs(void)
 
 static NTSTATUS AppleDisplayDcpepRuntimeStatus(int CoreStatus);
 
-/*
- * Shipping J414s firmware currently has no published DCP interrupt
- * resources, so D589 can arrive after A408's synchronous ACK with nobody to
- * drain endpoint 0x37.  Wait here, on the existing PASSIVE display worker and
- * under its DcpRuntimeLock serialization, until this exact swap is terminal.
- * Eight frames is long enough to cover normal presentation jitter while
- * remaining far below dxgkrnl's watchdog.  A missing completion becomes an
- * explicit uncertain transaction instead of silently occupying the one
- * outstanding-present slot forever.
+/* The blocking D589 wait is deliberately gone.
+ *
+ * It polled at 100 us until the swap reached a terminal state, costing a whole
+ * frame per present waiting for work DCP already owned. Completion is a
+ * DCP-initiated callback; with the interrupt path armed it arrives through the
+ * ISR ring and the PASSIVE ring worker instead. Asahi has no equivalent wait:
+ * dcp_swap_submit takes a callback and the swap completes from the receive
+ * path, never from the submitter.
  */
-static NTSTATUS AppleDisplayAwaitPollingSwap(
-    PAPPLE_DISPLAY_RTKIT_PLATFORM Platform, uint32_t SwapId)
-{
-    enum asi_disp_swap_outcome Outcome;
-    enum asi_disp_swap_abandon_reason Reason;
-    uint64_t DeadlineNs;
-    uint64_t StartNs;
-    uint64_t NowNs;
-    int CoreStatus;
-
-    if (Platform == NULL || SwapId == 0 ||
-        Platform->Swap.frame_period_ns == 0 ||
-        Platform->Swap.frame_period_ns >
-            UINT64_MAX / APPLE_DISPLAY_POLLING_SWAP_DEADLINE_FRAMES) {
-        return STATUS_INVALID_PARAMETER;
-    }
-    DeadlineNs = Platform->Swap.frame_period_ns *
-                 APPLE_DISPLAY_POLLING_SWAP_DEADLINE_FRAMES;
-    StartNs = AppleDisplayNowNs();
-    for (;;) {
-        if (asi_disp_swap_outcome(&Platform->Swap, SwapId, &Outcome,
-                                  &Reason) != ASI_DISP_SWAP_OK) {
-            return STATUS_DEVICE_PROTOCOL_ERROR;
-        }
-        if (Outcome == ASI_DISP_SWAP_OUTCOME_COMPLETED)
-            return STATUS_SUCCESS;
-        if (Outcome == ASI_DISP_SWAP_OUTCOME_ABANDONED)
-            return STATUS_DEVICE_PROTOCOL_ERROR;
-        if (Outcome == ASI_DISP_SWAP_OUTCOME_UNCERTAIN)
-            return STATUS_IO_TIMEOUT;
-
-        CoreStatus = asi_dcp_dcpep_runtime_poll(&Platform->Dcpep);
-        if (CoreStatus < 0)
-            return AppleDisplayDcpepRuntimeStatus(CoreStatus);
-
-        if (asi_disp_swap_outcome(&Platform->Swap, SwapId, &Outcome,
-                                  &Reason) != ASI_DISP_SWAP_OK) {
-            return STATUS_DEVICE_PROTOCOL_ERROR;
-        }
-        if (Outcome == ASI_DISP_SWAP_OUTCOME_COMPLETED)
-            return STATUS_SUCCESS;
-        if (Outcome == ASI_DISP_SWAP_OUTCOME_ABANDONED)
-            return STATUS_DEVICE_PROTOCOL_ERROR;
-
-        NowNs = AppleDisplayNowNs();
-        if (NowNs < StartNs || NowNs - StartNs >= DeadlineNs) {
-            (void)asi_disp_swap_expire(&Platform->Swap, NowNs, DeadlineNs);
-            return STATUS_IO_TIMEOUT;
-        }
-        if (CoreStatus == ASI_DCP_DCPEP_RUNTIME_NO_MESSAGE &&
-            AppleDisplayDcpepPump(Platform) != 0) {
-            return STATUS_IO_DEVICE_ERROR;
-        }
-    }
-}
 
 /* ---- IOMFB AP-client platform glue ----
  *
@@ -1399,6 +1595,321 @@ static NTSTATUS AppleDisplayDcpepRuntimeStatus(int CoreStatus)
     }
 }
 
+/* Where a present's 39 ms actually goes.
+ *
+ * PresentScanout measures 39.37 ms mean over 105 presents, max 75.38 ms, which
+ * alone caps the desktop at 25 fps -- and because the cursor has no hardware
+ * plane (SetPointerShape returns STATUS_NOT_SUPPORTED) every cursor move needs
+ * a full present too, so this is the cursor lag as well.
+ *
+ * A present is two synchronous DCPEP round trips, swap_start then the A408
+ * swap_submit, and ~20 ms each is implausible for a mailbox RPC: macOS drives
+ * 120 Hz through this same coprocessor. Either DCP really is that slow to
+ * answer, or our wait is adding the time. Those have completely different
+ * fixes, and guessing between them has already cost several boots tonight.
+ *
+ * File scope rather than platform fields: APPLE_DISPLAY_RTKIT_PLATFORM is
+ * embedded in AGXW_ADAPTER ahead of every crash-decoder anchor, so growing it
+ * moves all of them. One DCP complex, one set of counters. */
+volatile LONG64 AppleDisplaySwapStartFailures;
+volatile LONG AppleDisplaySwapStartFailReason;
+volatile LONG64 AppleDisplaySwapStartTicks;
+volatile LONG64 AppleDisplaySwapStartCount;
+volatile LONG64 AppleDisplaySwapStartMax;
+volatile LONG64 AppleDisplaySwapSubmitTicks;
+volatile LONG64 AppleDisplaySwapSubmitCount;
+volatile LONG64 AppleDisplaySwapSubmitMax;
+volatile LONG64 AppleDisplayPresentLockTicks;
+volatile LONG64 AppleDisplayPresentLockCount;
+volatile LONG64 AppleDisplayPresentLockMax;
+volatile LONG64 AppleDisplayPresentDrainTicks;
+volatile LONG64 AppleDisplayPresentDrainCount;
+volatile LONG64 AppleDisplayPresentDrainMax;
+
+VOID AppleDisplayAccountSwapPhase(
+    volatile LONG64 *Ticks, volatile LONG64 *Count, volatile LONG64 *Max,
+    LONG64 Start)
+{
+    LONG64 elapsed = KeQueryPerformanceCounter(NULL).QuadPart - Start;
+
+    if (elapsed < 0)
+        return;
+    (VOID)InterlockedExchangeAdd64(Ticks, elapsed);
+    (VOID)InterlockedIncrement64(Count);
+    for (;;) {
+        LONG64 seen = InterlockedCompareExchange64(Max, 0, 0);
+
+        if (elapsed <= seen ||
+            InterlockedCompareExchange64(Max, elapsed, seen) == seen)
+            break;
+    }
+}
+
+static BOOLEAN AppleDisplayRtkitPlatformSwapCompleted(
+    PAPPLE_DISPLAY_RTKIT_PLATFORM Platform, uint32_t SwapId);
+static VOID AppleDisplayRtkitPlatformAcceptSurface(
+    PAPPLE_DISPLAY_RTKIT_PLATFORM Platform, uint64_t SurfaceToken,
+    uint64_t DeviceAddress, uint32_t Stride, uint32_t Width,
+    uint32_t Height);
+static VOID AppleDisplayRtkitPlatformNotifySwap(
+    PAPPLE_DISPLAY_RTKIT_PLATFORM Platform,
+    const struct asi_disp_swap_event *Event);
+
+/* A407's payload is built straight into the serialized channel.
+ *
+ * A push cannot borrow a caller buffer: the caller returns before the packet is
+ * acknowledged, so anything on its stack is gone. Building in place is the same
+ * shape AppleDisplayRtkitPlatformBuildSwapSubmit already uses for A408. */
+static int AppleDisplayRtkitPlatformBuildSwapStart(
+    void *opaque, uint8_t *input, uint32_t input_length)
+{
+    UNREFERENCED_PARAMETER(opaque);
+    if (input == NULL ||
+        input_length != ASI_DCPEP_SWAP_START_V13_5_INPUT_SIZE)
+        return -1;
+    return asi_dcpep_swap_start_v13_5_pack(0, input) == ASI_DCPEP_OK ? 0 : -1;
+}
+
+static int AppleDisplayRtkitPlatformBuildSwapSubmit(
+    void *opaque, uint8_t *input, uint32_t input_length);
+static int AppleDisplayRtkitPlatformBuildSwapStart(
+    void *opaque, uint8_t *input, uint32_t input_length);
+static void AppleDisplaySwapSubmitDone(void *cookie, int status,
+                                       const uint8_t *output,
+                                       uint32_t output_len);
+
+/* Swap identity: the miniport's token versus DCP's id.
+ *
+ * A407 is pushed, so DCP's swap id -- which lives in A407's REPLY -- does not
+ * exist yet when PresentScanout has to return one. The display assigns a
+ * monotonic token, returns that, and translates back at the single point where
+ * a completion is reported. Nothing outside this file sees DCP's id.
+ *
+ * One pair suffices: the runtime permits a single outstanding call and the
+ * miniport arms a single pending present, so two swaps cannot be in flight. */
+static volatile LONG AppleDisplaySwapTokenNext;
+static uint32_t AppleDisplaySwapTokenActive;
+static uint32_t AppleDisplaySwapTokenDcpId;
+
+uint32_t AppleDisplaySwapTokenForDcpId(uint32_t DcpSwapId)
+{
+    if (AppleDisplaySwapTokenActive != 0u &&
+        AppleDisplaySwapTokenDcpId == DcpSwapId)
+        return AppleDisplaySwapTokenActive;
+    return DcpSwapId;
+}
+
+/* A408 swap_submit is PUSHED, and every consumer of its reply moved here.
+ *
+ * That last clause is the whole lesson of 0.1.761, which pushed A408 and left
+ * the reply parse at the call site. A blocking call has filled the response
+ * buffer by the time it returns; a push has not, because the ACK is what fills
+ * it. Parsing it immediately read an empty buffer, the swap was never accepted,
+ * and every frame stopped.
+ *
+ * So the verdict is decided here instead: the response parse, the uncertain and
+ * abandoned paths, and the AcceptSurface that follows a good submit. That is
+ * exactly Asahi's shape -- dcp_swap_submit takes a callback and the callback
+ * decides, rather than the submitter waiting to find out.
+ *
+ * One context is enough: the runtime permits a single outstanding call, so
+ * there can never be two swaps in submit at once. File scope because the
+ * platform is embedded in AGXW_ADAPTER ahead of every crash-decoder anchor. */
+struct AppleDisplaySwapSubmitContext {
+    PAPPLE_DISPLAY_RTKIT_PLATFORM Platform;
+    uint64_t SurfaceToken;
+    uint64_t DeviceAddress;
+    uint32_t SwapId;
+    uint32_t Stride;
+    uint32_t Width;
+    uint32_t Height;
+    /* Carried across the A407 completion so it can build and push A408
+     * without the caller, which has already returned. */
+    uint32_t EffectiveRefreshHz;
+    uint8_t A407Response[ASI_DCPEP_SWAP_START_V13_5_OUTPUT_SIZE];
+    uint8_t A408Response[ASI_DCPEP_SWAP_SUBMIT_V13_5_OUTPUT_SIZE];
+    struct asi_dcpep_swap_submit_v13_5 Config;
+};
+
+static struct AppleDisplaySwapSubmitContext AppleDisplaySwapSubmitCtx;
+
+/* A407 swap_start completion: everything the caller used to do after it.
+ *
+ * A407's reply carries DCP's swap id, so pushing it moves the entire remainder
+ * of the transaction here -- finishing the config that needs the id, validating
+ * it, reserving the swap, and pushing A408. That is the same rule 0.1.761 broke
+ * and 0.1.768 fixed for A408: a push cannot be separated from the consumers of
+ * its reply.
+ *
+ * Blocking on A407 cost 11.76 ms of a 12.01 ms present, which is essentially
+ * the entire present now that A408 and the D589 wait are gone. Asahi pushes
+ * this one too: dcp_swap_start takes a callback and dcp_swap_started continues
+ * the chain from inside it. */
+/* A407 failed, so no swap will ever complete -- but PresentScanout already
+ * returned this token and the miniport armed a pending present against it.
+ *
+ * Simply clearing the token and returning strands that present forever. Only
+ * one present may be outstanding, so the slot is never released and every
+ * queued flip stalls behind it. Measured on 0.1.770 with a frozen desktop:
+ * DISPLAY_FLIP generation=0x12 dequeued=0x0a completed=0x09, presents=10/10,
+ * completions=9 -- DWM had eight flips queued that the driver would never
+ * dequeue. This is 0.1.757's stranding bug in a new shape.
+ *
+ * The A408 reject path reaches a terminal state through
+ * asi_disp_swap_abandoned_event, but that needs a RESERVED swap and every
+ * failure here happens before the reservation exists. So the terminal event is
+ * synthesized for the token itself. AppleDisplaySwapTokenForDcpId passes an
+ * unmapped id through unchanged, which is exactly what is wanted: the miniport
+ * sees the token it was given, marks the present abandoned, and frees the slot.
+ *
+ * Reason is recorded because all three failures were previously silent, which
+ * is why a frozen desktop carried no counter naming its cause. */
+static void AppleDisplaySwapStartFailed(
+    PAPPLE_DISPLAY_RTKIT_PLATFORM Platform, uint32_t Reason)
+{
+    struct asi_disp_swap_event Event;
+    uint32_t Token = AppleDisplaySwapTokenActive;
+
+    (void)InterlockedIncrement64(&AppleDisplaySwapStartFailures);
+    (void)InterlockedExchange(&AppleDisplaySwapStartFailReason, (LONG)Reason);
+    AppleDisplaySwapTokenActive = 0u;
+    AppleDisplaySwapTokenDcpId = 0u;
+    if (Platform == NULL || Token == 0u)
+        return;
+    RtlZeroMemory(&Event, sizeof(Event));
+    Event.swap_id = Token;
+    Event.outcome = ASI_DISP_SWAP_OUTCOME_ABANDONED;
+    Event.reason = ASI_DISP_SWAP_ABANDON_REJECTED;
+    AppleDisplayRtkitPlatformNotifySwap(Platform, &Event);
+}
+
+static void AppleDisplaySwapStartDone(void *cookie, int status,
+                                      const uint8_t *output,
+                                      uint32_t output_len)
+{
+    struct AppleDisplaySwapSubmitContext *ctx = cookie;
+    PAPPLE_DISPLAY_RTKIT_PLATFORM Platform;
+    uint32_t SwapId = 0;
+    uint32_t Ret = 0;
+    int SwapStatus;
+    int CoreStatus;
+
+    if (ctx == NULL || ctx->Platform == NULL)
+        return;
+    Platform = ctx->Platform;
+
+    if (status != ASI_DCP_DCPEP_RUNTIME_OK || output == NULL ||
+        output_len < ASI_DCPEP_SWAP_START_V13_5_OUTPUT_SIZE ||
+        asi_dcpep_swap_start_v13_5_response_parse(
+            output, output_len, &SwapId, &Ret) != ASI_DCPEP_OK ||
+        Ret != 0) {
+        /* No swap was started, so there is nothing to reserve, submit or
+         * complete. The token stays unmapped and the present it belongs to is
+         * retired by the miniport's own deadline rather than waiting forever
+         * on an id that does not exist. */
+        AppleDisplaySwapStartFailed(Platform,
+                                    APPLE_DISPLAY_SWAP_START_FAIL_REPLY);
+        return;
+    }
+    Platform->SwapId = SwapId;
+    ctx->SwapId = SwapId;
+    /* Bind DCP's id to the token PresentScanout already returned, so the
+     * completion the miniport eventually sees names the swap it asked for. */
+    AppleDisplaySwapTokenDcpId = SwapId;
+
+    ctx->Config.swap_id = SwapId;
+    if (asi_dcpep_swap_submit_v13_5_validate(&ctx->Config) != ASI_DCPEP_OK) {
+        AppleDisplaySwapStartFailed(Platform,
+                                    APPLE_DISPLAY_SWAP_START_FAIL_VALIDATE);
+        return;
+    }
+    SwapStatus = asi_disp_swap_reserve(
+        &Platform->Swap, SwapId, ctx->SurfaceToken, AppleDisplayNowNs());
+    if (SwapStatus != ASI_DISP_SWAP_OK) {
+        AppleDisplaySwapStartFailed(Platform,
+                                    APPLE_DISPLAY_SWAP_START_FAIL_RESERVE);
+        return;
+    }
+    CoreStatus = asi_dcp_dcpep_runtime_push(
+        &Platform->Dcpep, "A408",
+        ASI_DCPEP_SWAP_SUBMIT_V13_5_INPUT_SIZE, sizeof(ctx->A408Response),
+        ctx->A408Response, sizeof(ctx->A408Response),
+        AppleDisplayRtkitPlatformBuildSwapSubmit, &ctx->Config,
+        AppleDisplaySwapSubmitDone, ctx);
+    if (CoreStatus != ASI_DCP_DCPEP_RUNTIME_OK) {
+        /* Nothing reached the wire, so AppleDisplaySwapSubmitDone will never
+         * run; drive the reserved swap terminal here instead. */
+        (void)asi_disp_swap_uncertain(&Platform->Swap, SwapId,
+                                      ASI_DISP_SWAP_ABANDON_DEADLINE);
+    }
+}
+
+static void AppleDisplaySwapSubmitDone(void *cookie, int status,
+                                       const uint8_t *output,
+                                       uint32_t output_len)
+{
+    struct AppleDisplaySwapSubmitContext *ctx = cookie;
+    PAPPLE_DISPLAY_RTKIT_PLATFORM Platform;
+    struct asi_disp_swap_event Event;
+    uint8_t OutBool = 0;
+    uint32_t OpaqueOut = 0;
+    uint32_t Ret = 0;
+    int SwapStatus;
+
+    if (ctx == NULL || ctx->Platform == NULL)
+        return;
+    Platform = ctx->Platform;
+
+    /* A transport failure and a malformed reply are the same verdict: the swap
+     * has no future, so drive it to a terminal state rather than leaving a
+     * present waiting for a completion that will never come. */
+    if (status != ASI_DCP_DCPEP_RUNTIME_OK || output == NULL ||
+        output_len < ASI_DCPEP_SWAP_SUBMIT_V13_5_OUTPUT_SIZE ||
+        asi_dcpep_swap_submit_v13_5_response_parse(
+            output, output_len, &OutBool, &OpaqueOut, &Ret) != ASI_DCPEP_OK) {
+        SwapStatus = asi_disp_swap_uncertain(
+            &Platform->Swap, ctx->SwapId, ASI_DISP_SWAP_ABANDON_DEADLINE);
+        /* ERR_STATE means D589 for this exact swap already landed. The
+         * physical verdict wins over a missing or broken reply. */
+        if (SwapStatus == ASI_DISP_SWAP_ERR_STATE &&
+            AppleDisplayRtkitPlatformSwapCompleted(Platform, ctx->SwapId)) {
+            AppleDisplayRtkitPlatformAcceptSurface(
+                Platform, ctx->SurfaceToken, ctx->DeviceAddress, ctx->Stride,
+                ctx->Width, ctx->Height);
+        }
+        return;
+    }
+    UNREFERENCED_PARAMETER(OutBool);
+    UNREFERENCED_PARAMETER(OpaqueOut);
+
+    /* The clear rode on a swap the firmware accepted; do not repeat it. */
+    Platform->SurfacesCleared = TRUE;
+
+    if (Ret != 0) {
+        /* Asahi: a non-zero A408 return means "we will never get a swap
+         * complete event" (iomfb_template.c:1133-1143). Reaching a terminal
+         * state here is what stops a present waiting forever. */
+        SwapStatus = asi_disp_swap_abandoned_event(
+            &Platform->Swap, ctx->SwapId, ASI_DISP_SWAP_ABANDON_REJECTED,
+            &Event);
+        if (SwapStatus == ASI_DISP_SWAP_OK)
+            AppleDisplayRtkitPlatformNotifySwap(Platform, &Event);
+        if (SwapStatus == ASI_DISP_SWAP_ERR_STATE &&
+            AppleDisplayRtkitPlatformSwapCompleted(Platform, ctx->SwapId)) {
+            AppleDisplayRtkitPlatformAcceptSurface(
+                Platform, ctx->SurfaceToken, ctx->DeviceAddress, ctx->Stride,
+                ctx->Width, ctx->Height);
+        }
+        return;
+    }
+    if (asi_disp_swap_accept(&Platform->Swap, ctx->SwapId) !=
+        ASI_DISP_SWAP_OK)
+        return;
+    AppleDisplayRtkitPlatformAcceptSurface(
+        Platform, ctx->SurfaceToken, ctx->DeviceAddress, ctx->Stride,
+        ctx->Width, ctx->Height);
+}
+
 static NTSTATUS AppleDisplayDcpepSwapStart(
     PAPPLE_DISPLAY_RTKIT_PLATFORM Platform, uint32_t *OutSwapId)
 {
@@ -1726,13 +2237,12 @@ static NTSTATUS AppleDisplayRtkitPlatformPublishSurfaceTransaction(
      * client for DCP to complete the swap to.  Presenting over dcpep without
      * the latter is what produced submitted=N completed=0 on every build. */
     if (Platform->DcpepReady && Platform->IomfbClientOpen) {
-        uint8_t Response[ASI_DCPEP_SWAP_SUBMIT_V13_5_OUTPUT_SIZE];
-        struct asi_dcpep_swap_submit_v13_5 Config;
-        struct asi_disp_swap_event Event;
-        uint8_t OutBool;
+        /* No Response or Config locals here any more: both live in
+         * AppleDisplaySwapSubmitCtx so they outlive the pushes that fill them.
+         * A stack buffer would be freed before either ACK landed and the
+         * completions would parse dead memory. */
         uint32_t EffectiveRefreshHz;
-        uint32_t OpaqueOut;
-        uint32_t Ret;
+        PAPPLE_DISPLAY_PLATFORM_CURSOR_CONTEXT Cursor;
         int CoreStatus;
 
         if (asi_disp_j414s_refresh_from_selected_fps(
@@ -1740,132 +2250,97 @@ static NTSTATUS AppleDisplayRtkitPlatformPublishSurfaceTransaction(
                 &EffectiveRefreshHz) != ASI_DISP_OK) {
             return STATUS_GRAPHICS_INVALID_FREQUENCY;
         }
-        /* A407 is per present.  Reusing the boot-time id makes a late verdict
-         * indistinguishable from a new transaction. */
-        Status = AppleDisplayDcpepSwapStart(Platform, &SwapId);
-        if (!NT_SUCCESS(Status))
-            return Status;
-        RtlZeroMemory(&Config, sizeof(Config));
-        Config.swap_id = SwapId;
-        Config.surface_id = 3u;
-        Config.surface_slot = ASI_DCPEP_SWAP_PRIMARY_SLOT;
-        Config.clear_surfaces = !Platform->SurfacesCleared;
-        Config.surface_iova = DeviceAddress;
-        Config.width = Width;
-        Config.height = Height;
-        Config.stride = Stride;
-        Config.use_timestamps = asi_dcpep_j414s_uses_timestamps(
-            Width, Height, EffectiveRefreshHz);
-        Config.timestamp = Config.use_timestamps
-                               ? (uint64_t)EffectiveRefreshHz
-                               : 0u;
-        Config.use_backlight = true;
-        Config.backlight_dac = Platform->BrightnessDac;
-        Config.backlight_power = ASI_DCPEP_BACKLIGHT_POWER_ON;
-        PAPPLE_DISPLAY_PLATFORM_CURSOR_CONTEXT Cursor =
-            AppleDisplayPlatformCursorFor(Platform);
+        /* PUSH A407 and RETURN. Everything that depends on its reply -- the
+         * swap id, the rest of the config, validation, the reservation and the
+         * A408 push -- lives in AppleDisplaySwapStartDone, because a push
+         * cannot be separated from the consumers of its reply. That rule cost
+         * 0.1.761 every frame and is the whole reason this chain is shaped
+         * like Asahi's dcp_swap_start -> dcp_swap_started.
+         *
+         * Blocking here cost 11.76 ms of a 12.01 ms present: with A408 pushed
+         * and the D589 wait gone, A407 IS the present.
+         *
+         * The miniport needs a swap id NOW, and DCP's does not exist yet, so it
+         * gets a monotonic token instead. AppleDisplaySwapTokenForDcpId
+         * translates back when a completion is reported, keeping the interface
+         * contract that swap_id is "the value present_scanout returned". */
+        AppleDisplaySwapSubmitCtx.Platform = Platform;
+        AppleDisplaySwapSubmitCtx.SurfaceToken = SurfaceToken;
+        AppleDisplaySwapSubmitCtx.DeviceAddress = DeviceAddress;
+        AppleDisplaySwapSubmitCtx.Stride = Stride;
+        AppleDisplaySwapSubmitCtx.Width = Width;
+        AppleDisplaySwapSubmitCtx.Height = Height;
+        AppleDisplaySwapSubmitCtx.EffectiveRefreshHz = EffectiveRefreshHz;
+        RtlZeroMemory(&AppleDisplaySwapSubmitCtx.Config,
+                      sizeof(AppleDisplaySwapSubmitCtx.Config));
+        AppleDisplaySwapSubmitCtx.Config.surface_id = 3u;
+        AppleDisplaySwapSubmitCtx.Config.surface_slot =
+            ASI_DCPEP_SWAP_PRIMARY_SLOT;
+        AppleDisplaySwapSubmitCtx.Config.clear_surfaces =
+            !Platform->SurfacesCleared;
+        AppleDisplaySwapSubmitCtx.Config.surface_iova = DeviceAddress;
+        AppleDisplaySwapSubmitCtx.Config.width = Width;
+        AppleDisplaySwapSubmitCtx.Config.height = Height;
+        AppleDisplaySwapSubmitCtx.Config.stride = Stride;
+        AppleDisplaySwapSubmitCtx.Config.use_timestamps =
+            asi_dcpep_j414s_uses_timestamps(Width, Height, EffectiveRefreshHz);
+        AppleDisplaySwapSubmitCtx.Config.timestamp =
+            AppleDisplaySwapSubmitCtx.Config.use_timestamps
+                ? (uint64_t)EffectiveRefreshHz
+                : 0u;
+        AppleDisplaySwapSubmitCtx.Config.use_backlight = true;
+        AppleDisplaySwapSubmitCtx.Config.backlight_dac = Platform->BrightnessDac;
+        AppleDisplaySwapSubmitCtx.Config.backlight_power =
+            ASI_DCPEP_BACKLIGHT_POWER_ON;
+        Cursor = AppleDisplayPlatformCursorFor(Platform);
+        AppleDisplaySwapSubmitCtx.Config.cursor_visible =
+            Cursor != NULL && Cursor->Visible != FALSE;
+        AppleDisplaySwapSubmitCtx.Config.cursor_surface_id = 4u;
+        AppleDisplaySwapSubmitCtx.Config.cursor_iova =
+            Cursor != NULL ? Cursor->Dva : 0u;
+        AppleDisplaySwapSubmitCtx.Config.cursor_width =
+            Cursor != NULL ? Cursor->Width : 0u;
+        AppleDisplaySwapSubmitCtx.Config.cursor_height =
+            Cursor != NULL ? Cursor->Height : 0u;
+        AppleDisplaySwapSubmitCtx.Config.cursor_stride =
+            Cursor != NULL ? Cursor->Stride : 0u;
+        AppleDisplaySwapSubmitCtx.Config.cursor_src_x =
+            Cursor != NULL ? Cursor->SrcX : 0u;
+        AppleDisplaySwapSubmitCtx.Config.cursor_src_y =
+            Cursor != NULL ? Cursor->SrcY : 0u;
+        AppleDisplaySwapSubmitCtx.Config.cursor_dst_x =
+            Cursor != NULL ? Cursor->DstX : 0u;
+        AppleDisplaySwapSubmitCtx.Config.cursor_dst_y =
+            Cursor != NULL ? Cursor->DstY : 0u;
+        AppleDisplaySwapSubmitCtx.Config.cursor_rect_width =
+            Cursor != NULL ? Cursor->RectWidth : 0u;
+        AppleDisplaySwapSubmitCtx.Config.cursor_rect_height =
+            Cursor != NULL ? Cursor->RectHeight : 0u;
 
-        Config.cursor_visible = Cursor != NULL && Cursor->Visible != FALSE;
-        Config.cursor_surface_id = 4u;
-        Config.cursor_iova = Cursor != NULL ? Cursor->Dva : 0u;
-        Config.cursor_width = Cursor != NULL ? Cursor->Width : 0u;
-        Config.cursor_height = Cursor != NULL ? Cursor->Height : 0u;
-        Config.cursor_stride = Cursor != NULL ? Cursor->Stride : 0u;
-        Config.cursor_src_x = Cursor != NULL ? Cursor->SrcX : 0u;
-        Config.cursor_src_y = Cursor != NULL ? Cursor->SrcY : 0u;
-        Config.cursor_dst_x = Cursor != NULL ? Cursor->DstX : 0u;
-        Config.cursor_dst_y = Cursor != NULL ? Cursor->DstY : 0u;
-        Config.cursor_rect_width = Cursor != NULL ? Cursor->RectWidth : 0u;
-        Config.cursor_rect_height = Cursor != NULL ? Cursor->RectHeight : 0u;
-        if (asi_dcpep_swap_submit_v13_5_validate(&Config) !=
-            ASI_DCPEP_OK) {
-            return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
-        }
-        SwapStatus = asi_disp_swap_reserve(
-            &Platform->Swap, SwapId, SurfaceToken, AppleDisplayNowNs());
-        if (SwapStatus != ASI_DISP_SWAP_OK)
-            return SwapStatus == ASI_DISP_SWAP_ERR_FULL
-                       ? STATUS_INSUFFICIENT_RESOURCES
-                       : STATUS_DEVICE_BUSY;
-        /* This store is deliberately before A408.  The runtime may dispatch
-         * D589 reentrantly from the call below. */
+        SwapId = (uint32_t)InterlockedIncrement(&AppleDisplaySwapTokenNext);
+        AppleDisplaySwapTokenActive = SwapId;
+        AppleDisplaySwapTokenDcpId = 0u;
         *OutSwapId = SwapId;
-        CoreStatus = asi_dcp_dcpep_runtime_call_build(
-            &Platform->Dcpep, "A408",
-            ASI_DCPEP_SWAP_SUBMIT_V13_5_INPUT_SIZE, sizeof(Response),
-            Response, sizeof(Response),
-            AppleDisplayRtkitPlatformBuildSwapSubmit, &Config);
-        if (CoreStatus == ASI_DCP_DCPEP_RUNTIME_ERR_TIMEOUT) {
-            SwapStatus = asi_disp_swap_uncertain(
-                &Platform->Swap, SwapId, ASI_DISP_SWAP_ABANDON_DEADLINE);
-            if (SwapStatus == ASI_DISP_SWAP_ERR_STATE &&
-                AppleDisplayRtkitPlatformSwapCompleted(Platform, SwapId)) {
-                AppleDisplayRtkitPlatformAcceptSurface(
-                    Platform, SurfaceToken, DeviceAddress, Stride, Width,
-                    Height);
-                return STATUS_SUCCESS;
-            }
-            return STATUS_IO_TIMEOUT;
+        {
+            LONG64 phase_start = KeQueryPerformanceCounter(NULL).QuadPart;
+
+            CoreStatus = asi_dcp_dcpep_runtime_push(
+                &Platform->Dcpep, "A407",
+                ASI_DCPEP_SWAP_START_V13_5_INPUT_SIZE,
+                sizeof(AppleDisplaySwapSubmitCtx.A407Response),
+                AppleDisplaySwapSubmitCtx.A407Response,
+                sizeof(AppleDisplaySwapSubmitCtx.A407Response),
+                AppleDisplayRtkitPlatformBuildSwapStart, NULL,
+                AppleDisplaySwapStartDone, &AppleDisplaySwapSubmitCtx);
+            AppleDisplayAccountSwapPhase(
+                &AppleDisplaySwapStartTicks, &AppleDisplaySwapStartCount,
+                &AppleDisplaySwapStartMax, phase_start);
         }
         if (CoreStatus != ASI_DCP_DCPEP_RUNTIME_OK) {
-            SwapStatus = asi_disp_swap_uncertain(
-                &Platform->Swap, SwapId, ASI_DISP_SWAP_ABANDON_DEADLINE);
-            if (SwapStatus == ASI_DISP_SWAP_ERR_STATE &&
-                AppleDisplayRtkitPlatformSwapCompleted(Platform, SwapId)) {
-                AppleDisplayRtkitPlatformAcceptSurface(
-                    Platform, SurfaceToken, DeviceAddress, Stride, Width,
-                    Height);
-                return STATUS_SUCCESS;
-            }
+            AppleDisplaySwapTokenActive = 0u;
             return STATUS_DEVICE_PROTOCOL_ERROR;
         }
-        /* The clear rode on a swap the firmware accepted; do not repeat it. */
-        Platform->SurfacesCleared = TRUE;
-        if (asi_dcpep_swap_submit_v13_5_response_parse(
-                Response, sizeof(Response), &OutBool, &OpaqueOut, &Ret) !=
-            ASI_DCPEP_OK) {
-            SwapStatus = asi_disp_swap_uncertain(
-                &Platform->Swap, SwapId, ASI_DISP_SWAP_ABANDON_DEADLINE);
-            if (SwapStatus == ASI_DISP_SWAP_ERR_STATE &&
-                AppleDisplayRtkitPlatformSwapCompleted(Platform, SwapId)) {
-                AppleDisplayRtkitPlatformAcceptSurface(
-                    Platform, SurfaceToken, DeviceAddress, Stride, Width,
-                    Height);
-                return STATUS_SUCCESS;
-            }
-            return STATUS_DEVICE_PROTOCOL_ERROR;
-        }
-        UNREFERENCED_PARAMETER(OutBool);
-        UNREFERENCED_PARAMETER(OpaqueOut);
-        if (Ret != 0) {
-            /* Asahi: a non-zero A408 return means "we'll never get a swap
-             * complete event" (iomfb_template.c:1133-1143). Reaching a
-             * terminal state here is what stops a present waiting forever. */
-            SwapStatus = asi_disp_swap_abandoned_event(
-                &Platform->Swap, SwapId, ASI_DISP_SWAP_ABANDON_REJECTED,
-                &Event);
-            if (SwapStatus == ASI_DISP_SWAP_OK)
-                AppleDisplayRtkitPlatformNotifySwap(Platform, &Event);
-            /* If D589 for this exact swap arrived inside A408, it is the
-             * physical verdict and the contradictory response cannot undo it. */
-            if (SwapStatus == ASI_DISP_SWAP_ERR_STATE) {
-                if (AppleDisplayRtkitPlatformSwapCompleted(Platform,
-                                                           SwapId)) {
-                    AppleDisplayRtkitPlatformAcceptSurface(
-                        Platform, SurfaceToken, DeviceAddress, Stride, Width,
-                        Height);
-                    return STATUS_SUCCESS;
-                }
-            }
-            return STATUS_DEVICE_PROTOCOL_ERROR;
-        }
-        if (asi_disp_swap_accept(&Platform->Swap, SwapId) !=
-            ASI_DISP_SWAP_OK) {
-            return STATUS_DEVICE_PROTOCOL_ERROR;
-        }
-        AppleDisplayRtkitPlatformAcceptSurface(
-            Platform, SurfaceToken, DeviceAddress, Stride, Width, Height);
-        return AppleDisplayAwaitPollingSwap(Platform, SwapId);
+        return STATUS_SUCCESS;
     }
 
     /* Preserve v2's iboot behavior: it has no completion contract and may
@@ -2736,6 +3211,7 @@ NTSTATUS AppleDisplayRtkitPlatformRelease(
     if (CoreStatus != ASI_DCP_RTKIT_TRANSPORT_OK) {
         return STATUS_DEVICE_BUSY;
     }
+    AppleDisplayDcpepPumpTimerTeardown();
     RtlZeroMemory(Platform, sizeof(*Platform));
     return STATUS_SUCCESS;
 }

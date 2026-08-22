@@ -50,6 +50,21 @@ require("*SystemProcessOwner = (process->Flags & 0x1u) != 0u" in PROCESS and
 require("slot->description.process_cookie" in PROCESS and
         "return STATUS_DEVICE_BUSY;" in PROCESS,
         "DestroyProcess can free a live VM process_cookie")
+require("ULONG PagingDmaContextReferences;" in HEADER and
+        "PVOID PagingDmaTwinCpuAddress;" in HEADER and
+        "PHYSICAL_ADDRESS PagingDmaTwinPhysicalAddress;" in HEADER and
+        "AgxwProcessPagingDmaContextReferenceLocked(" in PROCESS and
+        "AgxwProcessPagingDmaContextDereferenceLocked(" in PROCESS and
+        "AgxwProcessPagingDmaTwinLocked(" in PROCESS and
+        "process->PagingDmaContextReferences != 0u" in PROCESS and
+        "AgxwAllocatePagingDmaTwin(" in PROCESS and
+        "AgxwFreePagingDmaTwin(" in PROCESS,
+        "kernel paging-DMA context ownership is not process-scoped or leak-checked")
+process_twin = PROCESS[PROCESS.index("BOOLEAN AgxwProcessPagingDmaTwinLocked"):
+                          PROCESS.index("HANDLE AgxwProcessOwnerPidLocked")]
+require("process->PagingDmaContextReferences == 0u" not in process_twin and
+        "process->PagingDmaTwinCpuAddress == NULL" in process_twin,
+        "pre-CreateContext paging DMA admission still depends on callback ordering")
 destroy_process = PROCESS[PROCESS.index("NTSTATUS AgxwDestroyProcess"):
                           PROCESS.index("SIZE_T AgxwGetRootPageTableSize")]
 require("AgxwReleasePageTableShadowsForProcessLocked(" in destroy_process and
@@ -72,6 +87,19 @@ require("AgxwEnsureUserUatConfiguredLocked(Device)" in QUEUE and
         "agxw_uat_backend_context_set_root(" in KM_UAT and
         "AgxwProcessRootSnapshotLocked(" in KM_UAT,
         "queue creation does not bind a later D3DKMT device to the process root")
+ensure_start = KM_UAT.index("NTSTATUS AgxwEnsureUserUatConfiguredLocked")
+ensure_uat = KM_UAT[
+    ensure_start:
+    KM_UAT.index("static NTSTATUS AgxwUserUatStatus", ensure_start)
+]
+require("state->Configured)\n        return STATUS_SUCCESS;" not in ensure_uat and
+        "state->RootPhysicalAddress == process_root" in ensure_uat and
+        "context.root.physical_address == process_root" in ensure_uat and
+        "context.root_owned == 0u" in ensure_uat and
+        ensure_uat.index("AgxwProcessRootSnapshotLocked(") <
+        ensure_uat.index("return STATUS_SUCCESS;") <
+        ensure_uat.index("agxw_uat_backend_context_set_root("),
+        "a configured mapper can submit against a replaced process root")
 require("AgxwFindProcessUserUatStateLocked(" in KM_UAT and
         "candidate->KmdProcess != Device->KmdProcess" in KM_UAT and
         "candidate->UserUatState == NULL" in KM_UAT and
@@ -103,6 +131,22 @@ require("AgxwQueueVmHeapBlockMapAllGenerationsLocked(" in QUEUE and
         "AgxwQueueVmHeapBlockUnmapAllGenerationsLocked(" in QUEUE and
         "AgxwQueueVmHeapStateSeenBeforeLocked(" in QUEUE,
         "process-heap block changes are not mirrored once per live root generation")
+reconcile = QUEUE[
+    QUEUE.index("static NTSTATUS AgxwQueueVmHeapReconcileStateLocked(",
+                QUEUE.index("static NTSTATUS AgxwQueueVmHeapBlockUnmapAllGenerationsLocked")):
+    QUEUE.index("static NTSTATUS AgxwQueueFindProcessVmRuntimeLocked")
+]
+require("AgxwUserUatStateNeedsQueueReconcileLocked(State)" in reconcile and
+        "AgxwUserUatStateReconcilePagesLocked(" in reconcile and
+        "AgxwUserUatStateMarkQueueReconciledLocked(State);" in reconcile and
+        "block->Backing.PhysicalPages" in reconcile and
+        "block->Backing.PageCount" in reconcile,
+        "a VidMm parent replacement can leave owned queue leaves unreachable")
+require("AgxwNoteUserUatProcessPageTableMutationLocked(" in PAGING and
+        "if (Update->hProcess != NULL)" in PAGING and
+        "PageTableMutationGeneration" in KM_UAT and
+        "QueueReconciledGeneration" in KM_UAT,
+        "parent-table commits do not invalidate the queue mapping proof")
 provision = QUEUE[QUEUE.index("static NTSTATUS AgxwQueueVmHeapProvisionLocked"):
                   QUEUE.index("static NTSTATUS AgxwQueueVmHeapResolveLocked")]
 require("AgxwQueueVmHeapBlockMapAllGenerationsLocked(" in provision and
@@ -263,9 +307,9 @@ for field in (
 ):
     require(field in HEADER and f"Adapter->{field}" in CAPS,
             f"SetRoot v43 field {field} is not exported append-only")
-require("#define AGXW_PAGING_DIAGNOSTICS_VERSION 99u" in CONTRACT and
-        "sizeof(struct agxw_paging_diagnostics) == 9472" in CONTRACT and
-        "sizeof(AGXW_ADAPTER) == 0x57b08u" in HEADER and
+require("#define AGXW_PAGING_DIAGNOSTICS_VERSION 116u" in CONTRACT and
+        "sizeof(struct agxw_paging_diagnostics) == 10360" in CONTRACT and
+        "sizeof(AGXW_ADAPTER) == 0x582d0u" in HEADER and
         'printf("SET_ROOT calls=%"' in PROBE and
         '" kind=%" PRIu32 " device=%"' in PROBE and
         "diagnostics.set_root_device_flags" in PROBE,

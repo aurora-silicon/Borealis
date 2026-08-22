@@ -182,7 +182,7 @@ static void test_inventory(void)
                   0u, 0u) == AGXW_RESOURCES_OK &&
               agxw_resource_inventory_finalize(&inventory, NULL, 0) ==
                   AGXW_RESOURCES_ERR_COUNT,
-          "multiple interrupts fail closed");
+          "an unforwarded display vector fails closed");
 
     agxw_resource_inventory_init(&inventory);
     add_inventory_ranges(&inventory, ranges);
