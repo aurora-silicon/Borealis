@@ -1119,11 +1119,15 @@ static VOID AgxwDisplayResyncWorker(_In_ PVOID Context)
      * starved the critical work queue into hanging the machine; this is one
      * bounded call that services a small fixed slice and returns, on a worker
      * that already runs. */
-    if (adapter->DisplayStarted &&
-        InterlockedCompareExchange(
-            &adapter->DisplayPendingPresent.InUse, 0, 0) != 0) {
+    /* Unconditional while started, NOT gated on a pending present.
+     *
+     * DCP talks at its own rate. Gating the drain on DisplayPendingPresent
+     * meant nothing serviced the mailbox between presents, and the FIFO
+     * overflowed: measured mailbox_overflow=1 with the flip queue stalled at
+     * generation=0xc dequeued=0x4. The drain exists to keep the transport
+     * healthy, which is not the same question as whether a flip is waiting. */
+    if (adapter->DisplayStarted)
         (VOID)AppleDisplayLibraryPollSwapCompletion(&adapter->Display);
-    }
     allocation = (HANDLE)InterlockedCompareExchangePointer(
         (PVOID volatile *)&adapter->DisplayResyncAllocation, NULL, NULL);
     address.QuadPart = AgxwDisplayResyncAddress(adapter);

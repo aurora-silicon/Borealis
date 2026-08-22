@@ -6626,7 +6626,21 @@ static NTSTATUS AppleDisplayQueryScanoutCapsV3(
  * A small fixed slice, then return. It must never become the blocking wait it
  * replaced, and it must never spin: the runtime pump inside service() is what
  * paces each iteration. */
-#define APPLE_DISPLAY_SWAP_POLL_SLICE 4u
+/* Drain until the mailbox is EMPTY, not a token few messages.
+ *
+ * The blocking D589 wait that 0.1.763 removed was also the transport's pump:
+ * it serviced the mailbox continuously for a whole frame per present. Replacing
+ * it with a four-message slice starved the drain and the FIFO overflowed --
+ * measured mailbox_overflow=1, mailbox_poisoned=1, with the flip queue backed
+ * up at generation=0xc dequeued=0x4 completed=0x3 and nothing reaching the
+ * panel. A poisoned mailbox is unrecoverable for the epoch, so under-draining
+ * is far worse than over-draining.
+ *
+ * DCP talks at its own rate, not at the present rate, so the budget has to
+ * cover a burst rather than a frame's worth of swaps. This drains to empty and
+ * the cap only bounds DIRQL-free residency against a peer that never stops
+ * talking; the loop exits on the first empty poll in the normal case. */
+#define APPLE_DISPLAY_SWAP_POLL_SLICE 256u
 
 static NTSTATUS AppleDisplayPollSwapCompletionV3(_In_ PVOID Context)
 {
@@ -6637,7 +6651,10 @@ static NTSTATUS AppleDisplayPollSwapCompletionV3(_In_ PVOID Context)
         return STATUS_INVALID_PARAMETER;
     ExAcquireFastMutex(&Device->DcpRuntimeLock);
     if (!Device->Started || Device->ScanoutQuiescing ||
-        !Device->DcpPlatform.Rtkit.DcpepReady) {
+        !Device->DcpPlatform.Rtkit.DcpepReady ||
+        Device->DcpPlatform.Rtkit.Dcpep.call_pending != 0u) {
+        /* A call owns the mailbox while it waits for its own ACK; draining
+         * underneath it would steal that ACK and complete the wrong call. */
         ExReleaseFastMutex(&Device->DcpRuntimeLock);
         return STATUS_DEVICE_NOT_READY;
     }

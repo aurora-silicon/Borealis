@@ -1966,6 +1966,36 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
+; 0.1.764 makes the drain that replaced the D589 wait actually keep up.
+;
+; 0.1.763 removed the blocking wait and stopped every frame. The wait was not
+; only a wait: it was the transport's PUMP, servicing the mailbox continuously
+; for a whole frame per present. Replacing it with a four-message slice gated on
+; a pending present starved the drain and the FIFO overflowed. Measured:
+; mailbox_overflow=1, mailbox_poisoned=1, flip queue stalled at generation=0xc
+; dequeued=0x4 completed=0x3, nothing on the panel. A poisoned mailbox is
+; unrecoverable for the epoch, so under-draining is far worse than
+; over-draining.
+;
+; Two corrections, both about the same misconception -- that the drain's job is
+; tied to presents. It is not; DCP talks at its own rate.
+;
+; 1. Drain to EMPTY rather than a token few messages. The cap is now 256 and
+;    only bounds residency against a peer that never stops talking; the loop
+;    exits on the first empty poll in the normal case.
+; 2. Drain unconditionally while the display is started, not only while a
+;    present is outstanding. Nothing serviced the mailbox BETWEEN presents,
+;    which is exactly where the overflow accumulated.
+;
+; Also fixed: the drain now refuses to run while a blocking call is waiting for
+; its own ACK (call_pending != 0). Draining underneath one would steal that ACK
+; and complete the wrong call -- the same class of bug as 0.1.761, where a push
+; and its reply consumer were separated.
+;
+; The frame this all exists to save is real and still saved: a present returns
+; once the swap is submitted instead of waiting a full frame for the panel to
+; finish scanning it out.
+;
 ; 0.1.763 removes the blocking D589 wait from a present. This is the frame.
 ;
 ; A present was three serialised waits of about one 16.7 ms frame each:
@@ -2756,7 +2786,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/22/2026,0.1.763.0
+DriverVer   = 08/22/2026,0.1.764.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
