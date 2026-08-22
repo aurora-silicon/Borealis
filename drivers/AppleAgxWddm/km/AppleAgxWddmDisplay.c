@@ -94,23 +94,6 @@
  * Bounding the hold by TIME needs the worker to actually sleep for that time
  * first. Until it does, passes are the honest bound. */
 #define AGXW_DISPLAY_FIRST_FRAME_HOLD_TICKS 8u
-/* How many VSYNCS a never-written primary may hold the panel on its previous
- * frame before it is published anyway.
- *
- * This is a TIME bound, which the pass budget above never was. Holding breaks
- * the dequeue loop and the worker used to re-arm itself immediately, so eight
- * passes expired in microseconds and the panel went black almost at once --
- * that is the app-open blank. Removing the bound instead (0.1.717, held=
- * 1138296) spun until completion starved, and parking with NO bound (0.1.740,
- * held=346 forced=0) let dxgkrnl's own present timeout fire and TDR the
- * adapter: FIRMWARE_DOWN count=5, PAGING_DIAG poison=1, FLIP_PRESENT entry=2.
- *
- * So the worker parks -- it does not re-arm itself -- and the VSYNC tick
- * re-queues it once per frame. That is 60 re-evaluations a second instead of
- * a spin, and four frames is about 66 ms at 60 Hz: long enough for DWM to
- * compose real pixels into a freshly zeroed swapchain buffer, far short of
- * dxgkrnl's patience. */
-#define AGXW_DISPLAY_FIRST_FRAME_HOLD_VSYNCS 4
 
 #define AGXW_DISPLAY_MAX_OUTSTANDING_PRESENTS 1u
 #define AGXW_DISPLAY_FLIP_READY 1
@@ -1195,19 +1178,6 @@ static VOID AgxwDisplayVsyncWorker(_In_ PVOID Context)
     if (adapter == NULL)
         return;
 
-    /* Pace a parked first-frame hold.
-     *
-     * The flip worker parks a never-written primary instead of re-arming
-     * itself, so something else has to re-evaluate it. Doing that here ties
-     * the hold to real frames: one re-queue per vsync, and the tick this bumps
-     * is what eventually forces publication. Cheap, and it runs only while a
-     * park is actually outstanding. */
-    if (InterlockedCompareExchange(
-            &adapter->DisplayFirstFrameParked, 0, 0) != 0) {
-        (VOID)InterlockedIncrement(&adapter->DisplayFirstFrameParkTicks);
-        AgxwQueueDisplayFlipWorker(adapter);
-    }
-
     if (AgxwDisplayVsyncCanNotify(adapter)) {
         /* Report the interrupt type that can retire the flip actually
          * outstanding, not the richest type dxgkrnl happens to have enabled.
@@ -2218,10 +2188,6 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
 {
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
     HANDLE gpu_write_blocked_allocation = NULL;
-    /* Set when the hold is "never written, and nothing promised it content".
-     * That is a park paced by the vsync tick, not a retry: there is no write
-     * in flight to wait on, so re-arming would spin. See the exit. */
-    BOOLEAN never_written_park = FALSE;
 
     if (adapter == NULL) {
         return;
@@ -2363,26 +2329,8 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
                  * flags are recorded and carried for that work; until it
                  * exists, both cases share the pass budget. */
                 seed_candidate = TRUE;
-                if ((set_address_flags &
-                     AGXW_DISPLAY_FLIP_FLAG_CONTENT_PROMISED) == 0u &&
-                    InterlockedCompareExchange(
-                        &adapter->DisplayFirstFrameParkTicks, 0, 0) <
-                        (LONG)AGXW_DISPLAY_FIRST_FRAME_HOLD_VSYNCS) {
-                    /* Nothing promised content: hold on the vsync clock, and
-                     * PARK rather than re-arm so the wait costs frames, not a
-                     * spin. The vsync worker re-queues this and bumps the
-                     * tick; the completion finalizer and DestroyAllocation
-                     * still wake it early if real pixels land first. */
-                    gpu_write_blocked_allocation = view.Allocation;
-                    never_written_park = TRUE;
-                    (VOID)InterlockedExchange(
-                        &adapter->DisplayFirstFrameParked, 1);
-                    (VOID)InterlockedIncrement64(
-                        &adapter->DisplayFirstFrameHeldCount);
-                } else if ((set_address_flags &
-                            AGXW_DISPLAY_FLIP_FLAG_CONTENT_PROMISED) != 0u &&
-                           InterlockedIncrement(
-                               &adapter->DisplayFirstFrameHoldPasses) <=
+                if (InterlockedIncrement(
+                        &adapter->DisplayFirstFrameHoldPasses) <=
                     (LONG)AGXW_DISPLAY_FIRST_FRAME_HOLD_TICKS) {
                     gpu_write_blocked_allocation = view.Allocation;
                     (VOID)InterlockedIncrement64(
@@ -2394,15 +2342,7 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
                      * first forced publication disable the gate for the rest
                      * of the boot -- every later app open would blank again,
                      * and the counters would still look like the gate was
-                     * working.
-                     *
-                     * The vsync park state resets here too, so a later
-                     * never-written primary gets its own frames rather than
-                     * inheriting an expired clock. */
-                    (VOID)InterlockedExchange(
-                        &adapter->DisplayFirstFrameParked, 0);
-                    (VOID)InterlockedExchange(
-                        &adapter->DisplayFirstFrameParkTicks, 0);
+                     * working. */
                     (VOID)InterlockedExchange(
                         &adapter->DisplayFirstFrameHoldPasses, 0);
                     (VOID)InterlockedIncrement64(
@@ -2709,12 +2649,6 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
     KeMemoryBarrier();
     /* Close the producer race around WorkQueued: a SetAddress/DPC that
      * published while this worker was active could not queue another item. */
-    if (never_written_park) {
-        /* Parked. Re-arming here is the spin that starved completion in
-         * 0.1.715 and 0.1.717; the vsync worker re-queues this once per frame
-         * and the completion finalizer wakes it early if real pixels land. */
-        return;
-    }
     if (gpu_write_blocked_allocation != NULL) {
         BOOLEAN still_pending;
 
