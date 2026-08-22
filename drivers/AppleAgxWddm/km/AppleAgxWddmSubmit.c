@@ -5263,6 +5263,7 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
 {
     AGXW_DIRECT_FLUSH_RUN submit_flush_run;
     BOOLEAN submit_flush_run_open = FALSE;
+    NTSTATUS plan_sync_status = STATUS_SUCCESS;
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
     BOOLEAN scratch_owned = FALSE;
     struct agxw_submit_preflight *preflight = NULL;
@@ -5591,9 +5592,31 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
     if (!NT_SUCCESS(status))
         goto unlock;
     diag_stage = 1002;
-    status = AgxwSubmitSyncPlanForGpuLocked(
+    plan_sync_status = AgxwSubmitSyncPlanForGpuLocked(
         adapter, &source, &view, &preflight->plan,
         &diag_stage, &diag_plan_failure_va);
+    /* Publish the submit's staged cleans HERE, before anything can kick
+     * firmware.
+     *
+     * This is the rule the declared read set already states: no GPU work may
+     * start between staging a clean and publishing it. Publishing at the
+     * unlock label instead put the cleans AFTER the command was published and
+     * the firmware kicked, so the GPU could read pages whose maintenance had
+     * not landed. Measured on 0.1.742: PAGING_DIAG poison=1, FIRMWARE_DOWN
+     * count=5 out of the TDR in-place recovery path, device lost, and DWM back
+     * on WARP.
+     *
+     * Published on the failure path too: pages already staged were cleaned for
+     * the device by contract, and dropping them would silently discard
+     * maintenance the walk promised. */
+    {
+        NTSTATUS flush_status =
+            AgxwDirectFlushRunFinish(adapter, &submit_flush_run);
+
+        adapter->SubmitDirectFlushRun = NULL;
+        submit_flush_run_open = FALSE;
+        status = NT_SUCCESS(plan_sync_status) ? flush_status : plan_sync_status;
+    }
     if (!NT_SUCCESS(status))
         goto unlock;
     diag_stage = 1003;

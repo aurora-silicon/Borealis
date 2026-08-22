@@ -1966,6 +1966,26 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
+; 0.1.743 publishes the submit-scoped cache maintenance BEFORE the firmware is
+; kicked, which 0.1.742 got wrong and which cost the flip path.
+;
+; The declared read set already states the rule: no GPU work may start between
+; staging a clean and publishing it. 0.1.742 scoped one staged run to the whole
+; submit but published it at the unlock label, which runs AFTER the command is
+; published and the firmware kicked. The GPU could therefore read pages whose
+; cache maintenance had not landed.
+;
+; Measured on 0.1.742: PAGING_DIAG poison=1, FIRMWARE_DOWN count=5 arriving
+; through the TDR in-place recovery path, adapter lost, and DWM back on
+; D3D10Warp.dll after 0.1.738 had it on AuroraD3D11Triton. Allocations were
+; fine (CREATE_ALLOCATION_FAILURE count=0, allocations=80, shadow_bound=4356)
+; and the idle-drain fix held (DRAIN_NOT_READY streak=0), so this was purely
+; the ordering.
+;
+; The run is published as soon as the plan pass returns, still inside
+; DeviceLock and still before anything can kick firmware, on the failure path
+; too, because pages already staged were cleaned for the device by contract.
+;
 ; 0.1.742 takes the TLB shootdown storm off the submit path. Three fixes, all
 ; of them the same shape: work that was already batched somewhere was still
 ; being done one 16 KiB page at a time somewhere else.
@@ -2338,7 +2358,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/21/2026,0.1.742.0
+DriverVer   = 08/21/2026,0.1.743.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
