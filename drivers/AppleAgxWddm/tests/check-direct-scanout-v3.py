@@ -672,8 +672,8 @@ for token in (
     require(f"diagnostics.{token}" in CAPS,
             f"QueryAdapterInfo does not export {token}")
     checks += 2
-require("#define AGXW_PAGING_DIAGNOSTICS_VERSION 113u" in CONTRACT and
-        "sizeof(struct agxw_paging_diagnostics) == 10280" in CONTRACT,
+require("#define AGXW_PAGING_DIAGNOSTICS_VERSION 114u" in CONTRACT and
+        "sizeof(struct agxw_paging_diagnostics) == 10328" in CONTRACT,
         "direct-scanout bridge diagnostics do not match the current ABI")
 checks += 1
 require('printf("DISPLAY_FLIP generation=%"' in PROBE and

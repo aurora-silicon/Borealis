@@ -791,6 +791,15 @@ paging_diagnostics:
                        diagnostics.allocation_shadow_gate_high_water);
             }
             if (diagnostics.version >= 110u) {
+                printf("PRESENT_PHASE lock=%" PRIu64 "/%" PRIu64
+                       "/%" PRIu64 " drain=%" PRIu64 "/%" PRIu64
+                       "/%" PRIu64 "\n",
+                       diagnostics.display_present_lock_ticks,
+                       diagnostics.display_present_lock_count,
+                       diagnostics.display_present_lock_max_ticks,
+                       diagnostics.display_present_drain_ticks,
+                       diagnostics.display_present_drain_count,
+                       diagnostics.display_present_drain_max_ticks);
                 printf("SWAP_PHASE start=%" PRIu64 "/%" PRIu64
                        "/%" PRIu64 " submit=%" PRIu64 "/%" PRIu64
                        "/%" PRIu64 "\n",

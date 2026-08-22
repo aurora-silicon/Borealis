@@ -1141,6 +1141,24 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
         diagnostics.display_swap_submit_max_ticks =
             (uint64_t)InterlockedCompareExchange64(
                 &AppleDisplaySwapSubmitMax, 0, 0);
+        diagnostics.display_present_lock_ticks =
+            (uint64_t)InterlockedCompareExchange64(
+                &AppleDisplayPresentLockTicks, 0, 0);
+        diagnostics.display_present_lock_count =
+            (uint64_t)InterlockedCompareExchange64(
+                &AppleDisplayPresentLockCount, 0, 0);
+        diagnostics.display_present_lock_max_ticks =
+            (uint64_t)InterlockedCompareExchange64(
+                &AppleDisplayPresentLockMax, 0, 0);
+        diagnostics.display_present_drain_ticks =
+            (uint64_t)InterlockedCompareExchange64(
+                &AppleDisplayPresentDrainTicks, 0, 0);
+        diagnostics.display_present_drain_count =
+            (uint64_t)InterlockedCompareExchange64(
+                &AppleDisplayPresentDrainCount, 0, 0);
+        diagnostics.display_present_drain_max_ticks =
+            (uint64_t)InterlockedCompareExchange64(
+                &AppleDisplayPresentDrainMax, 0, 0);
         diagnostics.set_address_flags =
             (uint32_t)InterlockedCompareExchange(
                 &Adapter->SetAddressTrace.SetAddressFlags, 0, 0);

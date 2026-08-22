@@ -1966,6 +1966,18 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
+; 0.1.754 actually PUBLISHES the lock and drain timings 0.1.753 collected.
+;
+; 0.1.753 added the counters and the extern declarations but never carried them
+; out through the paging diagnostics, so the probe printed SWAP_PHASE and
+; nothing else and the boot answered nothing. Paging diagnostics go to v114 to
+; carry them.
+;
+; The question is unchanged and still open: PresentScanout is 40.49 ms mean over
+; 150 presents, swap_start is 8.72 ms and A408 swap_submit is 15.81 ms, so
+; 24.53 ms is round trips and 15.96 ms is not. One frame of latency sits either
+; in the runtime fast mutex or in the callback drain.
+;
 ; 0.1.753 brackets the two segments of a present that are NOT the DCPEP round
 ; trips, so the last unexplained frame of latency stops being a guess.
 ;
@@ -2502,7 +2514,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/21/2026,0.1.753.0
+DriverVer   = 08/21/2026,0.1.754.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

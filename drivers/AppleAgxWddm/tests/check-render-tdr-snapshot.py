@@ -26,8 +26,8 @@ def body(text: str, start_token: str, end_token: str) -> str:
 
 
 require(
-    "#define AGXW_PAGING_DIAGNOSTICS_VERSION 113u" in CONTRACT
-    and "sizeof(struct agxw_paging_diagnostics) == 10280" in CONTRACT,
+    "#define AGXW_PAGING_DIAGNOSTICS_VERSION 114u" in CONTRACT
+    and "sizeof(struct agxw_paging_diagnostics) == 10328" in CONTRACT,
     "current public ABI identity is not pinned",
 )
 require(
