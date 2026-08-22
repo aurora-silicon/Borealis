@@ -1966,6 +1966,32 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
+; 0.1.739 stops paying four physical reads per page to re-derive three
+; constants during the declared read-set sync.
+;
+; Measured on a live desktop with rendering restored: 1,589 read-set calls in
+; 48 s walking 9,909 pages each across 135 ranges, to find 2,237 shadow pages.
+; That is ~39,600 physical reads per submit, and submit cost 21.73 ms with
+; roughly half of it in this walk.
+;
+; Every page inside one L3 table resolves through the same TTBAT, L1 and L2
+; entries, because an L3 table covers everything sharing va >> L2_BIT. The walk
+; now caches that L3 base for the range. Each page still reads its own leaf, so
+; nothing is inferred, and the cache is invalidated by any change of context,
+; TTBAT base or L3 window. DeviceLock is held across the whole sync, which is
+; what makes the tables stable for its lifetime.
+;
+; Both walkers share one implementation now, so the cached path cannot drift
+; from the uncached one. The core test asserts they agree page for page and
+; that four pages in one L3 table cost 7 reads instead of 16.
+;
+; Worth recording plainly: this walk should not need to exist at all. The
+; driver programmed these mappings and already holds every allocation's PFNs;
+; re-deriving them from the page tables per page is redundant. The real fix is
+; to index the declared read set by allocation rather than by VA page, which
+; makes it O(allocations) instead of O(pages) and lets clean allocations be
+; skipped wholesale. That is a UMD/KMD contract change and is not this build.
+;
 ; 0.1.738 consumes doorbells that have no event channel to route to, instead
 ; of retaining them until the ring overflows.
 ;
@@ -2231,7 +2257,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/21/2026,0.1.738.0
+DriverVer   = 08/21/2026,0.1.739.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

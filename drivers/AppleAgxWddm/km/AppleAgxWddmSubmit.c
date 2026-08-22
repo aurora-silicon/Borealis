@@ -1756,6 +1756,7 @@ static NTSTATUS AgxwSubmitApplyShadowRangePolicyLocked(
     _Inout_opt_ PAGXW_DIRECT_FLUSH_RUN FlushRun)
 {
     const uint64_t page_mask = NTASI_AGX_UAT_PAGE_SIZE - 1u;
+    struct ntasi_agx_uat_walk_cache walk_cache;
     uint64_t first;
     uint64_t end;
     uint64_t current;
@@ -1779,14 +1780,28 @@ static NTSTATUS AgxwSubmitApplyShadowRangePolicyLocked(
          AGXW_VM_KERNEL_CARVEOUT_BASE < end))
         return STATUS_ACCESS_VIOLATION;
     first = GpuVa & ~page_mask;
+    /* One walk cache for the whole range.
+     *
+     * Every page in this range resolves through the same TTBAT, L1 and L2
+     * entries until it crosses an L3 window, so the uncached walk was paying
+     * four physical reads per page to re-derive three constants. Measured on a
+     * live desktop: 9,909 pages walked per submit across 135 ranges, so about
+     * 39,600 reads where roughly 10,000 will do.
+     *
+     * This caches the L3 table base only. Every page still reads its own leaf
+     * entry, so nothing about the result is inferred, and the cache is
+     * invalidated by any change of context, TTBAT base or L3 window. DeviceLock
+     * is held across the whole read-set sync, which is what makes the tables
+     * stable for its lifetime. */
+    RtlZeroMemory(&walk_cache, sizeof(walk_cache));
     for (current = first; current < end;) {
         uint64_t physical = 0u;
         uint64_t leaf = 0u;
         NTSTATUS status;
-        int walk_status = ntasi_agx_uat_walk(
+        int walk_status = ntasi_agx_uat_walk_cached(
             &ntasi_agx_uat_params_g13g14, Source->read64,
             Source->context, Source->ttbat_physical, Source->vm_id,
-            current, &physical, &leaf);
+            current, &walk_cache, &physical, &leaf);
 
         if (walk_status == NTASI_AGX_UAT_ERR_UNMAPPED && SkipUnmapped) {
             if (Perf != NULL) {
