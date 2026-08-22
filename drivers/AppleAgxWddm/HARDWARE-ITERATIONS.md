@@ -5,6 +5,44 @@ on hardware. Each entry identifies the tested artifact, the bounded test, and
 the observed result. A failed experiment remains here when the next version
 supersedes its implementation.
 
+## 0.1.794 - accepted: duplicate binding clears removed
+
+- Date: 2026-08-22
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole ranked package `oem348.inf`; driver `0.1.794.0` reached
+  the desktop after the required cold boot with `CM_PROB_NONE`
+- KMD SHA-256:
+  `FF9D7D6F5F9248191548C6BEBA35EF63EB9A01373D6D708EA88B1B2E2C8605C9`
+- Honeykrisp UMD SHA-256:
+  `AC95CD5800E8C28165403BCCEBF620896D8AA1C3C2677629AEB6641945240769`
+- Change: the deterministic read-only materialization pass still validates all
+  destinations, then one central clear establishes the zero-before-publication
+  contract for every submission-lifetime binding. Render and compute no longer
+  clear the same full bindings again. The queue-retained TPC remains outside
+  those arrays and is cleared only when a fresh generation is allocated.
+- Verification before deployment: the complete normal and ASan/UBSan host
+  suites, ARM64 `/O2 /W4 /WX`, packed-store and linked-stack audits, package
+  completeness, catalog coverage, and signing all passed.
+- First hardware bracket: 12 scheduled Start, Search, and Control Center cycles
+  completed in 23.040 seconds. It advanced 406 submits and 209 exact presents,
+  or 9.07 presents/s. Total submit cost was 35.526 ms/call; materialization was
+  16.428 ms/call, backing/retention 11.380 ms/call, and final synchronization
+  7.114 ms/call. All 47 new preempts completed.
+- Warm repeat: the same workload completed in 23.085 seconds. It advanced 397
+  submits and 199 exact presents, or 8.62 presents/s. Total submit cost was
+  33.856 ms/call; materialization was 15.247 ms/call, backing/retention 10.692
+  ms/call, and final synchronization 7.402 ms/call. All 40 new preempts
+  completed. One sample caught one publication in flight; the one-second
+  settled sample had all submit, poll, scheduler-terminal, and TDR queues empty.
+- Comparison: the warm repeat reduced total submit cost by 25.0% and
+  materialization by 47.4% from 0.1.793. Exact presentation rate improved by
+  40.9%. TDR, fault-report, poison, firmware-down, submit-failure, and display
+  mismatch counters stayed zero in both brackets.
+- Verdict: accept and keep the single-clear implementation. Throughput remains
+  rejected. Attribute the remaining 15.247 ms materialization cost internally,
+  then remove backing-pool failure churn and redundant final synchronization.
+- Preserved evidence: `build/gputriage/submit-qpc-794/boot1/`.
+
 ## 0.1.793 - accepted instrumentation; throughput still rejected
 
 - Date: 2026-08-22

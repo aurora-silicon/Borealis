@@ -1966,6 +1966,13 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
+; 0.1.794 clears each submission-lifetime firmware binding once. The
+; deterministic first materialization pass validates every destination, then
+; one central clear establishes Asahi's array_empty_tagged zero-before-use
+; contract before the write pass. Render and compute previously cleared the
+; same full tilemap, heap metadata, control, user, preempt, cluster, timestamp
+; and auxiliary-framebuffer ranges a second time. 0.1.793 measured those
+; duplicate writes inside the dominant materialization phase.
 ; 0.1.793 diagnostics v122 partitions SubmitCommandVirtual wall time at its
 ; actual ownership boundaries. Ten disjoint QPC phase totals identify setup,
 ; both DeviceLock waits, plan construction, backing retention, the shadow gate,
@@ -3319,7 +3326,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/22/2026,0.1.793.0
+DriverVer   = 08/22/2026,0.1.794.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

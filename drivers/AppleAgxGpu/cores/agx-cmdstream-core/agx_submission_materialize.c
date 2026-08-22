@@ -313,52 +313,18 @@ static int scene_build(
      * (low32(stats_dva) << 32) -- a wild pointer -- and reading
      * `total_page_count` out of high32(stats_dva) instead of zero. */
     put_u64le(raw + 0x3c, resources->buffer_stats_dva);
-    /* Zero-init the per-scene TVB tilemap + heapmeta/layermeta before the
-     * vertex (TA) phase writes them. Asahi allocates these per scene via
-     * array_empty_tagged (zero-initialized GPU memory). The TA firmware writes
-     * a tilemap entry only for tiles that contain geometry; empty tiles must
-     * read as zero (the empty-tile sentinel) or the fragment (3D) phase follows
-     * stale/garbage tilemap pointers into invalid TVB-heap addresses and hangs
-     * forever in WaitForIdle2 -- exactly the observed "vertex fires one stamp,
-     * fragment never fires" TIMEOUT. The KMD's TVB pool is provisioned via
-     * MmAllocatePagesForMdlEx (MmNonCached), which does NOT zero the pages, and
-     * the pool is recycled across submissions, so without this zeroing every
-     * render -- including the first -- inherits garbage/stale tile entries.
-     * heapmeta covers layermeta too (layermeta_dva = heapmeta_dva + 0x200,
-     * heapmeta_size = 0x200 + layermeta_size). The TPC buffer is NOT zeroed:
-     * it is queue-retained (agx_queue_tpc.h -- Asahi retains the current TPC
-     * allocation in BufferInner, replacing it only when a larger scene needs
-     * it), so zeroing it would destroy the retained TPC generation. preempt and
-     * cluster buffers are left to their existing provisioning for now. */
-    if (tilemap.cpu_address != 0)
-        memset((void *)tilemap.cpu_address, 0, (size_t)tilemap.size);
-    if (heapmeta.cpu_address != 0)
-        memset((void *)heapmeta.cpu_address, 0, (size_t)heapmeta.size);
-    /* Asahi zero-initializes EVERY scene allocation, not just the tilemap and
-     * heapmeta: control_word, user_buffer, preempt_buf and the cluster arrays
-     * are all array_empty_tagged (buffer.rs:562,581,655), and the TPC is
-     * array_empty_tagged at first allocation (buffer.rs:593). The KMD's VM
-     * heap recycles blocks within a boot, so any of these can carry garbage
-     * from an earlier submission. A garbage preempt buffer is read by the TA
-     * as saved preemption state to restore -- a silent, faultless wedge. The
-     * The TPC is NOT zeroed here: emit_init_buffer also fires on a slot
-     * rebind whose TPC generation is retained, and the retained contents must
-     * survive (pinned by test). The driver zeroes a TPC once, at the moment
-     * it creates a fresh generation, where "fresh" is actually knowable. */
-    if (control.cpu_address != 0)
-        memset((void *)control.cpu_address, 0, (size_t)control.size);
-    if (user.cpu_address != 0)
-        memset((void *)user.cpu_address, 0, (size_t)user.size);
-    if (preempt.cpu_address != 0)
-        memset((void *)preempt.cpu_address, 0, (size_t)preempt.size);
-    if (memory->tile_info.measured_clusters > 1) {
-        if (cluster_tilemaps.cpu_address != 0)
-            memset((void *)cluster_tilemaps.cpu_address, 0,
-                   (size_t)cluster_tilemaps.size);
-        if (cluster_meta.cpu_address != 0)
-            memset((void *)cluster_meta.cpu_address, 0,
-                   (size_t)cluster_meta.size);
-    }
+    /* materialize_ex cleared every submission-lifetime binding after the
+     * read-only validation pass and before this write pass. That single clear
+     * is the Windows equivalent of Asahi's array_empty_tagged allocation: it
+     * covers recycled tilemap, heapmeta/layermeta, control, user, preempt and
+     * cluster storage exactly once before firmware can see it. Clearing those
+     * same full ranges again here consumed the dominant measured submit phase.
+     *
+     * The queue-retained TPC is deliberately outside both binding arrays. A
+     * fresh TPC generation is cleared by its allocator; a retained generation
+     * must survive slot rebinds. The small packed scene record is still cleared
+     * with byte stores above because its unaligned fields have a separate ARM64
+     * code-generation constraint. */
     return NTASI_AGX_SUBMISSION_MATERIALIZE_OK;
 }
 
@@ -442,8 +408,6 @@ static int process_compute(
                  ntasi_agx_g14x_compute_work_validate(&config, &buffers);
     if (rc != NTASI_AGX_COMPUTE_WORK_OK)
         return NTASI_AGX_SUBMISSION_MATERIALIZE_ERR_SERIALIZER;
-    if (write)
-        memset((void *)internal_ts.cpu_address, 0, (size_t)internal_ts.size);
     rc = append_ring(state, write, out, 2, work.dva);
     if (rc != NTASI_AGX_SUBMISSION_MATERIALIZE_OK)
         return rc;
@@ -612,10 +576,6 @@ static int process_render(
                      &fragment, &fragment_buffers);
     if (rc != NTASI_AGX_RENDER_WORK_OK)
         return NTASI_AGX_SUBMISSION_MATERIALIZE_ERR_SERIALIZER;
-    if (write) {
-        memset((void *)internal_ts.cpu_address, 0, (size_t)internal_ts.size);
-        memset((void *)aux_fb.cpu_address, 0, (size_t)aux_fb.size);
-    }
     rc = append_ring(state, write, out, 1, barrier.dva);
     if (rc != NTASI_AGX_SUBMISSION_MATERIALIZE_OK)
         return rc;
@@ -846,9 +806,11 @@ int ntasi_agx_submission_materialize_ex(
         return rc;
 
     /* Every writer below was validated in the first deterministic pass.
-     * Linux's array_empty/new_default objects begin zeroed; make that
-     * contract explicit for every submission-lifetime allocation. The
-     * retained queue TPC generation is intentionally not part of vm[]. */
+     * Linux's array_empty/new_default objects begin zeroed; make that contract
+     * explicit once for every submission-lifetime allocation. All later
+     * writers consume this zeroed baseline and write only their firmware
+     * records. The retained queue TPC generation is intentionally not part of
+     * vm[] and is cleared only when a fresh generation is allocated. */
     for (uint32_t i = 0; i < bindings->global_count; i++)
         memset((void *)bindings->global[i].cpu_address, 0,
                (size_t)bindings->global[i].size);

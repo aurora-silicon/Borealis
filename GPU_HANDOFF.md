@@ -1,4 +1,4 @@
-# GPU handoff - AppleAgxWddm, as of 0.1.793 (2026-08-22)
+# GPU handoff - AppleAgxWddm, as of 0.1.794 (2026-08-22)
 
 Target: J414s (M2 Pro MacBook Pro), profile `internal-storage`, driver
 `AppleAgxWddm` on `ACPI\NTAS0024`. Unified GPU + display miniport, WDDM 2.1.
@@ -7,7 +7,52 @@ Everything below is measured on hardware unless it says otherwise. Tick values
 are the ARM generic timer at **24 MHz**, so 1 tick = 41.67 ns. Every number in
 this file has been converted for you.
 
-### Current operator state: 0.1.793 names the dominant submit costs
+### Current operator state: 0.1.794 removes duplicate binding clears
+
+0.1.794 is installed as the sole ranked `oem348.inf` package. Its KMD SHA-256
+is `FF9D7D6F5F9248191548C6BEBA35EF63EB9A01373D6D708EA88B1B2E2C8605C9`;
+the deployed Honeykrisp UMD SHA-256 is
+`AC95CD5800E8C28165403BCCEBF620896D8AA1C3C2677629AEB6641945240769`.
+It keeps the diagnostics and scheduler behavior from 0.1.793. The deterministic
+materialization validation pass is followed by one central clear of every
+submission-lifetime global and VM binding. Render and compute no longer clear
+the same tilemap, heap metadata, control, user, preempt, cluster, timestamp and
+auxiliary-framebuffer ranges again. The retained queue TPC remains outside
+those arrays and is cleared only when a fresh generation is allocated.
+
+The normal and ASan/UBSan host suites, ARM64 `/O2 /W4 /WX`, packed-store
+codegen, stack audits, package completeness, catalog coverage, and signature
+verification passed. The required cold boot reached the desktop with
+`CM_PROB_NONE`, version `0.1.794.0`, and the exact packaged KMD hash.
+
+Two identical 12-cycle Start, Search, and Control Center brackets confirmed the
+gain:
+
+- first bracket: 23.040 seconds, 406 submits, 209 exact presents, 35.526 ms
+  total submit cost, and 16.428 ms materialization cost;
+- warm repeat: 23.085 seconds, 397 submits, 199 exact presents, 33.856 ms total
+  submit cost, and 15.247 ms materialization cost.
+
+The warm repeat cuts total submit cost by 25.0% and materialization by 47.4%
+against 0.1.793. Exact panel throughput rose from 6.12 to 8.62 presents/s, a
+40.9% increase. The first bracket reached 9.07 presents/s. All 87 preempts from
+the two brackets completed. One repeat snapshot caught one publication in
+flight; one second later accepted and publishing counts, the hardware poll,
+the legacy terminal FIFO, the preempt FIFO, and the TDR fence census were all
+empty. TDR, fault-report, poison, firmware-down, submit-failure, and display
+mismatch counters stayed zero.
+
+The optimization is accepted and remains the default, but throughput is still
+rejected. Warm-state materialization is still the largest phase at 15.247
+ms/call, followed by backing and retention at 10.692 ms/call and final input
+synchronization at 7.402 ms/call. The next candidate must split the remaining
+materialization time inside the portable serializer before changing policy.
+Backing-pool failures added 130 in the warm 23.085-second bracket despite no
+new leased pages, so failed fixed-pool search remains a structural target.
+Evidence is under `build/gputriage/submit-qpc-794/boot1/` in the 0.1.794
+worktree.
+
+### 0.1.793 named the dominant submit costs
 
 0.1.793 is installed as the sole ranked `oem306.inf` package. Its KMD SHA-256
 is `D9CABB14037F2076605035C1FF7D52B920ACF83004D4ECEDCA05AD89D98F6B80`;
