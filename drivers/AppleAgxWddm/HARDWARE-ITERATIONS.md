@@ -5,7 +5,7 @@ on hardware. Each entry identifies the tested artifact, the bounded test, and
 the observed result. A failed experiment remains here when the next version
 supersedes its implementation.
 
-## 0.1.788 - accepted partial optimization: precise ownership is stable
+## 0.1.788 - accepted partial optimization; extended Search test failed
 
 - Date: 2026-08-22
 - Target: J414s, 3024x1964 at 60 Hz
@@ -46,6 +46,14 @@ supersedes its implementation.
   completed in 17.590 seconds; the complete driver-key value hash remained
   byte-identical across it, proving level-1 success traffic no longer persists
   registry records.
+- Extended stability result: a later Search dwell froze visibly and did not
+  recover after Escape. At capture, all 931 submitted presents had exact
+  completions and no flip was pending, but the GPU had entered paging,
+  completion, and mailbox poison after one failed TDR recovery at ASC firmware
+  restart stage 21 (`0xc0000483`). `FIRMWARE_DOWN` reached five and DWM faulted
+  with `0xc00001ad` in `udwm.dll` before restarting. This is not evidence of a
+  dropped scanout completion; it rejects any claim that 0.1.788 is fully
+  stable under extended shell use.
 - Verdict: keep 0.1.788 as the default forward path. It fixes 0.1.787's
   correctness regression and materially improves shell cadence, but 7.38 Hz
   is not the 60 Hz goal. The next iteration must replace conservative internal

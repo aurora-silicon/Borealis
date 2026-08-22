@@ -7,7 +7,7 @@ Everything below is measured on hardware unless it says otherwise. Tick values
 are the ARM generic timer at **24 MHz**, so 1 tick = 41.67 ns. Every number in
 this file has been converted for you.
 
-### Current operator state: 0.1.788 is stable and faster, but not performant
+### Current operator state: 0.1.788 is faster, but not performant or stable
 
 0.1.788 is installed as the sole ranked `oem348.inf` package. Its KMD SHA-256
 is `1A5F9711DD83B20B3334CEEA4E49EC63DB10096ED4B8900A3602754F82169C76`;
@@ -19,6 +19,16 @@ The devnode is `CM_PROB_NONE`, the service is running, and the final matching
 v120 probe recorded 742 completed submits and 405 exact submitted/completed
 presents without a submit failure, poison latch, TDR, GPU fault, firmware-down
 transition, mailbox failure, or compositor fault.
+
+That bounded result did not survive extended shell use. Search opened and
+initially rendered, as did Start and Control Center, but later froze in place.
+The matched post-freeze probe had completed all 931 submitted presents exactly
+and held no pending flip, then recorded one failed TDR recovery at ASC firmware
+restart stage 21 (`0xc0000483`), paging/completion/mailbox poison, five
+firmware-down transitions, and a DWM `0xc00001ad` fault in `udwm.dll` followed
+by restart. Treat this as a retained stability defect, not a lost scanout
+completion. The performance measurements below predate the poison and remain
+valid. Evidence is `build/gputriage/precise-788/boot1/after-search-freeze.txt`.
 
 This version keeps v5's separate lifetime-retention and CPU-clean vectors, but
 closes the two correctness holes found by 0.1.787. Cached BO reuse marks an
