@@ -1966,6 +1966,32 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
+; 0.1.750 re-lands the last two reverted optimisations together, because one is
+; the ordering fix for the other and they cannot be separated.
+;
+; The shadow copy is batched: consecutive pages of one allocation are grouped
+; and copied through a SINGLE mapping. Page-at-a-time cost a map and an unmap
+; per 16 KiB, and MmUnmapReservedMapping is a multi-CPU TLB shootdown. Measured
+; live during a boot: one CPU sat in KxFlushMultipleTb <- MiFlushTbList <-
+; MmUnmapReservedMapping while every other processor idled in HalProcessorIdle,
+; starved by the shootdown traffic. At ~2,237 shadow pages a submit that was
+; ~2,237 shootdowns a submit; a 512-page batch makes it about five. The batched
+; window and its unmap protocol already existed and the shadow WRITEBACK path
+; already used them -- only this read direction was still per page.
+;
+; The direct-page cleans are scoped to the whole submit rather than restaged
+; per range, and -- this is the part 0.1.742 got wrong -- the staged run is
+; published as soon as the plan pass returns, still inside DeviceLock and still
+; before anything can kick firmware. Publishing at the unlock label put the
+; cleans AFTER the command was published and the firmware kicked, so the GPU
+; could read pages whose maintenance had not landed.
+;
+; Both are re-landed on the back of two clean single-change results: the walk
+; cache (0.1.746) and the staging removal (0.1.749) each measured FIRMWARE_DOWN
+; count=0, TDR_RECOVERY attempts=0 and FLIP_PRESENT reject=0 with DWM on
+; AuroraD3D11Triton, so neither of them was the device-creation failure the
+; whole block was reverted for.
+;
 ; 0.1.749 re-lands the second of the four reverted optimisations: the shadow
 ; copy stops bouncing every page through a staging buffer.
 ;
@@ -2381,7 +2407,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/21/2026,0.1.749.0
+DriverVer   = 08/21/2026,0.1.750.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

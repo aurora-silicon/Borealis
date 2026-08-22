@@ -1757,6 +1757,10 @@ static NTSTATUS AgxwSubmitApplyShadowRangePolicyLocked(
 {
     const uint64_t page_mask = NTASI_AGX_UAT_PAGE_SIZE - 1u;
     struct ntasi_agx_uat_walk_cache walk_cache;
+    /* Open run of consecutive shadow pages awaiting one batched copy. */
+    AGXW_ALLOCATION *run_owner = NULL;
+    SIZE_T run_first = 0u;
+    SIZE_T run_pages = 0u;
     uint64_t first;
     uint64_t end;
     uint64_t current;
@@ -1826,11 +1830,60 @@ static NTSTATUS AgxwSubmitApplyShadowRangePolicyLocked(
             return STATUS_ACCESS_DENIED;
         if (Perf != NULL)
             Perf->pages++;
-        status = Action == AGXW_SUBMIT_SHADOW_SYNC_TO_GPU
-                     ? AgxwSyncAllocationShadowPhysicalForGpuLocked(
-                           Adapter, physical)
-                     : AgxwMarkAllocationShadowPhysicalGpuDirtyLocked(
-                           Adapter, physical);
+        if (Action == AGXW_SUBMIT_SHADOW_SYNC_TO_GPU) {
+            AGXW_ALLOCATION *owner = NULL;
+            SIZE_T owner_page = 0u;
+
+            /* Group consecutive pages of one allocation and copy the group
+             * through a SINGLE mapping.
+             *
+             * Page-at-a-time was costing a map and an unmap per 16 KiB, and
+             * MmUnmapReservedMapping is a multi-CPU TLB shootdown. Measured
+             * on a live desktop, this sync touches ~2,237 shadow pages per
+             * submit, so that was ~2,237 shootdowns per submit, each IPI-ing
+             * every processor. Runs are flushed as soon as the allocation or
+             * the page index stops being consecutive, so nothing is deferred
+             * past the point the per-page path would have done it. */
+            status = AgxwLookupAllocationShadowPhysicalLocked(
+                Adapter, physical, &owner, &owner_page);
+            if (NT_SUCCESS(status)) {
+                if (run_owner == owner &&
+                    run_pages != 0u &&
+                    owner_page == run_first + run_pages) {
+                    run_pages++;
+                } else {
+                    if (run_pages != 0u) {
+                        status = AgxwSyncAllocationShadowRunForGpuLocked(
+                            Adapter, run_owner, run_first, run_pages);
+                        if (!NT_SUCCESS(status))
+                            return status;
+                    }
+                    run_owner = owner;
+                    run_first = owner_page;
+                    run_pages = 1u;
+                }
+                if (Perf != NULL)
+                    Perf->shadow_pages++;
+                if (current > UINT64_MAX - NTASI_AGX_UAT_PAGE_SIZE)
+                    return STATUS_INTEGER_OVERFLOW;
+                current += NTASI_AGX_UAT_PAGE_SIZE;
+                continue;
+            }
+            /* Not a shadow page: close any open run before classifying it. */
+            if (run_pages != 0u) {
+                NTSTATUS run_status =
+                    AgxwSyncAllocationShadowRunForGpuLocked(
+                        Adapter, run_owner, run_first, run_pages);
+
+                run_owner = NULL;
+                run_pages = 0u;
+                if (!NT_SUCCESS(run_status))
+                    return run_status;
+            }
+        } else {
+            status = AgxwMarkAllocationShadowPhysicalGpuDirtyLocked(
+                Adapter, physical);
+        }
         if (status == STATUS_NOT_FOUND) {
             if (Perf != NULL)
                 Perf->direct_pages++;
@@ -1839,6 +1892,12 @@ static NTSTATUS AgxwSubmitApplyShadowRangePolicyLocked(
              * work can start in between: DeviceLock is held across the whole
              * read-set sync and the firmware is not kicked until well after
              * it returns. */
+            /* Prefer the submit-scoped run when this caller brought none:
+             * the plan and attachment passes run inside the same submit as
+             * the declared read set, under the same DeviceLock, and cleaning
+             * one page at a time there costs a TLB shootdown per page. */
+            if (FlushRun == NULL)
+                FlushRun = Adapter->SubmitDirectFlushRun;
             if (FlushRun == NULL) {
                 status = AgxwFlushDirectPhysicalForDeviceLocked(
                     Adapter, physical & ~page_mask,
@@ -1861,6 +1920,16 @@ static NTSTATUS AgxwSubmitApplyShadowRangePolicyLocked(
         if (current > UINT64_MAX - NTASI_AGX_UAT_PAGE_SIZE)
             return STATUS_INTEGER_OVERFLOW;
         current += NTASI_AGX_UAT_PAGE_SIZE;
+    }
+    /* Flush the run the range ended on. Error paths above return without
+     * flushing on purpose: they fail the whole submit, so pages they did not
+     * sync are pages no GPU work will read. */
+    if (run_pages != 0u) {
+        NTSTATUS run_status = AgxwSyncAllocationShadowRunForGpuLocked(
+            Adapter, run_owner, run_first, run_pages);
+
+        if (!NT_SUCCESS(run_status))
+            return run_status;
     }
     return STATUS_SUCCESS;
 }
@@ -2402,6 +2471,7 @@ static NTSTATUS AgxwSubmitRetainWritebackRangeLocked(
 {
     const uint64_t page_mask = NTASI_AGX_UAT_PAGE_SIZE - 1u;
     uint64_t end;
+    struct ntasi_agx_uat_walk_cache walk_cache;
     uint64_t current;
 
     if (Adapter == NULL || Source == NULL || Backing == NULL ||
@@ -2413,15 +2483,20 @@ static NTSTATUS AgxwSubmitRetainWritebackRangeLocked(
                      AGXW_VM_KERNEL_CARVEOUT_SIZE &&
          AGXW_VM_KERNEL_CARVEOUT_BASE < end))
         return STATUS_ACCESS_VIOLATION;
+    /* Same L3 window sharing as the sync pass: without this the retain
+     * pass re-walked every page of the declared set at four physical
+     * reads each, which is the cost the sync pass had already been
+     * taught to avoid. */
+    RtlZeroMemory(&walk_cache, sizeof(walk_cache));
     current = GpuVa & ~page_mask;
     while (current < end) {
         uint64_t physical = 0u;
         uint64_t leaf = 0u;
         NTSTATUS status;
-        int walk_status = ntasi_agx_uat_walk(
+        int walk_status = ntasi_agx_uat_walk_cached(
             &ntasi_agx_uat_params_g13g14, Source->read64,
             Source->context, Source->ttbat_physical, Source->vm_id,
-            current, &physical, &leaf);
+            current, &walk_cache, &physical, &leaf);
 
         if (VisitedPages != NULL)
             (*VisitedPages)++;
@@ -2612,6 +2687,7 @@ static NTSTATUS AgxwSubmitRetainReadRangeLocked(
 {
     const uint64_t page_mask = NTASI_AGX_UAT_PAGE_SIZE - 1u;
     uint64_t end;
+    struct ntasi_agx_uat_walk_cache walk_cache;
     uint64_t current;
 
     if (Adapter == NULL || Source == NULL || Backing == NULL ||
@@ -2623,15 +2699,20 @@ static NTSTATUS AgxwSubmitRetainReadRangeLocked(
                      AGXW_VM_KERNEL_CARVEOUT_SIZE &&
          AGXW_VM_KERNEL_CARVEOUT_BASE < end))
         return STATUS_ACCESS_VIOLATION;
+    /* Same L3 window sharing as the sync pass: without this the retain
+     * pass re-walked every page of the declared set at four physical
+     * reads each, which is the cost the sync pass had already been
+     * taught to avoid. */
+    RtlZeroMemory(&walk_cache, sizeof(walk_cache));
     current = GpuVa & ~page_mask;
     while (current < end) {
         uint64_t physical = 0u;
         uint64_t leaf = 0u;
         NTSTATUS status;
-        int walk_status = ntasi_agx_uat_walk(
+        int walk_status = ntasi_agx_uat_walk_cached(
             &ntasi_agx_uat_params_g13g14, Source->read64,
             Source->context, Source->ttbat_physical, Source->vm_id,
-            current, &physical, &leaf);
+            current, &walk_cache, &physical, &leaf);
 
         if (VisitedPages != NULL)
             (*VisitedPages)++;
@@ -5180,6 +5261,9 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
     CONST HANDLE hAdapter,
     CONST DXGKARG_SUBMITCOMMANDVIRTUAL *pSubmitCommand)
 {
+    AGXW_DIRECT_FLUSH_RUN submit_flush_run;
+    BOOLEAN submit_flush_run_open = FALSE;
+    NTSTATUS plan_sync_status = STATUS_SUCCESS;
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
     BOOLEAN scratch_owned = FALSE;
     struct agxw_submit_preflight *preflight = NULL;
@@ -5496,14 +5580,43 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
         }
     }
     diag_stage = 1001;
+    /* One staged clean for the WHOLE submit, covering the declared read set
+     * and the plan/attachment passes that follow it. Without this the plan
+     * pass re-cleaned the same physical pages one at a time, at a multi-CPU
+     * TLB shootdown each. */
+    AgxwDirectFlushRunBegin(adapter, &submit_flush_run, FALSE);
+    adapter->SubmitDirectFlushRun = &submit_flush_run;
+    submit_flush_run_open = TRUE;
     status = AgxwSubmitSyncDeclaredReadSetLocked(
         adapter, &source, submit_private);
     if (!NT_SUCCESS(status))
         goto unlock;
     diag_stage = 1002;
-    status = AgxwSubmitSyncPlanForGpuLocked(
+    plan_sync_status = AgxwSubmitSyncPlanForGpuLocked(
         adapter, &source, &view, &preflight->plan,
         &diag_stage, &diag_plan_failure_va);
+    /* Publish the submit's staged cleans HERE, before anything can kick
+     * firmware.
+     *
+     * This is the rule the declared read set already states: no GPU work may
+     * start between staging a clean and publishing it. Publishing at the
+     * unlock label instead put the cleans AFTER the command was published and
+     * the firmware kicked, so the GPU could read pages whose maintenance had
+     * not landed. Measured on 0.1.742: PAGING_DIAG poison=1, FIRMWARE_DOWN
+     * count=5 out of the TDR in-place recovery path, device lost, and DWM back
+     * on WARP.
+     *
+     * Published on the failure path too: pages already staged were cleaned for
+     * the device by contract, and dropping them would silently discard
+     * maintenance the walk promised. */
+    {
+        NTSTATUS flush_status =
+            AgxwDirectFlushRunFinish(adapter, &submit_flush_run);
+
+        adapter->SubmitDirectFlushRun = NULL;
+        submit_flush_run_open = FALSE;
+        status = NT_SUCCESS(plan_sync_status) ? flush_status : plan_sync_status;
+    }
     if (!NT_SUCCESS(status))
         goto unlock;
     diag_stage = 1003;
@@ -6067,6 +6180,19 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
         }
     }
 unlock:
+    /* Publish the submit's staged cleans before anything can kick firmware.
+     * Publishing on the failure path too is deliberate: pages already staged
+     * were cleaned for the device by contract, and leaving them unpublished
+     * would silently drop maintenance the walk promised. */
+    if (submit_flush_run_open) {
+        NTSTATUS flush_status =
+            AgxwDirectFlushRunFinish(adapter, &submit_flush_run);
+
+        adapter->SubmitDirectFlushRun = NULL;
+        submit_flush_run_open = FALSE;
+        if (NT_SUCCESS(status) && !NT_SUCCESS(flush_status))
+            status = flush_status;
+    }
     if (ddi_success && queue_published && owner_published &&
         AgxwDiagnosticsCountersEnabled(adapter))
         (void)InterlockedExchange(&adapter->SubmitDiagPhase, 3);
