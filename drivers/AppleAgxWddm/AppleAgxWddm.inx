@@ -1966,6 +1966,28 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
+; 0.1.741 stops copying every shadow page twice.
+;
+; The per-submit shadow sync routed each page through one adapter-wide staging
+; buffer: source -> staging, unmap, staging -> backing. The bounce bought
+; nothing. backing->CpuAddress is a persistent kernel mapping valid for the
+; life of the allocation, so both ends can be live at once and one copy does
+; the job.
+;
+; Measured on a live desktop: 2,237 shadow pages per submit at 16 KiB each is
+; about 36 MB of real copying, and the bounce made it 72 MB. The single
+; adapter-wide staging buffer also serialised every shadow copy in the driver
+; against every other one, which this removes as a side effect.
+;
+; Cache discipline is unchanged and still ordered the same way: the alias is
+; cleaned before the read, the native 16 KiB shadow MDL is cleaned after the
+; write, and the page is marked only after the copy returns success, so nothing
+; publishes earlier than it did.
+;
+; The page-table transaction path keeps the staged gather, because it genuinely
+; needs the bytes held somewhere it can still abandon: it stages, then decides
+; whether to publish.
+;
 ; 0.1.740 makes the never-written primary hold a REAL PARK, which is the
 ; app-open blank.
 ;
@@ -2286,7 +2308,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/21/2026,0.1.740.0
+DriverVer   = 08/21/2026,0.1.741.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
