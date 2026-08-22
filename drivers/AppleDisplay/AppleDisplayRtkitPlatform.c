@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "AppleDisplayRtkitPlatform.h"
 #include "AppleDisplayDcpResourceCore.h"
+#include "AppleDisplayIsrCore.h"
 #include "AppleDisplayModeCore.h"
 
 #define APPLE_DISPLAY_RTKIT_POOL_TAG 'ktRD'
@@ -42,10 +43,57 @@ static void AppleDisplayAscCpuWrite32(void *Opaque, uint32_t Offset,
     }
 }
 
+/* ---------------------------------------------------------------------------
+ * Where inbound messages come from once the DCP interrupt is granted.
+ *
+ * The ISR owns the hardware FIFO: a level-triggered recv-not-empty line stays
+ * asserted until the FIFO drains, so the ISR has to take messages or the
+ * machine storms at DIRQL. That makes the FIFO empty by the time any
+ * PASSIVE-level reader looks at it, and the dcpep runtime is a PASSIVE reader.
+ * Left alone, every D589 swap-complete is captured by the ISR and never seen
+ * by the code that retires presents.
+ *
+ * So the ring the ISR fills becomes the mailbox, for reads only. These shims
+ * sit under ntasi_asc_receive, which reads i2a_control, then i2a_recv0, then
+ * i2a_recv1, in that order and nowhere else. recv0 pops; recv1 returns the
+ * endpoint that came with the popped payload. Everything above this point --
+ * the dcpep dispatch, the D589 decode, present retirement -- is untouched and
+ * still runs at PASSIVE under the runtime fast mutex.
+ *
+ * There is exactly one consumer by construction: the DPC no longer pops, and
+ * the runtime serialises its readers behind that mutex. A second popper would
+ * silently steal messages.
+ *
+ * Hardware stays authoritative whenever the ring is empty, so the boot
+ * handshake (which runs before the ISR is armed) is unchanged.
+ * ------------------------------------------------------------------------- */
+static struct asi_disp_isr_ring *AppleDisplayDcpepRing;
+static uint32_t AppleDisplayDcpepRingEndpoint;
+static BOOLEAN AppleDisplayDcpepRingEndpointValid;
+
+VOID AppleDisplayDcpepRingAttach(struct asi_disp_isr_ring *Ring)
+{
+    AppleDisplayDcpepRing = Ring;
+    AppleDisplayDcpepRingEndpointValid = FALSE;
+}
+
+static BOOLEAN AppleDisplayDcpepRingReadable(VOID)
+{
+    return AppleDisplayDcpepRing != NULL &&
+                   !asi_disp_isr_ring_empty(AppleDisplayDcpepRing)
+               ? TRUE
+               : FALSE;
+}
+
 static uint32_t AppleDisplayAscMailboxRead32(void *Opaque, uint32_t Offset)
 {
     PAPPLE_DISPLAY_RTKIT_PLATFORM Platform = Opaque;
 
+    if (Offset == NTASI_ASC_MBOX_I2A_CONTROL &&
+        AppleDisplayDcpepRingReadable()) {
+        /* Report NOT empty so the caller proceeds to recv0. */
+        return 0;
+    }
     if (!AppleDisplayRangeValid(Platform->MailboxRegisterLength, Offset,
                                 sizeof(ULONG))) {
         return NTASI_ASC_MBOX_CONTROL_EMPTY;
@@ -58,6 +106,22 @@ static uint64_t AppleDisplayAscMailboxRead64(void *Opaque, uint32_t Offset)
 {
     PAPPLE_DISPLAY_RTKIT_PLATFORM Platform = Opaque;
 
+    if (Offset == NTASI_ASC_MBOX_I2A_RECV0 &&
+        AppleDisplayDcpepRingReadable()) {
+        struct asi_disp_isr_message Message;
+
+        if (asi_disp_isr_ring_pop(AppleDisplayDcpepRing, &Message)) {
+            AppleDisplayDcpepRingEndpoint = Message.endpoint;
+            AppleDisplayDcpepRingEndpointValid = TRUE;
+            return Message.payload;
+        }
+    }
+    if (Offset == NTASI_ASC_MBOX_I2A_RECV1 &&
+        AppleDisplayDcpepRingEndpointValid) {
+        /* Paired with the recv0 pop immediately above; consumed once. */
+        AppleDisplayDcpepRingEndpointValid = FALSE;
+        return AppleDisplayDcpepRingEndpoint;
+    }
     if (!AppleDisplayRangeValid(Platform->MailboxRegisterLength, Offset,
                                 sizeof(ULONG64))) {
         return 0;
@@ -547,6 +611,18 @@ static BOOLEAN AppleDisplayDcpepPumpTimerReady(VOID)
         &AppleDisplayDcpepPumpTimerState,
         AppleDisplayDcpepPumpTimer != NULL ? 2 : 3);
     return AppleDisplayDcpepPumpTimer != NULL;
+}
+
+/* Called from the DPC after the ISR has pushed. A pump parked on the timer
+ * event wakes immediately instead of serving out its sleep, which is the whole
+ * point of having the interrupt. Harmless when no pump is waiting: the event
+ * is a synchronization event and the next wait consumes the signal. */
+VOID AppleDisplayDcpepPumpWake(VOID)
+{
+    if (InterlockedCompareExchange(
+            &AppleDisplayDcpepPumpTimerState, 0, 0) != 2)
+        return;
+    (VOID)KeSetEvent(&AppleDisplayDcpepPumpEvent, IO_NO_INCREMENT, FALSE);
 }
 
 VOID AppleDisplayDcpepPumpTimerTeardown(VOID)

@@ -363,3 +363,13 @@ void AppleDisplayRtkitTimingProbeRead(uint32_t *HighestFps16_16,
                                       uint32_t *NativeMatchFps16_16);
 
 #endif
+
+/* Wake a pump parked on the sub-tick timer event. Called from the display DPC
+ * once the ISR has pushed, so a granted interrupt actually shortens the wait
+ * instead of the pump serving out a sleep it no longer needs. */
+VOID AppleDisplayDcpepPumpWake(VOID);
+
+/* Make the ISR ring the source of inbound mailbox reads. NULL restores direct
+ * hardware reads, which is the no-interrupt-grant path. */
+struct asi_disp_isr_ring;
+VOID AppleDisplayDcpepRingAttach(struct asi_disp_isr_ring *Ring);

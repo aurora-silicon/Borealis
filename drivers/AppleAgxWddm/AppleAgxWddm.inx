@@ -1966,6 +1966,31 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
+; 0.1.730 makes the granted DCP interrupt actually retire presents. Once
+; 0.1.729 got the vector accepted, the display went black, and the reason was
+; already written in the DPC's own comment: the ISR took messages off the
+; mailbox FIFO and the DPC popped them, counted them and threw them away. The
+; D589 swap-complete a present depends on for retirement was therefore being
+; consumed and discarded. Measured: completion_source=DCPEP_D589, presents=2,
+; completions=0, DISPLAY_FLIP status=STATUS_IO_TIMEOUT.
+;
+; The ISR has to drain, because recv-not-empty is level triggered and stays
+; asserted until the FIFO empties. So the ISR stays the producer and the ring
+; it fills becomes the mailbox for reads: the PASSIVE dcpep reader takes its
+; messages from the ring, and the decode path the polled source already proved
+; runs unchanged under the runtime fast mutex. The DPC stops popping entirely,
+; because a second consumer on a single-reader ring silently steals messages;
+; its job is now to wake the pump, which is what makes the interrupt shorten
+; the wait instead of the pump serving out a sleep.
+;
+; The ISR also checks for ring space BEFORE popping the FIFO. Dropping a
+; captured message is not survivable: one lost D589 is one present that can
+; never complete. Leaving it in the FIFO keeps the line asserted and the HAL
+; re-enters once the reader catches up.
+;
+; With no interrupt granted, nothing changes: the ring is not attached and
+; reads go straight to hardware as before.
+;
 ; 0.1.729 matches DCP interrupt vectors the way they actually arrive. The
 ; validator compared them against the raw ACPI GSIVs {911,932,933,934,935},
 ; but they come from the TRANSLATED resource list. Measured on this machine:
@@ -2036,7 +2061,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/21/2026,0.1.729.0
+DriverVer   = 08/21/2026,0.1.730.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

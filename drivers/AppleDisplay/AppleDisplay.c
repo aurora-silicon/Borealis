@@ -1939,6 +1939,14 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
         AppleDisplayBrightnessMarkPendingLocked(Device);
     Device->Started = TRUE;
     ExReleaseFastMutex(&Device->DcpRuntimeLock);
+    /* Publish the ring the ISR fills so the PASSIVE dcpep reader takes its
+     * messages from there rather than from a FIFO the ISR has already
+     * emptied. Attached only when interrupts were actually granted; with no
+     * grant the reader keeps going straight to hardware, unchanged. */
+    AppleDisplayDcpepRingAttach(
+        Device->DcpPlatform.InterruptsReady && !Device->DcpPlatform.PollingOnly
+            ? &Device->IsrRing
+            : NULL);
     AppleDisplayProbeSwapCompletion(Device);
     DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_INFO_LEVEL,
                "AppleDisplay: started POST framebuffer pa=%llx "
@@ -5144,6 +5152,11 @@ static NTSTATUS AppleDisplayDispatchIoRequest(
  * FALSE and this returns FALSE immediately. See
  * docs/j414s-display-driver.md SS7.
  */
+/* File scope rather than an APPLE_DISPLAY_DEVICE field: that struct is
+ * embedded in AGXW_ADAPTER ahead of every crash-decoder anchor, and one more
+ * ULONG moves all of them. One DCP complex, one counter. */
+static volatile LONG AppleDisplayIsrRingBackpressure;
+
 static BOOLEAN AppleDisplayInterruptRoutine(_In_ const PVOID MiniportDeviceContext,
                                             _In_ ULONG MessageNumber)
 {
@@ -5171,6 +5184,14 @@ static BOOLEAN AppleDisplayInterruptRoutine(_In_ const PVOID MiniportDeviceConte
         if (!AppleDisplayRtkitPlatformIsrPeek(Rtkit)) {
             break;
         }
+        /* Check for room BEFORE popping the FIFO. A captured message that
+         * does not fit would be dropped, and a dropped D589 is a present that
+         * can never retire. Leaving it in the FIFO keeps the level line
+         * asserted so the HAL re-enters after the consumer catches up. */
+        if (asi_disp_isr_ring_full(&Device->IsrRing)) {
+            (VOID)InterlockedIncrement(&AppleDisplayIsrRingBackpressure);
+            break;
+        }
         AppleDisplayRtkitPlatformIsrReceive(Rtkit, &Payload, &Endpoint);
         /* The slot must be visible before the index that publishes it. */
         (VOID)asi_disp_isr_ring_push(&Device->IsrRing, Payload, Endpoint);
@@ -5188,27 +5209,33 @@ static BOOLEAN AppleDisplayInterruptRoutine(_In_ const PVOID MiniportDeviceConte
 }
 
 /*
- * Drains what the ISR captured. Runs at DISPATCH_LEVEL, so it may not touch
- * the polling dcpep runtime -- that path takes a fast mutex and issues bounded
- * waits at PASSIVE_LEVEL. Decoding a captured message into a swap completion
- * therefore belongs here only once the runtime has a DISPATCH-safe entry
- * point; until then the DPC accounts for the traffic and leaves it, which is
- * honest and cannot deadlock. See docs/j414s-display-driver.md SS7 for what
- * still has to be proven before this path carries D589.
+ * Runs at DISPATCH_LEVEL, so it may not touch the dcpep runtime: that path
+ * takes a fast mutex and issues bounded waits at PASSIVE_LEVEL.
+ *
+ * It therefore does NOT drain the ISR ring. It used to, and that is what broke
+ * presents the moment interrupts engaged: the ISR takes messages off the
+ * mailbox FIFO, the DPC popped them, counted them and threw them away, so the
+ * D589 swap-complete that is a present's only retirement signal was consumed
+ * and discarded. Measured on 0.1.729: completion_source=DCPEP_D589,
+ * presents=2, completions=0, DISPLAY_FLIP status=STATUS_IO_TIMEOUT.
+ *
+ * The ring's consumer is the PASSIVE-level dcpep pump, which reads it through
+ * the mailbox read ops and feeds it into exactly the decode path the polled
+ * source already proved. There must be only ONE consumer: this is a
+ * single-producer single-reader ring, and two poppers would steal messages
+ * from each other. So the DPC's job here is to wake that consumer, nothing
+ * more. This is the same split Asahi uses, where the IRQ hands off to a worker
+ * rather than decoding in interrupt context.
  */
 static VOID AppleDisplayDpcRoutine(_In_ const PVOID MiniportDeviceContext)
 {
     PAPPLE_DISPLAY_DEVICE Device =
         AppleDisplayFromContext((PVOID)MiniportDeviceContext);
-    struct asi_disp_isr_message Message;
 
     if (Device == NULL) {
         return;
     }
-    while (asi_disp_isr_ring_pop(&Device->IsrRing, &Message)) {
-        Device->IsrMessagesObserved++;
-        Device->IsrLastEndpoint = Message.endpoint;
-    }
+    AppleDisplayDcpepPumpWake();
     AppleDisplayDrainPresentCallbacks(Device);
     if (!Device->EmbeddedSuppressNotifyDpc) {
         Device->DxgkInterface.DxgkCbNotifyDpc(
