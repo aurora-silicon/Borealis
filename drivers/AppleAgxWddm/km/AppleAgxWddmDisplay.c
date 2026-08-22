@@ -345,6 +345,21 @@ VOID AgxwInitializeDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
         &Adapter->DisplayScanoutCompletionAbandonedCount, 0);
     (VOID)InterlockedExchange(
         &Adapter->DisplayScanoutRetirementCount, 0);
+    (VOID)InterlockedExchange(&Adapter->DisplayOccludedStatusCount, 0);
+    (VOID)InterlockedExchange(
+        &Adapter->DisplayOccludedImmediateRetireCount, 0);
+    (VOID)InterlockedExchange(
+        &Adapter->DisplayOccludedDeferAttemptCount, 0);
+    (VOID)InterlockedExchange(
+        &Adapter->DisplayOccludedDeferSuccessCount, 0);
+    (VOID)InterlockedExchange(
+        &Adapter->DisplayOccludedDeferFailureCount, 0);
+    (VOID)InterlockedExchange(
+        &Adapter->DisplayOccludedRetryReferenceAcquiredCount, 0);
+    (VOID)InterlockedExchange(
+        &Adapter->DisplayOccludedRetryReferenceValidationReleasedCount, 0);
+    (VOID)InterlockedExchange(
+        &Adapter->DisplayOccludedRetryReferenceAcquiredTransferredCount, 0);
     (VOID)InterlockedExchange64(
         &Adapter->DisplayCompletionEnqueueSequence, 0);
     (VOID)InterlockedExchange64(
@@ -2182,30 +2197,56 @@ static BOOLEAN AgxwDisplayDeferOccludedFlip(
     _In_ PAGXW_DISPLAY_SCANOUT_SURFACE Surface)
 {
     AGXW_DISPLAY_ALLOCATION_VIEW retryView;
+    PAGXW_DISPLAY_ALLOCATION_VIEW transferView = View;
+    BOOLEAN retryReferenceAcquired = FALSE;
 
     if (Adapter == NULL || Slot == NULL || View == NULL ||
         Surface == NULL || !Surface->InUse || Surface->CleanupOnly ||
         Surface->Allocation == NULL) {
         return FALSE;
     }
+    RtlZeroMemory(&retryView, sizeof(retryView));
     if (View->Allocation == NULL) {
         if (!AgxwReferenceDisplayAllocation(
                 Adapter, Surface->Allocation, &retryView)) {
             return FALSE;
         }
-        *View = retryView;
+        if (AgxwDiagnosticsCountersEnabled(Adapter)) {
+            (VOID)InterlockedIncrement(
+                &Adapter->DisplayOccludedRetryReferenceAcquiredCount);
+        }
+        transferView = &retryView;
+        retryReferenceAcquired = TRUE;
     }
-    if (View->Allocation != Surface->Allocation ||
-        View->Size != Surface->Size || View->Width != Surface->Width ||
-        View->Height != Surface->Height || View->Format != Surface->Format ||
+    if (transferView->Allocation != Surface->Allocation ||
+        transferView->Size != Surface->Size ||
+        transferView->Width != Surface->Width ||
+        transferView->Height != Surface->Height ||
+        transferView->Format != Surface->Format ||
         PrimaryAddress.QuadPart != Surface->PrimaryAddress.QuadPart) {
+        if (retryReferenceAcquired && retryView.Allocation != NULL) {
+            AgxwDereferenceDisplayAllocation(
+                Adapter, retryView.Allocation);
+            if (AgxwDiagnosticsCountersEnabled(Adapter)) {
+                (VOID)InterlockedIncrement(
+                    &Adapter->DisplayOccludedRetryReferenceValidationReleasedCount);
+            }
+        }
         return FALSE;
     }
 
-    Slot->View = *View;
+    Slot->View = *transferView;
     Slot->PrimaryAddress = PrimaryAddress;
     Slot->Generation = Generation;
-    View->Allocation = NULL; /* transfer the one FIFO retry reference */
+    /* Transfer exactly one FIFO retry reference. This clears the worker's
+     * local owner when present, or the helper's newly acquired owner when the
+     * caller's view is empty. */
+    transferView->Allocation = NULL;
+    if (retryReferenceAcquired &&
+        AgxwDiagnosticsCountersEnabled(Adapter)) {
+        (VOID)InterlockedIncrement(
+            &Adapter->DisplayOccludedRetryReferenceAcquiredTransferredCount);
+    }
     KeMemoryBarrier();
     (VOID)InterlockedExchange(
         &Slot->Ready, AGXW_DISPLAY_FLIP_DEFERRED_OCCLUDED);
@@ -2629,13 +2670,15 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
                     status = STATUS_DEVICE_PROTOCOL_ERROR;
                     (VOID)InterlockedExchange(
                         &adapter->DisplayFlipPoisoned, 1);
-                } else if (status == STATUS_GRAPHICS_PRESENT_OCCLUDED &&
-                           AgxwDisplayDeferOccludedFlip(
-                               adapter, slot, &view, address, generation,
-                               surface)) {
+                } else if (status == STATUS_GRAPHICS_PRESENT_OCCLUDED) {
                     LONG64 completedGeneration =
                         InterlockedCompareExchange64(
                             &adapter->DisplayFlipCompletedGeneration, 0, 0);
+
+                    if (AgxwDiagnosticsCountersEnabled(adapter)) {
+                        (VOID)InterlockedIncrement(
+                            &adapter->DisplayOccludedStatusCount);
+                    }
 
                     /* SetAddress already returned SUCCESS.  While Windows
                      * intentionally keeps the child in D3, publish this one
@@ -2647,6 +2690,10 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
                      * still retry the same slot so later CDD writes are
                      * scanned directly even if no new SetAddress arrives. */
                     if (completedGeneration < (LONG64)generation) {
+                        if (AgxwDiagnosticsCountersEnabled(adapter)) {
+                            (VOID)InterlockedIncrement(
+                                &adapter->DisplayOccludedImmediateRetireCount);
+                        }
                         (VOID)InterlockedIncrement(
                             &adapter->DisplayCompatCopySkippedCount);
                         /* RETIRE the occluded flip instead of leaving the
@@ -2695,7 +2742,24 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
                          * that still has to be retried later. */
                         deferred = FALSE;
                     } else {
-                        deferred = TRUE;
+                        if (AgxwDiagnosticsCountersEnabled(adapter)) {
+                            (VOID)InterlockedIncrement(
+                                &adapter->DisplayOccludedDeferAttemptCount);
+                        }
+                        if (AgxwDisplayDeferOccludedFlip(
+                                adapter, slot, &view, address, generation,
+                                surface)) {
+                            if (AgxwDiagnosticsCountersEnabled(adapter)) {
+                                (VOID)InterlockedIncrement(
+                                    &adapter->DisplayOccludedDeferSuccessCount);
+                            }
+                            deferred = TRUE;
+                        } else {
+                            if (AgxwDiagnosticsCountersEnabled(adapter)) {
+                                (VOID)InterlockedIncrement(
+                                    &adapter->DisplayOccludedDeferFailureCount);
+                            }
+                        }
                     }
                 }
             }

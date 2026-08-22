@@ -5,6 +5,88 @@ on hardware. Each entry identifies the tested artifact, the bounded test, and
 the observed result. A failed experiment remains here when the next version
 supersedes its implementation.
 
+## 0.1.781 - rejected: Search poisoned the GPU after branch proof
+
+- Date: 2026-08-22
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole ranked package `oem346.inf`; running driver
+  `0.1.781.0`; diagnostics v117, 10392 bytes
+- KMD SHA-256:
+  `3FEE6977F7BD12CB466D3FFBE8DD974D426D9B8056349132C20B663D112837B8`
+- Userspace isolation: Triton, DXVK D3D11/DXGI, Honeykrisp, and the Vulkan ICD
+  JSON match the preserved 0.1.778 package byte-for-byte.
+- Change: keep the 0.1.780 occluded-flip ownership correction and add exact
+  counters for immediate retirement, deferred retry, and helper-acquired
+  reference disposition.
+- Cold-boot control: boot 1 lost a display completion before workload
+  (`presents=11/11`, `completions=10`) and never reached the changed branch.
+  Boot 2 started healthy at `106/106` presents and 106 completions, with source
+  visibility on and no TDR, fault, or poison.
+- Start result: 30 cycles plus one closing toggle completed with task result 0.
+  Scanout advanced to `258/258` presents and 258 completions. TDR, fault,
+  poison, and every occluded counter remained zero.
+- Search result: a Search-only interactive run entered the immediate-retire
+  branch once. The branch and reference-disposition counters balanced exactly:
+  `seen=1=immediate+defer=1+0`, `defer=0=success+failure`, and
+  `retry_ref=0=released+transferred`. This proves the changed immediate path
+  executed without transferring a retry reference.
+- Stability failure: the Search run caused one TDR attempt, two reset fault
+  reports, `poison=1`, `completion_poison=1`, five `FIRMWARE_DOWN` observations,
+  and a DWM restart. Recovery stopped at stage 21 with `0xc0000483`. There was
+  no new minidump. The run was wall-clock bounded to 120 seconds, but the
+  harness failed to report its exact completed-cycle count, so it is not a
+  throughput measurement.
+- Verdict: reject 0.1.781. The ownership branch is proved, but this build is not
+  stable. Do not run Control Center in the poisoned boot. The next isolated
+  version must add DCP-to-KMD completion and visibility instrumentation only.
+- Preserved evidence: `build/gputriage/occlusion-781/` for boot 1 and
+  `build/gputriage/ownership-781/` for boot 2.
+
+## 0.1.780 - rejected: changed ownership branch was not observable
+
+- Date: 2026-08-22
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole ranked AppleAgxWddm package; devnode `CM_PROB_NONE`;
+  running driver `0.1.780.0`
+- KMD SHA-256:
+  `E7A858DCF3D36AF627CE7A43BC6822B56548705C77DA442DE8576624A0A17425`
+- Userspace isolation: `AuroraD3D11Triton.dll`, DXVK D3D11/DXGI,
+  Honeykrisp, and the Vulkan ICD JSON match the preserved 0.1.778 package
+  byte-for-byte. The first 0.1.779 package was rejected before its workload
+  because a rebuilt Honeykrisp binary did not match that baseline.
+- Candidate fix: an immediately retired occluded flip no longer transfers its FIFO
+  allocation reference into a slot that is then cleared without a matching
+  dereference. Only a generation that truly needs a later retry transfers a
+  reference. A helper-acquired retry reference is also released when surface
+  validation fails.
+- Test: cold boot, then separate interactive scheduled tasks exercised 30
+  Start cycles, 30 Search cycles, and 30 Control Center cycles. Each task
+  completed 30/30 with `LastTaskResult=0`. A second warm 30-cycle Start run
+  separated first-use resource creation from repeat behavior. Every phase was
+  bracketed with matching v116 diagnostics, followed by a ten-second drain;
+  a 30-second idle control established background churn.
+- Smoke result: the warm Start run had `allocations 1382 -> 1374` and
+  `leased_pages 15843 -> 15843` immediately. After drain, backing leases
+  returned exactly to the pre-run value (`549 -> 549`) and leased pages fell
+  to 11487. Destruction stayed balanced for the entire boot:
+  `destroy_calls - freed = 1`, with `pending=1` unchanged. The idle control
+  changed neither live allocations nor backing-pool ownership.
+- Stability result: zero TDR recovery attempts, GPU fault reports, completion
+  poison, scanout poison, uncertain completions, abandoned flips, bugchecks,
+  or new minidumps after 120 total flyout cycles.
+- Remaining failure: this does not fix the flyout freeze. The first source-hide
+  transition left physical scanout at `presents=11/11`, `completions=10`, with
+  `source_visible=0`, while GPU submissions and DWM CPU time continued. The
+  next isolated build must instrument the source-visibility and occluded-flip
+  state machine before changing its behavior.
+- Rejection reason: `DISPLAY_SCANOUT`, `DISPLAY_FLIP`, and completion counters
+  were already stuck before the first workload and never advanced afterward.
+  The v116 record did not expose the changed occluded-retirement branch or its
+  display-allocation reference, so general allocation and backing-pool
+  stability cannot prove the fix executed. 0.1.781 adds branch-specific
+  counters and must show a nonzero changed-path count before acceptance.
+- Preserved evidence: `build/gputriage/ownership-780/`.
+
 ## 0.1.688 — rejected: recursive MSAA capability query
 
 - Date: 2026-08-21
@@ -1359,4 +1441,3 @@ stack buffer is freed before the ACK lands.
 `SWAP_PHASE submit=0/0/0` is instrumentation, not a stall: the A408 push now runs
 inside the A407 completion and no longer passes the phase counter.
 `completions=97 completed=97` is the proof it runs.
-

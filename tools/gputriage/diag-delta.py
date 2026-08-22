@@ -18,7 +18,8 @@ import sys
 # Sections that answer "how many frames reached the panel, and what stopped
 # the rest".  Everything else is available behind --all.
 FOCUS = (
-    "DISPLAY_SCANOUT", "DISPLAY_FLIP", "DISPLAY_REFRESH", "FLIP_PRESENT",
+    "DISPLAY_SCANOUT", "DISPLAY_OCCLUDED", "DISPLAY_FLIP",
+    "DISPLAY_REFRESH", "FLIP_PRESENT",
     "CDD_PRESENT", "MPO", "MPO_POLICY", "FLIP_GATE21", "BLT_FLIP",
     "SUBMIT_PERF", "SUBMIT_PERF_READ", "SUBMIT_PERF_WRITE",
     "SUBMIT_PERF_WRITE_BATCH", "SUBMIT_PERF_WRITE_AUTHORITY",

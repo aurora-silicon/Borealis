@@ -3204,6 +3204,17 @@ typedef struct _AGXW_ADAPTER {
      * surface and we declined to tell it a vblank retired nothing. */
     volatile LONG64 DisplayFlipZeroCookieRefusals;
 
+    /* Append-only v117 occluded-flip ownership census. Keep every
+     * crash-forensics offset above stable; these counters are observations. */
+    volatile LONG DisplayOccludedStatusCount;
+    volatile LONG DisplayOccludedImmediateRetireCount;
+    volatile LONG DisplayOccludedDeferAttemptCount;
+    volatile LONG DisplayOccludedDeferSuccessCount;
+    volatile LONG DisplayOccludedDeferFailureCount;
+    volatile LONG DisplayOccludedRetryReferenceAcquiredCount;
+    volatile LONG DisplayOccludedRetryReferenceValidationReleasedCount;
+    volatile LONG DisplayOccludedRetryReferenceAcquiredTransferredCount;
+
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Take the firmware down and record where. Use INSTEAD OF assigning
@@ -3323,8 +3334,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsCountersEnabled(
  * -> 0x582b0 for PresentScanout wall time;
  * -> 0x582b8 for the flip cookie validity flag;
  * -> 0x582c0 for the submit-scoped direct flush run;
- * -> 0x582d0 for the pending set-address flags and the zero-cookie refusals. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x582d0u,
+ * -> 0x582d0 for the pending set-address flags and the zero-cookie refusals;
+ * -> 0x582f0 for the v117 occluded-ownership census. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x582f0u,
                 "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, CreateAllocationFailureCount) == 0x57338u,

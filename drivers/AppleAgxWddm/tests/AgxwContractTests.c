@@ -42,10 +42,17 @@ static void test_layout(void)
     check(sizeof(struct agxw_sync) == 16, "agxw_sync is 16 bytes");
     check(sizeof(struct agxw_submit_private) == 24, "submit_private is 24 bytes");
     check(sizeof(struct agxw_escape_header) == 24, "escape_header is 24 bytes");
-    check(sizeof(struct agxw_paging_diagnostics) == 10360,
-          "paging diagnostics v116 is 10360 bytes");
-    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 116,
-          "paging diagnostics version 116");
+    check(sizeof(struct agxw_paging_diagnostics) == 10392,
+          "paging diagnostics v117 is 10392 bytes");
+    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 117,
+          "paging diagnostics version 117");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   display_occluded_status_count) == 10360,
+          "display_occluded_status_count appends v117 at +10360");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   display_occluded_retry_reference_acquired_transferred_count) ==
+              10388,
+          "occluded retry-reference census ends v117 at +10388");
     /* v108 appended the first-frame publication gate census. */
     check(offsetof(struct agxw_paging_diagnostics,
                    display_first_frame_held_count) == 10104,

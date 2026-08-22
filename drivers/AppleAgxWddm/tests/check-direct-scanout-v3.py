@@ -378,8 +378,13 @@ defer = DISPLAY[
 ]
 for token in (
     "AgxwReferenceDisplayAllocation",
+    "retryReferenceAcquired",
+    "AgxwDereferenceDisplayAllocation",
+    "DisplayOccludedRetryReferenceAcquiredCount",
+    "DisplayOccludedRetryReferenceValidationReleasedCount",
+    "DisplayOccludedRetryReferenceAcquiredTransferredCount",
     "Surface->Allocation",
-    "View->Allocation = NULL",
+    "transferView->Allocation = NULL",
     "AGXW_DISPLAY_FLIP_DEFERRED_OCCLUDED",
 ):
     require(token in defer, f"occluded ownership transfer omits {token}")
@@ -387,11 +392,42 @@ for token in (
 require("AgxwReferenceDisplayAllocation" not in worker,
         "repeated occluded retries can acquire duplicate allocation refs")
 checks += 1
-deferred_tail = worker[worker.index("AgxwDisplayDeferOccludedFlip") :]
+deferred_tail = worker[
+    worker.index("} else if (status == STATUS_GRAPHICS_PRESENT_OCCLUDED)"):
+]
 require("AgxwCopyDisplayAllocationToFrameBuffer(" not in deferred_tail and
         "DisplayCompatCopySkippedCount" in deferred_tail and
         "deferred = TRUE;" in deferred_tail,
         "occluded retry does not retain deferred state without an unfenced copy")
+checks += 1
+occluded = worker[
+    worker.index("} else if (status == STATUS_GRAPHICS_PRESENT_OCCLUDED)"):
+    worker.index("(VOID)InterlockedExchange(\n"
+                 "            &adapter->DisplayFlipLastStatus")
+]
+require(occluded.index("completedGeneration < (LONG64)generation") <
+        occluded.index("AgxwDisplayDeferOccludedFlip") and
+        occluded.index("AgxwDisplayDeferOccludedFlip") <
+        occluded.index("deferred = TRUE;"),
+        "an immediately retired occluded flip can still transfer and leak its "
+        "FIFO allocation reference")
+checks += 1
+for token in (
+    "DisplayOccludedStatusCount",
+    "DisplayOccludedImmediateRetireCount",
+    "DisplayOccludedDeferAttemptCount",
+    "DisplayOccludedDeferSuccessCount",
+    "DisplayOccludedDeferFailureCount",
+):
+    require(token in occluded, f"occluded branch census omits {token}")
+    checks += 1
+require(defer.count("AgxwDiagnosticsCountersEnabled") >= 3 and
+        occluded.count("AgxwDiagnosticsCountersEnabled") >= 4,
+        "occluded ownership observations violate the level-0 counter gate")
+checks += 1
+require(occluded.index("DisplayOccludedImmediateRetireCount") <
+        occluded.index("AgxwDisplayDeferOccludedFlip"),
+        "immediate retirement is not measurable before retry ownership")
 checks += 1
 require("deferredExit" not in worker and
         "AgxwQueueDisplayFlipWorker(adapter);" in worker and
@@ -671,18 +707,27 @@ for token in (
     "display_compatibility_copy_last_page_state",
     "display_compatibility_copy_last_source",
     "display_compatibility_copy_last_length",
+    "display_occluded_status_count",
+    "display_occluded_immediate_retire_count",
+    "display_occluded_defer_attempt_count",
+    "display_occluded_defer_success_count",
+    "display_occluded_defer_failure_count",
+    "display_occluded_retry_reference_acquired_count",
+    "display_occluded_retry_reference_validation_released_count",
+    "display_occluded_retry_reference_acquired_transferred_count",
 ):
     require(token in CONTRACT, f"public v41 diagnostics omit {token}")
     require(f"diagnostics.{token}" in CAPS,
             f"QueryAdapterInfo does not export {token}")
     checks += 2
-require("#define AGXW_PAGING_DIAGNOSTICS_VERSION 116u" in CONTRACT and
-        "sizeof(struct agxw_paging_diagnostics) == 10360" in CONTRACT,
+require("#define AGXW_PAGING_DIAGNOSTICS_VERSION 117u" in CONTRACT and
+        "sizeof(struct agxw_paging_diagnostics) == 10392" in CONTRACT,
         "direct-scanout bridge diagnostics do not match the current ABI")
 checks += 1
 require('printf("DISPLAY_FLIP generation=%"' in PROBE and
         '" get_or_map=%"' in PROBE and
         '" map_scanout=%"' in PROBE and
+        'printf("DISPLAY_OCCLUDED seen=%"' in PROBE and
         'printf("DISPLAY_COMPAT_COPY attempts=%"' in PROBE,
         "memory probe does not decode the v41/v42 display bridge")
 checks += 1

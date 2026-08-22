@@ -1966,6 +1966,30 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
+; 0.1.781 adds exact occluded-branch and retry-reference counters to the
+; ownership fix below. 0.1.780 booted and survived 120 flyout cycles, but its
+; result was rejected as proof: scanout had already stopped before the first
+; workload and the old record could not prove the changed branch executed.
+; The 0.1.779 package booted, but its hardware workload was rejected before test
+; because rebuilding the userspace bundle changed the Honeykrisp binary from
+; the exact 0.1.778 baseline. 0.1.781 carries the preserved 0.1.778 userspace
+; artifacts byte-for-byte, so only the KMD ownership fix and its observation
+; counters differ.
+; It fixes an allocation-reference leak on immediately retired occluded
+; flips. AgxwDisplayDeferOccludedFlip transferred the worker's FIFO reference
+; into the slot before deciding whether the generation needed a later retry.
+; The immediate-retirement branch then cleared the slot without dereferencing
+; it, and the local view had already surrendered ownership. Decide retirement
+; first, transfer only a true retry, and release any helper-acquired reference
+; if validation fails.
+; Hardware result: rejected. The second cold boot began balanced at 106/106
+; presents and completions. Thirty Start cycles plus one closing toggle reached
+; 258/258 without a TDR, but did not enter the changed branch. A later
+; Search-only run entered the immediate-retire branch once with all v117 local
+; ownership invariants balanced, then poisoned the GPU, reported two reset
+; faults, attempted one unsuccessful TDR recovery, and restarted DWM. The next
+; version must instrument the DCP-to-KMD completion chain without changing
+; behavior.
 ; 0.1.778 fixes 0.1.777, which HUNG AT LOGONUI.
 ;
 ; 0.1.777 refused to latch DisplayFlipDisplayedAddress when PrimaryAddress was
@@ -3166,7 +3190,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/22/2026,0.1.778.0
+DriverVer   = 08/22/2026,0.1.781.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

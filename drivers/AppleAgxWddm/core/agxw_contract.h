@@ -153,7 +153,7 @@ _Static_assert(sizeof(struct agxw_adapter_identity) == 48, "sizeof adapter_ident
  * public paging failure actionable without logging or registry I/O from the
  * paging callback. */
 #define AGXW_PAGING_DIAGNOSTICS_MAGIC   0x44504741u /* 'AGPD' */
-#define AGXW_PAGING_DIAGNOSTICS_VERSION 116u
+#define AGXW_PAGING_DIAGNOSTICS_VERSION 117u
 
 /* v96: small crash-resilient event rings for the first desktop frames.  A
  * compositor can fill several full-screen buffers before its first flip is
@@ -2276,6 +2276,19 @@ struct agxw_paging_diagnostics {
     uint32_t display_isr_gated_entries;
     uint32_t display_isr_gate_discards;
     uint32_t display_isr_gate_reserved;
+
+    /* v117: exact occluded-flip ownership branches. At a drained snapshot the
+     * retry-reference invariant is acquired == validation_released +
+     * acquired_transferred. Immediate retirements must not increment any
+     * defer or retry-reference counter. */
+    uint32_t display_occluded_status_count;
+    uint32_t display_occluded_immediate_retire_count;
+    uint32_t display_occluded_defer_attempt_count;
+    uint32_t display_occluded_defer_success_count;
+    uint32_t display_occluded_defer_failure_count;
+    uint32_t display_occluded_retry_reference_acquired_count;
+    uint32_t display_occluded_retry_reference_validation_released_count;
+    uint32_t display_occluded_retry_reference_acquired_transferred_count;
 };
 
 /* Why AgxwCreateAllocation refused at stage AGXW_CREATE_ALLOCATION_FAILURE_ENTRY
@@ -2297,7 +2310,7 @@ struct agxw_paging_diagnostics {
 #define AGXW_SUBMIT_WALK_SITE_RETAIN_WRITE   2u
 #define AGXW_SUBMIT_WALK_SITE_RETAIN_READ    3u
 
-_Static_assert(sizeof(struct agxw_paging_diagnostics) == 10360,
+_Static_assert(sizeof(struct agxw_paging_diagnostics) == 10392,
                "sizeof paging_diagnostics");
 
 /* Why an AGXW_ALLOC_ADOPT_EXISTING CreateAllocation was refused (v51

@@ -799,6 +799,28 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
         diagnostics.display_retirement_count =
             (uint32_t)InterlockedCompareExchange(
                 &Adapter->DisplayScanoutRetirementCount, 0, 0);
+        diagnostics.display_occluded_status_count =
+            AgxwDiagRead32(&Adapter->DisplayOccludedStatusCount);
+        diagnostics.display_occluded_immediate_retire_count =
+            AgxwDiagRead32(
+                &Adapter->DisplayOccludedImmediateRetireCount);
+        diagnostics.display_occluded_defer_attempt_count =
+            AgxwDiagRead32(&Adapter->DisplayOccludedDeferAttemptCount);
+        diagnostics.display_occluded_defer_success_count =
+            AgxwDiagRead32(&Adapter->DisplayOccludedDeferSuccessCount);
+        diagnostics.display_occluded_defer_failure_count =
+            AgxwDiagRead32(&Adapter->DisplayOccludedDeferFailureCount);
+        diagnostics.display_occluded_retry_reference_acquired_count =
+            AgxwDiagRead32(
+                &Adapter->DisplayOccludedRetryReferenceAcquiredCount);
+        diagnostics.display_occluded_retry_reference_validation_released_count =
+            AgxwDiagRead32(
+                &Adapter
+                     ->DisplayOccludedRetryReferenceValidationReleasedCount);
+        diagnostics.display_occluded_retry_reference_acquired_transferred_count =
+            AgxwDiagRead32(
+                &Adapter
+                     ->DisplayOccludedRetryReferenceAcquiredTransferredCount);
         diagnostics.display_refresh_hz =
             Adapter->Display.ActiveRefreshHz;
         diagnostics.display_refresh_millihz =

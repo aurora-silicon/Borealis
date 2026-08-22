@@ -1099,6 +1099,20 @@ paging_diagnostics:
                diagnostics.display_completion_completed_count,
                diagnostics.display_completion_abandoned_count,
                diagnostics.display_retirement_count);
+        printf("DISPLAY_OCCLUDED seen=%" PRIu32
+               " immediate=%" PRIu32
+               " defer=%" PRIu32 "/%" PRIu32 "/%" PRIu32
+               " retry_ref=%" PRIu32 "/%" PRIu32 "/%" PRIu32 "\n",
+               diagnostics.display_occluded_status_count,
+               diagnostics.display_occluded_immediate_retire_count,
+               diagnostics.display_occluded_defer_attempt_count,
+               diagnostics.display_occluded_defer_success_count,
+               diagnostics.display_occluded_defer_failure_count,
+               diagnostics.display_occluded_retry_reference_acquired_count,
+               diagnostics
+                   .display_occluded_retry_reference_validation_released_count,
+               diagnostics
+                   .display_occluded_retry_reference_acquired_transferred_count);
         printf("DISPLAY_FLIP generation=%" PRIu32 ":%08" PRIx32
                " dequeued=%" PRIu32 ":%08" PRIx32
                " completed=%" PRIu32 ":%08" PRIx32

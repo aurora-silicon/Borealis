@@ -1,4 +1,4 @@
-# GPU handoff — AppleAgxWddm, as of 0.1.778 (2026-08-22)
+# GPU handoff - AppleAgxWddm, as of 0.1.781 (2026-08-22)
 
 Target: J414s (M2 Pro MacBook Pro), profile `internal-storage`, driver
 `AppleAgxWddm` on `ACPI\NTAS0024`. Unified GPU + display miniport, WDDM 2.1.
@@ -6,6 +6,75 @@ Target: J414s (M2 Pro MacBook Pro), profile `internal-storage`, driver
 Everything below is measured on hardware unless it says otherwise. Tick values
 are the ARM generic timer at **24 MHz**, so 1 tick = 41.67 ns. Every number in
 this file has been converted for you.
+
+### 0.1.781 hardware result: ownership branch proved, build rejected
+
+0.1.781 keeps the 0.1.780 ownership fix and adds exact counters for every
+occluded-retirement and retry-reference branch. Its KMD SHA-256 is
+`3FEE6977F7BD12CB466D3FFBE8DD974D426D9B8056349132C20B663D112837B8`.
+The Triton, DXVK, Honeykrisp, and Vulkan ICD files match 0.1.778 byte-for-byte.
+
+The first cold boot lost one display completion before any workload:
+`presents=11/11`, `completions=10`, and every occluded counter stayed zero. The
+second cold boot was healthy at baseline: `presents=106/106`,
+`completions=106`, source visible, and no TDR, fault, or poison. Thirty Start
+cycles and one closing toggle advanced scanout to `258/258` with 258
+completions and no TDR. They did not enter the occluded helper.
+
+A subsequent Search-only interactive run entered the changed branch exactly
+once. The v117 local invariants were exact:
+`seen=1=immediate+defer=1+0`, `defer=0=success+failure`, and
+`retry_ref=0=released+transferred`. This proves the immediate-retirement fix
+executed without surrendering a retry reference.
+
+The same Search run is a stability failure. It ended with one TDR attempt,
+two reset fault reports, `poison=1`, `completion_poison=1`, five
+`FIRMWARE_DOWN` observations, and a DWM restart. Recovery stopped at stage 21
+with `0xc0000483`. The run was bounded to 120 seconds, but its harness did not
+return an exact completed-cycle count; do not use it as a throughput result.
+There was no new minidump. 0.1.781 is rejected as a driver version even though
+its immediate-retirement ownership branch is now proved.
+
+The next build must be instrumentation-only. Localize the intermittent missing
+DCP completion from raw D589 receipt through SwapCore tracking, token mapping,
+AppleDisplay delivery, KMD callback matching, and pending-slot state. Also
+record ordered source-visibility transitions. Do not change retirement,
+timeouts, queue depth, or advertised capabilities in that build. Boot-1
+evidence is under `build/gputriage/occlusion-781/`; boot-2 evidence is under
+`build/gputriage/ownership-781/`.
+
+### 0.1.780 hardware result: smoke-clean but rejected as proof
+
+0.1.780 is the first isolated build after this handoff. It fixes one proven
+allocation-reference leak in the occluded-flip path: an immediately retired
+generation can no longer surrender its FIFO reference into a slot that is then
+cleared without a dereference. The package carries the exact 0.1.778 Triton,
+DXVK, Honeykrisp, and Vulkan ICD binaries, so the KMD fix is the only runtime
+variable. A 0.1.779 package with a rebuilt Honeykrisp binary was rejected before
+workload and was not committed.
+
+Hardware smoke-tested the candidate after separate 30-cycle Start, Search, and
+Control Center workloads plus a second warm 30-cycle Start run. All four tasks
+completed normally. The warm repeat showed no gross one-per-cycle residue:
+`allocations 1382 -> 1374`, leased pages unchanged immediately, backing leases
+`549 -> 549` after drain, and `destroy_calls - freed = 1` throughout. There were
+zero TDRs, fault reports, poison events, uncertain or abandoned flips,
+bugchecks, and new dumps.
+
+Do not call the ownership fix verified from this build. Scanout had already
+stopped before the first workload, and every display/flip counter remained
+unchanged through all 120 cycles. The v116 record did not expose the immediate
+retirement branch or the display allocation's reference ownership. General
+VidMm allocation and backing-pool counters cannot substitute for that proof.
+0.1.781 adds exact branch and retry-reference counters; accept it only if the
+changed path is nonzero and the retry-reference invariant balances.
+
+The display freeze is unchanged and now has a sharper signature. The first
+source-hide transition left `source_visible=0` and physical scanout fixed at
+`presents=11/11`, `completions=10`, while DWM CPU time and GPU submissions kept
+advancing. Do not attribute that stop to surface-cache thrash: the boot used
+one scanout map. Instrument the source-visibility and occluded-generation state
+machine next. Evidence is under `build/gputriage/ownership-780/`.
 
 ---
 
@@ -387,12 +456,12 @@ Lines that actually earned their keep:
 | `SUBMIT_PERF` / `SUBMIT_PERF_READ_FLUSH` | submit cost and the flush share |
 | `CDD_COPY_SOURCE byte_or=` | 0x00 means the blt copied nothing |
 
-Contract is at **v116, 10360 bytes**. Adding a field means bumping
+Contract is at **v117, 10392 bytes**. Adding a field means bumping
 `AGXW_PAGING_DIAGNOSTICS_VERSION`, the `_Static_assert` size, `AgxwContractTests.c`,
 and the `.py` pins under `drivers/AppleAgxWddm/tests/`.
 
 **`AGXW_ADAPTER` growth:** append at the TAIL only, and update the size assert
-(`0x582d0` now). Do **not** grow embedded structs like
+(`0x582f0` now). Do **not** grow embedded structs like
 `AGXW_DISPLAY_PENDING_PRESENT` — that shifts every crash-decoder offset after it
 and breaks `CreateAllocationFailureCount`, `TdrInPlaceRecoveryStage` and
 `Identity` at once. Use adapter-tail or file-scope state instead.
