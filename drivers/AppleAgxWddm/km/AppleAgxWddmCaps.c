@@ -11,6 +11,7 @@
  */
 
 #include "AppleAgxWddm.h"
+#include "agxw_scheduler_notification.h"
 
 static uint32_t AgxwDiagRead32(_In_ volatile LONG *Value)
 {
@@ -3134,6 +3135,13 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
         diagnostics.preempt_completion_tail_order_failures =
             AgxwDiagRead32(
                 &Adapter->PreemptCompletionTailOrderFailures);
+        diagnostics.preempt_completion_tail_reserved =
+            agxw_preempt_diagnostic_state(
+                AgxwDiagRead32(&Adapter->PreemptTransactionState),
+                (uint64_t)InterlockedCompareExchange64(
+                    &Adapter->PreemptAdmissionRundown, 0, 0),
+                AgxwDiagRead32(
+                    &Adapter->PreemptTransactionBoundaryReady) != 0u);
         diagnostics.scheduler_worker_dispatches =
             AgxwDiagRead32(&Adapter->SchedulerWorkerDispatches);
         diagnostics.scheduler_worker_legacy_published =

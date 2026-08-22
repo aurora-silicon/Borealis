@@ -502,9 +502,10 @@ static VOID AgxwCompletionSchedulerDpcRetry(
     _In_opt_ PVOID SystemArgument2);
 
 static BOOLEAN AgxwCompletionQueueDpcInternal(
-    PAGXW_ADAPTER Adapter, BOOLEAN PublishRequest)
+    PAGXW_ADAPTER Adapter, BOOLEAN PublishRequest, BOOLEAN BindPreempt)
 {
     BOOLEAN queued;
+    LONG request_generation = 0;
 
     if (Adapter == NULL ||
         Adapter->DxgkInterfaceSize < RTL_SIZEOF_THROUGH_FIELD(
@@ -522,8 +523,43 @@ static BOOLEAN AgxwCompletionQueueDpcInternal(
      * or the producer queues the next callback after Active becomes zero. */
     if (PublishRequest) {
         (void)InterlockedIncrement(&Adapter->SchedulerDpcRequestCount);
-        (void)InterlockedIncrement(&Adapter->SchedulerDpcRequestGeneration);
+        request_generation = InterlockedIncrement(
+            &Adapter->SchedulerDpcRequestGeneration);
+        /* Only the call made by the owner after PREEMPTED publication may
+         * bind this generation.  A normal producer can enter before the
+         * notification, stall after incrementing the generation, and resume
+         * later; letting it bind would permit an older NotifyDpc to reopen
+         * admission. */
+        if (agxw_preempt_dpc_bind_allowed(
+                (uint32_t)InterlockedCompareExchange(
+                    &Adapter->PreemptTransactionState, 0, 0),
+                BindPreempt ? true : false)) {
+            (void)InterlockedExchange(
+                &Adapter->PreemptTransactionDpcTarget,
+                request_generation);
+            KeMemoryBarrier();
+            if (InterlockedCompareExchange(
+                    &Adapter->PreemptTransactionState,
+                    AGXW_PREEMPT_TRANSACTION_WAIT_DPC,
+                    AGXW_PREEMPT_TRANSACTION_NEEDS_DPC) ==
+                AGXW_PREEMPT_TRANSACTION_NEEDS_DPC) {
+                (void)InterlockedIncrement(
+                    &Adapter->PreemptTransactionDpcBindCount);
+            } else {
+                (void)InterlockedIncrement(
+                    &Adapter->PreemptTransactionInvariantFailures);
+                (void)InterlockedExchange(
+                    &Adapter->CompletionPoisoned, 1);
+            }
+        } else if (BindPreempt) {
+            (void)InterlockedIncrement(
+                &Adapter->PreemptTransactionInvariantFailures);
+            (void)InterlockedExchange(
+                &Adapter->CompletionPoisoned, 1);
+        }
         KeMemoryBarrier();
+        if (BindPreempt)
+            AgxwCompletionWakePreemptDpcAck(Adapter);
     }
     if (InterlockedCompareExchange(
             &Adapter->SchedulerDpcActive, 0, 0) != 0) {
@@ -567,13 +603,18 @@ static BOOLEAN AgxwCompletionQueueDpcInternal(
 _Use_decl_annotations_
 BOOLEAN AgxwCompletionQueueDpc(PAGXW_ADAPTER Adapter)
 {
-    return AgxwCompletionQueueDpcInternal(Adapter, TRUE);
+    return AgxwCompletionQueueDpcInternal(Adapter, TRUE, FALSE);
+}
+
+static BOOLEAN AgxwCompletionQueuePreemptDpc(PAGXW_ADAPTER Adapter)
+{
+    return AgxwCompletionQueueDpcInternal(Adapter, TRUE, TRUE);
 }
 
 _Use_decl_annotations_
 BOOLEAN AgxwCompletionRetryDpc(PAGXW_ADAPTER Adapter)
 {
-    return AgxwCompletionQueueDpcInternal(Adapter, FALSE);
+    return AgxwCompletionQueueDpcInternal(Adapter, FALSE, FALSE);
 }
 
 static VOID AgxwCompletionSchedulerDpcRetry(
@@ -724,6 +765,18 @@ static BOOLEAN AgxwCompletionPollWorkOutstanding(PAGXW_ADAPTER Adapter)
     if (scheduler_pending)
         return TRUE;
 
+    /* After the exact PREEMPTED DPC, an empty held FIFO still needs one
+     * PASSIVE service pass to atomically reopen the rundown.  Treat that
+     * state-machine edge as work in its own right or the queue admission gate
+     * can remain closed forever when no post-boundary submit raced it. */
+    if (agxw_preempt_transaction_requires_service(
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->PreemptTransactionState, 0, 0),
+            AgxwSubmitPreemptAdmissionIsClosed(Adapter) ? true : false,
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->PreemptHeldSubmitCount, 0, 0)))
+        return TRUE;
+
     return InterlockedCompareExchange(
                &Adapter->MailboxQuiescing, 0, 0) == 0 &&
            (InterlockedCompareExchange(
@@ -778,6 +831,33 @@ static BOOLEAN AgxwCompletionQueueHardwarePollWorker(
     ExQueueWorkItem(
         &Adapter->HardwareCompletionPollWorkItem, CriticalWorkQueue);
     return TRUE;
+}
+
+_Use_decl_annotations_
+BOOLEAN AgxwCompletionKickSchedulerWorker(PAGXW_ADAPTER Adapter)
+{
+    BOOLEAN queued;
+    BOOLEAN armed;
+
+    if (Adapter == NULL)
+        return FALSE;
+    queued = AgxwCompletionQueueHardwarePollWorker(Adapter);
+    armed = AgxwCompletionArmDeferred(Adapter);
+    return queued || armed;
+}
+
+_Use_decl_annotations_
+VOID AgxwCompletionWakePreemptDpcAck(PAGXW_ADAPTER Adapter)
+{
+    if (Adapter == NULL || !agxw_preempt_transaction_can_retire(
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->PreemptTransactionState, 0, 0),
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->SchedulerDpcAckGeneration, 0, 0),
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->PreemptTransactionDpcTarget, 0, 0)))
+        return;
+    (void)AgxwCompletionKickSchedulerWorker(Adapter);
 }
 
 _Use_decl_annotations_
@@ -845,6 +925,7 @@ static void AgxwSchedulerWorkerService(void *Context)
 
     if (context == NULL || context->Adapter == NULL)
         return;
+    (void)AgxwSubmitPreemptHeldPump(context->Adapter);
     (void)AgxwSubmitFenceDependencyPump(context->Adapter);
     if (AgxwCompletionPollWorkOutstanding(context->Adapter) &&
         InterlockedCompareExchange(
@@ -854,6 +935,7 @@ static void AgxwSchedulerWorkerService(void *Context)
     }
     /* A GPU signal can satisfy another context's dependency. */
     (void)AgxwSubmitFenceDependencyPump(context->Adapter);
+    (void)AgxwSubmitPreemptHeldPump(context->Adapter);
 }
 
 static bool AgxwSchedulerWorkerDrainPreempt(
@@ -910,6 +992,8 @@ static bool AgxwSchedulerWorkerRequestDpc(void *Context)
         (void)InterlockedIncrement(
             &context->Adapter->SchedulerWorkerPublishedBeforeDpc);
     }
+    if (context->PreemptPublishedCount != 0u)
+        return AgxwCompletionQueuePreemptDpc(context->Adapter) ? true : false;
     return AgxwCompletionQueueDpc(context->Adapter) ? true : false;
 }
 
@@ -1145,6 +1229,20 @@ VOID AgxwCompletionInitializeDeferred(PAGXW_ADAPTER Adapter)
         &Adapter->SchedulerCompletionTimerArmed, 0);
     (void)InterlockedExchange(
         &Adapter->PreemptNotificationWakePending, 0);
+    (void)InterlockedExchange(
+        &Adapter->PreemptTransactionState,
+        AGXW_PREEMPT_TRANSACTION_DRAINING);
+    (void)InterlockedExchange(
+        &Adapter->PreemptTransactionFence, 0);
+    (void)InterlockedExchange(
+        &Adapter->PreemptTransactionEpoch, 0);
+    (void)InterlockedExchange(
+        &Adapter->PreemptTransactionBoundaryReady, 0);
+    (void)InterlockedExchange(
+        &Adapter->PreemptTransactionDpcTarget, 0);
+    RtlZeroMemory(
+        Adapter->PreemptNotificationEpochs,
+        sizeof(Adapter->PreemptNotificationEpochs));
     KeInitializeTimerEx(
         &Adapter->HardwareCompletionPollTimer, NotificationTimer);
     KeInitializeDpc(
@@ -1671,6 +1769,8 @@ static bool AgxwCompletionPreemptTailRequestDpc(void *Context)
         (void)InterlockedIncrement(
             &context->Adapter->PreemptCompletionTailPublishBeforeDpc);
     }
+    if (context->PublishedCount != 0u)
+        return AgxwCompletionQueuePreemptDpc(context->Adapter) ? true : false;
     return AgxwCompletionQueueDpc(context->Adapter) ? true : false;
 }
 
@@ -1873,11 +1973,11 @@ static NTSTATUS AgxwCompletionDispatchOutcomesOwned(PAGXW_ADAPTER Adapter)
          * yet preempt 122 remained at FIFO depth one until ResetFromTimeout.
          *
          * This worker is already PASSIVE_LEVEL and has released DeviceLock.
-         * Drain ready PREEMPTED notifications now, suppress the drain helper's
+         * Publish the ready PREEMPTED head now, suppress the drain helper's
          * own DPC request, then issue the one request that retires both the DMA
-         * completion above and every preempt published here.  The FIFO/drain
-         * token still owns exact-once order; a busy or not-yet-ready drain
-         * retains its existing timer retry. */
+         * completion above and that exact preempt.  The admission transaction
+         * retains later heads until this DPC is acknowledged; a busy or
+         * not-yet-ready drain retains its existing timer retry. */
         if (became_idle && InterlockedCompareExchange(
                 &Adapter->PreemptNotificationWakePending, 0, 0) != 0) {
             AGXW_PREEMPT_TAIL_CONTEXT tail_context;
@@ -2701,7 +2801,7 @@ BOOLEAN AgxwCompletionRetryLegacyNotification(PAGXW_ADAPTER Adapter)
 }
 
 static BOOLEAN AgxwPreemptNotificationEnqueue(
-    PAGXW_ADAPTER Adapter, UINT PreemptionFenceId,
+    PAGXW_ADAPTER Adapter, UINT PreemptionFenceId, ULONG BoundaryEpoch,
     BOOLEAN *DrainOwned)
 {
     KIRQL old_irql;
@@ -2718,6 +2818,8 @@ static BOOLEAN AgxwPreemptNotificationEnqueue(
         AGXW_LEGACY_NOTIFICATION_CAPACITY) {
         Adapter->PreemptNotifications[
             Adapter->PreemptNotificationTail] = PreemptionFenceId;
+        Adapter->PreemptNotificationEpochs[
+            Adapter->PreemptNotificationTail] = BoundaryEpoch;
         Adapter->PreemptNotificationTail =
             (Adapter->PreemptNotificationTail + 1u) %
             AGXW_LEGACY_NOTIFICATION_CAPACITY;
@@ -2735,16 +2837,19 @@ static BOOLEAN AgxwPreemptNotificationEnqueue(
 }
 
 static BOOLEAN AgxwPreemptNotificationPeek(
-    PAGXW_ADAPTER Adapter, UINT *PreemptionFenceId)
+    PAGXW_ADAPTER Adapter, UINT *PreemptionFenceId, ULONG *BoundaryEpoch)
 {
     KIRQL old_irql;
     BOOLEAN present = FALSE;
 
-    if (Adapter == NULL || PreemptionFenceId == NULL)
+    if (Adapter == NULL || PreemptionFenceId == NULL ||
+        BoundaryEpoch == NULL)
         return FALSE;
     KeAcquireSpinLock(&Adapter->LegacySchedulerLock, &old_irql);
     if (Adapter->PreemptNotificationCount != 0u) {
         *PreemptionFenceId = Adapter->PreemptNotifications[
+            Adapter->PreemptNotificationHead];
+        *BoundaryEpoch = Adapter->PreemptNotificationEpochs[
             Adapter->PreemptNotificationHead];
         present = TRUE;
     }
@@ -2753,7 +2858,7 @@ static BOOLEAN AgxwPreemptNotificationPeek(
 }
 
 static BOOLEAN AgxwPreemptNotificationPopExact(
-    PAGXW_ADAPTER Adapter, UINT PreemptionFenceId)
+    PAGXW_ADAPTER Adapter, UINT PreemptionFenceId, ULONG BoundaryEpoch)
 {
     KIRQL old_irql;
     BOOLEAN popped = FALSE;
@@ -2763,8 +2868,12 @@ static BOOLEAN AgxwPreemptNotificationPopExact(
     KeAcquireSpinLock(&Adapter->LegacySchedulerLock, &old_irql);
     if (Adapter->PreemptNotificationCount != 0u &&
         Adapter->PreemptNotifications[
-            Adapter->PreemptNotificationHead] == PreemptionFenceId) {
+            Adapter->PreemptNotificationHead] == PreemptionFenceId &&
+        Adapter->PreemptNotificationEpochs[
+            Adapter->PreemptNotificationHead] == BoundaryEpoch) {
         Adapter->PreemptNotifications[
+            Adapter->PreemptNotificationHead] = 0u;
+        Adapter->PreemptNotificationEpochs[
             Adapter->PreemptNotificationHead] = 0u;
         Adapter->PreemptNotificationHead =
             (Adapter->PreemptNotificationHead + 1u) %
@@ -2792,56 +2901,6 @@ static NTSTATUS AgxwPreemptNotificationTry(
     data.DmaPreempted.NodeOrdinal = 0u;
     data.DmaPreempted.EngineOrdinal = 0u;
     return AgxwCompletionSynchronize(Adapter, &data);
-}
-
-/* DxgkDdiPreemptCommand runs at DISPATCH_LEVEL.  When the engine is already
- * idle, WDDM requires the preemption terminal to be reported from that DDI by
- * entering dxgkrnl's interrupt-synchronization boundary; deferring an idle
- * acknowledgement to a PASSIVE work item can outlive the scheduler's
- * preemption timeout.  This path deliberately bypasses both the PASSIVE-only
- * fast-mutex wrapper and its driver admission gate.  Rejecting the mandatory
- * synchronous terminal merely because a VSync/completion producer is also
- * entering the callback recreates the timeout this DDI exists to prevent;
- * DxgkCbSynchronizeExecution itself is Windows' interrupt serialization
- * primitive for this exact DDI/IRQL pairing. */
-static NTSTATUS AgxwPreemptNotificationTryDdi(
-    PAGXW_ADAPTER Adapter, UINT PreemptionFenceId)
-{
-    AGXW_SCHEDULER_NOTIFY_CONTEXT notify;
-    BOOLEAN callback_result = FALSE;
-    NTSTATUS status;
-
-    if (Adapter == NULL || KeGetCurrentIrql() > DISPATCH_LEVEL ||
-        Adapter->DxgkInterfaceSize < RTL_SIZEOF_THROUGH_FIELD(
-            DXGKRNL_INTERFACE, DxgkCbSynchronizeExecution) ||
-        Adapter->DxgkInterface.DxgkCbSynchronizeExecution == NULL ||
-        Adapter->DxgkInterface.DeviceHandle == NULL)
-        return STATUS_INVALID_DEVICE_STATE;
-
-    RtlZeroMemory(&notify, sizeof(notify));
-    notify.Adapter = Adapter;
-    notify.PreemptFence = TRUE;
-    notify.Data.InterruptType = DXGK_INTERRUPT_DMA_PREEMPTED;
-    notify.Data.DmaPreempted.PreemptionFenceId = PreemptionFenceId;
-    notify.Data.DmaPreempted.NodeOrdinal = 0u;
-    notify.Data.DmaPreempted.EngineOrdinal = 0u;
-    (void)InterlockedIncrement(&Adapter->PreemptImmediateSyncAttempts);
-    status = Adapter->DxgkInterface.DxgkCbSynchronizeExecution(
-        Adapter->DxgkInterface.DeviceHandle,
-        AgxwCompletionSynchronizedNotify, &notify, 0u, &callback_result);
-    (void)InterlockedExchange(
-        &Adapter->PreemptImmediateSyncStatus, (LONG)status);
-    (void)InterlockedExchange(
-        &Adapter->PreemptImmediateCallbackResult,
-        callback_result ? 1 : 0);
-    (void)InterlockedExchange(
-        &Adapter->PreemptImmediateNotified,
-        notify.Notified ? 1 : 0);
-    if (!NT_SUCCESS(status))
-        return status;
-    if (!callback_result || !notify.Notified)
-        return STATUS_DEVICE_PROTOCOL_ERROR;
-    return STATUS_SUCCESS;
 }
 
 static BOOLEAN AgxwImmediateFenceQueueEmpty(PAGXW_ADAPTER Adapter)
@@ -2873,6 +2932,9 @@ static ULONG AgxwImmediateFenceQueueDepth(PAGXW_ADAPTER Adapter)
 static BOOLEAN AgxwPreemptCanAcknowledge(PAGXW_ADAPTER Adapter)
 {
     return Adapter != NULL &&
+           AgxwSubmitPreemptAdmissionReferenceCount(Adapter) == 0u &&
+           InterlockedCompareExchange(
+               &Adapter->PreemptTransactionBoundaryReady, 0, 0) != 0 &&
            InterlockedCompareExchange(
                &Adapter->AcceptedSubmissionCount, 0, 0) == 0 &&
            InterlockedCompareExchange(
@@ -2941,10 +3003,10 @@ static BOOLEAN AgxwCompletionRetryPreemptNotificationInternal(
     BOOLEAN QueueSchedulerDpc,
     PULONG PublishedCount)
 {
-    UINT fence_id;
-    BOOLEAN notified = FALSE;
-    BOOLEAN pending;
-    ULONG completed = 0u;
+    UINT fence_id = 0u;
+    ULONG boundary_epoch = 0u;
+    BOOLEAN pending = FALSE;
+    ULONG published = 0u;
 
     if (PublishedCount != NULL)
         *PublishedCount = 0u;
@@ -2958,12 +3020,109 @@ static BOOLEAN AgxwCompletionRetryPreemptNotificationInternal(
         return FALSE;
     if (!AgxwPreemptDrainAcquireOrWake(Adapter))
         return FALSE;
-    (void)InterlockedExchange(
-        &Adapter->PreemptDeferredCanAcknowledge,
-        AgxwPreemptCanAcknowledge(Adapter) ? 1 : 0);
-    while (completed < AGXW_SCHEDULER_DPC_NOTIFICATION_BUDGET &&
-           AgxwPreemptCanAcknowledge(Adapter) &&
-           AgxwPreemptNotificationPeek(Adapter, &fence_id)) {
+    for (;;) {
+        LONG transaction_state = InterlockedCompareExchange(
+            &Adapter->PreemptTransactionState, 0, 0);
+
+        if (transaction_state == AGXW_PREEMPT_TRANSACTION_REPLAYING) {
+            if (AgxwPreemptNotificationPeek(
+                    Adapter, &fence_id, &boundary_epoch)) {
+                (void)InterlockedExchange(
+                    &Adapter->PreemptTransactionState,
+                    AGXW_PREEMPT_TRANSACTION_DRAINING);
+                continue;
+            }
+            pending = AgxwSubmitPreemptAdmissionIsClosed(Adapter);
+            break;
+        }
+        if (transaction_state == AGXW_PREEMPT_TRANSACTION_WAIT_DPC) {
+            fence_id = (UINT)InterlockedCompareExchange(
+                &Adapter->PreemptTransactionFence, 0, 0);
+            boundary_epoch = (ULONG)InterlockedCompareExchange(
+                &Adapter->PreemptTransactionEpoch, 0, 0);
+            if (!agxw_preempt_transaction_can_retire(
+                    (uint32_t)transaction_state,
+                    (uint32_t)InterlockedCompareExchange(
+                        &Adapter->SchedulerDpcAckGeneration, 0, 0),
+                    (uint32_t)InterlockedCompareExchange(
+                        &Adapter->PreemptTransactionDpcTarget, 0, 0))) {
+                pending = TRUE;
+                break;
+            }
+            if (!AgxwPreemptNotificationPopExact(
+                    Adapter, fence_id, boundary_epoch)) {
+                (void)InterlockedIncrement(
+                    &Adapter->PreemptTransactionInvariantFailures);
+                (void)InterlockedExchange(
+                    &Adapter->CompletionPoisoned, 1);
+                pending = TRUE;
+                break;
+            }
+            (void)InterlockedIncrement(
+                &Adapter->PreemptDeferredSuccesses);
+            (void)InterlockedIncrement(
+                &Adapter->PreemptTransactionDpcAckCount);
+            (void)InterlockedExchange(
+                &Adapter->PreemptTransactionDpcTarget, 0);
+            (void)InterlockedExchange(
+                &Adapter->PreemptTransactionBoundaryReady, 0);
+            if (AgxwPreemptNotificationPeek(
+                    Adapter, &fence_id, &boundary_epoch)) {
+                (void)InterlockedExchange(
+                    &Adapter->PreemptTransactionState,
+                    AGXW_PREEMPT_TRANSACTION_DRAINING);
+                continue;
+            }
+            (void)InterlockedExchange(
+                &Adapter->PreemptTransactionState,
+                AGXW_PREEMPT_TRANSACTION_REPLAYING);
+            /* Replay can materialize GPU work and may itself drain completed
+             * dependencies.  Never recurse into it from the completion-ring
+             * call chain; queue a new PASSIVE worker pass whose service phase
+             * runs before any completion drain. */
+            (void)AgxwCompletionKickSchedulerWorker(Adapter);
+            pending = TRUE;
+            break;
+        }
+        if (transaction_state == AGXW_PREEMPT_TRANSACTION_NEEDS_DPC) {
+            pending = TRUE;
+            break;
+        }
+        if (!AgxwPreemptNotificationPeek(
+                Adapter, &fence_id, &boundary_epoch))
+            break;
+        if ((UINT)InterlockedCompareExchange(
+                &Adapter->PreemptTransactionFence, 0, 0) != fence_id ||
+            (ULONG)InterlockedCompareExchange(
+                &Adapter->PreemptTransactionEpoch, 0, 0) != boundary_epoch) {
+            (void)InterlockedExchange(
+                &Adapter->PreemptTransactionFence, (LONG)fence_id);
+            (void)InterlockedExchange(
+                &Adapter->PreemptTransactionEpoch, (LONG)boundary_epoch);
+            (void)InterlockedExchange(
+                &Adapter->PreemptTransactionBoundaryReady, 0);
+        }
+        if (AgxwSubmitPreemptAdmissionReferenceCount(Adapter) != 0u) {
+            pending = TRUE;
+            break;
+        }
+        if (InterlockedCompareExchange(
+                &Adapter->PreemptTransactionBoundaryReady, 0, 0) == 0) {
+            if (!AgxwSubmitPreemptBoundaryDetach(
+                    Adapter, boundary_epoch)) {
+                pending = TRUE;
+                break;
+            }
+            (void)InterlockedExchange(
+                &Adapter->PreemptTransactionBoundaryReady, 1);
+        }
+        (void)InterlockedExchange(
+            &Adapter->PreemptDeferredCanAcknowledge,
+            AgxwPreemptCanAcknowledge(Adapter) ? 1 : 0);
+        if (!AgxwPreemptCanAcknowledge(Adapter)) {
+            pending = TRUE;
+            break;
+        }
         {
             NTSTATUS notify_status =
                 AgxwPreemptNotificationTry(Adapter, fence_id);
@@ -2971,23 +3130,24 @@ static BOOLEAN AgxwCompletionRetryPreemptNotificationInternal(
             (void)InterlockedExchange(
                 &Adapter->PreemptDeferredSyncStatus,
                 (LONG)notify_status);
-            if (!NT_SUCCESS(notify_status))
+            if (!NT_SUCCESS(notify_status)) {
+                pending = TRUE;
                 break;
+            }
         }
-        if (!AgxwPreemptNotificationPopExact(Adapter, fence_id)) {
-            (void)InterlockedExchange(&Adapter->CompletionPoisoned, 1);
-            break;
-        }
-        notified = TRUE;
+        (void)InterlockedExchange(
+            &Adapter->PreemptTransactionState,
+            AGXW_PREEMPT_TRANSACTION_NEEDS_DPC);
         (void)InterlockedIncrement(
-            &Adapter->PreemptDeferredSuccesses);
-        completed++;
+            &Adapter->PreemptTransactionNotifyCount);
+        published = 1u;
+        pending = TRUE;
+        break;
     }
-    pending = AgxwPreemptNotificationPeek(Adapter, &fence_id);
     if (PublishedCount != NULL)
-        *PublishedCount = completed;
-    if (notified && QueueSchedulerDpc)
-        (void)AgxwCompletionQueueDpc(Adapter);
+        *PublishedCount = published;
+    if (published != 0u && QueueSchedulerDpc)
+        (void)AgxwCompletionQueuePreemptDpc(Adapter);
     if (pending)
         (void)AgxwCompletionArmDeferred(Adapter);
     AgxwPreemptDrainRelease(Adapter);
@@ -3043,6 +3203,7 @@ NTSTATUS AgxwCompletionAbandonAfterDmaStopLocked(
          AGXW_MAILBOX_WORK_ACTIVE) != 0 ||
         InterlockedCompareExchange(
             &Adapter->SubmissionPublicationInFlight, 0, 0) != 0 ||
+        AgxwSubmitPreemptAdmissionReferenceCount(Adapter) != 0u ||
         InterlockedCompareExchange(
             &Adapter->CompletionNotificationDrainOwner, 0, 0) != 0 ||
         InterlockedCompareExchange(
@@ -3051,6 +3212,13 @@ NTSTATUS AgxwCompletionAbandonAfterDmaStopLocked(
             &Adapter->LegacySchedulerDrainOwner, 0, 0) != 0 ||
         InterlockedCompareExchange(
             &Adapter->PreemptNotificationDrainOwner, 0, 0) != 0)
+        return STATUS_DEVICE_BUSY;
+
+    /* Reset owns the old scheduler fence epoch.  Deferred placement records
+     * and post-boundary held callbacks were accepted by dxgkrnl but never
+     * published to firmware, so discard them without manufacturing a DMA
+     * completion or fault before retiring the hardware ledger. */
+    if (!AgxwSubmitDeferredResetDiscard(Adapter))
         return STATUS_DEVICE_BUSY;
 
     result = AgxwQueueCompletionFailAllLocked(
@@ -3139,11 +3307,27 @@ NTSTATUS AgxwCompletionAbandonAfterDmaStopLocked(
         RtlZeroMemory(
             Adapter->PreemptNotifications,
             sizeof(Adapter->PreemptNotifications));
+        RtlZeroMemory(
+            Adapter->PreemptNotificationEpochs,
+            sizeof(Adapter->PreemptNotificationEpochs));
         Adapter->PreemptNotificationHead = 0u;
         Adapter->PreemptNotificationTail = 0u;
         Adapter->PreemptNotificationCount = 0u;
         (void)InterlockedExchange(
             &Adapter->PreemptNotificationWakePending, 0);
+        (void)InterlockedExchange(
+            &Adapter->PreemptTransactionState,
+            AGXW_PREEMPT_TRANSACTION_DRAINING);
+        (void)InterlockedExchange(
+            &Adapter->PreemptTransactionFence, 0);
+        (void)InterlockedExchange(
+            &Adapter->PreemptTransactionEpoch, 0);
+        (void)InterlockedExchange(
+            &Adapter->PreemptTransactionBoundaryReady, 0);
+        (void)InterlockedExchange(
+            &Adapter->PreemptTransactionDpcTarget, 0);
+        (void)InterlockedExchange64(
+            &Adapter->PreemptAdmissionRundown, 0);
         KeReleaseSpinLock(&Adapter->LegacySchedulerLock, old_irql);
     }
     RtlZeroMemory(
@@ -3163,9 +3347,8 @@ NTSTATUS AgxwPreemptCommand(
 {
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
     UINT fence_id;
+    ULONG boundary_epoch;
     BOOLEAN drain_owned = FALSE;
-    BOOLEAN notified = FALSE;
-    BOOLEAN can_acknowledge;
 
     /* Any error return is VIDEO_SCHEDULER_INTERNAL_ERROR. AGX does not expose
      * useful mid-command preemption yet, so acknowledge at the first
@@ -3196,8 +3379,13 @@ NTSTATUS AgxwPreemptCommand(
     (void)InterlockedExchange(
         &adapter->PreemptImmediateLegacyDepth,
         (LONG)AgxwImmediateFenceQueueDepth(adapter));
+    /* This atomic close is the exact scheduler boundary.  SubmitVirtual and
+     * the dependency pump acquire references in the same rundown word, so the
+     * PASSIVE owner can distinguish work admitted before this request from
+     * callbacks that must wait behind its PREEMPTED DPC. */
+    boundary_epoch = AgxwSubmitPreemptAdmissionClose(adapter);
     if (!AgxwPreemptNotificationEnqueue(
-            adapter, fence_id, &drain_owned)) {
+            adapter, fence_id, boundary_epoch, &drain_owned)) {
         /* Returning an error here is VIDEO_SCHEDULER_INTERNAL_ERROR, so this
          * must answer SUCCESS -- but the preemption is then never reported and
          * dxgkrnl waits the full TDR timeout for a DMA_PREEMPTED that cannot
@@ -3211,54 +3399,14 @@ NTSTATUS AgxwPreemptCommand(
         return STATUS_SUCCESS;
     }
 
-    /* The normal case is an idle engine: all DMA completions are already
-     * scheduler-visible and this newly enqueued fence is the FIFO head.  Own
-     * the same drain token as the PASSIVE retry path so another CPU cannot
-     * duplicate or reorder the terminal, then acknowledge it synchronously as
-     * required by DxgkDdiPreemptCommand. */
-    /* A coalesced enqueue transferred all remaining publication ownership to
-     * the active drainer. It may complete and release immediately, so this
-     * DDI must not touch Adapter again after observing that handoff. */
-    if (!drain_owned) {
-        AgxwSubmitDrainGateRelease(adapter);
-        return STATUS_SUCCESS;
-    }
-    can_acknowledge = AgxwPreemptCanAcknowledge(adapter);
-    (void)InterlockedExchange(
-        &adapter->PreemptImmediateCanAcknowledge,
-        can_acknowledge ? 1 : 0);
-    {
-        UINT head_fence = 0u;
-        NTSTATUS notify_status = STATUS_DEVICE_BUSY;
-
-        if (can_acknowledge && AgxwPreemptCanAcknowledge(adapter) &&
-            AgxwPreemptNotificationPeek(adapter, &head_fence)) {
-            notify_status = AgxwPreemptNotificationTryDdi(
-                adapter, head_fence);
-            if (NT_SUCCESS(notify_status)) {
-                if (AgxwPreemptNotificationPopExact(
-                        adapter, head_fence)) {
-                    notified = TRUE;
-                } else {
-                    /* The scheduler has accepted this exact terminal, so a
-                     * queue head that changed under our exclusive drain token
-                     * cannot be retried without reporting it twice. */
-                    (void)InterlockedExchange(
-                        &adapter->CompletionPoisoned, 1);
-                    (void)InterlockedExchange(
-                        &adapter->MailboxPoisoned, 1);
-                    (void)InterlockedIncrement(
-                        &adapter->PreemptImmediatePopFailures);
-                }
-            }
-        }
-        if (notified)
-            (void)AgxwCompletionQueueDpc(adapter);
-        (void)AgxwCompletionArmDeferred(adapter);
+    /* Detaching pre-boundary dependency records and waiting for admitted
+     * publishers are PASSIVE operations.  The DDI owns only close+enqueue;
+     * hand the transaction directly to the existing critical worker. */
+    if (drain_owned)
         AgxwPreemptDrainRelease(adapter);
-        AgxwSubmitDrainGateRelease(adapter);
-        return STATUS_SUCCESS;
-    }
+    (void)AgxwCompletionKickSchedulerWorker(adapter);
+    AgxwSubmitDrainGateRelease(adapter);
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS AgxwCddPatchPublicStatus(NTSTATUS Status)

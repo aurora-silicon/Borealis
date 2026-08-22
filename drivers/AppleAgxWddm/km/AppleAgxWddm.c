@@ -2131,6 +2131,11 @@ static VOID AgxwReopenSubmissionsAfterReversibleStopFailure(
         !Adapter->PnpRetainedStop) {
         KeMemoryBarrier();
         (VOID)InterlockedExchange(&Adapter->SubmitStopping, 0);
+        /* Stop may have interrupted the post-DPC REPLAYING phase after its
+         * held FIFO became empty.  Clearing SubmitStopping makes replay/reopen
+         * legal again; explicitly restore its PASSIVE owner so admission does
+         * not remain closed with no external wake source. */
+        (void)AgxwCompletionKickSchedulerWorker(Adapter);
     }
 }
 
@@ -2645,6 +2650,7 @@ static VOID AgxwDpcRoutine(const PVOID MiniportDeviceContext)
             (void)InterlockedExchange(
                 &adapter->SchedulerDpcAckGeneration, request_generation);
             KeMemoryBarrier();
+            AgxwCompletionWakePreemptDpcAck(adapter);
             if (InterlockedCompareExchange(
                     &adapter->SchedulerDpcRequestGeneration, 0, 0) ==
                     request_generation)
@@ -2959,7 +2965,8 @@ static uint32_t AgxwTdrTransientOwnerMask(PAGXW_ADAPTER Adapter)
         (uint32_t)InterlockedCompareExchange(
             &Adapter->SchedulerDpcActive, 0, 0),
         (uint32_t)InterlockedCompareExchange(
-            &Adapter->SubmissionPublicationInFlight, 0, 0),
+            &Adapter->SubmissionPublicationInFlight, 0, 0) |
+        (uint32_t)AgxwSubmitPreemptAdmissionReferenceCount(Adapter),
         (uint32_t)InterlockedCompareExchange(
             &Adapter->CompletionNotificationDrainOwner, 0, 0),
         (uint32_t)InterlockedCompareExchange(

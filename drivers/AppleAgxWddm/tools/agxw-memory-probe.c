@@ -2117,14 +2117,22 @@ paging_diagnostics:
                    " pending=%" PRIu32
                    " dpc=%" PRIu32
                    " before_dpc=%" PRIu32
-                   " order_fail=%" PRIu32 "\n",
+                   " order_fail=%" PRIu32
+                   " transaction=%" PRIu32
+                   " closed=%" PRIu32
+                   " detached=%" PRIu32
+                   " admission_refs=%" PRIu32 "\n",
                    diagnostics.preempt_completion_tail_attempts,
                    diagnostics.preempt_completion_tail_publish_events,
                    diagnostics.preempt_completion_tail_published_count,
                    diagnostics.preempt_completion_tail_pending_after_publish,
                    diagnostics.preempt_completion_tail_dpc_requests,
                    diagnostics.preempt_completion_tail_publish_before_dpc,
-                   diagnostics.preempt_completion_tail_order_failures);
+                   diagnostics.preempt_completion_tail_order_failures,
+                   diagnostics.preempt_completion_tail_reserved & 0x3u,
+                   (diagnostics.preempt_completion_tail_reserved >> 2) & 1u,
+                   (diagnostics.preempt_completion_tail_reserved >> 3) & 1u,
+                   diagnostics.preempt_completion_tail_reserved >> 16);
             printf("SCHEDULER_WORKER dispatches=%" PRIu32
                    " legacy=%" PRIu32 "/%" PRIu32
                    " preempt=%" PRIu32 "/%" PRIu32

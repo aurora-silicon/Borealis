@@ -16,6 +16,144 @@
 #define AGXW_SCHEDULER_NOTIFICATION_PAGING (UINT64_C(1) << 33)
 #define AGXW_SCHEDULER_NOTIFICATION_FAULT  (UINT64_C(1) << 32)
 
+/*
+ * Preemption admission is one 64-bit rundown word.  The high dword is the
+ * scheduler-boundary epoch.  The low dword contains a closed bit and a
+ * 31-bit reference count.  Closing, acquiring and reopening all compare the
+ * same word, so a submit cannot slip between a separate "zero references"
+ * observation and reopening the gate.
+ */
+#define AGXW_PREEMPT_ADMISSION_CLOSED UINT64_C(1)
+#define AGXW_PREEMPT_ADMISSION_REFERENCE UINT64_C(2)
+#define AGXW_PREEMPT_ADMISSION_REFERENCE_MASK UINT64_C(0xfffffffe)
+
+static inline uint64_t agxw_preempt_admission_pack(
+    uint32_t epoch, bool closed, uint32_t references)
+{
+    return ((uint64_t)epoch << 32) |
+           ((uint64_t)references << 1) |
+           (closed ? AGXW_PREEMPT_ADMISSION_CLOSED : UINT64_C(0));
+}
+
+static inline bool agxw_preempt_admission_is_closed(uint64_t state)
+{
+    return (state & AGXW_PREEMPT_ADMISSION_CLOSED) != 0u;
+}
+
+static inline uint32_t agxw_preempt_admission_epoch(uint64_t state)
+{
+    return (uint32_t)(state >> 32);
+}
+
+static inline uint32_t agxw_preempt_admission_references(uint64_t state)
+{
+    return (uint32_t)(state & AGXW_PREEMPT_ADMISSION_REFERENCE_MASK) >> 1;
+}
+
+static inline uint64_t agxw_preempt_admission_close(uint64_t state)
+{
+    return agxw_preempt_admission_pack(
+        agxw_preempt_admission_epoch(state) + 1u, true,
+        agxw_preempt_admission_references(state));
+}
+
+static inline uint64_t agxw_preempt_admission_acquire(uint64_t state)
+{
+    return state + AGXW_PREEMPT_ADMISSION_REFERENCE;
+}
+
+static inline uint64_t agxw_preempt_admission_release(uint64_t state)
+{
+    return state - AGXW_PREEMPT_ADMISSION_REFERENCE;
+}
+
+static inline uint64_t agxw_preempt_admission_reopen(uint64_t state)
+{
+    return state & ~AGXW_PREEMPT_ADMISSION_CLOSED;
+}
+
+static inline bool agxw_preempt_admission_can_reopen(
+    uint64_t state, uint32_t boundary_epoch, bool held_empty)
+{
+    return held_empty && agxw_preempt_admission_is_closed(state) &&
+           agxw_preempt_admission_epoch(state) == boundary_epoch &&
+           agxw_preempt_admission_references(state) == 0u;
+}
+
+/* True only for work accepted before BoundaryEpoch.  At most a tiny number
+ * of preempt epochs can coexist, so the half-sequence modular rule is exact. */
+static inline bool agxw_preempt_epoch_before(
+    uint32_t candidate_epoch, uint32_t boundary_epoch)
+{
+    uint32_t delta =
+        boundary_epoch - candidate_epoch;
+
+    return delta != 0u && delta < UINT32_C(0x80000000);
+}
+
+/* Scheduler DPC generations are wrapping LONGs.  A transaction never leaves
+ * 2^31 callbacks outstanding, making signed modular comparison unambiguous. */
+static inline bool agxw_scheduler_dpc_generation_reached(
+    uint32_t acknowledged, uint32_t target)
+{
+    return (int32_t)(acknowledged - target) >= 0;
+}
+
+enum agxw_preempt_transaction_state {
+    AGXW_PREEMPT_TRANSACTION_DRAINING = 0,
+    AGXW_PREEMPT_TRANSACTION_NEEDS_DPC = 1,
+    AGXW_PREEMPT_TRANSACTION_WAIT_DPC = 2,
+    AGXW_PREEMPT_TRANSACTION_REPLAYING = 3,
+};
+
+static inline bool agxw_preempt_dpc_bind_allowed(
+    uint32_t state, bool explicit_post_notification_request)
+{
+    return explicit_post_notification_request &&
+           state == AGXW_PREEMPT_TRANSACTION_NEEDS_DPC;
+}
+
+static inline bool agxw_preempt_transaction_requires_service(
+    uint32_t state, bool admission_closed, uint32_t held_count)
+{
+    return held_count != 0u ||
+           (state == AGXW_PREEMPT_TRANSACTION_REPLAYING &&
+            admission_closed);
+}
+
+static inline bool agxw_preempt_transaction_can_retire(
+    uint32_t state, uint32_t acknowledged_generation,
+    uint32_t target_generation)
+{
+    return state == AGXW_PREEMPT_TRANSACTION_WAIT_DPC &&
+           agxw_scheduler_dpc_generation_reached(
+               acknowledged_generation, target_generation);
+}
+
+static inline uint32_t agxw_preempt_diagnostic_state(
+    uint32_t transaction_state, uint64_t admission_state,
+    bool boundary_ready)
+{
+    uint32_t admission_in_flight =
+        agxw_preempt_admission_references(admission_state);
+
+    if (admission_in_flight > UINT32_C(0xffff))
+        admission_in_flight = UINT32_C(0xffff);
+    return (transaction_state & UINT32_C(0x3)) |
+           (agxw_preempt_admission_is_closed(admission_state) ?
+                UINT32_C(1) << 2 : 0u) |
+           (boundary_ready ? UINT32_C(1) << 3 : 0u) |
+           (admission_in_flight << 16);
+}
+
+/* A nonpaging, non-context-switch resubmission contains GPU work and must
+ * traverse the normal materialization/publication path. */
+static inline bool agxw_submit_resubmission_requires_execution(
+    bool paging, bool context_switch, bool resubmission)
+{
+    return resubmission && !paging && !context_switch;
+}
+
 static inline uint64_t agxw_scheduler_notification_pack(
     uint32_t fence_id, bool fault, bool paging)
 {
@@ -79,10 +217,11 @@ static inline bool agxw_scheduler_notification_retain_paging(
 
 /*
  * Complete a drain-to-idle scheduler boundary without handing the preempt
- * FIFO to a timer.  The platform publish callback drains every preempt that
- * is ready at this boundary and returns before the one scheduler-DPC request
- * is issued.  A non-idle completion still requests its ordinary DPC but must
- * not inspect the preempt FIFO.
+ * FIFO to a timer.  The platform publish callback publishes the ready FIFO
+ * head and returns before the one scheduler-DPC request is issued.  The
+ * admission transaction keeps later heads closed until that exact DPC is
+ * acknowledged.  A non-idle completion still requests its ordinary DPC but
+ * must not inspect the preempt FIFO.
  *
  * The callbacks make the ordering executable in host tests while keeping the
  * coordinator allocation-free.  `publish_ready` reports both whether work is

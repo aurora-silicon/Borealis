@@ -1844,8 +1844,9 @@ struct agxw_paging_diagnostics {
      *
      * dxgkrnl resubmits a preempted DMA buffer with Flags.Resubmission, and
      * this driver used to answer that with DXGK_INTERRUPT_DMA_FAULTED -- a
-     * mandatory adapter reset for an ordinary scheduler packet.  They are now
-     * completed and counted.  write_set_fault and gate_fault are the two
+     * mandatory adapter reset for an ordinary scheduler packet.  Nonpaging
+     * resubmissions are now executed and counted (the ABI field name is
+     * retained).  write_set_fault and gate_fault are the two
      * fail-closed sites that legitimately still report a fault, kept separate
      * so completion_fault_reports stays attributable. */
     uint32_t resubmission_completed_count;
@@ -2502,6 +2503,8 @@ struct agxw_paging_diagnostics {
     uint32_t preempt_completion_tail_dpc_requests;
     uint32_t preempt_completion_tail_publish_before_dpc;
     uint32_t preempt_completion_tail_order_failures;
+    /* Live admission transaction snapshot: state[1:0], closed[2], boundary
+     * detached[3], and the saturated admission-reference count[31:16]. */
     uint32_t preempt_completion_tail_reserved;
 
     /* The deferred PASSIVE worker drains legacy terminals first and preempts

@@ -979,7 +979,7 @@ static void test_preempt_tail_publishes_before_one_dpc(void)
 
     memset(&backend, 0, sizeof(backend));
     memset(&result, 0xff, sizeof(result));
-    backend.published_count = 2u;
+    backend.published_count = 1u;
     backend.dpc_result = true;
     check(agxw_preempt_tail_dispatch(
               true, &backend, preempt_tail_test_publish,
@@ -991,7 +991,7 @@ static void test_preempt_tail_publishes_before_one_dpc(void)
           "ready preempts publish before scheduler DPC request");
     check(backend.publish_calls == 1u && backend.dpc_calls == 1u,
           "idle tail performs one preempt drain and one DPC request");
-    check(result.publish_attempted && result.published_count == 2u &&
+    check(result.publish_attempted && result.published_count == 1u &&
               !result.pending_after_publish && result.dpc_request_result,
           "idle tail returns exact publish and DPC outcomes");
 
@@ -1093,7 +1093,7 @@ static void test_scheduler_worker_drains_legacy_then_preempt_before_one_dpc(void
 
     memset(&backend, 0, sizeof(backend));
     backend.legacy_published = 1u;
-    backend.preempt_published = 2u;
+    backend.preempt_published = 1u;
     backend.dpc_result = true;
     check(agxw_scheduler_worker_dispatch(
               &backend, scheduler_worker_test_legacy,
@@ -1108,7 +1108,7 @@ static void test_scheduler_worker_drains_legacy_then_preempt_before_one_dpc(void
               backend.events[3] == SCHEDULER_WORKER_TEST_DPC,
           "legacy and preempt notifications precede one scheduler DPC");
     check(result.legacy_published_count == 1u &&
-              result.preempt_published_count == 2u &&
+              result.preempt_published_count == 1u &&
               result.dpc_request_attempted && result.dpc_request_result,
           "scheduler worker reports exact combined publication result");
 
@@ -1151,6 +1151,108 @@ static void test_scheduler_timer_retries_dpc_and_queues_worker(void)
           "stopping adapter forbids PASSIVE worker after DPC retry");
 }
 
+static void test_preempt_admission_epochs_define_exact_boundaries(void)
+{
+    uint64_t open = agxw_preempt_admission_pack(0u, false, 0u);
+    uint64_t first_closed;
+    uint64_t first_open;
+    uint64_t second_closed;
+    uint64_t wrapped_closed;
+
+    first_closed = agxw_preempt_admission_close(open);
+    check(agxw_preempt_admission_is_closed(first_closed) &&
+              agxw_preempt_admission_epoch(first_closed) == 1u,
+          "first preempt atomically closes admission in epoch one");
+    check(agxw_preempt_epoch_before(0u, 1u) &&
+              !agxw_preempt_epoch_before(1u, 1u),
+          "only pre-boundary work is detached from the first epoch");
+
+    first_open = agxw_preempt_admission_reopen(first_closed);
+    check(!agxw_preempt_admission_is_closed(first_open) &&
+              agxw_preempt_admission_epoch(first_open) == 1u,
+          "DPC acknowledgement reopens without changing the boundary");
+    second_closed = agxw_preempt_admission_close(first_open);
+    check(agxw_preempt_admission_epoch(second_closed) == 2u &&
+              agxw_preempt_epoch_before(1u, 2u) &&
+              !agxw_preempt_epoch_before(2u, 1u),
+          "a second queued preempt subsumes work held after the first");
+
+    wrapped_closed = agxw_preempt_admission_close(
+        agxw_preempt_admission_pack(UINT32_MAX, false, 0u));
+    check(agxw_preempt_admission_is_closed(wrapped_closed) &&
+              agxw_preempt_admission_epoch(wrapped_closed) == 0u &&
+              agxw_preempt_epoch_before(
+                  UINT32_MAX, 0u),
+          "32-bit admission epoch wraps without losing old-work order");
+
+    first_closed = agxw_preempt_admission_close(
+        agxw_preempt_admission_acquire(open));
+    check(agxw_preempt_admission_is_closed(first_closed) &&
+              agxw_preempt_admission_references(first_closed) == 1u &&
+              !agxw_preempt_admission_can_reopen(
+                  first_closed, 1u, true),
+          "atomic close preserves an admitted pre-boundary reference");
+    first_closed = agxw_preempt_admission_acquire(first_closed);
+    check(agxw_preempt_admission_references(first_closed) == 2u,
+          "post-boundary submit holds the same closed rundown while staging");
+    first_closed = agxw_preempt_admission_release(first_closed);
+    first_closed = agxw_preempt_admission_release(first_closed);
+    check(!agxw_preempt_admission_can_reopen(
+              first_closed, 1u, false) &&
+              agxw_preempt_admission_can_reopen(
+                  first_closed, 1u, true),
+          "zero references cannot reopen until every held submit is staged");
+}
+
+static void test_preempt_terminal_waits_for_exact_dpc_generation(void)
+{
+    const uint32_t target = UINT32_C(77);
+
+    check(!agxw_preempt_transaction_can_retire(
+              AGXW_PREEMPT_TRANSACTION_NEEDS_DPC, target, target),
+          "published PREEMPTED cannot retire before a DPC target is bound");
+    check(!agxw_preempt_transaction_can_retire(
+              AGXW_PREEMPT_TRANSACTION_WAIT_DPC, target - 1u, target),
+          "transaction stays closed before its exact scheduler DPC ack");
+    check(agxw_preempt_transaction_can_retire(
+              AGXW_PREEMPT_TRANSACTION_WAIT_DPC, target, target) &&
+              agxw_preempt_transaction_can_retire(
+                  AGXW_PREEMPT_TRANSACTION_WAIT_DPC,
+                  target + 1u, target),
+          "exact or later DPC acknowledgement retires the terminal");
+    check(!agxw_scheduler_dpc_generation_reached(
+              UINT32_MAX - 1u, UINT32_MAX) &&
+              agxw_scheduler_dpc_generation_reached(0u, UINT32_MAX),
+          "scheduler DPC acknowledgement comparison is wrap safe");
+    check(agxw_preempt_diagnostic_state(
+              AGXW_PREEMPT_TRANSACTION_WAIT_DPC,
+              agxw_preempt_admission_pack(1u, true, 7u), true) ==
+              (AGXW_PREEMPT_TRANSACTION_WAIT_DPC | (1u << 2) |
+               (1u << 3) | (7u << 16)),
+          "diagnostic snapshot exposes closed, detached and admitted state");
+    check(!agxw_preempt_dpc_bind_allowed(
+              AGXW_PREEMPT_TRANSACTION_NEEDS_DPC, false) &&
+              !agxw_preempt_dpc_bind_allowed(
+                  AGXW_PREEMPT_TRANSACTION_DRAINING, true) &&
+              agxw_preempt_dpc_bind_allowed(
+                  AGXW_PREEMPT_TRANSACTION_NEEDS_DPC, true),
+          "only the explicit post-notification request binds a DPC target");
+    check(agxw_preempt_transaction_requires_service(
+              AGXW_PREEMPT_TRANSACTION_REPLAYING, true, 0u) &&
+              agxw_preempt_transaction_requires_service(
+                  AGXW_PREEMPT_TRANSACTION_DRAINING, false, 1u) &&
+              !agxw_preempt_transaction_requires_service(
+                  AGXW_PREEMPT_TRANSACTION_DRAINING, false, 0u),
+          "empty replay phase still schedules the PASSIVE reopen owner");
+    check(agxw_submit_resubmission_requires_execution(
+              false, false, true) &&
+              !agxw_submit_resubmission_requires_execution(
+                  true, false, true) &&
+              !agxw_submit_resubmission_requires_execution(
+                  false, true, true),
+          "only nonpaging GPU resubmissions execute their DMA again");
+}
+
 int main(void)
 {
     test_success_retry_and_exact_retirement();
@@ -1166,6 +1268,8 @@ int main(void)
     test_preempt_tail_publishes_before_one_dpc();
     test_scheduler_worker_drains_legacy_then_preempt_before_one_dpc();
     test_scheduler_timer_retries_dpc_and_queues_worker();
+    test_preempt_admission_epochs_define_exact_boundaries();
+    test_preempt_terminal_waits_for_exact_dpc_generation();
     printf("AgxwCompletionTests: PASS (%u checks)\n", checks);
     return 0;
 }

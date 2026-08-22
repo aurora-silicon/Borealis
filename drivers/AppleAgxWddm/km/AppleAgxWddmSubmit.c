@@ -20,12 +20,15 @@
 #include "agx_buffer_backing.h"
 #include "agx_notifier_threshold.h"
 #include "agx_publication_coordinator.h"
+#include "agxw_scheduler_notification.h"
 #include "agx_submission_memory.h"
 #include "agx_transport_commit.h"
 #include "agxw_dma_copy.h"
 #include "agxw_submit.h"
 
 #define AGXW_SUBMIT_FENCE_QUEUE_TAG 'FSGA'
+#define AGXW_SUBMIT_PREEMPT_HOLD_TAG 'HSGA'
+#define AGXW_SUBMIT_PREEMPT_HOLD_CAPACITY 256u
 #define AGXW_SUBMIT_PHYSICAL_ADDRESS_LIMIT (UINT64_C(1) << 48)
 #define AGXW_SUBMIT_ASC_RETRY_BUDGET_100NS (200ull * 10ull * 1000ull)
 #define AGXW_SUBMIT_ASC_RETRY_DELAY_100NS (1ll * 10ll * 1000ll)
@@ -94,8 +97,16 @@ typedef struct _AGXW_FENCE_DEPENDENCY_SUBMIT {
     PAGXW_CONTEXT Context;
     DXGKARG_SUBMITCOMMANDVIRTUAL Submit;
     LONG ProbeGeneration;
+    ULONG AdmissionEpoch;
     UCHAR PrivateData[1];
 } AGXW_FENCE_DEPENDENCY_SUBMIT, *PAGXW_FENCE_DEPENDENCY_SUBMIT;
+
+typedef struct _AGXW_PREEMPT_HELD_SUBMIT {
+    LIST_ENTRY AdapterLink;
+    DXGKARG_SUBMITCOMMANDVIRTUAL Submit;
+    ULONG AdmissionEpoch;
+    UCHAR PrivateData[1];
+} AGXW_PREEMPT_HELD_SUBMIT, *PAGXW_PREEMPT_HELD_SUBMIT;
 
 typedef struct _AGXW_SUBMIT_FENCE_READ_CONTEXT {
     PAGXW_ADAPTER Adapter;
@@ -106,6 +117,14 @@ typedef struct _AGXW_SUBMIT_FENCE_READ_CONTEXT {
 static NTSTATUS AgxwSubmitCommandVirtualInner(
     CONST HANDLE hAdapter,
     CONST DXGKARG_SUBMITCOMMANDVIRTUAL *pSubmitCommand);
+static NTSTATUS AgxwSubmitCommandVirtualAdmitted(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ const DXGKARG_SUBMITCOMMANDVIRTUAL *Submit,
+    ULONG AdmissionEpoch);
+static VOID AgxwSubmitFenceDependencyFree(
+    PAGXW_FENCE_DEPENDENCY_SUBMIT Record);
+static VOID AgxwSubmitFenceDependencyFaultAccepted(
+    PAGXW_ADAPTER Adapter, UINT SubmissionFenceId);
 
 enum agxw_submit_shadow_action {
     AGXW_SUBMIT_SHADOW_SYNC_TO_GPU = 0,
@@ -4466,15 +4485,13 @@ static NTSTATUS AgxwSubmitSchedulerPacket(
         *Handled = FALSE;
     if (Adapter == NULL || Submit == NULL || Handled == NULL)
         return STATUS_INVALID_PARAMETER;
-    if (!Submit->Flags.Paging && !Submit->Flags.ContextSwitch &&
-        !Submit->Flags.Resubmission)
+    if (!Submit->Flags.Paging && !Submit->Flags.ContextSwitch)
         return STATUS_SUCCESS;
     *Handled = TRUE;
     if (KeGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_INVALID_PARAMETER;
     pure_paging = Submit->Flags.Paging &&
-                  !Submit->Flags.ContextSwitch &&
-                  !Submit->Flags.Resubmission;
+                  !Submit->Flags.ContextSwitch;
     if (pure_paging) {
         /*
          * Paging packets are scheduler-owned.  In particular, dxgmms2 is
@@ -4581,32 +4598,11 @@ static NTSTATUS AgxwSubmitSchedulerPacket(
     if (!NT_SUCCESS(status))
         goto unlock;
     (void)InterlockedIncrement(&Adapter->SubmissionPublicationInFlight);
-    /* A resubmission is a normal scheduler packet, not a GPU fault.
-     *
-     * dxgkrnl resubmits a previously preempted DMA buffer with
-     * Flags.Resubmission.  Answering that with DXGK_INTERRUPT_DMA_FAULTED
-     * obliges dxgkrnl to reset the adapter, so this line turned an ordinary
-     * post-preemption resubmit into a mandatory TDR.  Measured 2026-08-19
-     * (driver 0.1.581): preempt_command_count 7, completion_fault_reports 2
-     * reason FAULT_TRANSPORT -- while every work queue was drained, every
-     * submission notified, tdr_fence_census_outstanding 0, and
-     * query_engine_status_count 0 (dxgkrnl never asked whether the engine was
-     * responsive, because this driver had already declared a fault).  Nothing
-     * was hung.  The two packet-shape sites that were fixed first never fired
-     * (paging_unexpected_node_count 0, legacy_unexpected_shape_count 0), which
-     * is what pointed here.
-     *
-     * Completing it loses that buffer's work, exactly as a fault would -- but
-     * without also resetting the adapter and killing the desktop.  Count them
-     * so a resubmission storm stays visible. */
+    /* Context-switch packets contain no GPU DMA and retire at the scheduler
+     * boundary.  Nonpaging resubmissions never reach this branch: the public
+     * DDI clears only their scheduler marker and executes the original DMA
+     * through normal materialization/publication. */
     fault = FALSE;
-    if (Submit->Flags.Resubmission &&
-        AgxwDiagnosticsCountersEnabled(Adapter)) {
-        (void)InterlockedIncrement(&Adapter->ResubmissionCompletedCount);
-        (void)InterlockedExchange(
-            &Adapter->ResubmissionLastFence,
-            (LONG)Submit->SubmissionFenceId);
-    }
     status = AgxwCompletionEnqueueImmediateFence(
         Adapter, Submit->SubmissionFenceId, fault) ?
              STATUS_SUCCESS : STATUS_DEVICE_BUSY;
@@ -5078,14 +5074,160 @@ VOID AgxwSubmitDrainGateRelease(PAGXW_ADAPTER Adapter)
 }
 
 _Use_decl_annotations_
+ULONG AgxwSubmitPreemptAdmissionClose(PAGXW_ADAPTER Adapter)
+{
+    LONG64 observed;
+
+    if (Adapter == NULL)
+        return 0u;
+    for (;;) {
+        ULONGLONG next;
+
+        observed = InterlockedCompareExchange64(
+            &Adapter->PreemptAdmissionRundown, 0, 0);
+        next = agxw_preempt_admission_close((ULONGLONG)observed);
+        if (InterlockedCompareExchange64(
+                &Adapter->PreemptAdmissionRundown, (LONG64)next,
+                observed) == observed) {
+            (void)InterlockedIncrement(
+                &Adapter->PreemptAdmissionCloseCount);
+            KeMemoryBarrier();
+            return agxw_preempt_admission_epoch(next);
+        }
+    }
+}
+
+_Use_decl_annotations_
+BOOLEAN AgxwSubmitPreemptAdmissionAcquire(
+    PAGXW_ADAPTER Adapter, ULONG *Epoch)
+{
+    LONG64 observed;
+
+    if (Epoch != NULL)
+        *Epoch = 0u;
+    if (Adapter == NULL || Epoch == NULL)
+        return FALSE;
+    for (;;) {
+        ULONGLONG desired;
+
+        observed = InterlockedCompareExchange64(
+            &Adapter->PreemptAdmissionRundown, 0, 0);
+        desired = agxw_preempt_admission_acquire((ULONGLONG)observed);
+        if (InterlockedCompareExchange64(
+                &Adapter->PreemptAdmissionRundown, (LONG64)desired,
+                observed) != observed)
+            continue;
+        *Epoch = agxw_preempt_admission_epoch((ULONGLONG)observed);
+        if (!agxw_preempt_admission_is_closed((ULONGLONG)observed)) {
+            (void)InterlockedIncrement(
+                &Adapter->PreemptAdmissionAcquireCount);
+            return TRUE;
+        }
+        return FALSE;
+    }
+}
+
+_Use_decl_annotations_
+VOID AgxwSubmitPreemptAdmissionRelease(PAGXW_ADAPTER Adapter)
+{
+    LONG64 observed;
+
+    if (Adapter == NULL)
+        return;
+    for (;;) {
+        ULONGLONG desired;
+
+        observed = InterlockedCompareExchange64(
+            &Adapter->PreemptAdmissionRundown, 0, 0);
+        if (agxw_preempt_admission_references((ULONGLONG)observed) == 0u) {
+            (void)InterlockedIncrement(
+                &Adapter->PreemptTransactionInvariantFailures);
+            return;
+        }
+        desired = agxw_preempt_admission_release((ULONGLONG)observed);
+        if (InterlockedCompareExchange64(
+                &Adapter->PreemptAdmissionRundown, (LONG64)desired,
+                observed) != observed)
+            continue;
+        if (agxw_preempt_admission_references(desired) == 0u &&
+            agxw_preempt_admission_is_closed(desired)) {
+            (void)InterlockedIncrement(
+                &Adapter->PreemptAdmissionReleaseWakeCount);
+            (void)AgxwCompletionKickSchedulerWorker(Adapter);
+        }
+        return;
+    }
+}
+
+_Use_decl_annotations_
+ULONG AgxwSubmitPreemptAdmissionReferenceCount(PAGXW_ADAPTER Adapter)
+{
+    LONG64 state;
+
+    if (Adapter == NULL)
+        return 0u;
+    state = InterlockedCompareExchange64(
+        &Adapter->PreemptAdmissionRundown, 0, 0);
+    return agxw_preempt_admission_references((ULONGLONG)state);
+}
+
+_Use_decl_annotations_
+BOOLEAN AgxwSubmitPreemptAdmissionIsClosed(PAGXW_ADAPTER Adapter)
+{
+    LONG64 state;
+
+    if (Adapter == NULL)
+        return FALSE;
+    state = InterlockedCompareExchange64(
+        &Adapter->PreemptAdmissionRundown, 0, 0);
+    return agxw_preempt_admission_is_closed((ULONGLONG)state) ? TRUE : FALSE;
+}
+
+_Use_decl_annotations_
+BOOLEAN AgxwSubmitPreemptAdmissionReopen(
+    PAGXW_ADAPTER Adapter, ULONG BoundaryEpoch)
+{
+    LONG64 observed;
+
+    if (Adapter == NULL)
+        return FALSE;
+    observed = InterlockedCompareExchange64(
+        &Adapter->PreemptAdmissionRundown, 0, 0);
+    for (;;) {
+        ULONGLONG state = (ULONGLONG)observed;
+        ULONGLONG desired;
+
+        if (!agxw_preempt_admission_can_reopen(
+                state, BoundaryEpoch,
+                InterlockedCompareExchange(
+                    &Adapter->PreemptHeldSubmitCount, 0, 0) == 0))
+            return FALSE;
+        desired = agxw_preempt_admission_reopen(state);
+        observed = InterlockedCompareExchange64(
+            &Adapter->PreemptAdmissionRundown, (LONG64)desired,
+            observed);
+        if ((ULONGLONG)observed == state) {
+            (void)InterlockedIncrement(
+                &Adapter->PreemptTransactionReopenCount);
+            KeMemoryBarrier();
+            (void)AgxwCompletionKickSchedulerWorker(Adapter);
+            return TRUE;
+        }
+    }
+}
+
+_Use_decl_annotations_
 VOID AgxwSubmitFenceDependencyInitialize(PAGXW_ADAPTER Adapter)
 {
     if (Adapter == NULL)
         return;
     KeInitializeSpinLock(&Adapter->FenceDependencyLock);
     InitializeListHead(&Adapter->FenceDependencyList);
+    InitializeListHead(&Adapter->PreemptHeldSubmitList);
     (void)InterlockedExchange(&Adapter->FenceDependencyPendingCount, 0);
     (void)InterlockedExchange(&Adapter->FenceDependencyPumpGeneration, 0);
+    (void)InterlockedExchange(&Adapter->PreemptHeldSubmitCount, 0);
+    (void)InterlockedExchange64(&Adapter->PreemptAdmissionRundown, 0);
 }
 
 _Use_decl_annotations_
@@ -5237,7 +5379,8 @@ unlock:
 static PAGXW_FENCE_DEPENDENCY_SUBMIT
 AgxwSubmitFenceDependencyAllocate(
     PAGXW_CONTEXT Context,
-    const DXGKARG_SUBMITCOMMANDVIRTUAL *Submit)
+    const DXGKARG_SUBMITCOMMANDVIRTUAL *Submit,
+    ULONG AdmissionEpoch)
 {
     const SIZE_T prefix = FIELD_OFFSET(
         AGXW_FENCE_DEPENDENCY_SUBMIT, PrivateData);
@@ -5257,11 +5400,344 @@ AgxwSubmitFenceDependencyAllocate(
     InitializeListHead(&record->AdapterLink);
     record->Context = Context;
     record->Submit = *Submit;
+    record->AdmissionEpoch = AdmissionEpoch;
     RtlCopyMemory(
         record->PrivateData, Submit->pDmaBufferPrivateData,
         Submit->DmaBufferPrivateDataSize);
     record->Submit.pDmaBufferPrivateData = record->PrivateData;
     return record;
+}
+
+static PAGXW_PREEMPT_HELD_SUBMIT AgxwSubmitPreemptHeldAllocate(
+    PAGXW_ADAPTER Adapter,
+    const DXGKARG_SUBMITCOMMANDVIRTUAL *Submit, ULONG AdmissionEpoch)
+{
+    const SIZE_T prefix = FIELD_OFFSET(
+        AGXW_PREEMPT_HELD_SUBMIT, PrivateData);
+    SIZE_T size;
+    PAGXW_PREEMPT_HELD_SUBMIT record;
+
+    if (Adapter == NULL || Submit == NULL ||
+        (Submit->DmaBufferPrivateDataSize != 0u &&
+         Submit->pDmaBufferPrivateData == NULL) ||
+        Submit->DmaBufferPrivateDataSize >
+            Adapter->ContextInfoTemplate.DmaBufferPrivateDataSize ||
+        (SIZE_T)Submit->DmaBufferPrivateDataSize > SIZE_MAX - prefix)
+        return NULL;
+    size = prefix + (SIZE_T)Submit->DmaBufferPrivateDataSize;
+    record = (PAGXW_PREEMPT_HELD_SUBMIT)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, size, AGXW_SUBMIT_PREEMPT_HOLD_TAG);
+    if (record == NULL)
+        return NULL;
+    RtlZeroMemory(record, prefix);
+    InitializeListHead(&record->AdapterLink);
+    record->Submit = *Submit;
+    record->AdmissionEpoch = AdmissionEpoch;
+    if (Submit->DmaBufferPrivateDataSize != 0u) {
+        RtlCopyMemory(
+            record->PrivateData, Submit->pDmaBufferPrivateData,
+            Submit->DmaBufferPrivateDataSize);
+        record->Submit.pDmaBufferPrivateData = record->PrivateData;
+    } else {
+        record->Submit.pDmaBufferPrivateData = NULL;
+    }
+    return record;
+}
+
+static VOID AgxwSubmitPreemptHeldFree(PAGXW_PREEMPT_HELD_SUBMIT Record)
+{
+    SIZE_T size;
+
+    if (Record == NULL)
+        return;
+    size = FIELD_OFFSET(AGXW_PREEMPT_HELD_SUBMIT, PrivateData) +
+           (SIZE_T)Record->Submit.DmaBufferPrivateDataSize;
+    RtlZeroMemory(Record, size);
+    ExFreePoolWithTag(Record, AGXW_SUBMIT_PREEMPT_HOLD_TAG);
+}
+
+static BOOLEAN AgxwSubmitPreemptHeldEnqueue(
+    PAGXW_ADAPTER Adapter, PAGXW_PREEMPT_HELD_SUBMIT Record)
+{
+    KIRQL old_irql;
+    BOOLEAN queued = FALSE;
+
+    if (Adapter == NULL || Record == NULL)
+        return FALSE;
+    KeAcquireSpinLock(&Adapter->FenceDependencyLock, &old_irql);
+    if (!Adapter->Stopping && !Adapter->PnpRetainedStop &&
+        Adapter->Started && InterlockedCompareExchange(
+            &Adapter->PreemptHeldSubmitCount, 0, 0) <
+            (LONG)AGXW_SUBMIT_PREEMPT_HOLD_CAPACITY) {
+        InsertTailList(
+            &Adapter->PreemptHeldSubmitList, &Record->AdapterLink);
+        (void)InterlockedIncrement(&Adapter->PreemptHeldSubmitCount);
+        (void)InterlockedIncrement(&Adapter->PreemptAdmissionHeldCount);
+        queued = TRUE;
+    }
+    KeReleaseSpinLock(&Adapter->FenceDependencyLock, old_irql);
+    if (queued)
+        (void)AgxwCompletionKickSchedulerWorker(Adapter);
+    return queued;
+}
+
+static VOID AgxwSubmitPreemptHeldRequeueHead(
+    PAGXW_ADAPTER Adapter, PAGXW_PREEMPT_HELD_SUBMIT Record)
+{
+    KIRQL old_irql;
+
+    if (Adapter == NULL || Record == NULL)
+        return;
+    KeAcquireSpinLock(&Adapter->FenceDependencyLock, &old_irql);
+    InsertHeadList(
+        &Adapter->PreemptHeldSubmitList, &Record->AdapterLink);
+    (void)InterlockedIncrement(&Adapter->PreemptHeldSubmitCount);
+    KeReleaseSpinLock(&Adapter->FenceDependencyLock, old_irql);
+}
+
+_Use_decl_annotations_
+BOOLEAN AgxwSubmitPreemptBoundaryDetach(
+    PAGXW_ADAPTER Adapter, ULONG BoundaryEpoch)
+{
+    LIST_ENTRY discarded_dependencies;
+    LIST_ENTRY discarded_held;
+    PLIST_ENTRY link;
+    KIRQL old_irql;
+    BOOLEAN exact = TRUE;
+
+    if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        AgxwSubmitPreemptAdmissionReferenceCount(Adapter) != 0u)
+        return FALSE;
+    InitializeListHead(&discarded_dependencies);
+    InitializeListHead(&discarded_held);
+    KeAcquireSpinLock(&Adapter->FenceDependencyLock, &old_irql);
+    link = Adapter->FenceDependencyList.Flink;
+    while (link != &Adapter->FenceDependencyList) {
+        PAGXW_FENCE_DEPENDENCY_SUBMIT record = CONTAINING_RECORD(
+            link, AGXW_FENCE_DEPENDENCY_SUBMIT, AdapterLink);
+        PLIST_ENTRY next = link->Flink;
+        PAGXW_CONTEXT context = record->Context;
+
+        if (agxw_preempt_epoch_before(
+                record->AdmissionEpoch, BoundaryEpoch)) {
+            if (context == NULL || context->Magic != AGXW_CONTEXT_MAGIC ||
+                context->Adapter != Adapter ||
+                context->FenceDependencyHead != record ||
+                context->FenceDependencyActive) {
+                exact = FALSE;
+                break;
+            }
+            RemoveEntryList(&record->AdapterLink);
+            context->FenceDependencyHead = record->ContextNext;
+            if (record->ContextNext == NULL)
+                context->FenceDependencyTail = NULL;
+            record->ContextNext = NULL;
+            InsertTailList(
+                &discarded_dependencies, &record->AdapterLink);
+            (void)InterlockedDecrement(
+                &Adapter->FenceDependencyPendingCount);
+        }
+        link = next;
+    }
+    if (exact) {
+        link = Adapter->PreemptHeldSubmitList.Flink;
+        while (link != &Adapter->PreemptHeldSubmitList) {
+            PAGXW_PREEMPT_HELD_SUBMIT record = CONTAINING_RECORD(
+                link, AGXW_PREEMPT_HELD_SUBMIT, AdapterLink);
+            PLIST_ENTRY next = link->Flink;
+
+            if (agxw_preempt_epoch_before(
+                    record->AdmissionEpoch, BoundaryEpoch)) {
+                RemoveEntryList(&record->AdapterLink);
+                InsertTailList(&discarded_held, &record->AdapterLink);
+                (void)InterlockedDecrement(
+                    &Adapter->PreemptHeldSubmitCount);
+            }
+            link = next;
+        }
+    }
+    KeReleaseSpinLock(&Adapter->FenceDependencyLock, old_irql);
+
+    while (!IsListEmpty(&discarded_dependencies)) {
+        PAGXW_FENCE_DEPENDENCY_SUBMIT record = CONTAINING_RECORD(
+            RemoveHeadList(&discarded_dependencies),
+            AGXW_FENCE_DEPENDENCY_SUBMIT, AdapterLink);
+
+        (void)InterlockedIncrement(
+            &Adapter->PreemptBoundaryDependencyDiscardCount);
+        AgxwSubmitFenceDependencyFree(record);
+    }
+    while (!IsListEmpty(&discarded_held)) {
+        PAGXW_PREEMPT_HELD_SUBMIT record = CONTAINING_RECORD(
+            RemoveHeadList(&discarded_held),
+            AGXW_PREEMPT_HELD_SUBMIT, AdapterLink);
+
+        (void)InterlockedIncrement(
+            &Adapter->PreemptBoundaryHeldDiscardCount);
+        AgxwSubmitPreemptHeldFree(record);
+    }
+    if (!exact)
+        (void)InterlockedIncrement(
+            &Adapter->PreemptTransactionInvariantFailures);
+    return exact;
+}
+
+_Use_decl_annotations_
+BOOLEAN AgxwSubmitDeferredResetDiscard(PAGXW_ADAPTER Adapter)
+{
+    if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        AgxwSubmitPreemptAdmissionReferenceCount(Adapter) != 0u)
+        return FALSE;
+
+    for (;;) {
+        PAGXW_FENCE_DEPENDENCY_SUBMIT dependency = NULL;
+        PAGXW_PREEMPT_HELD_SUBMIT held = NULL;
+        PLIST_ENTRY link;
+        KIRQL old_irql;
+
+        KeAcquireSpinLock(&Adapter->FenceDependencyLock, &old_irql);
+        for (link = Adapter->FenceDependencyList.Flink;
+             link != &Adapter->FenceDependencyList; link = link->Flink) {
+            PAGXW_FENCE_DEPENDENCY_SUBMIT candidate = CONTAINING_RECORD(
+                link, AGXW_FENCE_DEPENDENCY_SUBMIT, AdapterLink);
+
+            if (candidate->Context != NULL &&
+                candidate->Context->FenceDependencyHead == candidate &&
+                !candidate->Context->FenceDependencyActive) {
+                dependency = candidate;
+                RemoveEntryList(&dependency->AdapterLink);
+                dependency->Context->FenceDependencyHead =
+                    dependency->ContextNext;
+                if (dependency->ContextNext == NULL)
+                    dependency->Context->FenceDependencyTail = NULL;
+                dependency->ContextNext = NULL;
+                (void)InterlockedDecrement(
+                    &Adapter->FenceDependencyPendingCount);
+                break;
+            }
+        }
+        if (dependency == NULL && InterlockedCompareExchange(
+                &Adapter->FenceDependencyPendingCount, 0, 0) == 0 &&
+            !IsListEmpty(&Adapter->PreemptHeldSubmitList)) {
+            held = CONTAINING_RECORD(
+                RemoveHeadList(&Adapter->PreemptHeldSubmitList),
+                AGXW_PREEMPT_HELD_SUBMIT, AdapterLink);
+            (void)InterlockedDecrement(&Adapter->PreemptHeldSubmitCount);
+        }
+        KeReleaseSpinLock(&Adapter->FenceDependencyLock, old_irql);
+        if (dependency != NULL) {
+            AgxwSubmitFenceDependencyFree(dependency);
+            continue;
+        }
+        if (held != NULL) {
+            AgxwSubmitPreemptHeldFree(held);
+            continue;
+        }
+        return InterlockedCompareExchange(
+                   &Adapter->FenceDependencyPendingCount, 0, 0) == 0 &&
+               InterlockedCompareExchange(
+                   &Adapter->PreemptHeldSubmitCount, 0, 0) == 0;
+    }
+}
+
+_Use_decl_annotations_
+ULONG AgxwSubmitPreemptHeldPump(PAGXW_ADAPTER Adapter)
+{
+    PAGXW_PREEMPT_HELD_SUBMIT record = NULL;
+    KIRQL old_irql;
+    ULONG transaction_epoch;
+    ULONG epoch;
+    NTSTATUS status;
+
+    if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        InterlockedCompareExchange(
+            &Adapter->PreemptTransactionState, 0, 0) !=
+                AGXW_PREEMPT_TRANSACTION_REPLAYING ||
+        !AgxwSubmitDrainGateAcquire(Adapter))
+        return 0u;
+    transaction_epoch = (ULONG)InterlockedCompareExchange(
+        &Adapter->PreemptTransactionEpoch, 0, 0);
+    if (!AgxwSubmitPreemptAdmissionAcquire(Adapter, &epoch)) {
+        if (epoch != transaction_epoch) {
+            /* A newer close won after the prior FIFO became empty.  Its DDI
+             * enqueue owns the next boundary; do not replay its held work
+             * under the completed epoch. */
+            AgxwSubmitPreemptAdmissionRelease(Adapter);
+            (void)InterlockedExchange(
+                &Adapter->PreemptTransactionState,
+                AGXW_PREEMPT_TRANSACTION_DRAINING);
+            AgxwSubmitDrainGateRelease(Adapter);
+            return 0u;
+        }
+    } else {
+        /* REPLAYING is an admission-closed phase.  Observing open means the
+         * state machine reopened before its held FIFO was staged. */
+        AgxwSubmitPreemptAdmissionRelease(Adapter);
+        (void)InterlockedIncrement(
+            &Adapter->PreemptTransactionInvariantFailures);
+        (void)InterlockedExchange(&Adapter->CompletionPoisoned, 1);
+        AgxwSubmitDrainGateRelease(Adapter);
+        return 0u;
+    }
+    KeAcquireSpinLock(&Adapter->FenceDependencyLock, &old_irql);
+    if (!IsListEmpty(&Adapter->PreemptHeldSubmitList)) {
+        record = CONTAINING_RECORD(
+            RemoveHeadList(&Adapter->PreemptHeldSubmitList),
+            AGXW_PREEMPT_HELD_SUBMIT, AdapterLink);
+        (void)InterlockedDecrement(&Adapter->PreemptHeldSubmitCount);
+    }
+    KeReleaseSpinLock(&Adapter->FenceDependencyLock, old_irql);
+    if (record == NULL) {
+        AgxwSubmitPreemptAdmissionRelease(Adapter);
+        if (AgxwSubmitPreemptAdmissionReopen(
+                Adapter, transaction_epoch)) {
+            (void)InterlockedExchange(
+                &Adapter->PreemptTransactionState,
+                AGXW_PREEMPT_TRANSACTION_DRAINING);
+        }
+        AgxwSubmitDrainGateRelease(Adapter);
+        return 0u;
+    }
+    if (record->AdmissionEpoch != transaction_epoch) {
+        ULONG record_epoch = record->AdmissionEpoch;
+
+        AgxwSubmitPreemptHeldRequeueHead(Adapter, record);
+        record = NULL;
+        if (agxw_preempt_epoch_before(
+                transaction_epoch, record_epoch)) {
+            /* A newer preempt closed while this replay owner held its old
+             * epoch reference.  Hand the untouched record to that boundary. */
+            (void)InterlockedExchange(
+                &Adapter->PreemptTransactionState,
+                AGXW_PREEMPT_TRANSACTION_DRAINING);
+        } else {
+            (void)InterlockedIncrement(
+                &Adapter->PreemptTransactionInvariantFailures);
+            (void)InterlockedExchange(&Adapter->CompletionPoisoned, 1);
+        }
+    } else {
+        status = AgxwSubmitCommandVirtualAdmitted(
+            Adapter, &record->Submit, transaction_epoch);
+        if (!NT_SUCCESS(status))
+            AgxwSubmitFenceDependencyFaultAccepted(
+                Adapter, record->Submit.SubmissionFenceId);
+    }
+    if (record != NULL)
+        AgxwSubmitPreemptHeldFree(record);
+    AgxwSubmitPreemptAdmissionRelease(Adapter);
+    if (record != NULL && InterlockedCompareExchange(
+            &Adapter->PreemptHeldSubmitCount, 0, 0) == 0 &&
+        AgxwSubmitPreemptAdmissionReopen(
+            Adapter, transaction_epoch)) {
+        (void)InterlockedExchange(
+            &Adapter->PreemptTransactionState,
+            AGXW_PREEMPT_TRANSACTION_DRAINING);
+    }
+    AgxwSubmitDrainGateRelease(Adapter);
+    if (InterlockedCompareExchange(
+            &Adapter->PreemptHeldSubmitCount, 0, 0) > 0)
+        (void)AgxwCompletionKickSchedulerWorker(Adapter);
+    return 1u;
 }
 
 static VOID AgxwSubmitFenceDependencyFree(
@@ -5381,9 +5857,15 @@ ULONG AgxwSubmitFenceDependencyPump(PAGXW_ADAPTER Adapter)
         PAGXW_FENCE_DEPENDENCY_SUBMIT record = NULL;
         PLIST_ENTRY link;
         KIRQL old_irql;
+        ULONG admission_epoch;
         int gate;
         BOOLEAN removed = FALSE;
 
+        if (!AgxwSubmitPreemptAdmissionAcquire(
+                Adapter, &admission_epoch)) {
+            AgxwSubmitPreemptAdmissionRelease(Adapter);
+            break;
+        }
         KeAcquireSpinLock(&Adapter->FenceDependencyLock, &old_irql);
         for (link = Adapter->FenceDependencyList.Flink;
              link != &Adapter->FenceDependencyList; link = link->Flink) {
@@ -5404,8 +5886,20 @@ ULONG AgxwSubmitFenceDependencyPump(PAGXW_ADAPTER Adapter)
             }
         }
         KeReleaseSpinLock(&Adapter->FenceDependencyLock, old_irql);
-        if (record == NULL)
+        if (record == NULL) {
+            AgxwSubmitPreemptAdmissionRelease(Adapter);
             break;
+        }
+        if (record->AdmissionEpoch != admission_epoch) {
+            AgxwSubmitFenceDependencyReleaseActive(
+                Adapter, record->Context);
+            AgxwSubmitPreemptAdmissionRelease(Adapter);
+            (void)InterlockedIncrement(
+                &Adapter->PreemptTransactionInvariantFailures);
+            (void)InterlockedExchange(
+                &Adapter->CompletionPoisoned, 1);
+            break;
+        }
 
         gate = AgxwSubmitFenceDependencyEvaluate(
             Adapter, &record->Submit);
@@ -5414,6 +5908,7 @@ ULONG AgxwSubmitFenceDependencyPump(PAGXW_ADAPTER Adapter)
                 &Adapter->FenceDependencyWaitCount);
             AgxwSubmitFenceDependencyReleaseActive(
                 Adapter, record->Context);
+            AgxwSubmitPreemptAdmissionRelease(Adapter);
             continue;
         }
 
@@ -5436,6 +5931,7 @@ ULONG AgxwSubmitFenceDependencyPump(PAGXW_ADAPTER Adapter)
         if (!removed) {
             AgxwSubmitFenceDependencyReleaseActive(
                 Adapter, record->Context);
+            AgxwSubmitPreemptAdmissionRelease(Adapter);
             break;
         }
 
@@ -5455,6 +5951,7 @@ ULONG AgxwSubmitFenceDependencyPump(PAGXW_ADAPTER Adapter)
         }
         AgxwSubmitFenceDependencyReleaseActive(Adapter, record->Context);
         AgxwSubmitFenceDependencyFree(record);
+        AgxwSubmitPreemptAdmissionRelease(Adapter);
         processed++;
     }
     AgxwSubmitDrainGateRelease(Adapter);
@@ -5469,6 +5966,7 @@ BOOLEAN AgxwSubmitFenceDependencyAbort(PAGXW_ADAPTER Adapter)
 
     for (;;) {
         PAGXW_FENCE_DEPENDENCY_SUBMIT record = NULL;
+        PAGXW_PREEMPT_HELD_SUBMIT held = NULL;
         PLIST_ENTRY link;
         KIRQL old_irql;
 
@@ -5492,10 +5990,38 @@ BOOLEAN AgxwSubmitFenceDependencyAbort(PAGXW_ADAPTER Adapter)
                 break;
             }
         }
+        if (record == NULL && InterlockedCompareExchange(
+                &Adapter->FenceDependencyPendingCount, 0, 0) == 0 &&
+            !IsListEmpty(&Adapter->PreemptHeldSubmitList)) {
+            held = CONTAINING_RECORD(
+                RemoveHeadList(&Adapter->PreemptHeldSubmitList),
+                AGXW_PREEMPT_HELD_SUBMIT, AdapterLink);
+            (void)InterlockedDecrement(
+                &Adapter->PreemptHeldSubmitCount);
+        }
         KeReleaseSpinLock(&Adapter->FenceDependencyLock, old_irql);
-        if (record == NULL)
+        if (record == NULL && held == NULL)
             return InterlockedCompareExchange(
-                       &Adapter->FenceDependencyPendingCount, 0, 0) == 0;
+                       &Adapter->FenceDependencyPendingCount, 0, 0) == 0 &&
+                   InterlockedCompareExchange(
+                       &Adapter->PreemptHeldSubmitCount, 0, 0) == 0;
+
+        if (held != NULL) {
+            if (!AgxwCompletionEnqueueImmediateFence(
+                    Adapter, held->Submit.SubmissionFenceId, TRUE)) {
+                (void)AgxwCompletionRetryLegacyNotification(Adapter);
+                if (!AgxwCompletionEnqueueImmediateFence(
+                        Adapter, held->Submit.SubmissionFenceId, TRUE)) {
+                    AgxwSubmitPreemptHeldRequeueHead(Adapter, held);
+                    return FALSE;
+                }
+            }
+            (void)InterlockedIncrement(
+                &Adapter->FenceDependencyFaultCount);
+            (void)AgxwCompletionRetryLegacyNotification(Adapter);
+            AgxwSubmitPreemptHeldFree(held);
+            continue;
+        }
 
         if (!AgxwCompletionEnqueueImmediateFence(
                 Adapter, record->Submit.SubmissionFenceId, TRUE)) {
@@ -6761,25 +7287,21 @@ out:
  * The DMA GPUVA remains scheduler-owned until its SubmissionFenceId completes.
  */
 _Use_decl_annotations_
-NTSTATUS AgxwSubmitCommandVirtual(
-    CONST HANDLE hAdapter,
-    CONST DXGKARG_SUBMITCOMMANDVIRTUAL *pSubmitCommand)
+static NTSTATUS AgxwSubmitCommandVirtualAdmitted(
+    PAGXW_ADAPTER adapter,
+    const DXGKARG_SUBMITCOMMANDVIRTUAL *pSubmitCommand,
+    ULONG AdmissionEpoch)
 {
-    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
     PAGXW_CONTEXT context = NULL;
     NTSTATUS status;
-
-    if (adapter == NULL)
-        return STATUS_INVALID_PARAMETER;
-    if (!AgxwSubmitDrainGateAcquire(adapter))
-        return STATUS_DEVICE_REMOVED;
 
     if (AgxwSubmitIsOrderedPacket(pSubmitCommand) &&
         NT_SUCCESS(AgxwSubmitFenceDependencyResolveContext(
             adapter, pSubmitCommand, &context))) {
         if (!AgxwSubmitFenceDependencyClaimFast(adapter, context)) {
             PAGXW_FENCE_DEPENDENCY_SUBMIT record =
-                AgxwSubmitFenceDependencyAllocate(context, pSubmitCommand);
+                AgxwSubmitFenceDependencyAllocate(
+                    context, pSubmitCommand, AdmissionEpoch);
 
             if (record != NULL && AgxwSubmitFenceDependencyEnqueue(
                     adapter, record, FALSE, FALSE)) {
@@ -6788,7 +7310,6 @@ NTSTATUS AgxwSubmitCommandVirtual(
                 AgxwSubmitFenceDependencyFree(record);
                 status = STATUS_INVALID_PARAMETER;
             }
-            AgxwSubmitDrainGateRelease(adapter);
             return status;
         }
 
@@ -6796,14 +7317,15 @@ NTSTATUS AgxwSubmitCommandVirtual(
                     adapter, pSubmitCommand)) {
         case AGXW_SUBMIT_FENCE_READY:
             status = AgxwSubmitCommandVirtualInner(
-                hAdapter, pSubmitCommand);
+                adapter, pSubmitCommand);
             AgxwSubmitFenceDependencyReleaseActive(adapter, context);
             (void)AgxwCompletionKickFenceDependencies(adapter);
             break;
         case AGXW_SUBMIT_FENCE_PENDING:
         {
             PAGXW_FENCE_DEPENDENCY_SUBMIT record =
-                AgxwSubmitFenceDependencyAllocate(context, pSubmitCommand);
+                AgxwSubmitFenceDependencyAllocate(
+                    context, pSubmitCommand, AdmissionEpoch);
 
             if (record != NULL && AgxwSubmitFenceDependencyEnqueue(
                     adapter, record, TRUE, TRUE)) {
@@ -6823,8 +7345,64 @@ NTSTATUS AgxwSubmitCommandVirtual(
             break;
         }
     } else {
-        status = AgxwSubmitCommandVirtualInner(hAdapter, pSubmitCommand);
+        status = AgxwSubmitCommandVirtualInner(adapter, pSubmitCommand);
     }
+    return status;
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwSubmitCommandVirtual(
+    CONST HANDLE hAdapter,
+    CONST DXGKARG_SUBMITCOMMANDVIRTUAL *pSubmitCommand)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
+    DXGKARG_SUBMITCOMMANDVIRTUAL normalized_submit;
+    const DXGKARG_SUBMITCOMMANDVIRTUAL *submit = pSubmitCommand;
+    ULONG admission_epoch;
+    NTSTATUS status;
+
+    if (adapter == NULL || pSubmitCommand == NULL)
+        return STATUS_INVALID_PARAMETER;
+    if (!AgxwSubmitDrainGateAcquire(adapter))
+        return STATUS_DEVICE_REMOVED;
+    if (agxw_submit_resubmission_requires_execution(
+            pSubmitCommand->Flags.Paging ? true : false,
+            pSubmitCommand->Flags.ContextSwitch ? true : false,
+            pSubmitCommand->Flags.Resubmission ? true : false)) {
+        normalized_submit = *pSubmitCommand;
+        normalized_submit.Flags.Resubmission = 0;
+        submit = &normalized_submit;
+        if (AgxwDiagnosticsCountersEnabled(adapter)) {
+            (void)InterlockedIncrement(
+                &adapter->ResubmissionCompletedCount);
+            (void)InterlockedExchange(
+                &adapter->ResubmissionLastFence,
+                (LONG)pSubmitCommand->SubmissionFenceId);
+        }
+    }
+    if (!AgxwSubmitPreemptAdmissionAcquire(
+            adapter, &admission_epoch)) {
+        PAGXW_PREEMPT_HELD_SUBMIT record =
+            AgxwSubmitPreemptHeldAllocate(
+                adapter, submit, admission_epoch);
+
+        if (record != NULL && AgxwSubmitPreemptHeldEnqueue(
+                adapter, record)) {
+            status = STATUS_SUCCESS;
+        } else {
+            AgxwSubmitPreemptHeldFree(record);
+            (void)InterlockedIncrement(
+                &adapter->PreemptTransactionInvariantFailures);
+            status = STATUS_INVALID_PARAMETER;
+        }
+        AgxwSubmitPreemptAdmissionRelease(adapter);
+        AgxwSubmitDrainGateRelease(adapter);
+        return status;
+    }
+
+    status = AgxwSubmitCommandVirtualAdmitted(
+        adapter, submit, admission_epoch);
+    AgxwSubmitPreemptAdmissionRelease(adapter);
     AgxwSubmitDrainGateRelease(adapter);
     return status;
 }

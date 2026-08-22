@@ -2641,8 +2641,8 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG LegacyUnexpectedShapeCount;
     volatile LONG LegacyUnexpectedShapeFlags;
     volatile LONG LegacyUnexpectedShapeFence;
-    /* Resubmissions completed rather than faulted, and the two remaining
-     * deliberate fail-closed fault sites, kept distinguishable. */
+    /* Nonpaging resubmissions executed rather than faulted (the ABI counter
+     * name is retained), plus the two deliberate fail-closed fault sites. */
     volatile LONG ResubmissionCompletedCount;
     volatile LONG ResubmissionLastFence;
     volatile LONG WriteSetFaultCount;
@@ -3363,6 +3363,33 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG64 VmPrivateCleanRuns;
     volatile LONG64 VmPrivateCleanFallbackPages;
 
+    /* Admission-closed preemption transaction.  The aligned 64-bit rundown
+     * packs epoch, closed state and publication references so reopen cannot
+     * race a post-boundary submit between two independent atomic words.
+     * Dependency and held-submit lists share FenceDependencyLock so the
+     * PASSIVE owner can detach one exact preemption boundary without an
+     * allocation or a lock-order inversion. */
+    volatile LONG64 PreemptAdmissionRundown;
+    ULONG PreemptNotificationEpochs[AGXW_LEGACY_NOTIFICATION_CAPACITY];
+    LIST_ENTRY PreemptHeldSubmitList;
+    volatile LONG PreemptHeldSubmitCount;
+    volatile LONG PreemptTransactionState;
+    volatile LONG PreemptTransactionFence;
+    volatile LONG PreemptTransactionEpoch;
+    volatile LONG PreemptTransactionBoundaryReady;
+    volatile LONG PreemptTransactionDpcTarget;
+    volatile LONG PreemptAdmissionCloseCount;
+    volatile LONG PreemptAdmissionAcquireCount;
+    volatile LONG PreemptAdmissionHeldCount;
+    volatile LONG PreemptAdmissionReleaseWakeCount;
+    volatile LONG PreemptBoundaryDependencyDiscardCount;
+    volatile LONG PreemptBoundaryHeldDiscardCount;
+    volatile LONG PreemptTransactionNotifyCount;
+    volatile LONG PreemptTransactionDpcBindCount;
+    volatile LONG PreemptTransactionDpcAckCount;
+    volatile LONG PreemptTransactionReopenCount;
+    volatile LONG PreemptTransactionInvariantFailures;
+
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Take the firmware down and record where. Use INSTEAD OF assigning
@@ -3522,9 +3549,17 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x58e20 for the v121 PASSIVE scheduler-worker transaction;
  * -> 0x58f10 for the v122 submit/completion timing attribution;
  * -> 0x58f68 for the v123 materializer attribution;
- * -> 0x58fb0 for the v124 VM coherency attribution. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x58fb0u,
-                "AGXW_ADAPTER crash snapshot size");
+ * -> 0x58fb0 for the v124 VM coherency attribution;
+ * -> 0x59410 for the append-only preemption admission epoch FIFO,
+ *    held-submit list, transaction state and counters. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x59410u,
+               "AGXW_ADAPTER crash snapshot size");
+_Static_assert(
+    (FIELD_OFFSET(AGXW_ADAPTER, PreemptAdmissionRundown) & 7u) == 0u,
+    "preemption admission rundown must be naturally 64-bit aligned");
+_Static_assert(
+    FIELD_OFFSET(AGXW_ADAPTER, PreemptAdmissionRundown) == 0x58fb0u,
+    "AGXW_ADAPTER preemption admission offset");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, CreateAllocationFailureCount) == 0x57338u,
     "AGXW_ADAPTER CreateAllocation failure offset");
@@ -4773,6 +4808,27 @@ NTSTATUS AgxwSubmitCommandVirtual(
     _In_ CONST DXGKARG_SUBMITCOMMANDVIRTUAL *pSubmitCommand);
 BOOLEAN AgxwSubmitDrainGateAcquire(_Inout_ PAGXW_ADAPTER Adapter);
 VOID AgxwSubmitDrainGateRelease(_Inout_ PAGXW_ADAPTER Adapter);
+ULONG AgxwSubmitPreemptAdmissionClose(_Inout_ PAGXW_ADAPTER Adapter);
+/* Always returns one stable-state reference on a valid call. TRUE permits
+ * publication; FALSE requires the caller to stage post-boundary work. Both
+ * outcomes must be paired with AgxwSubmitPreemptAdmissionRelease. */
+BOOLEAN AgxwSubmitPreemptAdmissionAcquire(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _Out_ ULONG *Epoch);
+VOID AgxwSubmitPreemptAdmissionRelease(_Inout_ PAGXW_ADAPTER Adapter);
+ULONG AgxwSubmitPreemptAdmissionReferenceCount(
+    _Inout_ PAGXW_ADAPTER Adapter);
+BOOLEAN AgxwSubmitPreemptAdmissionIsClosed(
+    _Inout_ PAGXW_ADAPTER Adapter);
+BOOLEAN AgxwSubmitPreemptBoundaryDetach(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    ULONG BoundaryEpoch);
+BOOLEAN AgxwSubmitDeferredResetDiscard(
+    _Inout_ PAGXW_ADAPTER Adapter);
+BOOLEAN AgxwSubmitPreemptAdmissionReopen(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    ULONG BoundaryEpoch);
+ULONG AgxwSubmitPreemptHeldPump(_Inout_ PAGXW_ADAPTER Adapter);
 VOID AgxwSubmitFenceDependencyInitialize(_Inout_ PAGXW_ADAPTER Adapter);
 ULONG AgxwSubmitFenceDependencyPump(_Inout_ PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwSubmitFenceDependencyAbort(_Inout_ PAGXW_ADAPTER Adapter);
@@ -4805,6 +4861,7 @@ NTSTATUS AgxwSynchronizeDxgkInterrupt(
     _Out_ PBOOLEAN ReturnValue);
 BOOLEAN AgxwCompletionQueueDpc(_Inout_ PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwCompletionRetryDpc(_Inout_ PAGXW_ADAPTER Adapter);
+VOID AgxwCompletionWakePreemptDpcAck(_Inout_ PAGXW_ADAPTER Adapter);
 VOID AgxwCompletionInitializeDeferred(_Inout_ PAGXW_ADAPTER Adapter);
 /* PnP stop cancels both timer producers without globally flushing unrelated
  * DPCs while dxgkrnl owns its synchronization boundary. */
@@ -4814,6 +4871,8 @@ BOOLEAN AgxwCompletionCloseDeferredForPnpSleep(
 BOOLEAN AgxwCompletionCancelDeferred(_Inout_ PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwCompletionResumeDeferred(_Inout_ PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwCompletionKickFenceDependencies(
+    _Inout_ PAGXW_ADAPTER Adapter);
+BOOLEAN AgxwCompletionKickSchedulerWorker(
     _Inout_ PAGXW_ADAPTER Adapter);
 VOID AgxwCompletionNotePagingActivity(_Inout_ PAGXW_ADAPTER Adapter);
 LONG AgxwCompletionPublicationRelease(_Inout_ PAGXW_ADAPTER Adapter);
