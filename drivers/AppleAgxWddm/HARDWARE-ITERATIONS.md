@@ -5,6 +5,44 @@ on hardware. Each entry identifies the tested artifact, the bounded test, and
 the observed result. A failed experiment remains here when the next version
 supersedes its implementation.
 
+## 0.1.791 - rejected boot before UMD submission; tracked maps unmeasured
+
+- Date: 2026-08-22
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole ranked package `oem306.inf`; driver `0.1.791.0` loaded
+  with `CM_PROB_NONE`, but no frames appeared on the panel
+- KMD SHA-256:
+  `74CA58668DFA7560A297CCFBA98E9F6A5EFDF82533F24FE7EEACB86AA8E77802`
+- Honeykrisp UMD SHA-256:
+  `E69858BD2CBF2F2B86BAD43970EFFFC449F5266DE15FD0FC2C888E9623ACACD0`
+- Honeykrisp source: `aurora/honeykrisp-windows` commit
+  `bba64524945243d92e82fc1e69394aeea70a1d41`
+- Change: private driver-owned CPU mappings publish one initial whole-BO
+  snapshot, then exact dirty intervals for command, descriptor, shader,
+  scratch, query, sparse-map and internal-pool writes. Raw Vulkan mappings and
+  shared, imported or exported allocations remain conservative. The build now
+  rejects a Meson directory bound to a different Mesa source worktree.
+- Verification before deployment: 9,692 Honeykrisp behavioral checks passed
+  normally and under ASan/UBSan, both Windows ABI gates passed, the complete
+  WDDM normal and sanitizer suites passed, and the ARM64 ICD, `/W4 /WX` KMD,
+  packed-store, stack, signing, catalog and package gates passed. The packaged
+  DLL was proved to contain the new tracked-map symbol and the manifest named
+  the exact pushed commit.
+- Boot failure: the first matching v120 capture had `SubmitCommand calls=0`,
+  so Honeykrisp never submitted work and the tracked-map change did not
+  execute. Boot CDD completed 32 of 32 copies and the display path completed
+  34 of 34 presents exactly. dxgkrnl issued one preempt request; deferred
+  preempt publication reported success, but one legacy scheduler completion
+  remained at fence 33. TDR recovery then failed at ASC restart stage 21 with
+  `0xc0000483`, latched paging/completion/mailbox poison, and recorded five
+  firmware-down sites. There was no live GPU work at the recovery census.
+- Verdict: reject this boot as a performance result. The failure precedes the
+  changed UMD and is another completion-to-scheduler-terminal handoff failure,
+  not evidence for or against tracked dirty mappings. Keep the Honeykrisp
+  commit as the next measurement candidate, repair the scheduler handoff, then
+  repeat the same performance bracket.
+- Preserved evidence: `build/gputriage/tracked-maps-791/boot1/`.
+
 ## 0.1.790 - rejected: Windows 7 policy still called the broken preempt DDI
 
 - Date: 2026-08-22

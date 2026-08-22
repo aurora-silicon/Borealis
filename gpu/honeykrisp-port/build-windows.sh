@@ -631,6 +631,24 @@ else
     build_dir=$scratch/build-win-$target
     resolved_cross_file=$scratch/cross-$target.txt
 fi
+
+# A Meson build directory is permanently bound to the source directory from
+# its first setup. Passing a different Mesa worktree to an existing directory
+# does not retarget it: Meson regenerates and builds the old checkout while a
+# later manifest would describe the newly requested commit. Recreate only this
+# narrowly named output when its recorded source is not the requested tree.
+if [[ -d $build_dir ]]; then
+    meson_info=$build_dir/meson-info/meson-info.json
+    if [[ ! -f $meson_info ]] ||
+       ! rg -Fq '"source": "'"$scratch"'"' "$meson_info"; then
+        case $build_dir in
+            "$scratch"/build-win-*|"$build_root"/honeykrisp-mesa-*-*)
+                rm -rf -- "$build_dir"
+                ;;
+            *) print -u2 "refusing to replace unexpected build path: $build_dir"; exit 3 ;;
+        esac
+    fi
+fi
 sed -e "s|[$]TOOLCHAINS|$toolchains|g" \
     -e "s|[$]NTAGX_KMD_UAPI_CORE|$kmd/cores/kmd-uapi-core|g" \
     -e "s|[$]NTAGX_WDDM_CONTRACT_CORE|$wddm_core|g" \

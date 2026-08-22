@@ -1,4 +1,4 @@
-# GPU handoff - AppleAgxWddm, as of 0.1.789 (2026-08-22)
+# GPU handoff - AppleAgxWddm, as of 0.1.791 (2026-08-22)
 
 Target: J414s (M2 Pro MacBook Pro), profile `internal-storage`, driver
 `AppleAgxWddm` on `ACPI\NTAS0024`. Unified GPU + display miniport, WDDM 2.1.
@@ -7,7 +7,37 @@ Everything below is measured on hardware unless it says otherwise. Tick values
 are the ARM generic timer at **24 MHz**, so 1 tick = 41.67 ns. Every number in
 this file has been converted for you.
 
-### Current operator state: 0.1.790 proves the capability fix is insufficient
+### Current operator state: 0.1.791 failed before Honeykrisp submitted
+
+0.1.791 is installed as the sole ranked `oem306.inf` package. Its KMD SHA-256
+is `74CA58668DFA7560A297CCFBA98E9F6A5EFDF82533F24FE7EEACB86AA8E77802`;
+the deployed Honeykrisp UMD SHA-256 is
+`E69858BD2CBF2F2B86BAD43970EFFFC449F5266DE15FD0FC2C888E9623ACACD0`.
+Honeykrisp commit `bba64524945243d92e82fc1e69394aeea70a1d41` is pushed on
+`djmesa/aurora/honeykrisp-windows`. It gives only private driver-owned CPU
+mappings tracked ownership. The first mapping publishes a complete snapshot;
+later command, descriptor, shader, scratch, query, sparse-map and internal pool
+writes publish exact dirty intervals. Raw Vulkan mappings and every shared,
+imported or exported allocation remain conservative.
+
+The first cold boot produced no visible frames. This is not a tracked-map
+failure: the matching v120 record has zero `SubmitCommand` calls, so the new
+Honeykrisp path never executed. Boot CDD completed 32 of 32 copies and the
+display path completed 34 of 34 presents with exact completions. dxgkrnl issued
+one preempt request. The deferred preempt path reported success, but one legacy
+scheduler completion remained queued at fence 33. TDR recovery crossed into
+reset with zero accepted or publishing submissions and an empty live-fence
+census, then failed at ASC restart stage 21 with `0xc0000483`. Paging,
+completion and mailbox poison latched and `FIRMWARE_DOWN` reached five.
+
+Reject this boot as a performance result. Keep the Honeykrisp commit as the
+next measurement candidate. The immediate blocker is the completion-worker to
+scheduler-terminal handoff: ready preempt and legacy DMA terminals must be
+published before the single scheduler DPC, without waiting for a timer/PASSIVE
+round trip that can lose the reset race. Evidence is under
+`build/gputriage/tracked-maps-791/boot1/`.
+
+### 0.1.790 proved the capability fix is insufficient
 
 0.1.790 is installed as the sole ranked `oem348.inf` package. Its KMD SHA-256
 is `47A5910B20495E2819BADEE3A4164C2CE50E74B80D40B7BDEE96EA9FC0B0ED12`;
