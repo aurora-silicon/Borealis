@@ -7,7 +7,7 @@ Everything below is measured on hardware unless it says otherwise. Tick values
 are the ARM generic timer at **24 MHz**, so 1 tick = 41.67 ns. Every number in
 this file has been converted for you.
 
-### Current operator state: 0.1.791 failed before Honeykrisp submitted
+### Current operator state: 0.1.791 tracked maps measured; preempt tail failed
 
 0.1.791 is installed as the sole ranked `oem306.inf` package. Its KMD SHA-256
 is `74CA58668DFA7560A297CCFBA98E9F6A5EFDF82533F24FE7EEACB86AA8E77802`;
@@ -20,22 +20,36 @@ later command, descriptor, shader, scratch, query, sparse-map and internal pool
 writes publish exact dirty intervals. Raw Vulkan mappings and every shared,
 imported or exported allocation remain conservative.
 
-The first cold boot produced no visible frames. This is not a tracked-map
-failure: the matching v120 record has zero `SubmitCommand` calls, so the new
-Honeykrisp path never executed. Boot CDD completed 32 of 32 copies and the
-display path completed 34 of 34 presents with exact completions. dxgkrnl issued
-one preempt request. The deferred preempt path reported success, but one legacy
-scheduler completion remained queued at fence 33. TDR recovery crossed into
-reset with zero accepted or publishing submissions and an empty live-fence
-census, then failed at ASC restart stage 21 with `0xc0000483`. Paging,
-completion and mailbox poison latched and `FIRMWARE_DOWN` reached five.
+The first cold boot produced no visible frames. Its matching v120 record had
+zero `SubmitCommand` calls, so the new Honeykrisp path never executed. Boot CDD
+completed 32 of 32 copies and display completed 34 of 34 presents exactly, but
+one legacy scheduler completion remained queued at fence 33 after deferred
+preempt publication. TDR recovery then failed at ASC restart stage 21.
 
-Reject this boot as a performance result. Keep the Honeykrisp commit as the
-next measurement candidate. The immediate blocker is the completion-worker to
-scheduler-terminal handoff: ready preempt and legacy DMA terminals must be
-published before the single scheduler DPC, without waiting for a timer/PASSIVE
-round trip that can lose the reset race. Evidence is under
-`build/gputriage/tracked-maps-791/boot1/`.
+The requested cold-boot retry reached the desktop and provided a valid
+baseline-to-stress bracket before any TDR. Over 1,014 synchronized submits,
+0.1.791 averaged 26.19 clean ranges, 169.53 MB, 10,347 walked pages, and 5.961
+ms of read synchronization. The corresponding 0.1.790 interval averaged
+174.87 ranges, 222.33 MB, 13,570 pages, and 7.304 ms. Tracked mappings therefore
+cut clean ranges by 85.0%, clean bytes and pages by 23.75%, and read-sync time
+by 18.39%. Repeated tracked dirty reuse fell from 101,475,565,568 bytes and
+6,193,577 pages to zero. There was no TDR, poison, submit failure, or allocation
+failure in the measured window. Keep tracked mappings as the default.
+
+Total `SubmitCommand` time changed only from 36.53 to 35.87 ms per DDI call.
+The clean phase is smaller, but it is not the dominant remaining cost. The
+second boot later failed at shell-stress cycle 29 with preempt command 215
+pending: 215 commands, 214 successful notifications, preempt FIFO depth one,
+legacy depth zero, no accepted or publishing submit, all 1,442 hardware
+terminals marked, and no submit or kick failure. This is the same scheduler
+terminal-handoff class, now in its preempt-only form. Evidence is under
+`build/gputriage/tracked-maps-791/boot{1,2}/`.
+
+The immediate stability blocker is the completion-worker to scheduler-terminal
+handoff. A ready legacy or preempt terminal must be published before the one
+scheduler DPC, including the residual-DPC timer path. After that repair, measure
+the unaccounted submit stages and collapse read lifetime retention to one
+reference per allocation.
 
 ### 0.1.790 proved the capability fix is insufficient
 
@@ -82,11 +96,12 @@ Do not report work preempted while firmware may still access its allocations.
 If Asahi exposes no hardware stop operation, natural completion of the exact
 covered boundary is the only safe temporary implementation.
 
-Keep 0.1.789's single final synchronization boundary. After exact preemption
-passes repeated shell tests, resume read-retention and tracked-map work.
+Keep 0.1.789's single final synchronization boundary and 0.1.791's tracked-map
+ownership. After exact preemption passes repeated shell tests, resume
+read-retention work.
 Evidence is under `build/gputriage/preempt-cap-790/boot1/`.
 
-### Last accepted performance change: 0.1.786 submission batching
+### Earlier accepted performance change: 0.1.786 submission batching
 
 0.1.786 was installed on the target as `oem348.inf`. Its KMD SHA-256 is
 `27429D558D37F7D89C8E26580DC667A14439C4796B688F3BF60307C26F9ED81D`.

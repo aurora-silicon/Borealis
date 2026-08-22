@@ -5,12 +5,13 @@ on hardware. Each entry identifies the tested artifact, the bounded test, and
 the observed result. A failed experiment remains here when the next version
 supersedes its implementation.
 
-## 0.1.791 - rejected boot before UMD submission; tracked maps unmeasured
+## 0.1.791 - tracked maps accepted; scheduler preempt tail still failed
 
 - Date: 2026-08-22
 - Target: J414s, 3024x1964 at 60 Hz
-- Package state: sole ranked package `oem306.inf`; driver `0.1.791.0` loaded
-  with `CM_PROB_NONE`, but no frames appeared on the panel
+- Package state: sole ranked package `oem306.inf`; the first cold boot loaded
+  with `CM_PROB_NONE` but displayed no frames; the requested retry reached the
+  desktop and ran shell stress
 - KMD SHA-256:
   `74CA58668DFA7560A297CCFBA98E9F6A5EFDF82533F24FE7EEACB86AA8E77802`
 - Honeykrisp UMD SHA-256:
@@ -36,12 +37,32 @@ supersedes its implementation.
   remained at fence 33. TDR recovery then failed at ASC restart stage 21 with
   `0xc0000483`, latched paging/completion/mailbox poison, and recorded five
   firmware-down sites. There was no live GPU work at the recovery census.
-- Verdict: reject this boot as a performance result. The failure precedes the
-  changed UMD and is another completion-to-scheduler-terminal handoff failure,
-  not evidence for or against tracked dirty mappings. Keep the Honeykrisp
-  commit as the next measurement candidate, repair the scheduler handoff, then
-  repeat the same performance bracket.
-- Preserved evidence: `build/gputriage/tracked-maps-791/boot1/`.
+- Retry control: boot two reached the desktop. Its baseline recorded 151 DDI
+  calls, 151 read synchronizations, 158 exact presents, 157 completions, zero
+  poison or TDR, and all 14 preempt requests completed. The shell-stress
+  snapshot remained healthy after 1,085 additional DDI calls and 1,014 read
+  synchronizations: 629 of 629 presents completed exactly, all 163 preempt
+  requests completed, and there was no submit, allocation, poison, or TDR
+  failure.
+- Performance result: normalized against the corresponding 0.1.790 interval,
+  tracked maps cut clean ranges per synchronization from 174.87 to 26.19
+  (-85.0%), clean bytes from 222.33 to 169.53 MB (-23.75%), walked pages from
+  13,570 to 10,347 (-23.75%), read-sync time from 7.304 to 5.961 ms (-18.39%),
+  and direct-publication time from 7.107 to 5.883 ms (-17.22%). Repeated dirty
+  reuse fell from 101,475,565,568 bytes and 6,193,577 pages to zero. Total
+  `SubmitCommand` time moved only from 36.53 to 35.87 ms per call (-1.81%), so
+  another submit stage remains dominant.
+- Later failure: the stress task passed the previous cycle-17 failure and
+  reached cycle 29. It then recorded 215 preempt commands, 214 successful
+  notifications, and preempt FIFO depth one at fence 215. Legacy depth was
+  zero, accepted and publishing submits were zero, all 1,442 hardware
+  terminals were marked, and submit and kick failures remained zero. TDR
+  recovery again failed at ASC restart stage 21 and poisoned the adapter.
+- Verdict: accept and retain tracked mapping as a measured performance
+  optimization. Reject 0.1.791 as a stability completion. The first boot and
+  later stress failure are the legacy-tail and preempt-tail variants of the
+  scheduler-terminal handoff defect.
+- Preserved evidence: `build/gputriage/tracked-maps-791/boot{1,2}/`.
 
 ## 0.1.790 - rejected: Windows 7 policy still called the broken preempt DDI
 
