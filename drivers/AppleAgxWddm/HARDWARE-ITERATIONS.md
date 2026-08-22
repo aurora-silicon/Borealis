@@ -5,6 +5,53 @@ on hardware. Each entry identifies the tested artifact, the bounded test, and
 the observed result. A failed experiment remains here when the next version
 supersedes its implementation.
 
+## 0.1.790 - rejected: Windows 7 policy still called the broken preempt DDI
+
+- Date: 2026-08-22
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole ranked package `oem348.inf`; driver `0.1.790.0` reached
+  the desktop after a cold boot, then failed during shell stress
+- KMD SHA-256:
+  `47A5910B20495E2819BADEE3A4164C2CE50E74B80D40B7BDEE96EA9FC0B0ED12`
+- Honeykrisp UMD SHA-256:
+  `78430029925BF9B5B0A8B85F887AD4931E29F07C9984A9E090AEA743F177A82D`
+- Change: set `SchedulingCaps.PreemptionAware=0`, retain
+  `MultiEngineAware=1`, and leave graphics and compute preemption granularity
+  at `NONE`. This truthfully selects the Windows 7 scheduling policy while the
+  driver lacks an AGX hardware stop or cancel operation. The 0.1.789 single
+  synchronization boundary remains enabled.
+- Verification before deployment: the complete normal and sanitizer host
+  suites passed. The ARM64 `/W4 /WX` build, packed-store codegen, linked-stack,
+  catalog coverage, signature, and package verification gates passed.
+- Cold-boot control: the desktop came up and the first v120 probe recorded 171
+  completed submits, 166 exact presents and completions, and zero TDR, poison,
+  firmware-down, submit failure, kick failure, or compositor fault. Windows
+  had already called `PreemptCommand` 13 times. All 13 reached the natural
+  global-drain notification before the scheduler deadline.
+- Stress test: an interactive scheduled task repeatedly opened and closed
+  Start, Search, and Control Center. At cycle 17, the probe recorded 122
+  preempt requests, 121 deferred notifications, FIFO depth one, and pending
+  preemption fence 122. The last request entered with two accepted submissions
+  and could not report an immediate terminal.
+- Failure: TDR recovery failed at ASC restart stage 21 with `0xc0000483`.
+  Paging, completion, and mailbox poison latched, `FIRMWARE_DOWN` reached five,
+  and DWM faulted once with `0xc00001ad` in `udwm.dll` before restarting. All
+  549 presents had exact completions and no flip was pending. There were no
+  submit or kick failures.
+- Confirmed defect: the Windows 7 scheduler policy may still issue preempt requests.
+  `AgxwPreemptCommand` queues only the preemption fence ID and reports it after
+  the whole adapter becomes idle. It neither preempts hardware nor records the
+  scheduler submission boundary covered by the request. Later accepted work
+  can therefore extend an older request beyond the preemption deadline. This
+  capture does not distinguish that case from covered work that itself exceeded
+  the deadline.
+- Verdict: reject 0.1.790 as a stability fix and keep building on it. The next
+  version must bind each preemption request to an exact completed scheduler
+  fence boundary, retain node and engine identity, and keep the request owned
+  until dxgkrnl consumes its DPC. Never report a preempted terminal while AGX
+  can still DMA into the covered allocations.
+- Preserved evidence: `build/gputriage/preempt-cap-790/boot1/`.
+
 ## 0.1.789 - rejected boot; single synchronization boundary proved
 
 - Date: 2026-08-22

@@ -7,53 +7,54 @@ Everything below is measured on hardware unless it says otherwise. Tick values
 are the ARM generic timer at **24 MHz**, so 1 tick = 41.67 ns. Every number in
 this file has been converted for you.
 
-### Current operator state: 0.1.789 rejects a false preemption contract
+### Current operator state: 0.1.790 proves the capability fix is insufficient
 
-0.1.789 is installed as the sole ranked `oem306.inf` package. Its KMD SHA-256
-is `11B6058C5158B92B94EB5A95EDAC0B22A515AD032703E49E12B7D0264548748D`;
+0.1.790 is installed as the sole ranked `oem348.inf` package. Its KMD SHA-256
+is `47A5910B20495E2819BADEE3A4164C2CE50E74B80D40B7BDEE96EA9FC0B0ED12`;
 the deployed Honeykrisp UMD SHA-256 is
-`D29F57194F3922A9BC7C21A79293F6458461B8D700D1A10DFBC558475B8852B8`.
-The package reached LogonUI after the required cold boot. The spinner advanced,
-then the physical display stopped. Do not run a performance workload in this
-boot.
+`78430029925BF9B5B0A8B85F887AD4931E29F07C9984A9E090AEA743F177A82D`.
+It keeps the 0.1.789 synchronization change and sets
+`SchedulingCaps.PreemptionAware=0`, while retaining `MultiEngineAware=1` and
+both preemption granularities at `NONE`.
 
-The synchronization change itself executed as designed before the stop. The
-driver completed 34 real submits and recorded 34 broad read synchronizations,
-4,321,230,848 declared bytes, 263,747 read pages, 279,334 direct-flush pages,
-and no flush fallback or submit DDI failure. This proves that 0.1.789 removed
-the duplicate pre-gate pass. It does not provide an interactive throughput
-measurement.
+The cold boot reached the desktop and initially looked healthy. The first
+matching v120 capture had 171 completed submits, 166 exact presents and
+completions, no TDR, poison, firmware-down event, submit failure, kick failure,
+or compositor fault. Windows still invoked `PreemptCommand` 13 times despite
+the Windows 7 scheduling policy. All 13 happened to reach the driver's natural
+global-drain path before the scheduler deadline.
 
-The stop is a host scheduling contract failure. Windows issued three preempt
-requests while one submission was accepted. None could complete immediately,
-because `AgxwPreemptCommand` cannot stop or cancel AGX work. It only waits for
-the natural global drain. All three deferred requests later drained, all AGX
-submitted and completed progress values matched, the fence census was empty,
-and no firmware timeout event occurred. Dxgkrnl had already entered TDR. Reset
-then waited for an AGX firmware halt that had never been requested, failed at
-ASC restart stage 21 with `0xc0000483`, and latched paging, completion, and
-mailbox poison. DWM faulted with `0xc00001ad` in `udwm.dll`; Explorer faulted
-in `dxvk_d3d11.dll` during the same failure interval. System memory was
-healthy, with roughly 9.7 GiB free and 3.8 GiB committed. The three reported
-backing-pool failures were recoverable carveout misses. No allocation, queue,
-or submit failure latched. The capture rules out system or backing-pool
-exhaustion, but it cannot timestamp the first preempt against the DWM exception.
+Repeated Start, Search, and Control Center input rejected the fix. At cycle 17,
+the matching probe recorded 122 preempt requests, 121 deferred notifications,
+and one pending preemption fence at FIFO depth one. That request entered while
+two submissions were accepted. TDR recovery failed at ASC restart stage 21
+with `0xc0000483`, paging, completion, and mailbox poison latched, and
+`FIRMWARE_DOWN` reached five. DWM faulted with `0xc00001ad` in `udwm.dll` and
+restarted. All 549 submitted presents had exact completions and no flip was
+pending, so this was not a scanout stall.
 
-The capability advertisement is false. `PreemptionAware=1` selects the Windows
-8 scheduler contract, but both advertised preemption granularities are `NONE`
-and the DDI has no real hardware preemption operation. Asahi likewise does not
-invent host preemption. It retires event-stamped work naturally and enters the
-firmware halt path only after a real firmware timeout. 0.1.790 must set
-`PreemptionAware=0`, retain `MultiEngineAware=1`, and leave both granularities
-at `NONE`. This selects the Windows 7 scheduling policy until the driver can
-actually stop or cancel AGX work.
+The capability change was truthful but cannot solve the defect. The Windows 7
+policy may still call `PreemptCommand`. The current DDI stores only the OS
+preemption fence ID and waits until `AcceptedSubmissionCount`, publication,
+and the legacy completion FIFO all reach zero. That is a global idle test. It
+does not represent the exact set of DMA buffers that preceded the request.
+Later work can therefore keep an older request pending after its covered work
+has completed. The current diagnostics do not yet prove whether that happened
+to request 122 or whether one of its covered submissions itself missed the
+deadline.
 
-Keep 0.1.789's single final synchronization boundary. After the capability fix
-passes repeated LogonUI and shell tests, resume the memory work: collapse read
-lifetime retention to one reference per allocation, then make internal Mesa
-mappings precisely tracked. Evidence is under
-`build/gputriage/single-sync-789/boot1/` and
-`build/gputriage/logs-20260822-175857-789-logon-hang/`.
+The next iteration must retain `PreemptionAware=0` and replace global-idle
+notification with an exact request boundary. Each queued preempt needs the
+node, engine, OS preemption fence ID, and the last scheduler submission fence
+covered by that request. Notify `DMA_PREEMPTED` only after the covered boundary
+has completed and the matching scheduler DPC has consumed the notification.
+Do not report work preempted while firmware may still access its allocations.
+If Asahi exposes no hardware stop operation, natural completion of the exact
+covered boundary is the only safe temporary implementation.
+
+Keep 0.1.789's single final synchronization boundary. After exact preemption
+passes repeated shell tests, resume read-retention and tracked-map work.
+Evidence is under `build/gputriage/preempt-cap-790/boot1/`.
 
 ### Last accepted performance change: 0.1.786 submission batching
 

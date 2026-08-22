@@ -1966,6 +1966,11 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
+; 0.1.790 stops advertising the Windows 8 preemption model. The driver cannot
+; stop current AGX work or cancel pending firmware queue entries, and already
+; reports both graphics and compute preemption granularities as NONE. Selecting
+; the Windows 7 scheduling policy stops promising the mandatory preempt-before-
+; TDR contract that the software DDI cannot honor while work is still live.
 ; 0.1.789 removes the duplicate broad input synchronization performed by every
 ; fallback-gated submission. Retention and mapping-generation validation still
 ; bracket the only DeviceLock drop, but declared, plan, compute-executable and
@@ -3293,7 +3298,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/22/2026,0.1.789.0
+DriverVer   = 08/22/2026,0.1.790.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

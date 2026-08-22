@@ -317,12 +317,16 @@ static NTSTATUS AgxwQueryDriverCaps(PAGXW_ADAPTER Adapter,
     caps->HybridIntegrated = FALSE;
 
     /* --- scheduling and TDR --- */
-    /* This driver creates and consumes real context handles and implements the
-     * Windows 8+ preemption request path.  Leaving these bits clear tells
-     * dxgkrnl to substitute device handles for context handles and selects the
-     * legacy scheduling policy, contradicting the registered DDI table. */
+    /* This driver creates and consumes real context handles, so it remains
+     * multi-engine aware. It cannot stop current AGX work or prevent pending
+     * firmware queue entries from running. Its PreemptCommand DDI can only
+     * report natural completion after the whole queue drains. Advertising the
+     * Windows 8 preemption model made dxgkrnl issue mandatory preempts that
+     * this implementation could not finish before TDR. Select the Windows 7
+     * scheduler policy until AGX has a real stop or cancel operation. This is
+     * consistent with the two NONE granularities below. */
     caps->SchedulingCaps.MultiEngineAware = 1;
-    caps->SchedulingCaps.PreemptionAware = 1;
+    caps->SchedulingCaps.PreemptionAware = 0;
     /* Per-engine TDR is claimed only when ResetEngine actually resets an
      * engine. It does not yet (Stage 5), so claiming it would be a lie that
      * costs a whole-adapter reset the first time a job hangs. */
