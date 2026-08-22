@@ -1389,6 +1389,130 @@ static void test_dispatch_services_word_without_call(void)
 }
 #endif /* AGXW_ENABLE_IOMFB_CLIENT */
 
+/* ---- Asynchronous push/service: Asahi's model ----
+ *
+ * The point of these is that push() returns BEFORE the ACK exists. A blocking
+ * call cannot express that, and blocking is what costs a present 40 ms on
+ * hardware (swap_start 9.4 ms + A408 15.2 ms + D589 15.4 ms, all serialised,
+ * with the CPU idle throughout).
+ */
+struct async_probe {
+    int calls;
+    int status;
+    uint32_t output_len;
+    uint32_t first_word;
+};
+
+static void async_done(void *cookie, int status, const uint8_t *output,
+                       uint32_t output_len)
+{
+    struct async_probe *probe = cookie;
+
+    probe->calls++;
+    probe->status = status;
+    probe->output_len = output_len;
+    probe->first_word = 0;
+    if (output != NULL && output_len >= 4)
+        memcpy(&probe->first_word, output, 4);
+}
+
+static void test_async_push_returns_before_ack(void)
+{
+    struct fixture f;
+    struct async_probe probe = {0};
+    uint8_t out[4] = {0};
+    unsigned int base;
+
+    fixture_start(&f, 1);
+    base = f.fake.outgoing_count;
+
+    /* No ACK is enqueued yet: a blocking call would spin here. */
+    check(asi_dcp_dcpep_runtime_push(&f.dcpep, "A408", 0, 4, out, sizeof(out),
+                                     NULL, NULL, async_done, &probe) ==
+              ASI_DCP_DCPEP_RUNTIME_OK,
+          "push accepted with no ACK available");
+    check(f.fake.outgoing_count == base + 1, "push sent exactly one message");
+    check(probe.calls == 0, "push did not complete inline");
+    check(asi_dcp_dcpep_runtime_outstanding(&f.dcpep) == 1u,
+          "one call outstanding after push");
+
+    /* Servicing an empty mailbox must not invent a completion. */
+    check(asi_dcp_dcpep_runtime_service(&f.dcpep) ==
+              ASI_DCP_DCPEP_RUNTIME_NO_MESSAGE,
+          "service reports an empty mailbox");
+    check(probe.calls == 0, "empty service did not complete the call");
+
+    /* Now the reply lands. */
+    memcpy(f.shmem + asi_dcpep_call_out_off(ASI_DCPEP_CH_CMD_BASE, 0),
+           "\xef\xbe\xad\xde", 4);
+    enqueue(&f.fake, ASI_DCPEP_ENDPOINT,
+            asi_dcpep_msg(ASI_DCPEP_CTX_CMD, true, 0, 0));
+    check(asi_dcp_dcpep_runtime_service(&f.dcpep) ==
+              ASI_DCP_DCPEP_RUNTIME_OK,
+          "service consumed the ACK");
+    check(probe.calls == 1 && probe.status == ASI_DCP_DCPEP_RUNTIME_OK,
+          "completion ran exactly once, successfully");
+    check(probe.output_len == 4 && probe.first_word == 0xdeadbeefu,
+          "completion received the reply bytes");
+    check(asi_dcp_dcpep_runtime_outstanding(&f.dcpep) == 0u,
+          "no calls outstanding after completion");
+    fixture_stop(&f);
+}
+
+static void test_async_completion_is_lifo(void)
+{
+    struct fixture f;
+    struct async_probe outer = {0};
+    struct async_probe inner = {0};
+    uint8_t out_a[4] = {0};
+    uint8_t out_b[4] = {0};
+
+    fixture_start(&f, 1);
+    check(asi_dcp_dcpep_runtime_push(&f.dcpep, "A401", 0, 4, out_a,
+                                     sizeof(out_a), NULL, NULL, async_done,
+                                     &outer) == ASI_DCP_DCPEP_RUNTIME_OK,
+          "outer push accepted");
+    check(asi_dcp_dcpep_runtime_push(&f.dcpep, "A402", 0, 4, out_b,
+                                     sizeof(out_b), NULL, NULL, async_done,
+                                     &inner) == ASI_DCP_DCPEP_RUNTIME_OK,
+          "second push stacks behind the first");
+    check(asi_dcp_dcpep_runtime_outstanding(&f.dcpep) == 2u,
+          "two calls outstanding");
+
+    /* The wire completes innermost-first, like m1n1's DCPCallChannel. */
+    enqueue(&f.fake, ASI_DCPEP_ENDPOINT,
+            asi_dcpep_msg(ASI_DCPEP_CTX_CMD, true, 0, 0));
+    check(asi_dcp_dcpep_runtime_service(&f.dcpep) ==
+              ASI_DCP_DCPEP_RUNTIME_OK, "first ACK serviced");
+    check(inner.calls == 1 && outer.calls == 0,
+          "the innermost call completed first");
+    enqueue(&f.fake, ASI_DCPEP_ENDPOINT,
+            asi_dcpep_msg(ASI_DCPEP_CTX_CMD, true, 0, 0));
+    check(asi_dcp_dcpep_runtime_service(&f.dcpep) ==
+              ASI_DCP_DCPEP_RUNTIME_OK, "second ACK serviced");
+    check(outer.calls == 1, "the outer call completed second");
+    check(asi_dcp_dcpep_runtime_outstanding(&f.dcpep) == 0u,
+          "stack drained");
+    fixture_stop(&f);
+}
+
+static void test_async_stale_ack_completes_nothing(void)
+{
+    struct fixture f;
+
+    fixture_start(&f, 1);
+    /* An ACK with nothing pushed belongs to a prior epoch or to a blocking
+     * call consuming its own ACKs. Completing it would run a stale callback. */
+    enqueue(&f.fake, ASI_DCPEP_ENDPOINT,
+            asi_dcpep_msg(ASI_DCPEP_CTX_CMD, true, 0, 0));
+    check(asi_dcp_dcpep_runtime_service(&f.dcpep) ==
+              ASI_DCP_DCPEP_RUNTIME_OK,
+          "stale ACK is consumed without error");
+    check(asi_dcp_dcpep_runtime_outstanding(&f.dcpep) == 0u,
+          "stale ACK did not disturb the stack");
+    fixture_stop(&f);
+}
+
 int main(void)
 {
     test_delayed_init_complete_uses_elapsed_deadline();
@@ -1403,6 +1527,9 @@ int main(void)
     test_nested_call_from_callback();
     test_nested_void_call_from_callback();
     test_top_level_void_call();
+    test_async_push_returns_before_ack();
+    test_async_completion_is_lifo();
+    test_async_stale_ack_completes_nothing();
     test_iomfb_open_chain_against_real_runtime();
     test_foreign_endpoint_is_ignored_not_fatal();
     test_unmodelled_context_during_call_is_ignored();
