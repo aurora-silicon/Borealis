@@ -1,0 +1,32 @@
+{
+  "description": "Boot the signed candidate AIC HAL as the live HAL, read-only.",
+  "base": "${build}/j414s-aic-hal-recovery-winpe-v17/boot.wim",
+  "base_image": 2,
+  "variables": {
+    "hal": "${build}/aic-hal-timer-priority-v1/signed/HalExtAppleInterruptController.dll",
+    "cert": "${wdk}/tools/certificates/OEM_HAL_Extension_Test_Cert_2017.cer"
+  },
+  "payloads": [
+    {
+      "src": "${hal}",
+      "dst": "\\Windows\\System32\\HalExtAppleInterruptController.dll"
+    },
+    {
+      "src": "${integration}/ans-nvme/aic-hal-canary.cmd",
+      "dst": "\\Windows\\System32\\aic-hal-canary.cmd",
+      "render": true
+    },
+    {
+      "src": "${integration}/ans-nvme/aic-hal-canary-winpeshl.ini",
+      "dst": "\\Windows\\System32\\winpeshl.ini",
+      "render": true
+    },
+    {
+      "src": "${cert}",
+      "dst": "\\certs\\OEM_HAL_Extension_Test_Cert_2017.cer"
+    }
+  ],
+  "tags": {
+    "NTASI-AIC-CANARY.TAG": "device=${device}\ninternal_storage_write_policy=forbidden\n"
+  }
+}

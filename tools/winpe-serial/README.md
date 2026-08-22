@@ -32,7 +32,7 @@ Generate a new key with owner-only permissions, then build the separate image:
 umask 077
 openssl rand -hex 32 > /secure/path/j414s-winpe-recovery.key
 AURORA_WINPE_SERIAL_KEY_FILE=/secure/path/j414s-winpe-recovery.key \
-  ./tools/build-j414s-serial-recovery-winpe.sh
+  ./tools/winpe.py serial-recovery
 ```
 
 The builder verifies the signed `build/apple-serial-stage` package, cross-builds

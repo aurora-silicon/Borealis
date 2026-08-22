@@ -34,12 +34,12 @@ being read.
 This is the single biggest item and it needs the same treatment: keep the ones
 that compile real code and run it, delete the ones that grep.
 
-**Copy-pasted build scripts. Yes.** `tools/` has 11 `build-j414s-*-winpe.sh`
-scripts totalling 1,927 lines. `build-j414s-aic-hal-canary-winpe.sh` and
-`build-j414s-aic-hal-candidate-winpe.sh` differ by 341 lines out of 192, so they
-have not merely been copied, they have diverged. Compare mu, where four
-`PlatformBuild.py` copies had grown three separate bugs. One script with a mode
-argument.
+**Copy-pasted build scripts. Fixed.** `tools/` had 11 `build-j414s-*-winpe.sh`
+totalling 1,927 lines that had drifted rather than merely been copied, and 14
+`make-*-catalog-qemu.sh`. They are now `tools/winpe.py` with recipes in
+`tools/winpe/*.json`, and `tools/catalog.py` with a table in
+`tools/catalog/drivers.json`. Neither names a machine: `--device` selects the
+integration directory, so the same recipe builds for another Mac.
 
 **Machine-specific constants in machine-agnostic code.** Not yet measured here.
 It is what `AcpiPlatform.c` had in mu, 82 hardcoded J414s MMIO literals in the

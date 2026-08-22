@@ -1,0 +1,45 @@
+{
+  "description": "Install the Apple ANS/NVMe miniport into the internal Windows image.",
+  "base": "${base_wim}",
+  "base_image": 2,
+  "variables": {
+    "stage": "${build}/apple-nvme-stage"
+  },
+  "payloads": [
+    {
+      "src": "${stage}/NTASI-APPLE-NVME-STAGE.TAG",
+      "dst": "\\NTASI-APPLE-NVME-STAGE.TAG"
+    },
+    {
+      "src": "${stage}/package",
+      "dst": "\\package"
+    },
+    {
+      "src": "${stage}/tools",
+      "dst": "\\tools",
+      "optional": true
+    },
+    {
+      "src": "${stage}/install-apple-nvme-offline.cmd",
+      "dst": "\\install-apple-nvme-offline.cmd"
+    },
+    {
+      "src": "integration/qemu/nvme/prepare-apple-nvme-internal-boot.cmd",
+      "dst": "\\prepare-apple-nvme-internal-boot.cmd"
+    },
+    {
+      "src": "integration/qemu/nvme/set-qualified-ans-bcd.ps1",
+      "dst": "\\set-qualified-ans-bcd.ps1"
+    },
+    {
+      "src": "${integration}/ans-nvme/internal-winpe.cmd",
+      "dst": "\\Windows\\System32\\aurora-ans-internal.cmd",
+      "render": true
+    },
+    {
+      "src": "${integration}/ans-nvme/internal-winpeshl.ini",
+      "dst": "\\Windows\\System32\\winpeshl.ini",
+      "render": true
+    }
+  ]
+}

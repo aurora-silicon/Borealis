@@ -34,7 +34,7 @@ AURORA_ASAHI_WORKSPACE=/Users/dj/Developer/Asahi/windows-on-apple-silicon \
   tools/internal/driver/build-aic2-halext-macos.sh
 tools/sign-aic2-halext-macos.sh
 python3 -m unittest -v tests.test_aic_hal_canary_winpe_contract
-tools/build-j414s-aic-hal-canary-winpe.sh
+tools/winpe.py aic-hal-canary
 ```
 
 The builder starts from the exact hardware-proven v17 WinPE, exports only its
@@ -100,13 +100,13 @@ the candidate to internal Windows unless both the guest and host gates pass.
 Update the pinned hashes and candidate path in:
 
 - `integration/hardware/m2-pro/ans-nvme/aic-hal-candidate-install.cmd`
-- `tools/build-j414s-aic-hal-candidate-winpe.sh`
+- `tools/winpe.py aic-hal-candidate`
 
 Then run:
 
 ```sh
 python3 -m unittest -v tests.test_aic_hal_candidate_winpe_contract
-./tools/build-j414s-aic-hal-candidate-winpe.sh
+./tools/winpe.py aic-hal-candidate
 ```
 
 The builder runs the complete native-AIC host tests, verifies Authenticode,

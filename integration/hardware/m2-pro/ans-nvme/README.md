@@ -17,7 +17,7 @@ AppleNvme stage:
 ```sh
 BASE_WINPE_WIM=/absolute/path/to/boot.wim \
 APPLE_NVME_INTERNAL_STAGE=/absolute/path/to/internal-boot-stage \
-tools/build-j414s-ans-internal-winpe.sh
+tools/winpe.py ans-internal
 ```
 
 The builder prints the exact `--winpe-image` and

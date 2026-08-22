@@ -1,0 +1,28 @@
+{
+  "description": "Read-only census of the internal ANS/NVMe stage.",
+  "base": "${base_wim}",
+  "base_image": 2,
+  "variables": {
+    "stage": "${build}/apple-nvme-stage"
+  },
+  "payloads": [
+    {
+      "src": "${stage}/NTASI-APPLE-NVME-STAGE.TAG",
+      "dst": "\\NTASI-APPLE-NVME-STAGE.TAG"
+    },
+    {
+      "src": "${stage}/package",
+      "dst": "\\package"
+    },
+    {
+      "src": "${integration}/ans-nvme/internal-winpe-audit.cmd",
+      "dst": "\\Windows\\System32\\aurora-ans-internal.cmd",
+      "render": true
+    },
+    {
+      "src": "${integration}/ans-nvme/internal-winpeshl.ini",
+      "dst": "\\Windows\\System32\\winpeshl.ini",
+      "render": true
+    }
+  ]
+}
