@@ -1966,6 +1966,36 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
+; 0.1.769 makes something actually COMPLETE the pushed A408. 0.1.768 pushed it
+; and nothing ever finished it.
+;
+; Measured on 0.1.768: SWAP_PHASE submit=66/1/66 -- exactly one submit, returning
+; in 2.7 us, so the push itself worked perfectly. And then presents=54/0,
+; DISPLAY_FLIP completed=0 status=0xc0000186, and ISR entries=948927 against 990
+; mailbox messages. An interrupt storm and not one frame.
+;
+; Two mistakes, both mine, both in the same chain:
+;
+; 1. The ring worker called asi_dcp_dcpep_runtime_poll, which only dispatches
+;    DCP-INITIATED callbacks. It does not complete pushed calls -- only
+;    service() does. So the A408 ACK sat in the mailbox forever.
+;
+; 2. The worker then refused to run at all, because I guarded it with
+;    call_pending == 0. That conflated two opposite things. A BLOCKING call
+;    consumes its own ACK inside its wait, so draining underneath it steals
+;    that ACK. A PUSHED call consumes nothing and depends on this worker to
+;    complete it. A pushed A408 leaves call_pending at 1 permanently, so the
+;    guard deadlocked the transport against itself: nothing drained, the
+;    level-triggered line stayed asserted, and the ISR spun 948k times.
+;
+; The guard is now "a blocking call is outstanding", expressed as call_pending
+; greater than the pushed count, and the drain uses service() so it both
+; dispatches callbacks and completes pushes.
+;
+; The storm is the useful signature to remember: a level-triggered mailbox line
+; with far more ISR entries than messages means something took an interrupt and
+; left the FIFO un-drained.
+;
 ; 0.1.768 pushes A408 swap_submit, WITH every consumer of its reply moved into
 ; the completion. That last clause is the part 0.1.761 got wrong.
 ;
@@ -2907,7 +2937,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/22/2026,0.1.768.0
+DriverVer   = 08/22/2026,0.1.769.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

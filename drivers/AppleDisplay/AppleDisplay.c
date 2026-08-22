@@ -5290,16 +5290,35 @@ static VOID AppleDisplayRingWorker(_In_ PVOID Context)
     if (Device == NULL)
         goto Done;
     ExAcquireFastMutex(&Device->DcpRuntimeLock);
-    if (Device->Started && !Device->ScanoutQuiescing &&
-        Device->DcpPlatform.Rtkit.DcpepReady &&
-        Device->DcpPlatform.Rtkit.Dcpep.call_pending == 0u) {
-        /* Bounded only against a peer that never stops talking; the normal
-         * exit is the first empty poll. A call in flight owns the mailbox and
-         * consumes its own ACK, so never drain underneath one. */
-        for (budget = 0u; budget < 64u; budget++) {
-            if (asi_dcp_dcpep_runtime_poll(&Device->DcpPlatform.Rtkit.Dcpep) !=
-                ASI_DCP_DCPEP_RUNTIME_APP_MESSAGE)
-                break;
+    {
+        uint32_t pushed = asi_dcp_dcpep_runtime_outstanding(
+            &Device->DcpPlatform.Rtkit.Dcpep);
+        /* Refuse only under a BLOCKING call. A blocking call consumes its own
+         * ACK inside its wait, so draining underneath it would steal that ACK.
+         * A PUSHED call does the opposite: it consumes nothing, and service()
+         * here is the only thing that will ever complete it.
+         *
+         * Testing call_pending == 0 conflated the two and deadlocked the
+         * transport. A pushed A408 leaves call_pending at 1 forever, this
+         * worker then refused to run, nothing drained the mailbox, and the
+         * level-triggered line stayed asserted: measured 948,927 ISR entries
+         * against 990 messages, with presents=54/0 and not one frame. */
+        BOOLEAN blocking_call_active =
+            Device->DcpPlatform.Rtkit.Dcpep.call_pending > pushed;
+
+        if (Device->Started && !Device->ScanoutQuiescing &&
+            Device->DcpPlatform.Rtkit.DcpepReady && !blocking_call_active) {
+            /* Bounded only against a peer that never stops talking; the normal
+             * exit is the first empty poll. service() both dispatches
+             * DCP-initiated callbacks and completes pushed calls, which
+             * runtime_poll does not do -- poll only handles the callback
+             * direction, so a pushed ACK would sit forever. */
+            for (budget = 0u; budget < 64u; budget++) {
+                if (asi_dcp_dcpep_runtime_service(
+                        &Device->DcpPlatform.Rtkit.Dcpep) !=
+                    ASI_DCP_DCPEP_RUNTIME_OK)
+                    break;
+            }
         }
     }
     ExReleaseFastMutex(&Device->DcpRuntimeLock);
