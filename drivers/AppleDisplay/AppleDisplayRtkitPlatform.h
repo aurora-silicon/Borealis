@@ -380,3 +380,8 @@ VOID AppleDisplayDcpepPumpWake(VOID);
 struct asi_disp_isr_ring;
 VOID AppleDisplayDcpepRingAttach(struct asi_disp_isr_ring *Ring);
 BOOLEAN AppleDisplayDcpepRingIsArmed(VOID);
+
+/* Record that the DCP line delivered an interrupt of its own. Arming waits on
+ * this, because a granted vector that never fires is not a working interrupt
+ * and must not be given ownership of the mailbox. */
+VOID AppleDisplayDcpepRingObserveDelivery(VOID);

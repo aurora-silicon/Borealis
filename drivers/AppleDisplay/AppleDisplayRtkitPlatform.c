@@ -71,18 +71,44 @@ static struct asi_disp_isr_ring *AppleDisplayDcpepRing;
 static uint32_t AppleDisplayDcpepRingEndpoint;
 static BOOLEAN AppleDisplayDcpepRingEndpointValid;
 
+/* Has the granted DCP line ever delivered an interrupt of its own?
+ *
+ * Arming on the GRANT alone was wrong, and measurably so. The vector is
+ * published, the arbiter allocates it and the resource contract accepts it,
+ * yet every interrupt this machine actually takes arrives on message 0, the
+ * AGX doorbell: measured msg0=5533, msg1=0. The display ISR therefore runs
+ * only when the GPU rings, about 2.4 times a second, and handing it exclusive
+ * ownership of the mailbox throttled every DCP exchange to that rate.
+ *
+ * So arm on EVIDENCE. Until the line delivers, the PASSIVE reader keeps the
+ * FIFO and the driver behaves exactly as it did before any of this, which is
+ * the configuration known to work. The moment a real delivery is observed the
+ * ISR takes over and the reader becomes a pure ring consumer. */
+static volatile LONG AppleDisplayDcpepRingDelivered;
+
 VOID AppleDisplayDcpepRingAttach(struct asi_disp_isr_ring *Ring)
 {
     AppleDisplayDcpepRingEndpointValid = FALSE;
+    if (Ring == NULL)
+        (VOID)InterlockedExchange(&AppleDisplayDcpepRingDelivered, 0);
     /* Publish last: the endpoint latch must be reset before any reader can
      * observe an armed ring. */
     KeMemoryBarrier();
     AppleDisplayDcpepRing = Ring;
 }
 
+VOID AppleDisplayDcpepRingObserveDelivery(VOID)
+{
+    (VOID)InterlockedExchange(&AppleDisplayDcpepRingDelivered, 1);
+}
+
 BOOLEAN AppleDisplayDcpepRingIsArmed(VOID)
 {
-    return AppleDisplayDcpepRing != NULL ? TRUE : FALSE;
+    return AppleDisplayDcpepRing != NULL &&
+                   InterlockedCompareExchange(
+                       &AppleDisplayDcpepRingDelivered, 0, 0) != 0
+               ? TRUE
+               : FALSE;
 }
 
 static uint32_t AppleDisplayAscMailboxRead32(void *Opaque, uint32_t Offset)

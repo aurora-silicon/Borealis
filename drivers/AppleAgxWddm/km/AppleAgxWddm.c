@@ -1884,6 +1884,11 @@ static BOOLEAN AgxwInterruptRoutine(const PVOID MiniportDeviceContext,
     (VOID)InterlockedIncrement(
         &adapter->IsrMessageCounts[MessageNumber < 7u ? MessageNumber : 7u]);
     (VOID)InterlockedExchange(&adapter->IsrLastMessage, (LONG)MessageNumber);
+    /* A message other than the doorbell is the DCP line firing on its own,
+     * which is the only proof that granting the vector bought anything. The
+     * display half waits for this before it will take the mailbox. */
+    if (MessageNumber != 0u)
+        AppleDisplayLibraryObserveIsrDelivery();
     if (adapter->DisplayStarted &&
         AppleDisplayLibraryInterruptRoutine(
             &adapter->Display, MessageNumber)) {

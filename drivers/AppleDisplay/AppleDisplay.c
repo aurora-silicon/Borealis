@@ -7306,6 +7306,11 @@ NTSTATUS AppleDisplayLibrarySetResourceInventory(
  * Disarming is equally load bearing on teardown, so the reader takes the FIFO
  * back the moment the ISR stops being called.
  */
+VOID AppleDisplayLibraryObserveIsrDelivery(VOID)
+{
+    AppleDisplayDcpepRingObserveDelivery();
+}
+
 VOID AppleDisplayLibraryArmIsrRing(const PVOID Context, BOOLEAN Arm)
 {
     PAPPLE_DISPLAY_DEVICE Device = AppleDisplayFromContext(Context);

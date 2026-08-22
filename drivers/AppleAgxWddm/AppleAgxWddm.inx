@@ -1966,6 +1966,21 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
+; 0.1.736 arms the ISR mailbox handoff on EVIDENCE rather than on the grant.
+;
+; The vector is published, the arbiter allocates it, the resource contract
+; accepts it -- and it never fires. Every interrupt this machine actually takes
+; arrives on message 0, the AGX doorbell: measured msg0=5533 against msg1=0
+; across a whole boot. The display ISR therefore only runs when the GPU rings,
+; about 2.4 times a second, and 0.1.730 had already given that ISR exclusive
+; ownership of the DCP mailbox. Every DCP exchange was throttled to the GPU's
+; doorbell rate.
+;
+; Arming now waits until the DCP line delivers an interrupt of its own. Until
+; then the PASSIVE reader keeps the FIFO and the driver behaves exactly as it
+; did before any interrupt work, which is the configuration known to work. If
+; the line ever starts delivering, the handoff happens on the spot.
+;
 ; 0.1.735 stops refusing allocations while firmware is already running, which
 ; is what pushed the compositor onto the CDD blt fallback and kept it there.
 ;
@@ -2172,7 +2187,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/21/2026,0.1.735.0
+DriverVer   = 08/21/2026,0.1.736.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

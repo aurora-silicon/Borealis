@@ -272,4 +272,8 @@ DRIVER_INITIALIZE DriverEntry;
  * AppleDisplayLibraryInterruptRoutine, and with FALSE before it stops. */
 VOID AppleDisplayLibraryArmIsrRing(const PVOID Context, BOOLEAN Arm);
 
+/* Call from the owning miniport's ISR when an interrupt arrives on a message
+ * other than the GPU doorbell, i.e. when the DCP line really fired. */
+VOID AppleDisplayLibraryObserveIsrDelivery(VOID);
+
 #endif
