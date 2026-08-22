@@ -348,7 +348,7 @@ static int32_t AgxwAcquireCarveoutContract(void *Context)
         status = STATUS_DEVICE_CONFIGURATION_ERROR;
     }
 done:
-    RtlSecureZeroMemory(os_list, os_count * sizeof(*os_list));
+    RtlZeroMemory(os_list, os_count * sizeof(*os_list));
     ExFreePoolWithTag(os_list, AGXW_OS_RANGE_POOL_TAG);
     if (!NT_SUCCESS(status)) {
         return (int32_t)status;

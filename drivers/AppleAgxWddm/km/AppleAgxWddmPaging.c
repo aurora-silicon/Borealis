@@ -370,7 +370,7 @@ static VOID AgxwDestroyPageTableTransactionState(PAGXW_ADAPTER Adapter)
          slabs != NULL && index < AGXW_PAGE_TABLE_TWIN_SLAB_COUNT;
          index++) {
         if (slabs[index].AllocationCpuAddress != NULL) {
-            RtlSecureZeroMemory(
+            RtlZeroMemory(
                 slabs[index].AlignedCpuAddress,
                 (SIZE_T)slabs[index].TwinCount *
                     (SIZE_T)AGXW_PAGE_SIZE);
@@ -378,12 +378,12 @@ static VOID AgxwDestroyPageTableTransactionState(PAGXW_ADAPTER Adapter)
         }
     }
     if (reserve != NULL) {
-        RtlSecureZeroMemory(reserve, sizeof(*reserve));
+        RtlZeroMemory(reserve, sizeof(*reserve));
         ExFreePoolWithTag(
             reserve, AGXW_PAGE_TABLE_TRANSACTION_POOL_TAG);
     }
     if (Adapter->PageTableTransactionStorage != NULL) {
-        RtlSecureZeroMemory(
+        RtlZeroMemory(
             Adapter->PageTableTransactionStorage,
             Adapter->PageTableTransactionStorageSize);
         ExFreePoolWithTag(

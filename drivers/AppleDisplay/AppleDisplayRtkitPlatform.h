@@ -369,7 +369,14 @@ void AppleDisplayRtkitTimingProbeRead(uint32_t *HighestFps16_16,
  * instead of the pump serving out a sleep it no longer needs. */
 VOID AppleDisplayDcpepPumpWake(VOID);
 
-/* Make the ISR ring the source of inbound mailbox reads. NULL restores direct
- * hardware reads, which is the no-interrupt-grant path. */
+/* Hand the hardware I2A FIFO over to the ISR.
+ *
+ * While armed there is exactly ONE consumer of that FIFO, the ISR, and the
+ * PASSIVE reader below becomes a pure ring reader that never touches hardware.
+ * Two consumers cannot be made safe by ordering: the reader sees not-empty,
+ * the ISR takes the message, the reader pops an emptied FIFO. NULL disarms and
+ * restores direct hardware reads, which is the no-interrupt-grant path and the
+ * path the firmware boot handshake runs on. */
 struct asi_disp_isr_ring;
 VOID AppleDisplayDcpepRingAttach(struct asi_disp_isr_ring *Ring);
+BOOLEAN AppleDisplayDcpepRingIsArmed(VOID);

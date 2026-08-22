@@ -73,16 +73,16 @@ static BOOLEAN AppleDisplayDcpepRingEndpointValid;
 
 VOID AppleDisplayDcpepRingAttach(struct asi_disp_isr_ring *Ring)
 {
-    AppleDisplayDcpepRing = Ring;
     AppleDisplayDcpepRingEndpointValid = FALSE;
+    /* Publish last: the endpoint latch must be reset before any reader can
+     * observe an armed ring. */
+    KeMemoryBarrier();
+    AppleDisplayDcpepRing = Ring;
 }
 
-static BOOLEAN AppleDisplayDcpepRingReadable(VOID)
+BOOLEAN AppleDisplayDcpepRingIsArmed(VOID)
 {
-    return AppleDisplayDcpepRing != NULL &&
-                   !asi_disp_isr_ring_empty(AppleDisplayDcpepRing)
-               ? TRUE
-               : FALSE;
+    return AppleDisplayDcpepRing != NULL ? TRUE : FALSE;
 }
 
 static uint32_t AppleDisplayAscMailboxRead32(void *Opaque, uint32_t Offset)
@@ -90,9 +90,18 @@ static uint32_t AppleDisplayAscMailboxRead32(void *Opaque, uint32_t Offset)
     PAPPLE_DISPLAY_RTKIT_PLATFORM Platform = Opaque;
 
     if (Offset == NTASI_ASC_MBOX_I2A_CONTROL &&
-        AppleDisplayDcpepRingReadable()) {
-        /* Report NOT empty so the caller proceeds to recv0. */
-        return 0;
+        AppleDisplayDcpepRingIsArmed()) {
+        /* Armed means ring-ONLY, never a peek at hardware.
+         *
+         * Consulting the FIFO here is what wedged the display: the reader saw
+         * not-empty, the ISR took that very message into the ring before the
+         * reader got to recv0, and the reader then popped a FIFO that had just
+         * been emptied. Two consumers on one FIFO cannot be made safe by
+         * ordering, only by there being one consumer. While armed that is the
+         * ISR, and this side is a pure ring reader. */
+        return asi_disp_isr_ring_empty(AppleDisplayDcpepRing)
+                   ? NTASI_ASC_MBOX_CONTROL_EMPTY
+                   : 0;
     }
     if (!AppleDisplayRangeValid(Platform->MailboxRegisterLength, Offset,
                                 sizeof(ULONG))) {
@@ -107,20 +116,28 @@ static uint64_t AppleDisplayAscMailboxRead64(void *Opaque, uint32_t Offset)
     PAPPLE_DISPLAY_RTKIT_PLATFORM Platform = Opaque;
 
     if (Offset == NTASI_ASC_MBOX_I2A_RECV0 &&
-        AppleDisplayDcpepRingReadable()) {
+        AppleDisplayDcpepRingIsArmed()) {
         struct asi_disp_isr_message Message;
 
-        if (asi_disp_isr_ring_pop(AppleDisplayDcpepRing, &Message)) {
-            AppleDisplayDcpepRingEndpoint = Message.endpoint;
-            AppleDisplayDcpepRingEndpointValid = TRUE;
-            return Message.payload;
+        if (!asi_disp_isr_ring_pop(AppleDisplayDcpepRing, &Message)) {
+            /* Cannot happen: control reported not-empty and this reader is
+             * the only popper. Return 0 rather than fall through to a FIFO
+             * this side does not own while armed. */
+            return 0;
         }
+        AppleDisplayDcpepRingEndpoint = Message.endpoint;
+        AppleDisplayDcpepRingEndpointValid = TRUE;
+        return Message.payload;
     }
     if (Offset == NTASI_ASC_MBOX_I2A_RECV1 &&
-        AppleDisplayDcpepRingEndpointValid) {
+        AppleDisplayDcpepRingIsArmed()) {
         /* Paired with the recv0 pop immediately above; consumed once. */
+        uint32_t endpoint = AppleDisplayDcpepRingEndpointValid
+                                ? AppleDisplayDcpepRingEndpoint
+                                : 0u;
+
         AppleDisplayDcpepRingEndpointValid = FALSE;
-        return AppleDisplayDcpepRingEndpoint;
+        return endpoint;
     }
     if (!AppleDisplayRangeValid(Platform->MailboxRegisterLength, Offset,
                                 sizeof(ULONG64))) {

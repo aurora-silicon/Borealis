@@ -1374,13 +1374,13 @@ fail:
         (void)AgxwBackingPoolElasticReleaseLocked(
             Adapter, cpu_address, native_pages);
     if (physical_pages != NULL) {
-        RtlSecureZeroMemory(
+        RtlZeroMemory(
             physical_pages, native_pages * sizeof(*physical_pages));
         ExFreePoolWithTag(
             physical_pages, AGXW_BACKING_POOL_KERNEL_PA_TAG);
     }
     if (mdl != NULL) {
-        RtlSecureZeroMemory(mdl, mdl_size);
+        RtlZeroMemory(mdl, mdl_size);
         ExFreePoolWithTag(mdl, AGXW_BACKING_POOL_KERNEL_MDL_TAG);
     }
     return status;
@@ -1491,7 +1491,7 @@ VOID AgxwBackingPoolReleaseKernelLocked(
         if (Allocation->Mdl != NULL && Allocation->CpuAddress != NULL)
             MmUnmapLockedPages(Allocation->CpuAddress, Allocation->Mdl);
         if (Allocation->PhysicalPages != NULL) {
-            RtlSecureZeroMemory(
+            RtlZeroMemory(
                 Allocation->PhysicalPages,
                 elastic_pages * sizeof(*Allocation->PhysicalPages));
             ExFreePoolWithTag(
@@ -1503,7 +1503,7 @@ VOID AgxwBackingPoolReleaseKernelLocked(
                 AgxwBackingPoolKernelMdlSize(Allocation->Size);
 
             if (elastic_mdl_size != 0u)
-                RtlSecureZeroMemory(Allocation->Mdl, elastic_mdl_size);
+                RtlZeroMemory(Allocation->Mdl, elastic_mdl_size);
             ExFreePoolWithTag(
                 Allocation->Mdl, AGXW_BACKING_POOL_KERNEL_MDL_TAG);
         }
@@ -1576,12 +1576,12 @@ VOID AgxwBackingPoolReleaseKernelLocked(
     AgxwBackingPoolReleaseLocked(
         Adapter, first_page, (ULONG)Allocation->PageCount,
         Allocation->CacheType);
-    RtlSecureZeroMemory(
+    RtlZeroMemory(
         Allocation->PhysicalPages,
         Allocation->PageCount * sizeof(*Allocation->PhysicalPages));
     ExFreePoolWithTag(
         Allocation->PhysicalPages, AGXW_BACKING_POOL_KERNEL_PA_TAG);
-    RtlSecureZeroMemory(Allocation->Mdl, mdl_size);
+    RtlZeroMemory(Allocation->Mdl, mdl_size);
     ExFreePoolWithTag(
         Allocation->Mdl, AGXW_BACKING_POOL_KERNEL_MDL_TAG);
     RtlZeroMemory(Allocation, sizeof(*Allocation));
@@ -1895,7 +1895,7 @@ static VOID AgxwSubmitDirectFlushWindowRelease(PAGXW_ADAPTER Adapter)
     AgxwSubmitScratchRelease(Adapter);
     if (Adapter == NULL || Adapter->SubmitDirectFlushMdl == NULL)
         return;
-    RtlSecureZeroMemory(
+    RtlZeroMemory(
         Adapter->SubmitDirectFlushMdl, Adapter->SubmitDirectFlushMdlBytes);
     ExFreePoolWithTag(
         Adapter->SubmitDirectFlushMdl, AGXW_ALLOCATION_SHADOW_META_TAG);
@@ -1961,7 +1961,7 @@ static VOID AgxwMemorySourceAliasBatchRelease(PAGXW_ADAPTER Adapter)
         Adapter->AllocationCddDestinationBatchScratch = NULL;
     }
     if (Adapter->AllocationSourceAliasBatchMdl != NULL) {
-        RtlSecureZeroMemory(
+        RtlZeroMemory(
             Adapter->AllocationSourceAliasBatchMdl, mdl_bytes);
         ExFreePoolWithTag(
             Adapter->AllocationSourceAliasBatchMdl,
@@ -1969,7 +1969,7 @@ static VOID AgxwMemorySourceAliasBatchRelease(PAGXW_ADAPTER Adapter)
         Adapter->AllocationSourceAliasBatchMdl = NULL;
     }
     if (Adapter->AllocationSourceAliasBatchBackingMdl != NULL) {
-        RtlSecureZeroMemory(
+        RtlZeroMemory(
             Adapter->AllocationSourceAliasBatchBackingMdl, mdl_bytes);
         ExFreePoolWithTag(
             Adapter->AllocationSourceAliasBatchBackingMdl,
@@ -2407,7 +2407,7 @@ fail:
                 Adapter, block->PoolFirstPage, block->PoolPageCount,
                 block->PoolCacheType);
         if (block->PhysicalPages != NULL) {
-            RtlSecureZeroMemory(
+            RtlZeroMemory(
                 block->PhysicalPages,
                 RecordCount * sizeof(*block->PhysicalPages));
             ExFreePoolWithTag(
@@ -2423,20 +2423,20 @@ fail:
                 AGXW_ALLOCATION_SHADOW_POOL_TAG);
         }
         if (block->BackingMdlStorage != NULL) {
-            RtlSecureZeroMemory(
+            RtlZeroMemory(
                 block->BackingMdlStorage, backing_mdl_size);
             ExFreePoolWithTag(
                 block->BackingMdlStorage,
                 AGXW_ALLOCATION_SHADOW_META_TAG);
         }
         if (block->AliasMdlStorage != NULL) {
-            RtlSecureZeroMemory(
+            RtlZeroMemory(
                 block->AliasMdlStorage, alias_mdl_size);
             ExFreePoolWithTag(
                 block->AliasMdlStorage,
                 AGXW_ALLOCATION_SHADOW_META_TAG);
         }
-        RtlSecureZeroMemory(block, block_size);
+        RtlZeroMemory(block, block_size);
         ExFreePoolWithTag(block, RecordsTag);
     }
     return status;
@@ -2481,7 +2481,7 @@ static VOID AgxwMemoryFallbackRecordsDestroy(
         block->PoolLeaseActive = FALSE;
     }
     if (block->PhysicalPages != NULL) {
-        RtlSecureZeroMemory(
+        RtlZeroMemory(
             block->PhysicalPages,
             RecordCount * sizeof(*block->PhysicalPages));
         ExFreePoolWithTag(
@@ -2497,7 +2497,7 @@ static VOID AgxwMemoryFallbackRecordsDestroy(
             AGXW_ALLOCATION_SHADOW_POOL_TAG);
     }
     if (block->BackingMdlStorage != NULL) {
-        RtlSecureZeroMemory(
+        RtlZeroMemory(
             block->BackingMdlStorage,
             RecordCount * block->AliasMdlStride);
         ExFreePoolWithTag(
@@ -2505,14 +2505,14 @@ static VOID AgxwMemoryFallbackRecordsDestroy(
             AGXW_ALLOCATION_SHADOW_META_TAG);
     }
     if (block->AliasMdlStorage != NULL) {
-        RtlSecureZeroMemory(
+        RtlZeroMemory(
             block->AliasMdlStorage,
             RecordCount * block->AliasMdlStride);
         ExFreePoolWithTag(
             block->AliasMdlStorage,
             AGXW_ALLOCATION_SHADOW_META_TAG);
     }
-    RtlSecureZeroMemory(block, block->AllocationSize);
+    RtlZeroMemory(block, block->AllocationSize);
     ExFreePoolWithTag(block, RecordsTag);
 }
 
@@ -3898,7 +3898,7 @@ fail_published:
     Adapter->BackingPoolNonCachedDataLength = 0u;
 fail:
     if (bitmap != NULL) {
-        RtlSecureZeroMemory(bitmap, bitmap_bytes);
+        RtlZeroMemory(bitmap, bitmap_bytes);
         ExFreePoolWithTag(bitmap, AGXW_BACKING_POOL_BITMAP_TAG);
     }
     if (noncached_mapping != NULL)
@@ -3954,7 +3954,7 @@ NTSTATUS AgxwDestroyBackingPool(PAGXW_ADAPTER Adapter)
     bitmap_bytes =
         ((SIZE_T)Adapter->BackingPoolPageCount + 31u) / 32u *
         sizeof(ULONG);
-    RtlSecureZeroMemory(
+    RtlZeroMemory(
         Adapter->BackingPoolBitmapBuffer, bitmap_bytes);
     ExFreePoolWithTag(
         Adapter->BackingPoolBitmapBuffer,
@@ -3982,7 +3982,7 @@ NTSTATUS AgxwDestroyBackingPool(PAGXW_ADAPTER Adapter)
     Adapter->BackingPoolNonCachedDataLength = 0u;
     Adapter->BackingPoolPageCount = 0u;
     Adapter->AllocationPrimaryArena = NULL;
-    RtlSecureZeroMemory(
+    RtlZeroMemory(
         &Adapter->BackingPoolHeader,
         sizeof(Adapter->BackingPoolHeader));
     RtlZeroMemory(
@@ -4075,7 +4075,7 @@ VOID AgxwDestroyAllocationFallbackPool(PAGXW_ADAPTER Adapter)
         records, Adapter->AllocationFallbackRecordCapacity,
         AGXW_ALLOCATION_FALLBACK_TAG);
     if (Adapter->AllocationLeafTransactionStorage != NULL) {
-        RtlSecureZeroMemory(
+        RtlZeroMemory(
             Adapter->AllocationLeafTransactionStorage,
             Adapter->AllocationLeafTransactionStorageSize);
         ExFreePoolWithTag(
@@ -4083,7 +4083,7 @@ VOID AgxwDestroyAllocationFallbackPool(PAGXW_ADAPTER Adapter)
             AGXW_ALLOCATION_FALLBACK_TAG);
     }
     if (Adapter->AllocationLeafTransactionStaging != NULL) {
-        RtlSecureZeroMemory(
+        RtlZeroMemory(
             Adapter->AllocationLeafTransactionStaging,
             Adapter->AllocationLeafTransactionStagingSize);
         ExFreePoolWithTag(
@@ -5337,7 +5337,7 @@ VOID AgxwDereferenceAllocationShadowForSubmissionLocked(
         (VOID)InterlockedExchange(
             &allocation->SubmissionReferenceCount, 0);
     }
-    RtlSecureZeroMemory(Reference, sizeof(*Reference));
+    RtlZeroMemory(Reference, sizeof(*Reference));
 }
 
 _Use_decl_annotations_
@@ -9811,7 +9811,7 @@ NTSTATUS AgxwReferenceDisplayPhysicalPagesLocked(
             if (InterlockedCompareExchange(
                     &record->DisplayReferenceCount, 0, 0) >=
                 0x7fffffffL) {
-                RtlSecureZeroMemory(
+                RtlZeroMemory(
                     References,
                     native_count * sizeof(*References));
                 return STATUS_INVALID_DEVICE_STATE;
@@ -9834,7 +9834,7 @@ NTSTATUS AgxwReferenceDisplayPhysicalPagesLocked(
             status = AgxwMemoryCopyPrimaryIntoFallbackBackingLocked(
                 Adapter, allocation);
             if (!NT_SUCCESS(status)) {
-                RtlSecureZeroMemory(
+                RtlZeroMemory(
                     References,
                     native_count * sizeof(*References));
                 return status;
@@ -10036,7 +10036,7 @@ VOID AgxwDereferenceDisplayPhysicalPagesLocked(
                 }
             }
         }
-        RtlSecureZeroMemory(reference, sizeof(*reference));
+        RtlZeroMemory(reference, sizeof(*reference));
     }
 }
 

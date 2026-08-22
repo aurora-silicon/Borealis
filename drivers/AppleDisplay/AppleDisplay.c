@@ -1378,21 +1378,10 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
     asi_disp_scanout_state_restore_inherited(&Device->ScanoutState);
     ExReleaseFastMutex(&Device->DcpRuntimeLock);
     Device->DxgkInterface = *DxgkInterface;
-    /* Publish the ISR ring as the source of inbound mailbox reads HERE, before
-     * anything can push to it.
-     *
-     * Doing this at StartDevice is too late and the gap is not theoretical:
-     * the ISR stops being gated the moment firmware reports booted, which is
-     * during the boot handshake, and the handshake is a sequence of
-     * synchronous request/reply exchanges. An ISR draining the FIFO while the
-     * reader still goes to hardware eats those replies and the handshake waits
-     * for something that has already been taken.
-     *
-     * Attaching unconditionally is correct and simpler than predicting whether
-     * interrupts were granted: only the ISR ever pushes, so with no grant the
-     * ring stays empty and every read falls through to hardware exactly as
-     * before. Emptiness is the gate, not a policy bit. */
-    AppleDisplayDcpepRingAttach(&Device->IsrRing);
+    /* Disarmed until the boot handshake is done. That handshake is a sequence
+     * of synchronous request/reply exchanges driven from PASSIVE, and it owns
+     * the FIFO for its duration. */
+    AppleDisplayDcpepRingAttach(NULL);
     if (Device->EmbeddedResourceInventoryReady) {
         /* The unified AppleAgxWddm owner has already called
          * DxgkCbGetDeviceInformation and validated/copied the complete
@@ -1954,6 +1943,15 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
         AppleDisplayBrightnessMarkPendingLocked(Device);
     Device->Started = TRUE;
     ExReleaseFastMutex(&Device->DcpRuntimeLock);
+    /* Hand the FIFO to the ISR now, and only now. The boot handshake above has
+     * finished, so there is no PASSIVE reader mid-exchange to race, and from
+     * here the ISR is the FIFO's only consumer while this side reads the ring.
+     * Armed only when interrupts were actually granted; without a grant the
+     * reader keeps the FIFO and behaves exactly as it always has. */
+    AppleDisplayDcpepRingAttach(
+        Device->DcpPlatform.InterruptsReady && !Device->DcpPlatform.PollingOnly
+            ? &Device->IsrRing
+            : NULL);
     AppleDisplayProbeSwapCompletion(Device);
     DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_INFO_LEVEL,
                "AppleDisplay: started POST framebuffer pa=%llx "
@@ -5184,6 +5182,12 @@ static BOOLEAN AppleDisplayInterruptRoutine(_In_ const PVOID MiniportDeviceConte
     }
     Rtkit = &Device->DcpPlatform.Rtkit;
     if (Rtkit->MailboxRegisters == NULL) {
+        return FALSE;
+    }
+    /* The same switch the PASSIVE reader obeys, read from the other side. Until
+     * it is armed the reader still owns the FIFO -- that is how the firmware
+     * boot handshake runs -- and draining here would eat its replies. */
+    if (!AppleDisplayDcpepRingIsArmed()) {
         return FALSE;
     }
     Device->IsrEntries++;

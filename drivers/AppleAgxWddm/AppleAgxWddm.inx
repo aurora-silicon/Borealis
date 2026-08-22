@@ -1966,6 +1966,33 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
+; 0.1.732 makes the mailbox handoff exclusive, and stops scrubbing hot paths
+; one byte at a time.
+;
+; 0.1.731 attached the ISR ring in AddDevice to close a startup gap, and froze
+; the display outright: presents=0, maps=0, map_scanout=STATUS_NOT_SUPPORTED,
+; no SetVidPnSourceAddress at all. The gap was real but the fix created a worse
+; one, because the PASSIVE reader still peeked at hardware whenever the ring
+; was empty. That is a race, not an ordering problem: the reader sees the FIFO
+; not-empty, the ISR takes that message into the ring before the reader reaches
+; recv0, and the reader pops a FIFO that has just been emptied.
+;
+; Two consumers on one level-triggered FIFO cannot be made safe by ordering,
+; only by there being one consumer. So there is a single switch now, and both
+; sides obey it. Disarmed, the PASSIVE reader owns the FIFO and the ISR claims
+; nothing -- that is how the firmware boot handshake runs, and it is why
+; arming cannot happen in AddDevice. Armed, the ISR is the FIFO's only
+; consumer and the reader never touches hardware. The switch is thrown at
+; PASSIVE once the handshake is complete.
+;
+; Separately: RtlSecureZeroMemory is gone from the hot paths. It is SPECIFIED
+; to defeat the optimizer, so it lowers to a byte-at-a-time loop
+; (strb wzr, [x10], #0x1). DxgkDdiRender scrubbed a 50,728-byte preflight that
+; way on EVERY call. Nothing scrubbed here is a secret -- page frame numbers,
+; page tables, command plans -- so the only thing "secure" bought was the slow
+; loop. 58 call sites converted to RtlZeroMemory. The reasoning was already
+; written down in the backing-pool lease; it just had not been applied.
+;
 ; 0.1.731 fixes two things the 0.1.730 boot exposed.
 ;
 ; First, the ISR ring was attached at StartDevice, which is too late. The ISR
@@ -2085,7 +2112,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/21/2026,0.1.731.0
+DriverVer   = 08/21/2026,0.1.732.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

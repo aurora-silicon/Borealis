@@ -4914,7 +4914,7 @@ static VOID AgxwSubmitFenceDependencyFree(
         return;
     size = FIELD_OFFSET(AGXW_FENCE_DEPENDENCY_SUBMIT, PrivateData) +
            (SIZE_T)Record->Submit.DmaBufferPrivateDataSize;
-    RtlSecureZeroMemory(Record, size);
+    RtlZeroMemory(Record, size);
     ExFreePoolWithTag(Record, AGXW_SUBMIT_FENCE_QUEUE_TAG);
 }
 

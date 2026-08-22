@@ -1015,7 +1015,7 @@ static VOID AgxwFreeUserUatState(_Inout_ PAGXW_USER_UAT_STATE State)
 {
     if (State == NULL)
         return;
-    RtlSecureZeroMemory(State, sizeof(*State));
+    RtlZeroMemory(State, sizeof(*State));
     ExFreePoolWithTag(State, AGXW_USER_UAT_STATE_TAG);
 }
 

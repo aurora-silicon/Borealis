@@ -1566,7 +1566,7 @@ static NTSTATUS AgxwQueueEnsureTvbLocked(
         goto fail;
     Runtime->BufferMaterialized.tvb_block_count =
         Runtime->BufferGrowth.current_blocks;
-    RtlSecureZeroMemory(transaction, sizeof(*transaction));
+    RtlZeroMemory(transaction, sizeof(*transaction));
     ExFreePoolWithTag(transaction, AGXW_QUEUE_GROWTH_TAG);
     *Grew = TRUE;
     return STATUS_SUCCESS;
@@ -1611,7 +1611,7 @@ fail:
     if (retained || Runtime->BufferGrowth.faulted)
         AGXW_QUEUE_NOTE_POISON(Adapter->QueueBackendState, 23);
     if (transaction != NULL) {
-        RtlSecureZeroMemory(transaction, sizeof(*transaction));
+        RtlZeroMemory(transaction, sizeof(*transaction));
         ExFreePoolWithTag(transaction, AGXW_QUEUE_GROWTH_TAG);
     }
     return status;
@@ -1853,7 +1853,7 @@ fail:
         return status;
     }
     state->Events = NULL;
-    RtlSecureZeroMemory(runtime, sizeof(*runtime));
+    RtlZeroMemory(runtime, sizeof(*runtime));
     ExFreePoolWithTag(runtime, AGXW_QUEUE_RUNTIME_TAG);
     return status;
 }
@@ -2139,7 +2139,7 @@ static int32_t AgxwQueueCreate(
     runtime->QueueGeneration = generation;
     runtime->LedgerCreated = TRUE;
     *OutBackendCookie = generation;
-    RtlSecureZeroMemory(workspace, sizeof(*workspace));
+    RtlZeroMemory(workspace, sizeof(*workspace));
     ExFreePoolWithTag(workspace, AGXW_QUEUE_WORKSPACE_TAG);
     return 0;
 
@@ -2149,7 +2149,7 @@ abort:
 
         if (!NT_SUCCESS(cleanup)) {
             AGXW_QUEUE_NOTE_POISON(state, 28);
-            RtlSecureZeroMemory(workspace, sizeof(*workspace));
+            RtlZeroMemory(workspace, sizeof(*workspace));
             ExFreePoolWithTag(workspace, AGXW_QUEUE_WORKSPACE_TAG);
             return AgxwQueueCreateResult(adapter, 19u, cleanup);
         }
@@ -2162,23 +2162,23 @@ fail:
         runtime->BufferVmTransaction.state ==
             NTASI_AGX_VM_HEAP_TX_PUBLISHED) {
         AGXW_QUEUE_NOTE_POISON(state, 29);
-        RtlSecureZeroMemory(workspace, sizeof(*workspace));
+        RtlZeroMemory(workspace, sizeof(*workspace));
         ExFreePoolWithTag(workspace, AGXW_QUEUE_WORKSPACE_TAG);
         return AgxwQueueCreateResult(
             adapter, failure_step != 0u ? failure_step : 20u, status);
     }
     state->Queues[ContextId - 1u] = NULL;
-    RtlSecureZeroMemory(runtime, sizeof(*runtime));
+    RtlZeroMemory(runtime, sizeof(*runtime));
     ExFreePoolWithTag(runtime, AGXW_QUEUE_RUNTIME_TAG);
-    RtlSecureZeroMemory(workspace, sizeof(*workspace));
+    RtlZeroMemory(workspace, sizeof(*workspace));
     ExFreePoolWithTag(workspace, AGXW_QUEUE_WORKSPACE_TAG);
     return AgxwQueueCreateResult(
         adapter, failure_step != 0u ? failure_step : 20u, status);
 
 free_runtime:
-    RtlSecureZeroMemory(runtime, sizeof(*runtime));
+    RtlZeroMemory(runtime, sizeof(*runtime));
     ExFreePoolWithTag(runtime, AGXW_QUEUE_RUNTIME_TAG);
-    RtlSecureZeroMemory(workspace, sizeof(*workspace));
+    RtlZeroMemory(workspace, sizeof(*workspace));
     ExFreePoolWithTag(workspace, AGXW_QUEUE_WORKSPACE_TAG);
     return AgxwQueueCreateResult(
         adapter, failure_step != 0u ? failure_step : 20u, status);
@@ -2842,7 +2842,7 @@ static int32_t AgxwQueueDestroy(
         adapter->BarrierTerminalReceipts[ContextId - 1u],
         sizeof(adapter->BarrierTerminalReceipts[ContextId - 1u]));
     state->Queues[ContextId - 1u] = NULL;
-    RtlSecureZeroMemory(runtime, sizeof(*runtime));
+    RtlZeroMemory(runtime, sizeof(*runtime));
     ExFreePoolWithTag(runtime, AGXW_QUEUE_RUNTIME_TAG);
     return AgxwQueueDestroyResult(adapter, ContextId, 100u, 0);
 }
@@ -3115,7 +3115,7 @@ NTSTATUS AgxwQueueRebuildRetainedFirmwareEpochLocked(
      * one final publication only after ASC, RTKit, UAT magic and initdata are
      * all proven live. */
 out:
-    RtlSecureZeroMemory(workspace, sizeof(*workspace));
+    RtlZeroMemory(workspace, sizeof(*workspace));
     ExFreePoolWithTag(workspace, AGXW_QUEUE_WORKSPACE_TAG);
     return status;
 }
@@ -3359,7 +3359,7 @@ NTSTATUS AgxwQueueBackendReleaseHeaps(PAGXW_ADAPTER Adapter)
             }
         }
         state->Queues[queue] = NULL;
-        RtlSecureZeroMemory(runtime, sizeof(*runtime));
+        RtlZeroMemory(runtime, sizeof(*runtime));
         ExFreePoolWithTag(runtime, AGXW_QUEUE_RUNTIME_TAG);
     }
     for (vm_id = 1u; vm_id < AGXW_VM_CONTEXT_COUNT; vm_id++) {
@@ -3404,7 +3404,7 @@ NTSTATUS AgxwQueueBackendReleaseHeaps(PAGXW_ADAPTER Adapter)
                 goto out;
         }
         state->Events = NULL;
-        RtlSecureZeroMemory(events, sizeof(*events));
+        RtlZeroMemory(events, sizeof(*events));
         ExFreePoolWithTag(events, AGXW_QUEUE_RUNTIME_TAG);
     }
     for (heap_class = 0; heap_class < NTASI_AGX_HEAP_CLASS_COUNT;
@@ -3446,7 +3446,7 @@ VOID AgxwDestroyQueueBackend(PAGXW_ADAPTER Adapter)
     state = Adapter->QueueBackendState;
     if (state->Enabled || state->Events != NULL)
         return;
-    RtlSecureZeroMemory(state, sizeof(*state));
+    RtlZeroMemory(state, sizeof(*state));
     ExFreePoolWithTag(state, AGXW_QUEUE_STATE_TAG);
     Adapter->QueueBackendState = NULL;
 }
@@ -5567,7 +5567,7 @@ fail:
         AGXW_QUEUE_NOTE_POISON(Adapter->QueueBackendState, 55);
         return STATUS_DEVICE_HARDWARE_ERROR;
     }
-    RtlSecureZeroMemory(backing, sizeof(*backing));
+    RtlZeroMemory(backing, sizeof(*backing));
     ExFreePoolWithTag(backing, AGXW_QUEUE_SUBMIT_TAG);
     return status;
 }
@@ -5671,14 +5671,14 @@ static NTSTATUS AgxwQueueSubmitWritebackGrowLocked(
         references[slot] = current;
     }
     if (Backing->WritebackReferences != NULL) {
-        RtlSecureZeroMemory(
+        RtlZeroMemory(
             Backing->WritebackReferences,
             (SIZE_T)old_capacity * sizeof(*references));
         ExFreePoolWithTag(
             Backing->WritebackReferences, AGXW_QUEUE_WRITEBACK_TAG);
     }
     if (Backing->WritebackOrderPhysical != NULL) {
-        RtlSecureZeroMemory(
+        RtlZeroMemory(
             Backing->WritebackOrderPhysical,
             (SIZE_T)old_capacity * sizeof(*order));
         ExFreePoolWithTag(
@@ -5711,7 +5711,7 @@ static VOID AgxwQueueSubmitWritebackReleaseLocked(
         }
     }
     if (Backing->WritebackReferences != NULL) {
-        RtlSecureZeroMemory(
+        RtlZeroMemory(
             Backing->WritebackReferences,
             (SIZE_T)Backing->WritebackCapacity *
                 sizeof(*Backing->WritebackReferences));
@@ -5719,7 +5719,7 @@ static VOID AgxwQueueSubmitWritebackReleaseLocked(
             Backing->WritebackReferences, AGXW_QUEUE_WRITEBACK_TAG);
     }
     if (Backing->WritebackOrderPhysical != NULL) {
-        RtlSecureZeroMemory(
+        RtlZeroMemory(
             Backing->WritebackOrderPhysical,
             (SIZE_T)Backing->WritebackCapacity *
                 sizeof(*Backing->WritebackOrderPhysical));
@@ -5896,7 +5896,7 @@ static NTSTATUS AgxwQueueSubmitReadGrowLocked(
         references[slot] = current;
     }
     if (Backing->ReadReferences != NULL) {
-        RtlSecureZeroMemory(
+        RtlZeroMemory(
             Backing->ReadReferences,
             (SIZE_T)old_capacity * sizeof(*references));
         ExFreePoolWithTag(
@@ -5922,7 +5922,7 @@ static VOID AgxwQueueSubmitReadReleaseLocked(
             Adapter, &Backing->ReadReferences[index]);
     }
     if (Backing->ReadReferences != NULL) {
-        RtlSecureZeroMemory(
+        RtlZeroMemory(
             Backing->ReadReferences,
             (SIZE_T)Backing->ReadCapacity *
                 sizeof(*Backing->ReadReferences));
@@ -6502,7 +6502,7 @@ NTSTATUS AgxwQueueSubmitBackingAbortLocked(
     }
     AgxwQueueSubmitWritebackReleaseLocked(Adapter, Backing);
     AgxwQueueSubmitReadReleaseLocked(Adapter, Backing);
-    RtlSecureZeroMemory(Backing, sizeof(*Backing));
+    RtlZeroMemory(Backing, sizeof(*Backing));
     ExFreePoolWithTag(Backing, AGXW_QUEUE_SUBMIT_TAG);
     return STATUS_SUCCESS;
 }
@@ -6791,7 +6791,7 @@ NTSTATUS AgxwQueueSubmitBackingRetireLocked(
     }
     AgxwQueueSubmitWritebackReleaseLocked(Adapter, Backing);
     AgxwQueueSubmitReadReleaseLocked(Adapter, Backing);
-    RtlSecureZeroMemory(Backing, sizeof(*Backing));
+    RtlZeroMemory(Backing, sizeof(*Backing));
     ExFreePoolWithTag(Backing, AGXW_QUEUE_SUBMIT_TAG);
     return STATUS_SUCCESS;
 }
@@ -7610,7 +7610,7 @@ NTSTATUS AgxwQueueVmHeapDestroyLocked(PAGXW_DEVICE Device)
     runtime->Device = NULL;
     runtime->Adapter = NULL;
     runtime->KmdProcess = NULL;
-    RtlSecureZeroMemory(runtime, sizeof(*runtime));
+    RtlZeroMemory(runtime, sizeof(*runtime));
     ExFreePoolWithTag(runtime, AGXW_QUEUE_VM_HEAP_TAG);
     return STATUS_SUCCESS;
 }

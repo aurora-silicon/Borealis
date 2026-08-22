@@ -149,7 +149,7 @@ NTSTATUS AgxwRender(HANDLE hContext, DXGKARG_RENDER *pRender)
             }
         }
     }
-    RtlSecureZeroMemory(preflight, sizeof(*preflight));
+    RtlZeroMemory(preflight, sizeof(*preflight));
     ExFreePoolWithTag(preflight, AGXW_RENDER_PREFLIGHT_TAG);
     return status;
 }
