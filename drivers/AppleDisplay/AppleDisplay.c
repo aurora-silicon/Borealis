@@ -6592,7 +6592,22 @@ static NTSTATUS AppleDisplayPresentScanoutV3(
         return STATUS_INVALID_PARAMETER;
     }
     *OutSwapId = 0;
-    ExAcquireFastMutex(&Device->DcpRuntimeLock);
+    /* Bracket the two segments that are NOT the DCPEP round trips.
+     *
+     * PresentScanout is 40.74 ms mean; swap_start and the A408 swap_submit
+     * account for 24.51 ms of it, leaving 16.22 ms unexplained -- almost
+     * exactly one 16.7 ms frame, so it is not noise. The only two candidates
+     * either side of the RPCs are the runtime mutex, if something else holds
+     * it, and the callback drain after the release. Measuring both is the only
+     * way to know which, and guessing at this present has already cost boots. */
+    {
+        LONG64 lock_start = KeQueryPerformanceCounter(NULL).QuadPart;
+
+        ExAcquireFastMutex(&Device->DcpRuntimeLock);
+        AppleDisplayAccountSwapPhase(
+            &AppleDisplayPresentLockTicks, &AppleDisplayPresentLockCount,
+            &AppleDisplayPresentLockMax, lock_start);
+    }
     if (!Device->Started || Device->ScanoutQuiescing ||
         !Device->DcpTakeoverActive ||
         !Device->DcpPlatform.Rtkit.IbootReady) {
@@ -6660,7 +6675,14 @@ static NTSTATUS AppleDisplayPresentScanoutV3(
 
 PresentV3Exit:
     ExReleaseFastMutex(&Device->DcpRuntimeLock);
-    AppleDisplayDrainPresentCallbacks(Device);
+    {
+        LONG64 drain_start = KeQueryPerformanceCounter(NULL).QuadPart;
+
+        AppleDisplayDrainPresentCallbacks(Device);
+        AppleDisplayAccountSwapPhase(
+            &AppleDisplayPresentDrainTicks, &AppleDisplayPresentDrainCount,
+            &AppleDisplayPresentDrainMax, drain_start);
+    }
     return Status;
 }
 

@@ -1627,8 +1627,14 @@ volatile LONG64 AppleDisplaySwapStartMax;
 volatile LONG64 AppleDisplaySwapSubmitTicks;
 volatile LONG64 AppleDisplaySwapSubmitCount;
 volatile LONG64 AppleDisplaySwapSubmitMax;
+volatile LONG64 AppleDisplayPresentLockTicks;
+volatile LONG64 AppleDisplayPresentLockCount;
+volatile LONG64 AppleDisplayPresentLockMax;
+volatile LONG64 AppleDisplayPresentDrainTicks;
+volatile LONG64 AppleDisplayPresentDrainCount;
+volatile LONG64 AppleDisplayPresentDrainMax;
 
-static VOID AppleDisplayAccountSwapPhase(
+VOID AppleDisplayAccountSwapPhase(
     volatile LONG64 *Ticks, volatile LONG64 *Count, volatile LONG64 *Max,
     LONG64 Start)
 {
