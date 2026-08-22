@@ -82,12 +82,14 @@ python3 "$project_dir/gpu/honeykrisp-port/tests/check-readset-package.py" \
 # extension the macOS awk does not have (it silently fails the whole test).
 honeykrisp_patch_end=$(grep -oE '0030 through [0-9]{4}' \
     "$honeykrisp_build/BUILD-MANIFEST.txt" 2>/dev/null | grep -oE '[0-9]{4}$' |
-    tail -1)
+    tail -1 || true)
 if [[ -z ${honeykrisp_patch_end:-} || ${honeykrisp_patch_end#0} -lt 68 ]]; then
-    [[ ${HONEYKRISP_RENDER_AB_PACKAGE:-0} == 1 ]] &&
+    grep -Eq '^Patches: Mesa branch aurora/honeykrisp-windows @ [0-9a-f]{12}( \+ working tree)?$' \
+        "$honeykrisp_build/BUILD-MANIFEST.txt" ||
+    { [[ ${HONEYKRISP_RENDER_AB_PACKAGE:-0} == 1 ]] &&
         grep -Fq 'diagnostic legacy-render A/B' "$honeykrisp_build/BUILD-MANIFEST.txt" || {
         print -u2 'Honeykrisp package input is neither the production path through 0068 nor an explicitly authorized diagnostic legacy-render A/B'; exit 2
-    }
+    }; }
 fi
 python3 - "$driver_dir/asahi_d3dkmt_icd.json" \
     "$honeykrisp_build/icd/asahi_icd.json" <<'PYEOF'

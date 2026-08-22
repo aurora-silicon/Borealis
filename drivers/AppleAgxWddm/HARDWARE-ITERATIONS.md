@@ -5,6 +5,38 @@ on hardware. Each entry identifies the tested artifact, the bounded test, and
 the observed result. A failed experiment remains here when the next version
 supersedes its implementation.
 
+## 0.1.786 - accepted optimization: Windows command batching is default
+
+- Date: 2026-08-22
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole ranked package `oem348.inf`; running driver
+  `0.1.786.0`; DWM and Explorer alive after cold boot
+- KMD SHA-256:
+  `27429D558D37F7D89C8E26580DC667A14439C4796B688F3BF60307C26F9ED81D`
+- Honeykrisp UMD SHA-256:
+  `2BB6DCE3B22ABC281F375973E59C99CDFB058885FE497093D579D0559A01DEC4`
+- Change: make Honeykrisp batch up to 64 firmware commands into one Windows
+  D3DKMT submission by default. The Linux behavior is unchanged. Build directly
+  from Mesa branch `aurora/honeykrisp-windows`, with the historical patch stack
+  retained only as a reproducibility fallback.
+- Test: 15 scheduled Start-menu Ctrl+Esc cycles completed in 20.674 seconds.
+  The diagnostic bracket recorded 72 submits, 17 presents, 70 read-sync calls,
+  62 retain/finalize operations, 26,942,872 submit ticks, 4,852,482 read-sync
+  ticks, and 248,719 retain ticks at 24 MHz.
+- Performance result: 4.24 submits per present versus about 13 in the 0.1.785
+  Start baseline. Submit CPU time remained 1.123 seconds total, 15.59 ms per
+  submit, and visible cadence remained only 0.82 presents per second.
+- Allocation result: the same window added 779 backing-pool failures, 481
+  allocations, and 285,474,816 shadow-in bytes, with heavy destroy/free churn.
+  This is now the dominant evidence for the next memory-management iteration.
+- Stability result: no TDR, GPU fault, mailbox failure, overflow, poison, or
+  retry-arm counter changed. The shell remains visually slow and can freeze
+  while a flyout is open.
+- Verdict: keep batching as the permanent Windows default. It removes most
+  artificial submit amplification without introducing an observed correctness
+  regression. Do not call 60 Hz solved; allocation, cache-publication, and
+  synchronization costs still prevent usable cadence.
+
 ## 0.1.783 - rejected: DCP ownership fixed, application ring overflowed
 
 - Date: 2026-08-22

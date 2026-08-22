@@ -1,4 +1,4 @@
-# GPU handoff - AppleAgxWddm, as of 0.1.785 (2026-08-22)
+# GPU handoff - AppleAgxWddm, as of 0.1.786 (2026-08-22)
 
 Target: J414s (M2 Pro MacBook Pro), profile `internal-storage`, driver
 `AppleAgxWddm` on `ACPI\NTAS0024`. Unified GPU + display miniport, WDDM 2.1.
@@ -7,56 +7,44 @@ Everything below is measured on hardware unless it says otherwise. Tick values
 are the ARM generic timer at **24 MHz**, so 1 tick = 41.67 ns. Every number in
 this file has been converted for you.
 
-### Current operator state: 0.1.785 submit reuse census is hardware-tested
+### Current operator state: 0.1.786 submission batching is hardware-tested
 
-0.1.785 is installed on the target. The package is built, signed, locally
-verified, and accepted as an observation-only diagnostic iteration. The KMD
-SHA-256 is
-`D433F3E2EEC416215A2FD32A8187306D9081C60358B8B52B88878A2AA13571FF`.
-Diagnostics are v120 and 11504 bytes. Triton, DXVK D3D11/DXGI, Honeykrisp,
-the Vulkan ICD, and its JSON remain byte-for-byte identical to 0.1.784.
+0.1.786 is installed on the target as `oem348.inf`. Its KMD SHA-256 is
+`27429D558D37F7D89C8E26580DC667A14439C4796B688F3BF60307C26F9ED81D`.
+The deployed Honeykrisp UMD SHA-256 is
+`2BB6DCE3B22ABC281F375973E59C99CDFB058885FE497093D579D0559A01DEC4`.
+The package is built, signed, locally verified, and passed the full host test
+suites. DWM and Explorer are alive after the required cold boot.
 
-The isolated change gives each VM two independent signatures for the complete
-declared read set and two for the backing pages resolved by the live UAT walk.
-It counts consecutive logical matches, physical matches, repeated ranges,
-bytes, direct pages, shadow pages, and maximum unchanged streak. No clean,
-cache policy, mapping, residency, allocation, submission, or display decision
-consumes these values.
+Honeykrisp now batches up to 64 firmware commands into one D3DKMT submission
+on Windows. This is the production default, not a runtime experiment. Linux
+retains its existing single-command default and opt-in batch control. The Mesa
+source is a normal branch, `aurora/honeykrisp-windows`, in
+`/Users/dj/Developer/Asahi/worktrees/mesa-aurora-honeykrisp`; Aurora's build
+uses that checkout directly and retains the historical patch stack only as a
+reproducibility fallback.
 
-The first GPU-enabled cold boot loaded driver 0.1.785.0 with live DWM and
-Explorer. A bracketed 60-second idle window measured:
+The hardware Start test completed 15 Ctrl+Esc cycles in 20.674 seconds. It
+recorded 72 submits and 17 presents, or 4.24 submits per present and 0.82
+presents per second. The 0.1.785 Start baseline was about 13 submits per
+present, so batching removed most of the artificial submit amplification. No
+TDR, GPU fault, mailbox failure, or poison counter changed. The desktop cadence
+is still unacceptable, so 0.1.786 is a valid optimization but not a performance
+completion.
 
-- 28 submits consuming 426.65 ms, or 15.24 ms per submit;
-- 237.56 ms in direct read flushing, or 8.48 ms per submit and 55.7% of total
-  submit CPU time;
-- 27 exact consecutive matches among 33 comparable read sets;
-- 448,046 of 523,767 synchronized pages repeated unchanged, or 85.5%;
-- 7.34 GB of repeated synchronization traffic;
-- 6 completed presents, or 0.10 presents per second.
+Those 72 submits consumed 1.123 seconds of submit CPU time, or 15.59 ms each.
+Read synchronization consumed 202.2 ms and backing retain/finalize consumed
+10.36 ms. The same window added 779 backing-pool failures, 481 allocations,
+285,474,816 shadow-in bytes, and heavy destroy/free activity. A delayed
+Explorer allocation burst also contaminated the nominal idle window. These
+results move the next target away from the display path and toward allocation,
+shadow-backing, cache-publication, and global-lock churn.
 
-Three 30-cycle shell windows reproduced the low throughput and proved that the
-same memory is repeatedly synchronized:
-
-| Workload | Submits | Presents | Avg submit | Exact read-set reuse | Repeated pages | Repeated bytes |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Start | 664 | 51 | 5.25 ms | 372/408, 91.2% | 4,708,457/5,082,106, 92.6% | 77.14 GB |
-| Search | 480 | 42 | 13.58 ms | 585/623, 93.9% | 12,034,632/12,685,075, 94.9% | 197.18 GB |
-| Control Center | 65 | 28 | 3.99 ms | 39/49, 79.6% | 45,337/57,517, 78.8% | 0.74 GB |
-
-Every logical reuse match except one over the whole boot resolved the same
-physical backing. Direct read flushing consumed 1.67 seconds in Start and 3.72
-seconds in Search. Start completed 1.54 presents per second, Search 1.27, and
-Control Center 0.84. The operator observed Start appear only once and remain
-half-open, while Search and Control Center stayed visually frozen. Those are
-separate correctness symptoms until proven otherwise; this iteration uses the
-workloads only to profile the memory bottleneck.
-
-TDR attempts, GPU fault reports, mailbox poison, mailbox overflow, hard
-application drain failures, and retry-arm failures remained zero. Application
-mailbox high-water stayed at one. The local suite passed 331 contract checks,
-653 completion checks, 363 hardware-backend checks, lifecycle tests, TDR gates,
-and the RTKit mailbox and runtime suites. Evidence is under
-`build/gputriage/readset-785/boot1/`.
+The preceding 0.1.785 observation baseline remains the comparison source. It
+measured 664 submits and 51 presents over 30 Start cycles, 480/42 for Search,
+and 65/28 for Control Center. More than 90% of synchronized pages repeated in
+Start and Search, and direct read flushing alone consumed 1.67 and 3.72 seconds
+respectively. Evidence is under `build/gputriage/readset-785/boot1/`.
 
 #### Invalid hang: debugger break-in, not driver evidence
 
@@ -83,14 +71,28 @@ Normal SSH/serial telemetry must not enter the hypervisor shell.
 
 #### Exact next work
 
-Continue from the tested 0.1.785 census without debugger break-ins. The first
-performance change must remove repeated read synchronization while preserving
-the direct clean on the first dirty use. The submit path remains authoritative;
-new, mapped, or otherwise unproved CPU-writable storage defaults to dirty. The
-iteration needs counters for skipped ranges, pages, and bytes and must compare
-idle, Start, and Search against the exact windows above. Do not infer CPU
-cleanliness from a stable UAT mapping alone. Use Honeykrisp's CPU-write
-authority, with a conservative default-dirty fallback, or retain the clean.
+Continue from the tested 0.1.786 default batching path without debugger
+break-ins. The strongest current allocation finding is eager shadow provisioning:
+ordinary allocations allocate and zero a 16 KiB backing page for every source
+page before fragmentation is known, while the shell is creating and destroying
+roughly 100 allocations per second. Preserve eager canonical backing for
+primary/direct scanout, but make ordinary fragmented backing sparse with
+prepare/commit/abort ownership before changing the local-memory architecture.
+
+In parallel, remove provably redundant full-object zeroing around the 262 KiB
+per-submit backing object and measure whole cached-heap publication. Windows'
+zero-initializing pool allocator already establishes the allocation invariant;
+the pre-free wipe has no security or correctness consumer. Also disable
+success-path registry diagnostics by default: the current INF installs level 1,
+which turns every allocation and page-table update into synchronous registry
+traffic despite comments describing it as opt-in.
+
+The precise dirty-state work remains required. It must remove repeated read
+synchronization while preserving the direct clean on the first dirty use. The
+submit path remains authoritative; new, mapped, or otherwise unproved
+CPU-writable storage defaults to dirty. Do not infer CPU cleanliness from a
+stable UAT mapping alone. Use Honeykrisp's per-BO CPU-write authority, with a
+conservative default-dirty fallback, or retain the clean.
 
 After precise dirty-state synchronization is proved, audit CPU reads before
 moving write-only pools to write-combined memory, following Asahi's default WC
@@ -106,7 +108,9 @@ are off, and the lifecycle test must stop endorsing a return from
 separate unproved iteration.
 
 The worktree also contains unrelated user changes under `drivers/AppleSdHost`.
-Do not stage, modify, or discard them. A safety stash exists as `stash@{0}`.
+Do not stage, modify, or discard them. Their safety stash is `stash@{1}`. The
+separate `stash@{0}` is the unfinished v5 precise-clean contract work and must
+not be confused with the user's files.
 
 ### 0.1.783 hardware result: DCP ownership clean, GPU boot rejected
 

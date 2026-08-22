@@ -23,13 +23,19 @@ if "Winsys backend: d3dkmt" not in manifest:
 spans = [(int(a), int(b)) for a, b in
          re.findall(r"(\d{4})\s+through\s+(\d{4})", manifest)]
 singles = {int(n) for n in re.findall(r"\b(\d{4})\b", manifest)}
+mesa_branch = re.search(
+    r"^Patches: Mesa branch aurora/honeykrisp-windows @ [0-9a-f]{12}"
+    r"(?: \+ working tree)?$",
+    manifest,
+    re.MULTILINE,
+) is not None
 
 
 def covered(patch: int) -> bool:
     return patch in singles or any(lo <= patch <= hi for lo, hi in spans)
 
 
-missing = [p for p in (64, 66, 67, 68) if not covered(p)]
+missing = [] if mesa_branch else [p for p in (64, 66, 67, 68) if not covered(p)]
 if missing:
     raise SystemExit(
         "Honeykrisp package is missing required patch(es) "
@@ -47,4 +53,5 @@ for needle in (
     if needle not in contract:
         raise SystemExit(f"KMD contract missing {needle!r}")
 
-print("readset-package: PASS (default contract v3, max v4 + Honeykrisp 0064/0066/0067/0068)")
+source = "Mesa branch" if mesa_branch else "patches 0064/0066/0067/0068"
+print(f"readset-package: PASS (default contract v3, max v4 + Honeykrisp {source})")

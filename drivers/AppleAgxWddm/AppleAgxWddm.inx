@@ -1966,6 +1966,14 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
+; 0.1.786 makes Honeykrisp batch up to 64 firmware commands into one Windows
+; D3DKMT submission. The upstream one-command default exists for a rare Linux
+; compression flake, but on WDDM it multiplied every thunk transition, KMD UAT
+; walk, backing retain and cache publication by the number of commands in the
+; frame. A 0.1.785 opt-in A/B with compression disabled reduced Start from
+; about 13 submits per present to about 2 without a TDR, GPU fault or mailbox
+; failure. Presentation remained about 1.5/s, proving batching is necessary
+; but that the cache and completion-lock bottlenecks still dominate.
 ; 0.1.785 adds observation-only diagnostics v120 for the submit bottleneck.
 ; Per-VM consecutive signatures count complete declared read sets that repeat,
 ; then independently count whether the live UAT walk resolved the same physical
@@ -3257,7 +3265,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/22/2026,0.1.785.0
+DriverVer   = 08/22/2026,0.1.786.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

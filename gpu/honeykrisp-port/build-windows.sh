@@ -123,29 +123,48 @@ for required in "$meson" "$ninja" "$readobj" "$objdump" "$strip" "$strings" \
 done
 
 actual_pin=$(git -C "$mesa_source" rev-parse HEAD)
-[[ $actual_pin == $mesa_pin ]] || {
-    print -u2 "Mesa source is $actual_pin; required pin is $mesa_pin"
-    exit 2
-}
+source_mode=patch-stack
+if [[ $actual_pin != $mesa_pin ]]; then
+    if [[ $winsys != d3dkmt || $render_ab != current ]] ||
+       ! git -C "$mesa_source" merge-base --is-ancestor "$mesa_pin" HEAD ||
+       ! git -C "$mesa_source" ls-files --error-unmatch \
+           src/asahi/lib/agx_device_d3dkmt.c >/dev/null 2>&1; then
+        print -u2 "Mesa source is $actual_pin; required upstream pin is $mesa_pin or an Aurora D3DKMT branch based on it"
+        exit 2
+    fi
+    source_mode=mesa-branch
+    branch_name=$(git -C "$mesa_source" branch --show-current)
+    [[ -n $branch_name ]] || branch_name=detached
+    dirty_suffix=
+    [[ -z $(git -C "$mesa_source" status --short) ]] || dirty_suffix=" + working tree"
+    patch_summary="Mesa branch $branch_name @ ${actual_pin[1,12]}$dirty_suffix"
+fi
 
 mkdir -p "$build_root"
-# Keep the archive outside this repository.  `git apply` invoked from a
-# subdirectory of a parent worktree silently skips paths that are not beneath
-# that subdirectory, which would leave an unpatched Mesa tree while returning
-# success.  A standalone temporary tree gives every patch its intended root.
-scratch=$(mktemp -d /tmp/honeykrisp-mesa.XXXXXX)
-cleanup() {
-    if [[ ${KEEP_SCRATCH:-0} == 1 ]]; then
-        print -u2 "preserving Honeykrisp scratch tree: $scratch"
-        return
-    fi
-    case $scratch in
-        /tmp/honeykrisp-mesa.*) rm -rf -- "$scratch" ;;
-        *) print -u2 "refusing to remove unexpected scratch path: $scratch" ;;
-    esac
-}
+if [[ $source_mode == mesa-branch ]]; then
+    # Develop and build directly from the real Mesa worktree. Meson output is
+    # kept under Aurora's build directory below, so the source checkout stays
+    # a normal reviewable branch and incremental rebuilds remain fast.
+    scratch=$mesa_source
+    cleanup() { return; }
+else
+    # Legacy reproducibility fallback: materialize the historical patch stack
+    # against the immutable upstream pin in a standalone temporary tree.
+    scratch=$(mktemp -d /tmp/honeykrisp-mesa.XXXXXX)
+    cleanup() {
+        if [[ ${KEEP_SCRATCH:-0} == 1 ]]; then
+            print -u2 "preserving Honeykrisp scratch tree: $scratch"
+            return
+        fi
+        case $scratch in
+            /tmp/honeykrisp-mesa.*) rm -rf -- "$scratch" ;;
+            *) print -u2 "refusing to remove unexpected scratch path: $scratch" ;;
+        esac
+    }
+fi
 trap cleanup EXIT INT TERM
 
+if [[ $source_mode == patch-stack ]]; then
 git -C "$mesa_source" archive "$mesa_pin" | tar -xf - -C "$scratch"
 for patch in "$port"/patches/000{4,5,6,7,8}-*.patch; do
     (cd "$scratch" && git apply "$patch")
@@ -527,6 +546,7 @@ if [[ $winsys == d3dkmt ]]; then
     (cd "$scratch" && git apply \
         "$port/patches/0090-restore-dynamic-UMA-memory-budget.patch")
 fi
+fi
 
 # Triton answers the bundled backend's MSAA sample-count mask locally while
 # the outer D3D runtime is finalizing a device. Pin both the physical-device
@@ -604,8 +624,13 @@ args="-mno-ms-bitfields -DAGX_GPU_DIAG=$gpu_diag -iquote $port/overlay -include 
 if [[ $winsys == d3dkmt ]]; then
     args="$args -I$wddm_core"
 fi
-build_dir=$scratch/build-win-$target
-resolved_cross_file=$scratch/cross-$target.txt
+if [[ $source_mode == mesa-branch ]]; then
+    build_dir=$build_root/honeykrisp-mesa-$winsys-$target
+    resolved_cross_file=$build_root/honeykrisp-cross-$winsys-$target.txt
+else
+    build_dir=$scratch/build-win-$target
+    resolved_cross_file=$scratch/cross-$target.txt
+fi
 sed -e "s|[$]TOOLCHAINS|$toolchains|g" \
     -e "s|[$]NTAGX_KMD_UAPI_CORE|$kmd/cores/kmd-uapi-core|g" \
     -e "s|[$]NTAGX_WDDM_CONTRACT_CORE|$wddm_core|g" \
@@ -670,7 +695,9 @@ until configure_mesa; do
     attempt=$((attempt + 1))
     print -u2 "Mesa configuration attempt failed; retrying ($attempt/3)"
     case $build_dir in
-        "$scratch"/build-win-*) rm -rf -- "$build_dir" ;;
+        "$scratch"/build-win-*|"$build_root"/honeykrisp-mesa-*-*)
+            rm -rf -- "$build_dir"
+            ;;
         *) print -u2 "refusing to remove unexpected build path: $build_dir"; exit 3 ;;
     esac
 done
@@ -782,7 +809,8 @@ if [[ -n $unexpected_imports ]]; then
 fi
 
 {
-    print "Mesa commit: $mesa_pin"
+    print "Mesa upstream base: $mesa_pin"
+    print "Mesa source HEAD: $actual_pin"
     print "Architecture: $target ($triple)"
     print "Winsys backend: $winsys"
     print "GPU diagnostics: $gpu_diag"
