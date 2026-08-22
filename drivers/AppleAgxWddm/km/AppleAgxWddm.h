@@ -2690,9 +2690,9 @@ typedef struct _AGXW_ADAPTER {
      * native pages, plus the two scratch MDLs that describe a run of source
      * and backing pages as a single object.  The reservation is taken by
      * StartDevice alongside the two single-page windows, because reserving
-     * system PTEs from an arbitrary runtime path is exactly what
-     * tests/check-backing-pool-contract.py forbids; failing to get it is not
-     * fatal, it only leaves the copy on the slower per-page window.
+     * system PTEs from an arbitrary runtime path would make allocation
+     * behavior depend on transient system-PTE pressure. Failing to get the
+     * startup reservation is not fatal; it leaves the slower per-page path.
      *
      * There is no separate busy flag: the batched window is slot
      * AGXW_SOURCE_ALIAS_BATCH_SLOT of the existing

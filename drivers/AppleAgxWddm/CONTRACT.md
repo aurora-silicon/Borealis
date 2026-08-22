@@ -1606,9 +1606,9 @@ HKR,, UserModeDriverNameWow, %REG_MULTI_SZ%, %13%\AuroraD3D11_x86.dll,%13%\Auror
 must never be the same file.** Native is loaded by ARM64 applications; `Wow` is
 loaded by 32-bit x86 emulated ones, and an ARM64X image is PE32+ with no 32-bit
 view, so a native DLL can never satisfy an emulated app. This document and the
-INF both had them identical until task #9 caught it; both are now gated by
-`tests/check-inf-umd-registration.py`. The full four-binary shape (ARM64X
-forwarder, arm64, arm64ec, x86 PE32) is documented in `AppleAgxWddm.inx`.
+INF both had them identical until task #9 caught it. The full four-binary shape
+(ARM64X forwarder, arm64, arm64ec, x86 PE32) is documented in
+`AppleAgxWddm.inx`.
 
 **The DLL name is a contract-level agreement, not a build-flag consequence.**
 It was previously justified by Mesa's `-Dgallium-d3d10-dll-name`; task #9 has

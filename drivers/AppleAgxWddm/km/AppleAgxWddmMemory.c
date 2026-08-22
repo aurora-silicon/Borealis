@@ -1983,9 +1983,8 @@ static VOID AgxwMemorySourceAliasBatchRelease(PAGXW_ADAPTER Adapter)
 /* Attach the two scratch MDLs to the reservation StartDevice already took.
  *
  * The reservation itself is NOT taken here.  Reserving system PTEs is a
- * StartDevice-only privilege in this driver -- the same rule the two
- * single-page windows obey, and the one tests/check-backing-pool-contract.py
- * pins -- so AgxwAcquireBackingPool calls MmAllocateMappingAddress and then
+ * StartDevice-only privilege in this driver, matching the two single-page
+ * windows, so AgxwAcquireBackingPool calls MmAllocateMappingAddress and then
  * this helper completes the object.
  *
  * Failure is never fatal.  A NULL batch window leaves the whole-surface copy

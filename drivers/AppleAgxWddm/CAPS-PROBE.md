@@ -35,8 +35,7 @@ before anything else happens, so one missing file refuses the whole package —
 the probe run was lost before any dxgkrnl question was asked. 0.1.1.0 fixes
 it: a real native ARM64 UMD now ships signed and catalogued in the package, the
 nonexistent x86 DLL is gone from the INF (its WOW registration is deferred
-until an x86 build exists —
-`tests/check-inf-umd-registration.py` enforces all-present-or-all-absent),
+until an x86 build exists),
 and both the package builder and the verifier now fail closed if any
 `[SourceDisksFiles]` member is absent from the package.
 

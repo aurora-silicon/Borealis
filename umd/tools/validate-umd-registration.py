@@ -47,10 +47,9 @@ ADDREG = re.compile(
 
 # A DriverStore-relative runtime dirid, e.g. the %13% in %13%\AuroraD3D11.dll.
 # The shipping INF (drivers/AppleAgxWddm/AppleAgxWddm.inx) uses this form
-# deliberately -- a bare filename resolves against a directory the driver does
-# not control -- and the miniport's own gate
-# (drivers/AppleAgxWddm/tests/check-inf-umd-registration.py) REQUIRES it.  This
-# validator therefore accepts it and compares the trailing filename.
+# deliberately because a bare filename resolves against a directory the driver
+# does not control. This validator accepts the dirid form and compares the
+# trailing filename.
 DIRID_PREFIX = re.compile(r"^%\d+%\\")
 
 

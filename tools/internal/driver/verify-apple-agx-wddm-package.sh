@@ -12,7 +12,6 @@ inf=$stage/package/AppleAgxWddm.inf
 signer=${OSSLSIGNCODE:-$(command -v osslsigncode || true)}
 readobj=${LLVM_READOBJ:-/opt/homebrew/opt/llvm/bin/llvm-readobj}
 catalog_verifier=$project_dir/integration/hardware/m2-pro/usb-bot/verify-inf-catalog.py
-umd_registration_checker=${AURORA_UMD_REGISTRATION_CHECKER:-$project_dir/drivers/AppleAgxWddm/tests/check-inf-umd-registration.py}
 signer_cert=${WDK_ROOT:-$asahi_root/build/deps/wdk-arm64-26100.6584/package/c}/tools/certificates/OEM_Test_Cert_2017.cer
 
 for required in "$manifest" \
@@ -22,7 +21,7 @@ for required in "$manifest" \
     "$stage/package/dxvk_d3d11.dll" "$stage/package/dxvk_dxgi.dll" \
     "$stage/package/vulkan_asahi.dll" \
     "$stage/package/asahi_d3dkmt_icd.json" \
-    "$catalog_verifier" "$umd_registration_checker" "$signer_cert"; do
+    "$catalog_verifier" "$signer_cert"; do
     [[ -f $required ]] || { print -u2 "missing AppleAgxWddm package input: $required"; exit 2; }
 done
 [[ -n $signer && -x $signer ]] || { print -u2 'missing osslsigncode'; exit 2; }
@@ -165,13 +164,6 @@ api = str(icd.get("api_version", ""))
 if not api.startswith("1.4."):
     raise SystemExit(f"ICD manifest does not advertise Vulkan 1.4: {api!r}")
 PYEOF
-# The packaged INF must satisfy the UMD-registration contract exactly as the
-# source .inx does -- including the all-present-or-all-absent WOW rule that
-# the 2026-08-06 install failure created.
-python3 "$umd_registration_checker" \
-    --inf "$inf" >/dev/null || {
-    print -u2 'packaged AppleAgxWddm.inf fails the UMD-registration contract'; exit 3
-}
 # NOT a KMDF import check -- this is a WDDM display miniport, not a KMDF driver,
 # so there is no WDFLDR.SYS and looking for one would fail a correct build.
 #

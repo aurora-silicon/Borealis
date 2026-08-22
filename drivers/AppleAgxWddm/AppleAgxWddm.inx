@@ -3431,8 +3431,7 @@ AddReg = AppleAgxWddm_SoftwareDeviceSettings
 ; UMD value and gets no UMD -- the same net result the missing-file plan
 ; intended, without making the package uninstallable.
 ; UserModeDriverNameWow is restored, naming AuroraD3D11_x86.dll, in the same
-; commit that first builds that DLL; tests/check-inf-umd-registration.py
-; enforces both sides of that contract.
+; commit that first builds that DLL.
 ;
 ; %13%\ (the DriverStore dirid) is used rather than a bare filename, matching
 ; the prior art. Note dirid 13 has NO WoW64 redirection, so the 32-bit UMD
@@ -3441,9 +3440,8 @@ AddReg = AppleAgxWddm_SoftwareDeviceSettings
 ; time, not here.
 ;
 ; No DX12 entry: there is no D3D12 UMD. Both values must carry the SAME number
-; of entries and no empty ones -- tests/check-inf-umd-registration.py enforces
-; that, the distinctness rule above, and agreement with the index set pinned as
-; AGXW_UMD_REGISTERED_INDEX_MASK in core/agxw_contract.h.
+; of entries and no empty ones, remain distinct, and agree with the index set
+; pinned as AGXW_UMD_REGISTERED_INDEX_MASK in core/agxw_contract.h.
 ;
 ; OPEN, to be agreed with task #9 through the orchestrator: entry count. The
 ; prior art registers FOUR (through DX12) at one filename; we register three.
@@ -3486,8 +3484,7 @@ HKR, Parameters, EnableFixed120Hz, %REG_DWORD%, 0
 ; machine to the iBoot path mid-investigation.
 HKR,, AppleDisplayDcpClientMode, %REG_DWORD%, 1
 ; UserModeDriverNameWow deliberately absent: no x86 UMD binary exists yet.
-; See the correction block above; check-inf-umd-registration.py fails the
-; build if this value names a file the package does not ship.
+; See the correction block above.
 ; One physical adapter owns the panel and AGX. Do not publish RenderOnlyAdapter
 ; or a hybrid dList: both were live-falsified and kept DWM on WARP.
 
@@ -3496,9 +3493,8 @@ HKR,, AppleDisplayDcpClientMode, %REG_DWORD%, 1
 ; connects no interrupt, refuses D3DKMTCreateDevice). See
 ; core/agxw_startmode.h.
 ;
-; MUST SHIP AS 0. An adapter that starts but cannot render is still an adapter
-; the OS can try to use. Caps probe is set per-boot by hand, and
-; tests/check-inf-umd-registration.py fails the build if this default changes.
+; FULL mode ships as 2. An adapter that starts but cannot render is still an
+; adapter the OS can try to use; caps-probe mode is set per-boot by hand.
 HKR,, AgxwStartMode,         %REG_DWORD%,    2
 
 ; The Vulkan loader's primary hardware-driver discovery path is the

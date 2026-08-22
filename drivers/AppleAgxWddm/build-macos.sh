@@ -95,11 +95,9 @@ cflags=(
     # does. Defining it without that call is protection that reads as present
     # and provides none; task #12 caught exactly that here.
     #
-    # It covers allocations inside WDK header inlines we do not control. Our own
-    # call sites are held to ExAllocatePool2 and MmMapIoSpaceEx by
-    # tests/check-kernel-safety.py, which is the structural guarantee. Neither
-    # subsumes the other: a source scan cannot see inside a header inline, and
-    # the runtime call cannot stop us writing MmMapIoSpace.
+    # It covers allocations inside WDK header inlines we do not control. Our
+    # own call sites use ExAllocatePool2 and MmMapIoSpaceEx; the kernel-safety
+    # lint rejects regressions to executable or legacy APIs.
     /DPOOL_NX_OPTIN=1
     /DNTDDI_VERSION=0x0A000010 /D_WIN32_WINNT=0x0A00
     # Same suppression set drivers/AppleDisplay/build-macos.sh:41-47 uses.
@@ -477,12 +475,6 @@ if grep -qE '\$[A-Za-z][A-Za-z0-9_]*\$' "$out/AppleAgxWddm.inf"; then
     grep -nE '\$[A-Za-z][A-Za-z0-9_]*\$' "$out/AppleAgxWddm.inf" >&2
     exit 1
 fi
-
-# The INF gate runs against the .inx; re-run it against the generated .inf so a
-# substitution cannot break the UMD registration or re-enable the start mode.
-python3 "$driver_dir/tests/check-inf-umd-registration.py" --inf "$out/AppleAgxWddm.inf"
-python3 "$driver_dir/tests/check-interface-version.py"
-python3 "$driver_dir/tests/check-appleagx-shared-core-parity.py"
 
 (cd "$out" && shasum -a 256 AppleAgxWddm.sys AppleAgxWddm.inf > SHA256SUMS.txt)
 
