@@ -540,6 +540,44 @@ static void test_layout(void)
           "ctx.usc_exec_base where queue_create's is");
 }
 
+static void test_diagnostics_persistence_policy(void)
+{
+    check(!agxw_diagnostics_should_persist(
+              AGXW_DIAG_LEVEL_OFF, AGXW_DIAG_PERSIST_SUCCESS),
+          "OFF suppresses successful diagnostic persistence");
+    check(!agxw_diagnostics_should_persist(
+              AGXW_DIAG_LEVEL_COUNTERS, AGXW_DIAG_PERSIST_SUCCESS),
+          "COUNTERS suppresses successful diagnostic persistence");
+    check(agxw_diagnostics_should_persist(
+              AGXW_DIAG_LEVEL_FULL, AGXW_DIAG_PERSIST_SUCCESS),
+          "FULL permits successful diagnostic persistence");
+
+    check(agxw_diagnostics_should_persist(
+              AGXW_DIAG_LEVEL_OFF, AGXW_DIAG_PERSIST_FAILURE),
+          "OFF preserves forced failure persistence");
+    check(agxw_diagnostics_should_persist(
+              AGXW_DIAG_LEVEL_COUNTERS, AGXW_DIAG_PERSIST_FAILURE),
+          "COUNTERS preserves forced failure persistence");
+    check(agxw_diagnostics_should_persist(
+              AGXW_DIAG_LEVEL_FULL, AGXW_DIAG_PERSIST_FAILURE),
+          "FULL preserves forced failure persistence");
+
+    check(agxw_diagnostics_should_persist(
+              AGXW_DIAG_LEVEL_OFF, AGXW_DIAG_PERSIST_LIFECYCLE),
+          "OFF preserves lifecycle persistence");
+    check(agxw_diagnostics_should_persist(
+              AGXW_DIAG_LEVEL_COUNTERS, AGXW_DIAG_PERSIST_LIFECYCLE),
+          "COUNTERS preserves lifecycle persistence");
+    check(agxw_diagnostics_should_persist(
+              AGXW_DIAG_LEVEL_FULL, AGXW_DIAG_PERSIST_LIFECYCLE),
+          "FULL preserves lifecycle persistence");
+
+    check(!agxw_diagnostics_should_persist(
+              UINT32_MAX,
+              (enum agxw_diagnostics_persistence_reason)UINT32_MAX),
+          "unknown persistence reason fails closed");
+}
+
 static void test_pinned_constants(void)
 {
     /* If any of these drift, the miniport and the AGX ABI have diverged. */
@@ -1383,6 +1421,7 @@ static void test_page_conversion(void)
 int main(void)
 {
     test_layout();
+    test_diagnostics_persistence_policy();
     test_pinned_constants();
     test_standard_allocation_descriptor();
     test_va_bindable();

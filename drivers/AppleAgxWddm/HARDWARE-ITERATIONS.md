@@ -5,6 +5,55 @@ on hardware. Each entry identifies the tested artifact, the bounded test, and
 the observed result. A failed experiment remains here when the next version
 supersedes its implementation.
 
+## 0.1.788 - accepted partial optimization: precise ownership is stable
+
+- Date: 2026-08-22
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole ranked package `oem348.inf`; running driver
+  `0.1.788.0`; devnode `CM_PROB_NONE`; service running after cold boot
+- KMD SHA-256:
+  `1A5F9711DD83B20B3334CEEA4E49EC63DB10096ED4B8900A3602754F82169C76`
+- Honeykrisp UMD SHA-256:
+  `7786C647FD988520283DC0C3D27E3D94F4207C385BABCD60455004B66B7E9767`
+- Honeykrisp source: `aurora/honeykrisp-windows` commit
+  `a489281beee68e16553da439ab4a74069675a617`
+- Change: preserve the v5 lifetime/clean-set split, restore whole-BO dirty
+  ownership before a cached persistent mapping is reused, and serialize dirty
+  detach through `SubmitCommand` acceptance across contexts. Complete read
+  sets above 256 disjoint BOs bridge the smallest legal VA gaps without
+  crossing the protected firmware carveout. KMD advisory walks skip those
+  unmapped guards. The same package removes redundant zeroing of the roughly
+  262 KiB submit backing and keeps normal level-1 diagnostics in memory rather
+  than writing the registry.
+- Verification before deployment: WDDM host tests passed normally and under
+  ASan/UBSan; the ARM64 `/W4 /WX` build, codegen, linked-stack and package
+  verification gates passed; Honeykrisp's 9,621-check core, scanout tests,
+  ASan/UBSan pass, and ARM64/x64 D3DKMT ABI conformance passed.
+- Test: 15 scheduled Start-menu Ctrl+Esc cycles completed in 17.215 seconds.
+  The bracket recorded 276 submits and 127 exact presents/completions: 2.17
+  submits per present and 7.38 presents per second. The 0.1.786 comparison was
+  4.24 submits per present and 0.82 presents per second.
+- Remaining cost: the Start bracket still declared 103,225,344,000 read bytes,
+  traversed 6,300,375 read pages, and synchronized 1,017,900 pages through
+  shadow backing. Submit CPU time was 9.170 seconds total, or 33.22 ms per
+  submit. Even a 30-second idle bracket spent 265.25 ms in nine submits and
+  declared 1,358,954,496 bytes. Persistent internal mappings are still being
+  treated as whole-BO conservative and defeat the precise intervals.
+- Stability result: the final probe had 742 completed submits, 405 submitted
+  and completed presents, zero paging/completion/mailbox poison, zero TDR
+  attempts or GPU fault reports, zero firmware-down events, zero submit DDI
+  failures, and no DWM/LogonUI fault this boot. A second 15-cycle Start run
+  completed in 17.590 seconds; the complete driver-key value hash remained
+  byte-identical across it, proving level-1 success traffic no longer persists
+  registry records.
+- Verdict: keep 0.1.788 as the default forward path. It fixes 0.1.787's
+  correctness regression and materially improves shell cadence, but 7.38 Hz
+  is not the 60 Hz goal. The next iteration must replace conservative internal
+  mappings with tracked exact CPU-write ownership, provision ordinary fallback
+  shadows sparsely, and collapse KMD read retention from per-shadow-page to
+  per-allocation ownership.
+- Preserved evidence: `build/gputriage/precise-788/boot1/`.
+
 ## 0.1.787 - rejected: cached BO reuse lost CPU-dirty ownership
 
 - Date: 2026-08-22

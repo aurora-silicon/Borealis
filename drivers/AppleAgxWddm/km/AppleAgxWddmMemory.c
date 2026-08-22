@@ -10550,6 +10550,7 @@ NTSTATUS AgxwOpenAllocation(
     UINT32 flags = 0u;
     UINT32 count = 0u;
     UINT32 subresource = 0u;
+    enum agxw_diagnostics_persistence_reason reason;
     NTSTATUS status;
 
     if (device != NULL && device->Magic == AGXW_DEVICE_MAGIC) {
@@ -10593,6 +10594,8 @@ NTSTATUS AgxwOpenAllocation(
     } else {
         status = AgxwOpenAllocationImpl(hDevice, pOpenAllocation);
     }
+    reason = NT_SUCCESS(status) ? AGXW_DIAG_PERSIST_SUCCESS
+                                : AGXW_DIAG_PERSIST_FAILURE;
     if (adapter != NULL && adapter->PhysicalDeviceObject != NULL) {
         (VOID)InterlockedIncrement(
             &adapter->DisplayAllocationTrace.OpenCalls);
@@ -10611,25 +10614,18 @@ NTSTATUS AgxwOpenAllocation(
                     pOpenAllocation->pOpenAllocation != NULL && count != 0u
                 ? (LONG)pOpenAllocation->pOpenAllocation[0].hAllocation
                 : 0);
-        /* Registry I/O on a per-allocation DDI. A D3D title churns hundreds
-         * to thousands of Create/Open/Describe calls a second, and each of
-         * these is an IoOpenDeviceRegistryKey + ZwSetValueKey + ZwClose
-         * taking global hive locks on the DDI thread. The driver's own rule
-         * for telemetry is already written down: "AgxwDiagnosticsLevel 0
-         * must not open the registry at all" (AgxwVaDiagFlushIfDirty). These
-         * sites predate that rule. The interlocked latches above stay
-         * unconditional -- they are adapter memory, not I/O -- so a crash
-         * dump still names the last admission decision. */
-        if (AgxwDiagnosticsCountersEnabled(adapter)) {
-            AgxwWriteDisplayAllocationTrace(adapter);
-            AgxwWriteAdmissionTrace(
-                adapter->PhysicalDeviceObject, AGXW_ADMISSION_OPEN_ALLOCATION,
-                flags, status, count, subresource,
-                pOpenAllocation != NULL &&
-                        pOpenAllocation->pOpenAllocation != NULL && count != 0u
-                    ? (UINT32)pOpenAllocation->pOpenAllocation[0].hAllocation
-                    : 0u);
-        }
+        /* The adapter-memory latches above remain available at COUNTERS.
+         * Persistent success records require an explicit FULL run; a real
+         * admission failure remains durable at every diagnostics level. */
+        AgxwWriteDisplayAllocationTrace(adapter, reason);
+        AgxwWriteAdmissionTrace(
+            adapter, AGXW_ADMISSION_OPEN_ALLOCATION,
+            flags, status, count, subresource,
+            pOpenAllocation != NULL &&
+                    pOpenAllocation->pOpenAllocation != NULL && count != 0u
+                ? (UINT32)pOpenAllocation->pOpenAllocation[0].hAllocation
+                : 0u,
+            reason);
     }
     return status;
 }
@@ -10793,10 +10789,17 @@ static VOID AgxwWriteAtomicAllocationTrace(
     HANDLE key = NULL;
     NTSTATUS open_status;
     UNICODE_STRING value_name;
+    enum agxw_diagnostics_persistence_reason reason;
 
     if (Adapter == NULL || Adapter->PhysicalDeviceObject == NULL ||
         Request == NULL || Diagnostic == NULL ||
         KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    reason = Phase == AGXW_ATOMIC_ALLOCATION_TRACE_EXIT &&
+                     !NT_SUCCESS(Status)
+                 ? AGXW_DIAG_PERSIST_FAILURE
+                 : AGXW_DIAG_PERSIST_SUCCESS;
+    if (!AgxwDiagnosticsPersistenceEnabled(Adapter, reason))
         return;
 
     RtlZeroMemory(&trace, sizeof(trace));
@@ -11441,6 +11444,7 @@ NTSTATUS AgxwCreateAllocation(HANDLE hAdapter,
     UINT32 count = 0u;
     UINT32 privateSizes = 0u;
     AGXW_CREATE_ALLOCATION_DIAGNOSTIC diagnostic;
+    enum agxw_diagnostics_persistence_reason reason;
     BOOLEAN atomic_request;
     NTSTATUS status;
 
@@ -11493,6 +11497,8 @@ NTSTATUS AgxwCreateAllocation(HANDLE hAdapter,
     }
     if (!NT_SUCCESS(status))
         AgxwRecordCreateAllocationFailure(adapter, &diagnostic, status);
+    reason = NT_SUCCESS(status) ? AGXW_DIAG_PERSIST_SUCCESS
+                                : AGXW_DIAG_PERSIST_FAILURE;
     if (atomic_request) {
         AgxwWriteAtomicAllocationTrace(
             adapter, pCreateAllocation, &diagnostic, status,
@@ -11516,26 +11522,19 @@ NTSTATUS AgxwCreateAllocation(HANDLE hAdapter,
                     pCreateAllocation->pAllocationInfo != NULL && count != 0u
                 ? (LONG)pCreateAllocation->pAllocationInfo[0].Size
                 : 0);
-        /* Registry I/O on a per-allocation DDI. A D3D title churns hundreds
-         * to thousands of Create/Open/Describe calls a second, and each of
-         * these is an IoOpenDeviceRegistryKey + ZwSetValueKey + ZwClose
-         * taking global hive locks on the DDI thread. The driver's own rule
-         * for telemetry is already written down: "AgxwDiagnosticsLevel 0
-         * must not open the registry at all" (AgxwVaDiagFlushIfDirty). These
-         * sites predate that rule. The interlocked latches above stay
-         * unconditional -- they are adapter memory, not I/O -- so a crash
-         * dump still names the last admission decision. */
-        if (AgxwDiagnosticsCountersEnabled(adapter)) {
-            AgxwWriteDisplayAllocationTrace(adapter);
-            AgxwWriteAdmissionTrace(
-                adapter->PhysicalDeviceObject,
-                AGXW_ADMISSION_CREATE_ALLOCATION, flags, status, count,
-                privateSizes,
-                pCreateAllocation != NULL &&
-                        pCreateAllocation->pAllocationInfo != NULL && count != 0u
-                    ? (UINT32)pCreateAllocation->pAllocationInfo[0].Size
-                    : 0u);
-        }
+        /* The adapter-memory latches above remain available at COUNTERS.
+         * Persistent success records require an explicit FULL run; a real
+         * admission failure remains durable at every diagnostics level. */
+        AgxwWriteDisplayAllocationTrace(adapter, reason);
+        AgxwWriteAdmissionTrace(
+            adapter,
+            AGXW_ADMISSION_CREATE_ALLOCATION, flags, status, count,
+            privateSizes,
+            pCreateAllocation != NULL &&
+                    pCreateAllocation->pAllocationInfo != NULL && count != 0u
+                ? (UINT32)pCreateAllocation->pAllocationInfo[0].Size
+                : 0u,
+            reason);
     }
     return status;
 }
@@ -11608,8 +11607,12 @@ NTSTATUS AgxwDescribeAllocation(
     DXGKARG_DESCRIBEALLOCATION *pDescribeAllocation)
 {
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
+    enum agxw_diagnostics_persistence_reason reason;
     NTSTATUS status =
         AgxwDescribeAllocationImpl(hAdapter, pDescribeAllocation);
+
+    reason = NT_SUCCESS(status) ? AGXW_DIAG_PERSIST_SUCCESS
+                                : AGXW_DIAG_PERSIST_FAILURE;
 
     if (adapter != NULL && adapter->PhysicalDeviceObject != NULL) {
         (VOID)InterlockedIncrement(
@@ -11631,26 +11634,19 @@ NTSTATUS AgxwDescribeAllocation(
             pDescribeAllocation != NULL
                 ? (LONG)pDescribeAllocation->Format
                 : 0);
-        /* Registry I/O on a per-allocation DDI. A D3D title churns hundreds
-         * to thousands of Create/Open/Describe calls a second, and each of
-         * these is an IoOpenDeviceRegistryKey + ZwSetValueKey + ZwClose
-         * taking global hive locks on the DDI thread. The driver's own rule
-         * for telemetry is already written down: "AgxwDiagnosticsLevel 0
-         * must not open the registry at all" (AgxwVaDiagFlushIfDirty). These
-         * sites predate that rule. The interlocked latches above stay
-         * unconditional -- they are adapter memory, not I/O -- so a crash
-         * dump still names the last admission decision. */
-        if (AgxwDiagnosticsCountersEnabled(adapter)) {
-            AgxwWriteDisplayAllocationTrace(adapter);
-            AgxwWriteAdmissionTrace(
-                adapter->PhysicalDeviceObject,
-                AGXW_ADMISSION_DESCRIBE_ALLOCATION, 0u, status,
-                pDescribeAllocation != NULL ? pDescribeAllocation->Width : 0u,
-                pDescribeAllocation != NULL ? pDescribeAllocation->Height : 0u,
-                pDescribeAllocation != NULL
-                    ? (UINT32)pDescribeAllocation->Format
-                    : 0u);
-        }
+        /* The adapter-memory latches above remain available at COUNTERS.
+         * Persistent success records require an explicit FULL run; a real
+         * admission failure remains durable at every diagnostics level. */
+        AgxwWriteDisplayAllocationTrace(adapter, reason);
+        AgxwWriteAdmissionTrace(
+            adapter,
+            AGXW_ADMISSION_DESCRIBE_ALLOCATION, 0u, status,
+            pDescribeAllocation != NULL ? pDescribeAllocation->Width : 0u,
+            pDescribeAllocation != NULL ? pDescribeAllocation->Height : 0u,
+            pDescribeAllocation != NULL
+                ? (UINT32)pDescribeAllocation->Format
+                : 0u,
+            reason);
     }
     return status;
 }

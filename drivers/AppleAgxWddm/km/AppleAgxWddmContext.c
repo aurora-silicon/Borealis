@@ -34,6 +34,10 @@ static VOID AgxwTraceCreateContext(
     _In_opt_ PAGXW_ADAPTER Adapter, UINT32 Detail, NTSTATUS Status,
     _In_opt_ const DXGKARG_CREATECONTEXT *Args)
 {
+    enum agxw_diagnostics_persistence_reason reason =
+        NT_SUCCESS(Status) ? AGXW_DIAG_PERSIST_SUCCESS
+                           : AGXW_DIAG_PERSIST_FAILURE;
+
     /* VA-interlock triage census: cumulative per-shape counters that,
      * unlike the single AgxwAdmissionTrace record below, cannot be
      * overwritten into ambiguity by later create traffic.  A kernel-owned
@@ -94,15 +98,16 @@ static VOID AgxwTraceCreateContext(
         }
         if (Detail != 0u) {
             (VOID)InterlockedExchange(&Adapter->VaDiagDirty, 1);
-            AgxwVaDiagFlushIfDirty(Adapter);
+            AgxwVaDiagFlushIfDirty(Adapter, reason);
         }
     }
     AgxwWriteAdmissionTrace(
-        Adapter != NULL ? Adapter->PhysicalDeviceObject : NULL,
+        Adapter,
         AGXW_ADMISSION_CREATE_CONTEXT, Detail, Status,
         Args != NULL ? Args->Flags.Value : UINT32_MAX,
         Args != NULL ? Args->NodeOrdinal : UINT32_MAX,
-        Args != NULL ? Args->PrivateDriverDataSize : UINT32_MAX);
+        Args != NULL ? Args->PrivateDriverDataSize : UINT32_MAX,
+        reason);
 }
 
 static BOOLEAN AgxwContextDeviceReady(_In_ PAGXW_DEVICE Device)

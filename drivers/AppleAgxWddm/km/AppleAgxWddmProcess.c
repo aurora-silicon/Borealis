@@ -58,12 +58,17 @@ static VOID AgxwTraceCreateProcess(
     _In_opt_ PAGXW_ADAPTER Adapter, UINT32 Detail, NTSTATUS Status,
     _In_opt_ const DXGKARG_CREATEPROCESS *Args)
 {
+    enum agxw_diagnostics_persistence_reason reason =
+        NT_SUCCESS(Status) ? AGXW_DIAG_PERSIST_SUCCESS
+                           : AGXW_DIAG_PERSIST_FAILURE;
+
     AgxwWriteAdmissionTrace(
-        Adapter != NULL ? Adapter->PhysicalDeviceObject : NULL,
+        Adapter,
         AGXW_ADMISSION_CREATE_PROCESS, Detail, Status,
         Args != NULL ? Args->Flags.Value : UINT32_MAX,
         Args != NULL ? Args->NumPasid : UINT32_MAX,
-        Args != NULL && Args->pPasid != NULL ? 1u : 0u);
+        Args != NULL && Args->pPasid != NULL ? 1u : 0u,
+        reason);
 }
 
 /* DeviceLock must be held. Pointer equality is checked before dereference. */

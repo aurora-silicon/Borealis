@@ -3346,6 +3346,14 @@ static __forceinline BOOLEAN AgxwDiagnosticsCountersEnabled(
     return AgxwDiagnosticsLevel(Adapter) >= AGXW_DIAG_LEVEL_COUNTERS;
 }
 
+static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
+    _In_opt_ const AGXW_ADAPTER *Adapter,
+    enum agxw_diagnostics_persistence_reason Reason)
+{
+    return agxw_diagnostics_should_persist(
+               AgxwDiagnosticsLevel(Adapter), Reason) != 0;
+}
+
 /* These offsets are a deliberate crash-forensics ABI for the exact production
  * ARM64 miniport.  A held VIDEO_TDR_FAILURE has no guest agent, so the bounded
  * BigPool reader validates Identity and reads only this one allocation.  Fail
@@ -3630,8 +3638,10 @@ typedef struct _AGXW_SUBMIT_CONTEXT_VIEW {
 } AGXW_SUBMIT_CONTEXT_VIEW, *PAGXW_SUBMIT_CONTEXT_VIEW;
 
 enum agxw_start_mode AgxwReadStartMode(_In_ DEVICE_OBJECT *PhysicalDeviceObject);
-VOID AgxwWriteProbeResult(_In_ DEVICE_OBJECT *PhysicalDeviceObject,
-                          _In_ const struct agxw_probe_result *Result);
+VOID AgxwWriteProbeResult(
+    _In_ PAGXW_ADAPTER Adapter,
+    _In_ const struct agxw_probe_result *Result,
+    _In_ enum agxw_diagnostics_persistence_reason Reason);
 VOID AgxwCapturePagingDiagnostics(
     _In_ PAGXW_ADAPTER Adapter,
     _Out_ struct agxw_paging_diagnostics *Diagnostics);
@@ -3641,7 +3651,9 @@ VOID AgxwWritePagingDiagnostics(
 VOID AgxwWriteVaInterlockDiagnostics(
     _In_ DEVICE_OBJECT *PhysicalDeviceObject,
     _In_ PAGXW_ADAPTER Adapter);
-VOID AgxwVaDiagFlushIfDirty(_Inout_ PAGXW_ADAPTER Adapter);
+VOID AgxwVaDiagFlushIfDirty(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ enum agxw_diagnostics_persistence_reason Reason);
 /* Always-overwritten companion to AgxwWriteFirstFullStartResult(): records the
  * MOST RECENT full start, which is the only way a PnP restart failure leaves
  * any AGX-side evidence at all. */
@@ -3733,17 +3745,21 @@ VOID AgxwWriteAscBootTrace(
     _In_ DEVICE_OBJECT *PhysicalDeviceObject,
     _In_ const struct agxw_asc_boot_trace *Trace);
 VOID AgxwWriteAdmissionTrace(
-    _In_ DEVICE_OBJECT *PhysicalDeviceObject,
+    _In_opt_ PAGXW_ADAPTER Adapter,
     _In_ UINT32 Stage,
     _In_ UINT32 Detail,
     _In_ NTSTATUS Status,
     _In_ UINT32 Arg0,
     _In_ UINT32 Arg1,
-    _In_ UINT32 Arg2);
+    _In_ UINT32 Arg2,
+    _In_ enum agxw_diagnostics_persistence_reason Reason);
 VOID AgxwInitializeDisplayAllocationTrace(_Inout_ PAGXW_ADAPTER Adapter);
 VOID AgxwWriteDisplayAllocationTrace(
-    _In_ PAGXW_ADAPTER Adapter);
-VOID AgxwWriteSetAddressTrace(_In_ PAGXW_ADAPTER Adapter);
+    _In_ PAGXW_ADAPTER Adapter,
+    _In_ enum agxw_diagnostics_persistence_reason Reason);
+VOID AgxwWriteSetAddressTrace(
+    _In_ PAGXW_ADAPTER Adapter,
+    _In_ enum agxw_diagnostics_persistence_reason Reason);
 
 NTSTATUS AgxwRecoveryHaltResume(
     _Inout_ PAGXW_ADAPTER Adapter,

@@ -254,25 +254,37 @@ struct agxw_scanout_event {
  * hot path of a windowed D3D11 app, so the whole family is now gated behind
  * one REG_DWORD, `AgxwDiagnosticsLevel`, in the devnode's driver key.
  *
- *   0 OFF      -- no diagnostics of any kind on the submit/present path.  Not
- *                 a walk, not a copy, not a single InterlockedIncrement of a
- *                 counter, not the AgxwVa* registry flush.  Only counters this
- *                 driver READS to decide what to do (in-flight depth, the
- *                 poison latches, Started/Stopping) survive, because those are
- *                 control state, not telemetry.
+ *   0 OFF      -- no normal diagnostics on the submit/present path. Not a
+ *                 walk, copy, scalar telemetry update, or success-path
+ *                 registry write. Control state remains, as do bounded
+ *                 lifecycle records and records forced by a real failure.
  *   1 COUNTERS -- the scalar stores whose values are already in a register:
  *                 DDI entry/failure counts, plan facts, transport status.  No
  *                 UAT walk, no physical read, no word-array copy, no byte
  *                 sampling of copied frames.
- *   2 FULL     -- explicit forensic capture only. The packaged and missing-
- *                 value default is OFF so instrumentation cannot perturb the
- *                 compositor or become part of a performance baseline.
+ *   2 FULL     -- explicit forensic capture only. A missing or malformed
+ *                 value resolves to OFF; performance-triage packages may
+ *                 select COUNTERS without enabling persistent success I/O.
  *
  * The level is snapshotted once at StartDevice (ZwQueryValueKey is
  * PASSIVE_LEVEL-only) and thereafter read as a plain volatile load. */
 #define AGXW_DIAG_LEVEL_OFF      0u
 #define AGXW_DIAG_LEVEL_COUNTERS 1u
 #define AGXW_DIAG_LEVEL_FULL     2u
+
+/* Persistent diagnostics are a separate cost class from scalar counters.
+ * A normal success record may touch durable storage only during an explicit
+ * FULL forensic run. Failures and lifecycle boundaries remain available even
+ * with diagnostics disabled because they are bounded, exceptional events. */
+enum agxw_diagnostics_persistence_reason {
+    AGXW_DIAG_PERSIST_SUCCESS = 0u,
+    AGXW_DIAG_PERSIST_FAILURE = 1u,
+    AGXW_DIAG_PERSIST_LIFECYCLE = 2u
+};
+
+int agxw_diagnostics_should_persist(
+    uint32_t diagnostics_level,
+    enum agxw_diagnostics_persistence_reason reason);
 
 /* "This field was never measured."
  *

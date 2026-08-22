@@ -14,6 +14,21 @@
 
 #include "agxw_contract.h"
 
+int agxw_diagnostics_should_persist(
+    uint32_t diagnostics_level,
+    enum agxw_diagnostics_persistence_reason reason)
+{
+    switch (reason) {
+    case AGXW_DIAG_PERSIST_SUCCESS:
+        return diagnostics_level == AGXW_DIAG_LEVEL_FULL;
+    case AGXW_DIAG_PERSIST_FAILURE:
+    case AGXW_DIAG_PERSIST_LIFECYCLE:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 int agxw_va_range_is_bindable(uint64_t base, uint64_t size)
 {
     if (size == 0) {

@@ -66,22 +66,25 @@ enum agxw_start_mode AgxwReadStartMode(_In_ DEVICE_OBJECT *PhysicalDeviceObject)
 }
 
 /*
- * Persist the probe record. Best-effort: failing to write telemetry must never
- * change what the driver does, so the status is deliberately discarded and the
- * function returns void.
+ * Persist the probe record when its caller's reason passes the runtime policy.
+ * Best-effort: failing to write telemetry must never change driver behavior.
  */
-VOID AgxwWriteProbeResult(_In_ DEVICE_OBJECT *PhysicalDeviceObject,
-                          _In_ const struct agxw_probe_result *Result)
+VOID AgxwWriteProbeResult(
+    _In_ PAGXW_ADAPTER Adapter,
+    _In_ const struct agxw_probe_result *Result,
+    _In_ enum agxw_diagnostics_persistence_reason Reason)
 {
     HANDLE key = NULL;
     NTSTATUS status;
     UNICODE_STRING valueName;
 
-    if (PhysicalDeviceObject == NULL || Result == NULL) {
+    if (Adapter == NULL || Adapter->PhysicalDeviceObject == NULL ||
+        Result == NULL ||
+        !AgxwDiagnosticsPersistenceEnabled(Adapter, Reason)) {
         return;
     }
 
-    status = IoOpenDeviceRegistryKey(PhysicalDeviceObject,
+    status = IoOpenDeviceRegistryKey(Adapter->PhysicalDeviceObject,
                                      PLUGPLAY_REGKEY_DRIVER,
                                      KEY_READ | KEY_WRITE, &key);
     if (!NT_SUCCESS(status)) {
@@ -139,24 +142,27 @@ VOID AgxwWritePagingDiagnostics(
 /*
  * Record the last process/device/context admission boundary reached during
  * dxgkrnl adapter finalization. These callbacks run at PASSIVE_LEVEL, and the
- * tiny best-effort overwrite is diagnostic-only: it lets a Code 43 distinguish
- * a KMD refusal from a later dxgkrnl allocation failure without a debugger.
+ * best-effort overwrite is diagnostic-only. Normal records require FULL;
+ * startup boundaries and real failures remain available without a debugger.
  */
 VOID AgxwWriteAdmissionTrace(
-    _In_ DEVICE_OBJECT *PhysicalDeviceObject,
+    _In_opt_ PAGXW_ADAPTER Adapter,
     _In_ UINT32 Stage,
     _In_ UINT32 Detail,
     _In_ NTSTATUS Status,
     _In_ UINT32 Arg0,
     _In_ UINT32 Arg1,
-    _In_ UINT32 Arg2)
+    _In_ UINT32 Arg2,
+    _In_ enum agxw_diagnostics_persistence_reason Reason)
 {
     struct agxw_admission_trace trace;
     HANDLE key = NULL;
     NTSTATUS open_status;
     UNICODE_STRING value_name;
 
-    if (PhysicalDeviceObject == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL) {
+    if (Adapter == NULL || Adapter->PhysicalDeviceObject == NULL ||
+        !AgxwDiagnosticsPersistenceEnabled(Adapter, Reason) ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL) {
         return;
     }
     RtlZeroMemory(&trace, sizeof(trace));
@@ -171,7 +177,8 @@ VOID AgxwWriteAdmissionTrace(
     trace.Arg2 = Arg2;
 
     open_status = IoOpenDeviceRegistryKey(
-        PhysicalDeviceObject, PLUGPLAY_REGKEY_DRIVER, KEY_SET_VALUE, &key);
+        Adapter->PhysicalDeviceObject, PLUGPLAY_REGKEY_DRIVER,
+        KEY_SET_VALUE, &key);
     if (!NT_SUCCESS(open_status)) {
         return;
     }
@@ -203,7 +210,9 @@ VOID AgxwInitializeDisplayAllocationTrace(PAGXW_ADAPTER Adapter)
 }
 
 _Use_decl_annotations_
-VOID AgxwWriteDisplayAllocationTrace(PAGXW_ADAPTER Adapter)
+VOID AgxwWriteDisplayAllocationTrace(
+    PAGXW_ADAPTER Adapter,
+    enum agxw_diagnostics_persistence_reason Reason)
 {
     struct agxw_display_allocation_trace snapshot;
     HANDLE key = NULL;
@@ -211,6 +220,7 @@ VOID AgxwWriteDisplayAllocationTrace(PAGXW_ADAPTER Adapter)
     UNICODE_STRING value_name;
 
     if (Adapter == NULL || Adapter->PhysicalDeviceObject == NULL ||
+        !AgxwDiagnosticsPersistenceEnabled(Adapter, Reason) ||
         KeGetCurrentIrql() != PASSIVE_LEVEL)
         return;
     RtlCopyMemory(&snapshot, &Adapter->DisplayAllocationTrace,
@@ -233,7 +243,9 @@ VOID AgxwWriteDisplayAllocationTrace(PAGXW_ADAPTER Adapter)
 }
 
 _Use_decl_annotations_
-VOID AgxwWriteSetAddressTrace(PAGXW_ADAPTER Adapter)
+VOID AgxwWriteSetAddressTrace(
+    PAGXW_ADAPTER Adapter,
+    enum agxw_diagnostics_persistence_reason Reason)
 {
     struct agxw_set_address_trace snapshot;
     HANDLE key = NULL;
@@ -241,6 +253,7 @@ VOID AgxwWriteSetAddressTrace(PAGXW_ADAPTER Adapter)
     UNICODE_STRING value_name;
 
     if (Adapter == NULL || Adapter->PhysicalDeviceObject == NULL ||
+        !AgxwDiagnosticsPersistenceEnabled(Adapter, Reason) ||
         KeGetCurrentIrql() != PASSIVE_LEVEL)
         return;
     RtlCopyMemory(&snapshot, &Adapter->SetAddressTrace,
@@ -974,13 +987,15 @@ VOID AgxwWriteVaInterlockDiagnostics(
 }
 
 _Use_decl_annotations_
-VOID AgxwVaDiagFlushIfDirty(PAGXW_ADAPTER Adapter)
+VOID AgxwVaDiagFlushIfDirty(
+    PAGXW_ADAPTER Adapter,
+    enum agxw_diagnostics_persistence_reason Reason)
 {
-    /* This writes roughly fifty REG_DWORD values through ZwSetValueKey on
-     * every context create.  It is pure telemetry, so it is gated with the
-     * rest: AgxwDiagnosticsLevel 0 must not open the registry at all. */
+    /* A normal flush is forensic capture, not scalar counting. Failure
+     * callers opt in explicitly; cumulative failure counters never decide
+     * whether a later successful DDI may touch the registry. */
     if (Adapter == NULL || Adapter->PhysicalDeviceObject == NULL ||
-        !AgxwDiagnosticsCountersEnabled(Adapter) ||
+        !AgxwDiagnosticsPersistenceEnabled(Adapter, Reason) ||
         KeGetCurrentIrql() != PASSIVE_LEVEL ||
         InterlockedExchange(&Adapter->VaDiagDirty, 0) == 0) {
         return;

@@ -1638,7 +1638,7 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
                 &adapter->Display, &adapter->ResourceInventory.display);
         }
         AgxwWriteAdmissionTrace(
-            adapter->PhysicalDeviceObject,
+            adapter,
             AGXW_ADMISSION_DISPLAY_RESOURCE,
             adapter->Display.EmbeddedResourceInventoryReady ? 1u : 0u,
             displayStatus,
@@ -1646,7 +1646,8 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
             adapter->ResourceInventory.display.boot_framebuffer_present
                 ? 1u
                 : 0u,
-            adapter->Display.Started ? 1u : 0u);
+            adapter->Display.Started ? 1u : 0u,
+            AGXW_DIAG_PERSIST_LIFECYCLE);
         if (NT_SUCCESS(displayStatus)) {
             displayStatus = AppleDisplayLibraryStartDevice(
                 &adapter->Display, &adapter->DxgkStartInfo,
@@ -1659,13 +1660,14 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
              * unified WDDM failure record that deployment tooling can always
              * resolve dynamically. */
             AgxwWriteAdmissionTrace(
-                adapter->PhysicalDeviceObject,
+                adapter,
                 AGXW_ADMISSION_DISPLAY_START,
                 adapter->Display.StartTelemetry.stage,
                 displayStatus,
                 (UINT32)adapter->Display.StartTelemetry.device_info_status,
                 (UINT32)adapter->Display.StartTelemetry.dcp_prepare_status,
-                (UINT32)adapter->Display.StartTelemetry.acquire_post_status);
+                (UINT32)adapter->Display.StartTelemetry.acquire_post_status,
+                AGXW_DIAG_PERSIST_LIFECYCLE);
         }
         if (NT_SUCCESS(displayStatus) &&
             (displaySources != APPLE_DISPLAY_VIDPN_SOURCE_COUNT ||
@@ -1814,7 +1816,8 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
                                       &adapter->GpuPowerTrace);
         AgxwWriteFirstFullStartResult(adapter->PhysicalDeviceObject,
                                       &fullStartResult);
-        AgxwWriteProbeResult(adapter->PhysicalDeviceObject, &adapter->Probe);
+        AgxwWriteProbeResult(
+            adapter, &adapter->Probe, AGXW_DIAG_PERSIST_LIFECYCLE);
         AgxwMailboxOpen(adapter);
         return STATUS_SUCCESS;
     }
@@ -1842,7 +1845,8 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
         return STATUS_DRIVER_INTERNAL_ERROR;
     }
     adapter->Probe.start_completed = 1;
-    AgxwWriteProbeResult(adapter->PhysicalDeviceObject, &adapter->Probe);
+    AgxwWriteProbeResult(
+        adapter, &adapter->Probe, AGXW_DIAG_PERSIST_LIFECYCLE);
     return STATUS_SUCCESS;
 }
 
@@ -3828,6 +3832,7 @@ static NTSTATUS AgxwGetStandardAllocationDriverData(
     UINT32 suppliedSizes = 0u;
     UINT32 returnedSizes = 0u;
     UINT32 allocationType = MAXULONG;
+    enum agxw_diagnostics_persistence_reason reason;
     NTSTATUS status;
 
     if (pGetStandardAllocationDriverData != NULL) {
@@ -3850,6 +3855,8 @@ static NTSTATUS AgxwGetStandardAllocationDriverData(
 
     status = AgxwGetStandardAllocationDriverDataImpl(
         hAdapter, pGetStandardAllocationDriverData);
+    reason = NT_SUCCESS(status) ? AGXW_DIAG_PERSIST_SUCCESS
+                                : AGXW_DIAG_PERSIST_FAILURE;
 
     if (pGetStandardAllocationDriverData != NULL) {
         returnedSizes =
@@ -3875,11 +3882,11 @@ static NTSTATUS AgxwGetStandardAllocationDriverData(
         (VOID)InterlockedExchange(
             &adapter->DisplayAllocationTrace.StandardReturnedSizes,
             (LONG)returnedSizes);
-        AgxwWriteDisplayAllocationTrace(adapter);
+        AgxwWriteDisplayAllocationTrace(adapter, reason);
         AgxwWriteAdmissionTrace(
-            adapter->PhysicalDeviceObject,
+            adapter,
             AGXW_ADMISSION_STANDARD_ALLOCATION, pointerMask, status,
-            allocationType, suppliedSizes, returnedSizes);
+            allocationType, suppliedSizes, returnedSizes, reason);
     }
     return status;
 }

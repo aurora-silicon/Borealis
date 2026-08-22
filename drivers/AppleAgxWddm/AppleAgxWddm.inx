@@ -1966,6 +1966,21 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
+; 0.1.788 closes two ownership holes found by the 0.1.787 hardware failure.
+; Reusing a cached BO with an existing CPU mapping re-establishes whole-BO
+; dirty ownership for the new logical lifetime. A device-wide clean-submit
+; gate keeps detached dirty state visible until SubmitCommand accepts or
+; rejects it, so another context cannot overtake the ownership handoff. A
+; complete read census above 256 disjoint BOs bridges the smallest legal VA
+; guard gaps instead of failing every later submit; KMD advisory walkers skip
+; the unmapped guards and never bridge the protected firmware carveout.
+; This version also removes four redundant writes over the roughly 262 KiB
+; per-submit backing record. ExAllocatePool2 already returns zeroed storage,
+; and teardown releases every owned reference before freeing the record.
+; COUNTERS diagnostics now keep ordinary successful allocation, context,
+; paging and capability records in adapter memory; only FULL forensic capture
+; persists them. Bounded lifecycle records and genuine final failures remain
+; durable, removing registry hive transactions from normal DDI traffic.
 ; 0.1.787 separates submit lifetime retention from CPU cache ownership. The
 ; complete read vector still retains every live GPU VA until retirement, while
 ; the new v5 clean vector contains only CPU-dirty native-page ranges. Dirty
@@ -3272,7 +3287,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/22/2026,0.1.787.0
+DriverVer   = 08/22/2026,0.1.788.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

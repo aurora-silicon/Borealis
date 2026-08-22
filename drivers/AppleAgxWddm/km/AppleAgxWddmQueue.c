@@ -5500,7 +5500,10 @@ NTSTATUS AgxwQueueSubmitBackingPrepareLocked(
         POOL_FLAG_NON_PAGED, sizeof(*backing), AGXW_QUEUE_SUBMIT_TAG);
     if (backing == NULL)
         return STATUS_INSUFFICIENT_RESOURCES;
-    RtlZeroMemory(backing, sizeof(*backing));
+    /* ExAllocatePool2 zero-initializes unless POOL_FLAG_UNINITIALIZED is
+     * requested. Keep that allocator guarantee because the transaction
+     * ownership flags below intentionally begin clear; another whole-object
+     * write here only doubles initialization of this large hot-path record. */
     backing->Device = Device;
     backing->VmRuntime = vm_runtime;
     backing->QueueId = View->ContextId;
@@ -5567,7 +5570,6 @@ fail:
         AGXW_QUEUE_NOTE_POISON(Adapter->QueueBackendState, 55);
         return STATUS_DEVICE_HARDWARE_ERROR;
     }
-    RtlZeroMemory(backing, sizeof(*backing));
     ExFreePoolWithTag(backing, AGXW_QUEUE_SUBMIT_TAG);
     return status;
 }
@@ -6502,7 +6504,6 @@ NTSTATUS AgxwQueueSubmitBackingAbortLocked(
     }
     AgxwQueueSubmitWritebackReleaseLocked(Adapter, Backing);
     AgxwQueueSubmitReadReleaseLocked(Adapter, Backing);
-    RtlZeroMemory(Backing, sizeof(*Backing));
     ExFreePoolWithTag(Backing, AGXW_QUEUE_SUBMIT_TAG);
     return STATUS_SUCCESS;
 }
@@ -6791,7 +6792,6 @@ NTSTATUS AgxwQueueSubmitBackingRetireLocked(
     }
     AgxwQueueSubmitWritebackReleaseLocked(Adapter, Backing);
     AgxwQueueSubmitReadReleaseLocked(Adapter, Backing);
-    RtlZeroMemory(Backing, sizeof(*Backing));
     ExFreePoolWithTag(Backing, AGXW_QUEUE_SUBMIT_TAG);
     return STATUS_SUCCESS;
 }

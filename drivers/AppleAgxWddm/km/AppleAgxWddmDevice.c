@@ -40,12 +40,17 @@ static VOID AgxwTraceCreateDevice(
     _In_opt_ PAGXW_ADAPTER Adapter, UINT32 Detail, NTSTATUS Status,
     _In_opt_ const DXGKARG_CREATEDEVICE *Args)
 {
+    enum agxw_diagnostics_persistence_reason reason =
+        NT_SUCCESS(Status) ? AGXW_DIAG_PERSIST_SUCCESS
+                           : AGXW_DIAG_PERSIST_FAILURE;
+
     AgxwWriteAdmissionTrace(
-        Adapter != NULL ? Adapter->PhysicalDeviceObject : NULL,
+        Adapter,
         AGXW_ADMISSION_CREATE_DEVICE, Detail, Status,
         Args != NULL ? Args->Flags.Value : UINT32_MAX,
         Args != NULL ? Args->Pasid : UINT32_MAX,
-        Args != NULL && Args->hKmdProcess != NULL ? 1u : 0u);
+        Args != NULL && Args->hKmdProcess != NULL ? 1u : 0u,
+        reason);
 }
 
 static NTSTATUS AgxwVmStatusToNtStatus(int status, int32_t backend_status)
@@ -212,9 +217,10 @@ NTSTATUS AgxwCreateDevice(HANDLE hAdapter,
     if (result != AGXW_VM_OK) {
         AGXW_UNUSED(backend_status);
         AgxwWriteAdmissionTrace(
-            adapter->PhysicalDeviceObject, AGXW_ADMISSION_CREATE_DEVICE,
+            adapter, AGXW_ADMISSION_CREATE_DEVICE,
             8u, STATUS_NO_MEMORY, (UINT32)result,
-            (UINT32)backend_status, pCreateDevice->Flags.Value);
+            (UINT32)backend_status, pCreateDevice->Flags.Value,
+            AGXW_DIAG_PERSIST_FAILURE);
         ExFreePoolWithTag(device, AGXW_DEVICE_POOL_TAG);
         /* DxgkDdiCreateDevice's public contract permits only NO_MEMORY as a
          * failure. Detailed VM/backend causes remain internal invariants. */
@@ -223,10 +229,10 @@ NTSTATUS AgxwCreateDevice(HANDLE hAdapter,
 
     pCreateDevice->hDevice = device;
     AgxwWriteAdmissionTrace(
-        adapter->PhysicalDeviceObject, AGXW_ADMISSION_CREATE_DEVICE,
+        adapter, AGXW_ADMISSION_CREATE_DEVICE,
         0x80000000u, STATUS_SUCCESS, device->VmId,
         device->SystemProcessOwner != FALSE ? 1u : 0u,
-        pCreateDevice->Flags.Value);
+        pCreateDevice->Flags.Value, AGXW_DIAG_PERSIST_SUCCESS);
     return STATUS_SUCCESS;
 }
 

@@ -3892,7 +3892,8 @@ static NTSTATUS AgxwPagingFailClosed(
          * already-captured shape once while still at PASSIVE_LEVEL so a
          * watchdog reset cannot erase the first refusal. */
         (VOID)InterlockedExchange(&Adapter->VaDiagDirty, 1);
-        AgxwVaDiagFlushIfDirty(Adapter);
+        AgxwVaDiagFlushIfDirty(
+            Adapter, AGXW_DIAG_PERSIST_FAILURE);
     }
 
     /* The WDDM callback contract permits only SUCCESS, ALLOCATION_BUSY, and
@@ -3948,7 +3949,8 @@ NTSTATUS AgxwBuildPagingBuffer(
             &adapter->VaDiagOpOtherLastCode,
             (LONG)pBuildPagingBuffer->Operation);
         (VOID)InterlockedExchange(&adapter->VaDiagDirty, 1);
-        AgxwVaDiagFlushIfDirty(adapter);
+        AgxwVaDiagFlushIfDirty(
+            adapter, AGXW_DIAG_PERSIST_SUCCESS);
         break;
     }
 
@@ -4179,7 +4181,8 @@ NTSTATUS AgxwBuildPagingBuffer(
              * strands its monitored fence. */
             (VOID)InterlockedIncrement(&adapter->VaDiagCompanionBfCount);
         }
-        AgxwVaDiagFlushIfDirty(adapter);
+        AgxwVaDiagFlushIfDirty(
+            adapter, AGXW_DIAG_PERSIST_SUCCESS);
         return STATUS_SUCCESS;
     }
     if (pctx == AGXW_SET_ROOT_SYSTEM_CONTEXT_COMPANION) {
@@ -4202,7 +4205,8 @@ NTSTATUS AgxwBuildPagingBuffer(
     pBuildPagingBuffer->pDmaBuffer =
         (UCHAR *)pBuildPagingBuffer->pDmaBuffer + sizeof(token);
     (VOID)InterlockedIncrement(&adapter->VaDiagTokenCount);
-    AgxwVaDiagFlushIfDirty(adapter);
+    AgxwVaDiagFlushIfDirty(
+        adapter, AGXW_DIAG_PERSIST_SUCCESS);
     /* DmaSize is the input capacity, not an output cursor.  The WDDM paging
      * ABI records consumption solely by advancing pDmaBuffer; Microsoft's
      * render-only and compute-only samples both preserve DmaSize.  Mutating

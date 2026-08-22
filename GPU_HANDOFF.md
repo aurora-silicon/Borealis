@@ -1,4 +1,4 @@
-# GPU handoff - AppleAgxWddm, as of 0.1.787 (2026-08-22)
+# GPU handoff - AppleAgxWddm, as of 0.1.788 (2026-08-22)
 
 Target: J414s (M2 Pro MacBook Pro), profile `internal-storage`, driver
 `AppleAgxWddm` on `ACPI\NTAS0024`. Unified GPU + display miniport, WDDM 2.1.
@@ -7,30 +7,50 @@ Everything below is measured on hardware unless it says otherwise. Tick values
 are the ARM generic timer at **24 MHz**, so 1 tick = 41.67 ns. Every number in
 this file has been converted for you.
 
-### Current operator state: 0.1.787 is a preserved negative iteration
+### Current operator state: 0.1.788 is stable and faster, but not performant
 
-0.1.787 is installed on the target as `oem306.inf`. Its KMD SHA-256 is
-`16D0B9E0C184900FECF68FE62BEDB9AD6AA755AEBED574167850EB465C041FF2`.
-The deployed Honeykrisp UMD SHA-256 is
-`0F563A4DB9897D02CEDA507E094F9934382F6DDCE3ED1F8F4FF13104696C8CF3`.
-The devnode reports `CM_PROB_NONE` and the service is running, but this build
-is rejected: the logon spinner moved briefly and then the physical display
-froze. DWM faulted once with `0xc00001ad` in `udwm.dll`; diagnostics latched
-paging, completion, and mailbox poison plus one stage-21 TDR recovery failure.
-A bracketed 30-second idle interval changed no counter.
+0.1.788 is installed as the sole ranked `oem348.inf` package. Its KMD SHA-256
+is `1A5F9711DD83B20B3334CEEA4E49EC63DB10096ED4B8900A3602754F82169C76`;
+the deployed Honeykrisp UMD SHA-256 is
+`7786C647FD988520283DC0C3D27E3D94F4207C385BABCD60455004B66B7E9767`.
+Its source is pushed as `aurora/honeykrisp-windows` commit
+`a489281beee68e16553da439ab4a74069675a617`.
+The devnode is `CM_PROB_NONE`, the service is running, and the final matching
+v120 probe recorded 742 completed submits and 405 exact submitted/completed
+presents without a submit failure, poison latch, TDR, GPU fault, firmware-down
+transition, mailbox failure, or compositor fault.
 
-The v5 architecture remains the forward path. It correctly separates complete
-GPU-VA lifetime retention from CPU-dirty cache cleaning and restores detached
-dirty state on a rejected `SubmitCommand`. The defect is in cached BO reuse:
-the logical-lifetime reset clears dirty state while retaining the existing CPU
-mapping, and the map path therefore never republishes whole-BO dirty ownership.
-0.1.788 must re-mark every reused persistent mapping before any client can
-write it. It must also remove v5's independent 256-live-range availability
-ceiling; the guarded VA allocator prevents arbitrary BOs from coalescing.
+This version keeps v5's separate lifetime-retention and CPU-clean vectors, but
+closes the two correctness holes found by 0.1.787. Cached BO reuse marks an
+existing persistent mapping whole-dirty before the new logical lifetime can
+write it. A device-wide short ownership gate prevents another context from
+overtaking detached dirty state before `SubmitCommand` accepts or rejects it.
+The complete live-VA census no longer fails at 257 disjoint BOs: it bridges the
+smallest legal guard gaps to fit the 256-range ABI while never crossing the
+firmware carveout, and KMD advisory walkers skip the unmapped guard pages.
 
-The failed boot still synchronized 7.04 GB and copied 1.38 GB into shadow
-backing over only 31 measured submits. No performance claim is valid for this
-iteration. Evidence is under `build/gputriage/precise-787/boot1/`.
+The exact Start comparison is materially better. Fifteen Ctrl+Esc cycles took
+17.215 seconds and advanced 127 exact presents/completions, or 7.38 presents/s.
+The bracket contained 276 submits, or 2.17 submits per present. 0.1.786 measured
+0.82 presents/s and 4.24 submits per present for the same 15-cycle shape. A
+second run completed in 17.590 seconds. The full driver-key value hash was
+unchanged across that run, proving COUNTERS mode no longer turns successful
+allocation, context, paging, or capability traffic into registry writes.
+
+The 60 Hz goal is still far away. The first Start bracket declared
+103,225,344,000 read bytes, traversed 6,300,375 pages, and synchronized
+1,017,900 pages through shadow backing. Submit CPU time was 9.170 seconds,
+33.22 ms per submit. A 30-second idle window still declared 1.36 GB and spent
+265.25 ms in only nine submits. The remaining primary fault is that persistent
+internal mappings are classified whole-BO conservative forever, so their exact
+write hooks cannot make them clean after an accepted submission.
+
+The KMD also retains read lifetime per shadow page even though its allocation-
+wide `SubmissionReferenceCount` already blocks every leaf replacement and
+destroy. Each submit therefore walks the complete live VA, allocates and grows
+a per-page hash table, and releases it again at completion. Move that authority
+to one reference per distinct allocation while leaving writeback page-specific.
+Evidence for 0.1.788 is under `build/gputriage/precise-788/boot1/`.
 
 ### Last accepted performance change: 0.1.786 submission batching
 
@@ -96,35 +116,40 @@ Normal SSH/serial telemetry must not enter the hypervisor shell.
 
 #### Exact next work
 
-Continue from the tested 0.1.786 default batching path without debugger
-break-ins. The strongest current allocation finding is eager shadow provisioning:
-ordinary allocations allocate and zero a 16 KiB backing page for every source
-page before fragmentation is known, while the shell is creating and destroying
-roughly 100 allocations per second. Preserve eager canonical backing for
-primary/direct scanout, but make ordinary fragmented backing sparse with
-prepare/commit/abort ownership before changing the local-memory architecture.
+Continue from tested 0.1.788 and keep Windows command batching enabled. The
+highest-value 0.1.789 change is an explicit tracked-map ownership class for
+driver-internal persistent mappings. Pool, staging, shader, descriptor, query,
+event and command storage currently enters through the raw map function, which
+sets whole-BO conservative ownership forever. Exact pool/upload write hooks
+therefore cannot make those BOs clean. A tracked pointer may become precise
+only when every CPU writer marks a covering interval; Vulkan host mappings,
+imports, exports, and any pointer that escapes the driver remain conservative.
+Cached tracked reuse must publish one whole-BO snapshot for the new lifetime,
+then return to precise interval ownership after that snapshot is accepted.
 
-In parallel, remove provably redundant full-object zeroing around the 262 KiB
-per-submit backing object and measure whole cached-heap publication. Windows'
-zero-initializing pool allocator already establishes the allocation invariant;
-the pre-free wipe has no security or correctness consumer. Also disable
-success-path registry diagnostics by default: the current INF installs level 1,
-which turns every allocation and page-table update into synchronous registry
-traffic despite comments describing it as opt-in.
+The next KMD target is read lifetime retention. Keep the complete live-VA
+declaration, but deduplicate shadow ownership by `PAGXW_ALLOCATION`. One
+allocation-wide submission reference already blocks every leaf replacement,
+paging transfer, and destroy; a 72-byte hash entry per shadow page adds no
+safety. Writeback references remain page-specific because they carry actual
+dirty/finalization state. Measure DeviceLock wait/hold time before splitting
+the adapter-wide lock, and move the UMD `WaitFromGpu` before the short clean
+handoff gate because no dirty state has been detached at that point.
 
-The precise dirty-state work remains required. It must remove repeated read
-synchronization while preserving the direct clean on the first dirty use. The
-submit path remains authoritative; new, mapped, or otherwise unproved
-CPU-writable storage defaults to dirty. Do not infer CPU cleanliness from a
-stable UAT mapping alone. Use Honeykrisp's per-BO CPU-write authority, with a
-conservative default-dirty fallback, or retain the clean.
+Sparse fallback-shadow provisioning is implemented and host-verified in the
+isolated `codex/gpu-sparse-shadow` worktree at commit
+`9a87c2cf7d23542b1063dc85d156ad9cff53b496`. Ordinary private BO admission
+leases metadata only; the first fragmented leaf leases one 16 KiB page through
+prepare/commit/abort ownership. Shared/imported, GDI, primary, donor, adopted,
+direct-scanout and non-private allocations stay eager. Integrate it as its own
+hardware-measured iteration, not as an unmeasured rider on 0.1.788.
 
-After precise dirty-state synchronization is proved, audit CPU reads before
-moving write-only pools to write-combined memory, following Asahi's default WC
-GEM policy. The larger local-memory segment architecture in
-`../GPU_MEM_PLAN.md` remains the next option if the current shadow design still
-dominates. Do not combine this work with scanout correctness, display policy,
-120 Hz, brightness, VRR, HDR, capability advertising, or WDDM-version changes.
+After tracked dirty state, per-allocation retention, and sparse shadows are
+proved, audit CPU reads before moving write-only pools to write-combined memory
+following Asahi's GEM policy. The larger local-memory segment architecture in
+`../GPU_MEM_PLAN.md` remains available if shadow traffic still dominates. Do
+not mix this work with scanout behavior, 120 Hz, brightness, VRR, HDR,
+capability advertising, or WDDM-version changes.
 
 Two static follow-ups remain outside this hardware iteration. The powered-off
 completion-abandon path must not read ASC `CPU_CONTROL` after both PMGR domains
@@ -132,10 +157,9 @@ are off, and the lifecycle test must stop endorsing a return from
 `STOP_FAILED_CLOSED` to `LIVE` after retry failure. Full TDR restart remains a
 separate unproved iteration.
 
-The worktree also contains unrelated user changes under `drivers/AppleSdHost`.
-Do not stage, modify, or discard them. Their safety stash is `stash@{1}`. The
-separate `stash@{0}` is the unfinished v5 precise-clean contract work and must
-not be confused with the user's files.
+The worktree also contains unrelated staged AuroraAppBar changes and unstaged
+`drivers/AppleSdHost` changes. Do not stage, modify, discard, reset, or stash
+them. Commit driver iterations with exact path lists only.
 
 ### 0.1.783 hardware result: DCP ownership clean, GPU boot rejected
 

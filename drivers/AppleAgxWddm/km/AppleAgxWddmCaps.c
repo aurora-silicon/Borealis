@@ -3423,9 +3423,13 @@ NTSTATUS AgxwQueryAdapterInfo(PAGXW_ADAPTER Adapter,
                                Query->InputDataSize, Query->OutputDataSize,
                                (int32_t)status);
 
-    /* Persist after every query so a record survives even if a later query
-     * faults or the adapter never finishes starting -- which is precisely the
-     * case where the record is most valuable. */
-    AgxwWriteProbeResult(Adapter->PhysicalDeviceObject, &Adapter->Probe);
+    /* Normal query state remains in the adapter and is persisted only during
+     * an explicit FULL forensic run. A failing query remains exceptional and
+     * is written even when ordinary persistence is disabled. */
+    AgxwWriteProbeResult(
+        Adapter, &Adapter->Probe,
+        NT_SUCCESS(status) || status == STATUS_NOT_SUPPORTED
+            ? AGXW_DIAG_PERSIST_SUCCESS
+            : AGXW_DIAG_PERSIST_FAILURE);
     return status;
 }

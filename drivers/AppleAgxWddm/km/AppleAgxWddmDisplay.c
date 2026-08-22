@@ -3328,7 +3328,10 @@ static NTSTATUS AgxwTraceSetAddressResult(
         (VOID)InterlockedExchange(
             &Adapter->SetAddressTrace.SetAddressRejectReason,
             (LONG)Reason);
-        AgxwWriteSetAddressTrace(Adapter);
+        AgxwWriteSetAddressTrace(
+            Adapter,
+            NT_SUCCESS(Status) ? AGXW_DIAG_PERSIST_SUCCESS
+                               : AGXW_DIAG_PERSIST_FAILURE);
     }
     return Status;
 }
