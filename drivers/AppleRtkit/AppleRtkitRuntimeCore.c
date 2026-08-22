@@ -367,42 +367,48 @@ int ntasi_rtkit_runtime_send_application(
 }
 
 static int wait_for_iop_power(struct ntasi_rtkit_runtime *runtime,
-                              enum ntasi_rtkit_power_state target)
+                              enum ntasi_rtkit_power_state target,
+                              bool drain_application)
 {
     uint32_t attempt;
 
     runtime->poll_attempts = 0;
     for (attempt = 0; attempt < runtime->poll_limit; ++attempt) {
+        struct ntasi_asc_message application_message;
         int status;
 
         if (runtime->iop_power == target)
             return NTASI_RTKIT_RUNTIME_OK;
         runtime->poll_attempts = attempt + 1u;
-        status = ntasi_rtkit_runtime_service(runtime, NULL);
+        status = ntasi_rtkit_runtime_service(
+            runtime, drain_application ? &application_message : NULL);
         if (status < 0)
             return status;
-        if (status == NTASI_RTKIT_RUNTIME_APP_MESSAGE)
+        if (status == NTASI_RTKIT_RUNTIME_APP_MESSAGE && !drain_application)
             return NTASI_RTKIT_RUNTIME_ERR_PROTOCOL;
     }
     return NTASI_RTKIT_RUNTIME_ERR_TIMEOUT;
 }
 
 static int wait_for_ap_power(struct ntasi_rtkit_runtime *runtime,
-                             enum ntasi_rtkit_power_state target)
+                             enum ntasi_rtkit_power_state target,
+                             bool drain_application)
 {
     uint32_t attempt;
 
     runtime->poll_attempts = 0;
     for (attempt = 0; attempt < runtime->poll_limit; ++attempt) {
+        struct ntasi_asc_message application_message;
         int status;
 
         if (runtime->ap_power == target)
             return NTASI_RTKIT_RUNTIME_OK;
         runtime->poll_attempts = attempt + 1u;
-        status = ntasi_rtkit_runtime_service(runtime, NULL);
+        status = ntasi_rtkit_runtime_service(
+            runtime, drain_application ? &application_message : NULL);
         if (status < 0)
             return status;
-        if (status == NTASI_RTKIT_RUNTIME_APP_MESSAGE)
+        if (status == NTASI_RTKIT_RUNTIME_APP_MESSAGE && !drain_application)
             return NTASI_RTKIT_RUNTIME_ERR_PROTOCOL;
     }
     return NTASI_RTKIT_RUNTIME_ERR_TIMEOUT;
@@ -790,7 +796,8 @@ int ntasi_rtkit_runtime_boot(struct ntasi_rtkit_runtime *runtime)
     }
 
     runtime->boot_step = NTASI_RTKIT_BOOT_STEP_WAIT_IOP_POWER;
-    status = wait_for_iop_power(runtime, NTASI_RTKIT_POWER_ON);
+    status = wait_for_iop_power(
+        runtime, NTASI_RTKIT_POWER_ON, false);
     if (status != 0)
         return status;
     runtime->boot_step = NTASI_RTKIT_BOOT_STEP_SEND_AP_POWER;
@@ -859,7 +866,8 @@ int ntasi_rtkit_runtime_boot(struct ntasi_rtkit_runtime *runtime)
 }
 
 static int switch_power_state(struct ntasi_rtkit_runtime *runtime,
-                              enum ntasi_rtkit_power_state target)
+                              enum ntasi_rtkit_power_state target,
+                              bool drain_application)
 {
     int status;
 
@@ -871,7 +879,8 @@ static int switch_power_state(struct ntasi_rtkit_runtime *runtime,
                               NTASI_RTKIT_POWER_QUIESCED);
     if (status != 0)
         return status;
-    status = wait_for_ap_power(runtime, NTASI_RTKIT_POWER_QUIESCED);
+    status = wait_for_ap_power(
+        runtime, NTASI_RTKIT_POWER_QUIESCED, drain_application);
     if (status != 0)
         return status;
     status = send_message(runtime, NTASI_RTKIT_EP_MGMT,
@@ -879,7 +888,7 @@ static int switch_power_state(struct ntasi_rtkit_runtime *runtime,
                               target);
     if (status != 0)
         return status;
-    status = wait_for_iop_power(runtime, target);
+    status = wait_for_iop_power(runtime, target, drain_application);
     if (status != 0)
         return status;
     return NTASI_RTKIT_RUNTIME_OK;
@@ -887,7 +896,8 @@ static int switch_power_state(struct ntasi_rtkit_runtime *runtime,
 
 int ntasi_rtkit_runtime_quiesce(struct ntasi_rtkit_runtime *runtime)
 {
-    int status = switch_power_state(runtime, NTASI_RTKIT_POWER_QUIESCED);
+    int status = switch_power_state(
+        runtime, NTASI_RTKIT_POWER_QUIESCED, false);
 
     if (status == NTASI_RTKIT_RUNTIME_OK) {
         runtime->booted = false;
@@ -898,7 +908,22 @@ int ntasi_rtkit_runtime_quiesce(struct ntasi_rtkit_runtime *runtime)
 
 int ntasi_rtkit_runtime_sleep(struct ntasi_rtkit_runtime *runtime)
 {
-    int status = switch_power_state(runtime, NTASI_RTKIT_POWER_SLEEP);
+    int status = switch_power_state(
+        runtime, NTASI_RTKIT_POWER_SLEEP, false);
+
+    if (status != NTASI_RTKIT_RUNTIME_OK)
+        return status;
+    ntasi_asc_cpu_stop(runtime->asc);
+    runtime->booted = false;
+    runtime->boot_step = NTASI_RTKIT_BOOT_STEP_IDLE;
+    return NTASI_RTKIT_RUNTIME_OK;
+}
+
+int ntasi_rtkit_runtime_sleep_drain_application(
+    struct ntasi_rtkit_runtime *runtime)
+{
+    int status = switch_power_state(
+        runtime, NTASI_RTKIT_POWER_SLEEP, true);
 
     if (status != NTASI_RTKIT_RUNTIME_OK)
         return status;

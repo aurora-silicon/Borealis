@@ -153,7 +153,7 @@ _Static_assert(sizeof(struct agxw_adapter_identity) == 48, "sizeof adapter_ident
  * public paging failure actionable without logging or registry I/O from the
  * paging callback. */
 #define AGXW_PAGING_DIAGNOSTICS_MAGIC   0x44504741u /* 'AGPD' */
-#define AGXW_PAGING_DIAGNOSTICS_VERSION 118u
+#define AGXW_PAGING_DIAGNOSTICS_VERSION 119u
 
 /* v96: small crash-resilient event rings for the first desktop frames.  A
  * compositor can fill several full-screen buffers before its first flip is
@@ -2407,6 +2407,19 @@ struct agxw_paging_diagnostics {
      * while preserving this structure's append-only layout. */
     uint8_t display_direct_v3_diagnostics[
         AGXW_DISPLAY_DIRECT_V3_DIAGNOSTICS_BYTES];
+
+    /* v119: Asahi-style mailbox service ordering. An application doorbell is
+     * retained across STATUS_RETRY and drained before the worker consumes the
+     * next raw RTKit message. One atomic state carries active, wake, closed
+     * and wait-for-application bits, so teardown and final release contend. */
+    uint32_t mailbox_application_ring_high_water;
+    uint32_t mailbox_application_drain_count;
+    uint32_t mailbox_application_drain_success_count;
+    uint32_t mailbox_application_drain_retry_count;
+    uint32_t mailbox_application_drain_failure_count;
+    uint32_t mailbox_worker_rerun_request_count;
+    uint32_t mailbox_worker_retry_park_count;
+    uint32_t mailbox_worker_retry_arm_failure_count;
 };
 
 /* Why AgxwCreateAllocation refused at stage AGXW_CREATE_ALLOCATION_FAILURE_ENTRY
@@ -2428,7 +2441,7 @@ struct agxw_paging_diagnostics {
 #define AGXW_SUBMIT_WALK_SITE_RETAIN_WRITE   2u
 #define AGXW_SUBMIT_WALK_SITE_RETAIN_READ    3u
 
-_Static_assert(sizeof(struct agxw_paging_diagnostics) == 11352,
+_Static_assert(sizeof(struct agxw_paging_diagnostics) == 11384,
                "sizeof paging_diagnostics");
 
 /* Why an AGXW_ALLOC_ADOPT_EXISTING CreateAllocation was refused (v51

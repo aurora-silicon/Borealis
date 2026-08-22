@@ -18,6 +18,7 @@
 #define AGXW_PAGING_DIAGNOSTICS_TAG 'DPWA'
 #define AGXW_DMA_STOP_POLL_LIMIT 2000u
 #define AGXW_DMA_STOP_POLL_STALL_US 50u
+#define AGXW_MAILBOX_RETRY_FALLBACK_DELAY_100NS (-20000LL)
 #define AGXW_SCHEDULER_DPC_MAX_PASSES 2u
 #define AGXW_ARM64_CNTPCT_EL0 ARM64_SYSREG(3, 3, 14, 0, 1)
 
@@ -26,6 +27,7 @@ _Static_assert(AGXW_HW_STAGE_COUNT == AGXW_FULL_START_STAGE_COUNT,
 
 static BOOLEAN AgxwQuiesceGpuDmaFailStop(
     PAGXW_ADAPTER Adapter, BOOLEAN RetainPagingTerminals);
+static NTSTATUS AgxwFinishFailClosedPnpStop(PAGXW_ADAPTER Adapter);
 static uint32_t AgxwTdrTransientOwnerMask(PAGXW_ADAPTER Adapter);
 static NTSTATUS AgxwTryInPlaceTdrRecovery(PAGXW_ADAPTER Adapter);
 static VOID AgxwPersistTdrPagingDiagnostics(PAGXW_ADAPTER Adapter);
@@ -72,32 +74,310 @@ BOOLEAN AgxwMailboxRingPop(PAGXW_ADAPTER Adapter,
 static BOOLEAN AgxwApplicationRingPush(
     PAGXW_ADAPTER Adapter, const struct ntasi_asc_message *Message)
 {
-    LONG tail = Adapter->ApplicationRingTail;
-    LONG head = Adapter->ApplicationRingHead;
-    LONG next = (tail + 1) % (LONG)AGXW_APPLICATION_RING_CAPACITY;
+    LONG tail;
+    LONG head;
+    LONG next;
+    LONG occupancy;
+    LONG highWater;
 
-    if (next == head || Adapter->ApplicationRing == NULL) {
+    if (Adapter == NULL || Message == NULL ||
+        Adapter->ApplicationRing == NULL) {
+        return FALSE;
+    }
+    tail = InterlockedCompareExchange(
+        &Adapter->ApplicationRingTail, 0, 0);
+    head = InterlockedCompareExchange(
+        &Adapter->ApplicationRingHead, 0, 0);
+    next = (tail + 1) % (LONG)AGXW_APPLICATION_RING_CAPACITY;
+    if (next == head) {
         return FALSE;
     }
     Adapter->ApplicationRing[tail] = *Message;
     KeMemoryBarrier();
     (VOID)InterlockedExchange(&Adapter->ApplicationRingTail, next);
+
+    /* The mailbox worker is the sole producer. The sampled head can only move
+     * forward concurrently, so this is a conservative peak and can never
+     * understate the occupancy that existed when this message was published. */
+    occupancy = next >= head ? next - head :
+        (LONG)AGXW_APPLICATION_RING_CAPACITY - head + next;
+    for (;;) {
+        highWater = InterlockedCompareExchange(
+            &Adapter->MailboxApplicationRingHighWater, 0, 0);
+        if (highWater >= occupancy ||
+            InterlockedCompareExchange(
+                &Adapter->MailboxApplicationRingHighWater,
+                occupancy, highWater) == highWater) {
+            break;
+        }
+    }
     return TRUE;
+}
+
+static BOOLEAN AgxwApplicationRingPending(PAGXW_ADAPTER Adapter)
+{
+    if (Adapter == NULL || Adapter->ApplicationRing == NULL) {
+        return FALSE;
+    }
+    return InterlockedCompareExchange(
+               &Adapter->ApplicationRingHead, 0, 0) !=
+           InterlockedCompareExchange(
+               &Adapter->ApplicationRingTail, 0, 0);
+}
+
+static NTSTATUS AgxwMailboxDrainRetainedApplication(
+    PAGXW_ADAPTER Adapter)
+{
+    NTSTATUS status;
+
+    (VOID)InterlockedIncrement(
+        &Adapter->MailboxApplicationDrainCount);
+    status = AgxwCompletionDrainApplicationRing(Adapter);
+    if (status == STATUS_SUCCESS) {
+        (VOID)InterlockedIncrement(
+            &Adapter->MailboxApplicationDrainSuccessCount);
+    } else if (status == STATUS_RETRY) {
+        (VOID)InterlockedIncrement(
+            &Adapter->MailboxApplicationDrainRetryCount);
+    } else {
+        (VOID)InterlockedIncrement(
+            &Adapter->MailboxApplicationDrainFailureCount);
+    }
+    return status;
+}
+
+static BOOLEAN AgxwMailboxWorkerSetWaitApplication(
+    PAGXW_ADAPTER Adapter)
+{
+    for (;;) {
+        LONG state = InterlockedCompareExchange(
+            &Adapter->MailboxWorkQueued, 0, 0);
+        LONG desired;
+
+        if ((state & AGXW_MAILBOX_WORK_ACTIVE) == 0 ||
+            (state & AGXW_MAILBOX_WORK_CLOSED) != 0)
+            return FALSE;
+        if ((state & AGXW_MAILBOX_WORK_WAIT_APP) != 0)
+            return TRUE;
+        desired = state | AGXW_MAILBOX_WORK_WAIT_APP;
+        if (InterlockedCompareExchange(
+                &Adapter->MailboxWorkQueued, desired, state) == state)
+            return TRUE;
+    }
+}
+
+/* Return TRUE only after consuming a coalesced wake while retaining ACTIVE.
+ * FALSE means ACTIVE was cleared and that successful CAS was this callback's
+ * final adapter access. CLOSED and WAIT_APP remain published for the lifecycle
+ * or completion owner that will reopen the mailbox. */
+static BOOLEAN AgxwMailboxWorkerRelease(PAGXW_ADAPTER Adapter)
+{
+    for (;;) {
+        LONG state = InterlockedCompareExchange(
+            &Adapter->MailboxWorkQueued, 0, 0);
+        LONG desired;
+
+        if ((state & AGXW_MAILBOX_WORK_ACTIVE) == 0)
+            return FALSE;
+        if ((state & (AGXW_MAILBOX_WORK_CLOSED |
+                      AGXW_MAILBOX_WORK_WAIT_APP)) != 0) {
+            desired = state & ~AGXW_MAILBOX_WORK_ACTIVE;
+            if (InterlockedCompareExchange(
+                    &Adapter->MailboxWorkQueued, desired, state) == state)
+                return FALSE;
+            continue;
+        }
+        if ((state & AGXW_MAILBOX_WORK_WAKE) != 0) {
+            desired = state & ~AGXW_MAILBOX_WORK_WAKE;
+            if (InterlockedCompareExchange(
+                    &Adapter->MailboxWorkQueued, desired, state) == state)
+                return TRUE;
+            continue;
+        }
+        desired = state & ~AGXW_MAILBOX_WORK_ACTIVE;
+        if (InterlockedCompareExchange(
+                &Adapter->MailboxWorkQueued, desired, state) == state)
+            return FALSE;
+    }
+}
+
+_Use_decl_annotations_
+VOID AgxwMailboxClose(PAGXW_ADAPTER Adapter)
+{
+    LONG state;
+
+    if (Adapter == NULL)
+        return;
+    for (;;) {
+        LONG desired;
+
+        state = InterlockedCompareExchange(
+            &Adapter->MailboxWorkQueued, 0, 0);
+        desired = state | AGXW_MAILBOX_WORK_CLOSED;
+        if (state == desired || InterlockedCompareExchange(
+                &Adapter->MailboxWorkQueued, desired, state) == state)
+            break;
+    }
+    (VOID)InterlockedExchange(&Adapter->MailboxQuiescing, 1);
+    KeMemoryBarrier();
+}
+
+_Use_decl_annotations_
+VOID AgxwMailboxOpen(PAGXW_ADAPTER Adapter)
+{
+    if (Adapter == NULL)
+        return;
+
+    (VOID)InterlockedExchange(&Adapter->MailboxQuiescing, 0);
+    KeMemoryBarrier();
+    for (;;) {
+        LONG state = InterlockedCompareExchange(
+            &Adapter->MailboxWorkQueued, 0, 0);
+        LONG desired = state & ~AGXW_MAILBOX_WORK_CLOSED;
+
+        /* A closed epoch has no delayed completion owner. Once ACTIVE is
+         * gone, WAIT_APP is stale even if its retained head survived; the
+         * unconditional kick below must create the new retry owner. */
+        if ((state & AGXW_MAILBOX_WORK_ACTIVE) == 0 ||
+            !AgxwApplicationRingPending(Adapter))
+            desired &= ~AGXW_MAILBOX_WORK_WAIT_APP;
+        if (state == desired || InterlockedCompareExchange(
+                &Adapter->MailboxWorkQueued, desired, state) == state)
+            break;
+    }
+    AgxwMailboxQueueWorker(Adapter);
+}
+
+_Use_decl_annotations_
+VOID AgxwMailboxCompletionProgress(PAGXW_ADAPTER Adapter)
+{
+    LONG previous;
+
+    if (Adapter == NULL || AgxwApplicationRingPending(Adapter))
+        return;
+    for (;;) {
+        LONG state = InterlockedCompareExchange(
+            &Adapter->MailboxWorkQueued, 0, 0);
+        LONG desired;
+
+        if ((state & AGXW_MAILBOX_WORK_WAIT_APP) == 0)
+            return;
+        desired = state & ~AGXW_MAILBOX_WORK_WAIT_APP;
+        previous = InterlockedCompareExchange(
+            &Adapter->MailboxWorkQueued, desired, state);
+        if (previous == state)
+            break;
+    }
+    AgxwMailboxQueueWorker(Adapter);
+}
+
+_Use_decl_annotations_
+BOOLEAN AgxwMailboxDrainAfterCompletionQuiesce(PAGXW_ADAPTER Adapter)
+{
+    uint32_t attempt;
+
+    if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return FALSE;
+    for (attempt = 0u; attempt < AGXW_DMA_STOP_POLL_LIMIT; attempt++) {
+        LONG state = InterlockedCompareExchange(
+            &Adapter->MailboxWorkQueued, 0, 0);
+
+        if ((state & AGXW_MAILBOX_WORK_CLOSED) != 0 ||
+            InterlockedCompareExchange(
+                &Adapter->MailboxQuiescing, 0, 0) != 0) {
+            return FALSE;
+        }
+        if (Adapter->MailboxRingHead == Adapter->MailboxRingTail &&
+            !AgxwApplicationRingPending(Adapter) &&
+            (state & (AGXW_MAILBOX_WORK_ACTIVE |
+                      AGXW_MAILBOX_WORK_WAIT_APP |
+                      AGXW_MAILBOX_WORK_WAKE)) == 0) {
+            return TRUE;
+        }
+
+        /* Completion quiesce canceled the timer which normally owns a parked
+         * WAIT_APP retry. If no callback is active, atomically retract that
+         * stale ownership claim before QueueWorker acquires ACTIVE. The Stop
+         * thread does not cross the reversible display boundary until this
+         * transfer drains both software rings. */
+        if ((state & AGXW_MAILBOX_WORK_ACTIVE) == 0 &&
+            (state & AGXW_MAILBOX_WORK_WAIT_APP) != 0) {
+            LONG desired = state & ~AGXW_MAILBOX_WORK_WAIT_APP;
+
+            if (InterlockedCompareExchange(
+                    &Adapter->MailboxWorkQueued, desired, state) != state)
+                continue;
+        }
+        AgxwMailboxQueueWorker(Adapter);
+        KeStallExecutionProcessor(AGXW_DMA_STOP_POLL_STALL_US);
+    }
+    return InterlockedCompareExchange(
+               &Adapter->MailboxQuiescing, 0, 0) == 0 &&
+        (InterlockedCompareExchange(
+             &Adapter->MailboxWorkQueued, 0, 0) &
+         AGXW_MAILBOX_WORK_CLOSED) == 0 &&
+        Adapter->MailboxRingHead == Adapter->MailboxRingTail &&
+        !AgxwApplicationRingPending(Adapter) &&
+        (InterlockedCompareExchange(
+             &Adapter->MailboxWorkQueued, 0, 0) &
+         (AGXW_MAILBOX_WORK_ACTIVE |
+          AGXW_MAILBOX_WORK_WAIT_APP |
+          AGXW_MAILBOX_WORK_WAKE)) == 0;
+}
+
+_Use_decl_annotations_
+BOOLEAN AgxwMailboxAbortDrainAndClose(PAGXW_ADAPTER Adapter)
+{
+    uint32_t attempt;
+
+    if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return FALSE;
+
+    /* CLOSED contends with QueueWorker's 0 -> ACTIVE admission on the same
+     * word. Once it is visible, no new executive callback can be queued. An
+     * already-running callback observes CLOSED at its next entry/retry check
+     * and releases ACTIVE as its final adapter access. */
+    AgxwMailboxClose(Adapter);
+    for (attempt = 0u; attempt < AGXW_DMA_STOP_POLL_LIMIT; attempt++) {
+        LONG state = InterlockedCompareExchange(
+            &Adapter->MailboxWorkQueued, 0, 0);
+
+        if ((state & AGXW_MAILBOX_WORK_ACTIVE) == 0) {
+            LONG desired = (state | AGXW_MAILBOX_WORK_CLOSED) &
+                ~(AGXW_MAILBOX_WORK_WAIT_APP |
+                  AGXW_MAILBOX_WORK_WAKE);
+
+            if (state == desired || InterlockedCompareExchange(
+                    &Adapter->MailboxWorkQueued, desired, state) == state)
+                return TRUE;
+            continue;
+        }
+        KeStallExecutionProcessor(AGXW_DMA_STOP_POLL_STALL_US);
+    }
+    return FALSE;
 }
 
 static VOID AgxwMailboxWorker(PVOID Context)
 {
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
+    NTSTATUS completion_status = STATUS_SUCCESS;
+    BOOLEAN completion_status_valid = FALSE;
 
     if (adapter == NULL) {
         return;
     }
 drain_again:
-    if (InterlockedCompareExchange(
+    completion_status = STATUS_SUCCESS;
+    completion_status_valid = FALSE;
+    if ((InterlockedCompareExchange(
+             &adapter->MailboxWorkQueued, 0, 0) &
+         AGXW_MAILBOX_WORK_CLOSED) != 0 ||
+        InterlockedCompareExchange(
             &adapter->MailboxQuiescing, 0, 0) != 0 ||
         InterlockedCompareExchange(
             &adapter->MailboxBootPolling, 0, 0) != 0 ||
-        !adapter->FirmwareBooted || !adapter->RtkitInitialized ||
+        !adapter->Started || !adapter->FirmwareBooted ||
+        !adapter->RtkitInitialized ||
         !adapter->AscCpuStarted ||
         adapter->FirmwareState.transition_active != 0u) {
         /* The synchronous RTKit boot owns HELLO and the complete EP0
@@ -106,7 +386,8 @@ drain_again:
          * ntasi_rtkit_runtime_service() accepts HELLO and discards it, while
          * ntasi_rtkit_runtime_boot() then waits forever for the message that
          * was just consumed. */
-        (VOID)InterlockedExchange(&adapter->MailboxWorkQueued, 0);
+        if (AgxwMailboxWorkerRelease(adapter))
+            goto drain_again;
         return;
     }
     if (InterlockedCompareExchange(
@@ -114,17 +395,56 @@ drain_again:
         (VOID)InterlockedExchange(&adapter->MailboxPoisoned, 1);
     }
 
-    while (adapter->MailboxRingHead != adapter->MailboxRingTail &&
-           InterlockedCompareExchange(
+    while (InterlockedCompareExchange(
                &adapter->MailboxPoisoned, 0, 0) == 0 &&
            InterlockedCompareExchange(
-               &adapter->MailboxQuiescing, 0, 0) == 0) {
+               &adapter->MailboxQuiescing, 0, 0) == 0 &&
+           (InterlockedCompareExchange(
+                &adapter->MailboxWorkQueued, 0, 0) &
+            AGXW_MAILBOX_WORK_CLOSED) == 0) {
         struct ntasi_asc_message application_message;
-        int result = ntasi_agx_rtkit_transport_service(
+        int result;
+
+        /* Match Asahi's AGX RTKit receive rule: handle the retained RX
+         * doorbell before consuming the next raw mailbox message. The
+         * application ring is therefore retry storage, not an unbounded
+         * staging batch. STATUS_RETRY leaves both FIFO heads untouched. */
+        if (AgxwApplicationRingPending(adapter)) {
+            if (!AgxwMailboxWorkerSetWaitApplication(adapter))
+                break;
+            completion_status =
+                AgxwMailboxDrainRetainedApplication(adapter);
+            completion_status_valid = TRUE;
+            if (!AgxwApplicationRingPending(adapter)) {
+                AgxwMailboxCompletionProgress(adapter);
+                /* RETRY can mean another completion owner won. If that owner
+                 * committed the retained head, the Asahi ordering dependency
+                 * is satisfied and raw service may resume. */
+                if (completion_status == STATUS_RETRY) {
+                    completion_status = STATUS_SUCCESS;
+                    completion_status_valid = FALSE;
+                    continue;
+                }
+            }
+            if (completion_status == STATUS_SUCCESS) {
+                continue;
+            }
+            break;
+        }
+
+        if (adapter->MailboxRingHead == adapter->MailboxRingTail)
+            break;
+
+        result = ntasi_agx_rtkit_transport_service(
             &adapter->RtkitTransportState, &application_message);
 
         if (result == NTASI_RTKIT_RUNTIME_APP_MESSAGE) {
             if (!AgxwApplicationRingPush(adapter, &application_message)) {
+                /* With one producer and the pre-service drain above, this is
+                 * an invariant failure, not flow control. The raw message was
+                 * already consumed and cannot be reconstructed. */
+                (VOID)InterlockedIncrement(
+                    &adapter->MailboxApplicationDrainFailureCount);
                 (VOID)InterlockedExchange(&adapter->MailboxOverflow, 1);
                 (VOID)InterlockedExchange(&adapter->MailboxPoisoned, 1);
             }
@@ -138,9 +458,30 @@ drain_again:
     if (InterlockedCompareExchange(
             &adapter->MailboxPoisoned, 0, 0) != 0) {
         AgxwNoteFirmwareDown(adapter);
-    } else {
-        NTSTATUS completion_status =
-            AgxwCompletionDrainApplicationRing(adapter);
+    } else if (InterlockedCompareExchange(
+                   &adapter->MailboxQuiescing, 0, 0) == 0 &&
+               (InterlockedCompareExchange(
+                    &adapter->MailboxWorkQueued, 0, 0) &
+                AGXW_MAILBOX_WORK_CLOSED) == 0) {
+        if (!completion_status_valid) {
+            if (AgxwApplicationRingPending(adapter)) {
+                if (AgxwMailboxWorkerSetWaitApplication(adapter)) {
+                    completion_status =
+                        AgxwMailboxDrainRetainedApplication(adapter);
+                } else {
+                    completion_status = STATUS_RETRY;
+                }
+            } else {
+                completion_status =
+                    AgxwCompletionDrainApplicationRing(adapter);
+            }
+            completion_status_valid = TRUE;
+            if (!AgxwApplicationRingPending(adapter)) {
+                AgxwMailboxCompletionProgress(adapter);
+                if (completion_status == STATUS_RETRY)
+                    completion_status = STATUS_SUCCESS;
+            }
+        }
 
         /* A drain that failed ONLY because completion was already poisoned is
          * not new evidence about the firmware.  AgxwCompletionDrainApplication
@@ -179,45 +520,102 @@ drain_again:
             AgxwNoteFirmwareDown(adapter);
         }
     }
-    (VOID)InterlockedExchange(&adapter->MailboxWorkQueued, 0);
-    KeMemoryBarrier();
-    if (adapter->MailboxRingHead != adapter->MailboxRingTail &&
+
+    /* RETRY with a retained head parks raw consumption. The independent 2-ms
+     * completion poll is the delayed retry owner; there is no immediate DPC /
+     * work-item ping-pong. A successful completion owner clears WAIT_APP and
+     * kicks exactly one mailbox callback. */
+    if (completion_status == STATUS_RETRY &&
+        AgxwApplicationRingPending(adapter) &&
+        adapter->FirmwareBooted && adapter->RtkitInitialized &&
+        adapter->AscCpuStarted &&
+        InterlockedCompareExchange(
+            &adapter->MailboxPoisoned, 0, 0) == 0 &&
+        InterlockedCompareExchange(
+            &adapter->MailboxQuiescing, 0, 0) == 0) {
+        if (AgxwMailboxWorkerSetWaitApplication(adapter)) {
+            if (!AgxwApplicationRingPending(adapter)) {
+                AgxwMailboxCompletionProgress(adapter);
+                completion_status = STATUS_SUCCESS;
+                goto drain_again;
+            }
+            (VOID)InterlockedIncrement(
+                &adapter->MailboxWorkerRetryParkCount);
+            if (!AgxwCompletionArmMailboxRetry(adapter)) {
+                LARGE_INTEGER retryDelay;
+
+                (VOID)InterlockedIncrement(
+                    &adapter->MailboxWorkerRetryArmFailureCount);
+                /* A failed arm has not transferred retry ownership. Retain
+                 * ACTIVE across a bounded PASSIVE delay, then recheck CLOSED
+                 * and the retained head. Releasing WAIT_APP here would leave
+                 * a live mailbox with neither a callback nor a timer owner. */
+                retryDelay.QuadPart =
+                    AGXW_MAILBOX_RETRY_FALLBACK_DELAY_100NS;
+                (VOID)KeDelayExecutionThread(
+                    KernelMode, FALSE, &retryDelay);
+                goto drain_again;
+            }
+        }
+        if (AgxwMailboxWorkerRelease(adapter))
+            goto drain_again;
+        return;
+    }
+
+    if (completion_status == STATUS_SUCCESS &&
+        (adapter->MailboxRingHead != adapter->MailboxRingTail ||
+         AgxwApplicationRingPending(adapter)) &&
         adapter->FirmwareBooted && adapter->RtkitInitialized &&
         adapter->AscCpuStarted &&
         InterlockedCompareExchange(
             &adapter->MailboxBootPolling, 0, 0) == 0 &&
         adapter->FirmwareState.transition_active == 0u &&
         InterlockedCompareExchange(
-            &adapter->MailboxQuiescing, 0, 0) == 0 &&
-        InterlockedCompareExchange(
-            &adapter->MailboxWorkQueued, 1, 0) == 0) {
-        /* Keep ownership in this invocation until a stable-empty handoff.
-         * Requeueing the same WORK_QUEUE_ITEM before its callback returns is
-         * illegal and can corrupt the executive work-list linkage. */
+            &adapter->MailboxQuiescing, 0, 0) == 0) {
         goto drain_again;
     }
-    if (adapter->ApplicationRingHead != adapter->ApplicationRingTail &&
-        adapter->FirmwareBooted &&
-        InterlockedCompareExchange(
-            &adapter->MailboxPoisoned, 0, 0) == 0) {
-        /* A synchronize callback can transiently fail. The application
-         * message and queue outcome remain owned; ask dxgkrnl for another DPC
-         * only after releasing this WORK_QUEUE_ITEM instance. */
-        (void)AgxwCompletionQueueDpc(adapter);
-    }
+
+    if (AgxwMailboxWorkerRelease(adapter))
+        goto drain_again;
+    return;
 }
 
 _Use_decl_annotations_
 VOID AgxwMailboxQueueWorker(PAGXW_ADAPTER Adapter)
 {
-    if (Adapter == NULL || Adapter->MailboxRing == NULL ||
-        InterlockedCompareExchange(
-            &Adapter->MailboxQuiescing, 0, 0) != 0) {
+    LONG state;
+
+    if (Adapter == NULL || Adapter->MailboxRing == NULL) {
         return;
     }
-    if (InterlockedCompareExchange(
-            &Adapter->MailboxWorkQueued, 1, 0) == 0) {
-        ExQueueWorkItem(&Adapter->MailboxWorkItem, DelayedWorkQueue);
+
+    for (;;) {
+        LONG desired;
+
+        state = InterlockedCompareExchange(
+            &Adapter->MailboxWorkQueued, 0, 0);
+        if ((state & AGXW_MAILBOX_WORK_CLOSED) != 0)
+            return;
+        if ((state & (AGXW_MAILBOX_WORK_ACTIVE |
+                      AGXW_MAILBOX_WORK_WAIT_APP)) != 0) {
+            if ((state & AGXW_MAILBOX_WORK_WAKE) != 0)
+                return;
+            desired = state | AGXW_MAILBOX_WORK_WAKE;
+            if (InterlockedCompareExchange(
+                    &Adapter->MailboxWorkQueued, desired, state) != state)
+                continue;
+            (VOID)InterlockedIncrement(
+                &Adapter->MailboxWorkerRerunRequestCount);
+            return;
+        }
+        desired = (state & ~AGXW_MAILBOX_WORK_WAKE) |
+                  AGXW_MAILBOX_WORK_ACTIVE;
+        if (InterlockedCompareExchange(
+                &Adapter->MailboxWorkQueued, desired, state) == state) {
+            ExQueueWorkItem(
+                &Adapter->MailboxWorkItem, DelayedWorkQueue);
+            return;
+        }
     }
 }
 
@@ -263,6 +661,8 @@ static NTSTATUS AgxwAddDevice(const PDEVICE_OBJECT PhysicalDeviceObject,
     }
 
     RtlZeroMemory(adapter, sizeof(*adapter));
+    adapter->MailboxWorkQueued = AGXW_MAILBOX_WORK_CLOSED;
+    adapter->MailboxQuiescing = 1;
     status = AppleDisplayLibraryInitializeEmbedded(
         &adapter->Display, sizeof(adapter->Display),
         FIELD_OFFSET(APPLE_DISPLAY_DEVICE, Started),
@@ -462,7 +862,7 @@ static NTSTATUS AgxwRollbackFailedFullStart(
     (VOID)InterlockedExchange(&Adapter->PagingPoisoned, 1);
     (VOID)InterlockedExchange(&Adapter->CompletionPoisoned, 1);
     (VOID)InterlockedExchange(&Adapter->MailboxPoisoned, 1);
-    (VOID)InterlockedExchange(&Adapter->MailboxQuiescing, 1);
+    AgxwMailboxClose(Adapter);
     KeMemoryBarrier();
 
     if (DisplayStartAttempted) {
@@ -544,10 +944,17 @@ static NTSTATUS AgxwSleepPnpRetainedFirmware(PAGXW_ADAPTER Adapter)
         Adapter->FirmwareState.recovery_required != 0u)
         return STATUS_INVALID_DEVICE_STATE;
 
+    if ((InterlockedCompareExchange(
+             &Adapter->MailboxWorkQueued, 0, 0) &
+         AGXW_MAILBOX_WORK_CLOSED) == 0 ||
+        InterlockedCompareExchange(
+            &Adapter->MailboxQuiescing, 0, 0) == 0 ||
+        InterlockedCompareExchange(
+            &Adapter->MailboxPoisoned, 0, 0) != 0)
+        return STATUS_INVALID_DEVICE_STATE;
+
     (VOID)InterlockedExchange(&Adapter->PagingPoisoned, 1);
     (VOID)InterlockedExchange(&Adapter->CompletionPoisoned, 1);
-    (VOID)InterlockedExchange(&Adapter->MailboxPoisoned, 1);
-    (VOID)InterlockedExchange(&Adapter->MailboxQuiescing, 1);
     KeMemoryBarrier();
 
     /* Stopping and MailboxQuiescing close every producer/consumer before the
@@ -565,30 +972,50 @@ static NTSTATUS AgxwSleepPnpRetainedFirmware(PAGXW_ADAPTER Adapter)
     (VOID)InterlockedExchange(
         &Adapter->LifecycleOwnerPolls, (LONG)attempt);
     if (ownerMask != 0u ||
-        Adapter->MailboxRingHead != Adapter->MailboxRingTail ||
         Adapter->ApplicationRingHead != Adapter->ApplicationRingTail ||
-        Adapter->MailboxReplayActive)
+        (Adapter->MailboxReplayActive &&
+         !Adapter->MailboxReplayConsumed))
         return STATUS_DEVICE_BUSY;
 
-    result = ntasi_rtkit_runtime_sleep(
+    /* Match m1n1's shutdown receive loop: raw entries already copied by the
+     * ISR remain ordered input to this sole synchronous RTKit owner, and an
+     * application endpoint interleaved with either power ACK is consumed
+     * rather than misclassified as a protocol failure. CLOSED, not poison,
+     * excludes the asynchronous worker during the handshake. */
+    result = ntasi_rtkit_runtime_sleep_drain_application(
         &Adapter->RtkitTransportState.rtkit);
     if (result != NTASI_RTKIT_RUNTIME_OK) {
         /* A partially acknowledged power transition has no retryable wake
          * contract.  Establish no-DMA, poison the retained state, and make a
          * later Start fail closed instead of guessing at a fresh HELLO. */
         ntasi_asc_cpu_stop(&Adapter->AscTransport);
+        if (ntasi_asc_cpu_running(&Adapter->AscTransport)) {
+            Adapter->FirmwareState.recovery_required = 1u;
+            return STATUS_DEVICE_HARDWARE_ERROR;
+        }
         Adapter->AscCpuStarted = FALSE;
+        (VOID)InterlockedExchange(&Adapter->MailboxPoisoned, 1);
         AgxwNoteFirmwareDown(Adapter);
         Adapter->FirmwareState.recovery_required = 1u;
         (VOID)InterlockedExchange(&Adapter->TdrDmaQuiesced, 1);
         return AgxwPnpRtkitStatus(result);
     }
     if (ntasi_asc_cpu_running(&Adapter->AscTransport)) {
+        ntasi_asc_cpu_stop(&Adapter->AscTransport);
         Adapter->FirmwareState.recovery_required = 1u;
+        if (!ntasi_asc_cpu_running(&Adapter->AscTransport)) {
+            Adapter->AscCpuStarted = FALSE;
+            (VOID)InterlockedExchange(&Adapter->MailboxPoisoned, 1);
+            AgxwNoteFirmwareDown(Adapter);
+            (VOID)InterlockedExchange(&Adapter->TdrDmaQuiesced, 1);
+        }
         return STATUS_DEVICE_HARDWARE_ERROR;
     }
 
     Adapter->AscCpuStarted = FALSE;
+    /* Healthy retained sleep stays unpoisoned. With ASC stopped the ISR's
+     * silence path discards any stale FIFO tail, while a future synchronous
+     * wake can receive HELLO/EP0 instead of losing it to the poison path. */
     AgxwNoteFirmwareDown(Adapter);
     (VOID)InterlockedExchange(&Adapter->TdrDmaQuiesced, 1);
     (VOID)InterlockedExchange(&Adapter->TdrDeferredAbandon, 0);
@@ -740,8 +1167,7 @@ static NTSTATUS AgxwRollbackFailedRetainedStart(
     Adapter->Stopping = TRUE;
     (VOID)InterlockedExchange(&Adapter->PagingPoisoned, 1);
     (VOID)InterlockedExchange(&Adapter->CompletionPoisoned, 1);
-    (VOID)InterlockedExchange(&Adapter->MailboxPoisoned, 1);
-    (VOID)InterlockedExchange(&Adapter->MailboxQuiescing, 1);
+    AgxwMailboxClose(Adapter);
     KeMemoryBarrier();
 
     if (DisplayStartAttempted) {
@@ -1348,7 +1774,6 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
         (VOID)InterlockedExchange(&adapter->CompletionPoisoned, 0);
         (VOID)InterlockedExchange(&adapter->MailboxPoisoned, 0);
         (VOID)InterlockedExchange(&adapter->PagingPoisoned, 0);
-        (VOID)InterlockedExchange(&adapter->MailboxQuiescing, 0);
         (VOID)InterlockedExchange(
             &adapter->LifecycleRestartStage,
             AGXW_LIFECYCLE_RESTART_LIVE);
@@ -1390,6 +1815,7 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
         AgxwWriteFirstFullStartResult(adapter->PhysicalDeviceObject,
                                       &fullStartResult);
         AgxwWriteProbeResult(adapter->PhysicalDeviceObject, &adapter->Probe);
+        AgxwMailboxOpen(adapter);
         return STATUS_SUCCESS;
     }
 
@@ -1420,6 +1846,117 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
     return STATUS_SUCCESS;
 }
 
+/* Finish an irreversible PnP-stop failure without reviving a partially
+ * quiesced display or firmware epoch. The raw fail-stop is allowed here only
+ * as a terminal no-DMA boundary: backing stays retained for the later normal
+ * PnP finalizer, and no Start path may resume this firmware instance. */
+static NTSTATUS AgxwFinishFailClosedPnpStop(PAGXW_ADAPTER Adapter)
+{
+    BOOLEAN displayNeedsQuiesce;
+    BOOLEAN retained;
+    NTSTATUS displayStatus = STATUS_SUCCESS;
+    NTSTATUS status = STATUS_SUCCESS;
+    int lifecycleResult = AGXW_LIFECYCLE_OK;
+
+    if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_PARAMETER;
+
+    /* A failure at COMPLETION_CLOSED has not entered display quiesce yet; a
+     * failure at DISPLAY_ENTERED may have completed only a prefix of it. Mark
+     * the entry boundary first, then retry the idempotent display cleanup. */
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+    displayNeedsQuiesce = Adapter->Lifecycle.stop_boundary <
+        AGXW_LIFECYCLE_BOUNDARY_DISPLAY_QUIESCED;
+    if (displayNeedsQuiesce &&
+        Adapter->Lifecycle.stop_boundary <
+            AGXW_LIFECYCLE_BOUNDARY_DISPLAY_ENTERED) {
+        lifecycleResult = agxw_lifecycle_advance_stop(
+            &Adapter->Lifecycle,
+            AGXW_LIFECYCLE_BOUNDARY_DISPLAY_ENTERED);
+    }
+    ExReleasePushLockExclusive(&Adapter->DeviceLock);
+    KeLeaveCriticalRegion();
+    if (lifecycleResult != AGXW_LIFECYCLE_OK)
+        status = STATUS_DRIVER_INTERNAL_ERROR;
+
+    if (displayNeedsQuiesce && NT_SUCCESS(status)) {
+        if (AgxwDisplayHasRetainedOwnership(Adapter))
+            displayStatus = AgxwQuiesceDisplayFlip(Adapter);
+        if (NT_SUCCESS(displayStatus)) {
+            KeEnterCriticalRegion();
+            ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+            lifecycleResult = agxw_lifecycle_advance_stop(
+                &Adapter->Lifecycle,
+                AGXW_LIFECYCLE_BOUNDARY_DISPLAY_QUIESCED);
+            ExReleasePushLockExclusive(&Adapter->DeviceLock);
+            KeLeaveCriticalRegion();
+            if (lifecycleResult != AGXW_LIFECYCLE_OK)
+                status = STATUS_DRIVER_INTERNAL_ERROR;
+        } else {
+            status = displayStatus;
+        }
+    }
+
+    /* Even when display cleanup refused, establish physical GPU no-DMA before
+     * returning. Promotion remains forbidden until a later retry proves both
+     * halves and finishes logical submission abandonment. */
+    if (!AgxwQuiesceGpuDmaFailStop(Adapter, FALSE) ||
+        InterlockedCompareExchange(
+            &Adapter->TdrDmaQuiesced, 0, 0) == 0) {
+        status = STATUS_DEVICE_HARDWARE_ERROR;
+    } else if (NT_SUCCESS(status) &&
+               (InterlockedCompareExchange(
+                   &Adapter->TdrDeferredAbandon, 0, 0) != 0 ||
+               InterlockedCompareExchange(
+                   &Adapter->AcceptedSubmissionCount, 0, 0) != 0 ||
+               InterlockedCompareExchange(
+                   &Adapter->SubmissionPublicationInFlight, 0, 0) != 0)) {
+        status = STATUS_DEVICE_BUSY;
+    }
+    retained = NT_SUCCESS(status) &&
+        Adapter->HardwareState.acquired_mask != 0u;
+
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+    if (NT_SUCCESS(status)) {
+        lifecycleResult = agxw_lifecycle_advance_stop(
+            &Adapter->Lifecycle,
+            AGXW_LIFECYCLE_BOUNDARY_DMA_STOPPED);
+        if (lifecycleResult == AGXW_LIFECYCLE_OK) {
+            lifecycleResult = retained
+                ? agxw_lifecycle_stop_retained(&Adapter->Lifecycle)
+                : agxw_lifecycle_stop_succeeded_cold(
+                      &Adapter->Lifecycle);
+        }
+        if (lifecycleResult != AGXW_LIFECYCLE_OK)
+            status = STATUS_DRIVER_INTERNAL_ERROR;
+    }
+    if (!NT_SUCCESS(status)) {
+        (VOID)agxw_lifecycle_stop_fail_closed(
+            &Adapter->Lifecycle, (int32_t)status);
+    }
+    ExReleasePushLockExclusive(&Adapter->DeviceLock);
+    KeLeaveCriticalRegion();
+
+    Adapter->PnpRetainedStop = NT_SUCCESS(status) && retained;
+    Adapter->Started = FALSE;
+    AgxwMailboxClose(Adapter);
+    (VOID)InterlockedExchange(
+        &Adapter->LifecycleRestartStatus, (LONG)status);
+    if (NT_SUCCESS(status)) {
+        (VOID)InterlockedExchange(
+            &Adapter->LifecycleRestartStage,
+            retained ? AGXW_LIFECYCLE_RESTART_RETAINED
+                     : AGXW_LIFECYCLE_RESTART_ASC_STOPPED);
+        (VOID)InterlockedIncrement(&Adapter->PnpStopSuccesses);
+    }
+    KeMemoryBarrier();
+    Adapter->Stopping = FALSE;
+    AgxwPersistTdrPagingDiagnostics(Adapter);
+    return status;
+}
+
 static NTSTATUS AgxwRollbackPrePhysicalStop(
     PAGXW_ADAPTER Adapter, NTSTATUS FailureStatus)
 {
@@ -1431,27 +1968,40 @@ static NTSTATUS AgxwRollbackPrePhysicalStop(
     ExAcquirePushLockExclusive(&Adapter->DeviceLock);
     reversible = Adapter->Lifecycle.stop_boundary <
                  AGXW_LIFECYCLE_BOUNDARY_DISPLAY_ENTERED;
-    if (!reversible) {
-        (VOID)agxw_lifecycle_stop_fail_closed(
-            &Adapter->Lifecycle, (int32_t)FailureStatus);
-    }
     ExReleasePushLockExclusive(&Adapter->DeviceLock);
     KeLeaveCriticalRegion();
     if (!reversible) {
+        NTSTATUS stopStatus;
+
         /* BeginScanoutQuiesce can power off the panel and quiesce DCP RTKit.
-         * There is no proven inverse operation inside StopDevice. Keep all
-         * producers closed and let a repeated Stop/Remove finish teardown. */
-        Adapter->Started = FALSE;
-        (VOID)InterlockedExchange(
-            &Adapter->LifecycleRestartStatus, (LONG)FailureStatus);
-        KeMemoryBarrier();
-        Adapter->Stopping = FALSE;
-        return FailureStatus;
+         * There is no proven inverse operation inside StopDevice. Establish
+         * the stronger physical no-DMA boundary now; if a software owner is
+         * still unwinding, the STOP_FAILED_CLOSED retry path finishes the
+         * retained teardown without ever reopening public producers. */
+        stopStatus = AgxwFinishFailClosedPnpStop(Adapter);
+        if (NT_SUCCESS(stopStatus)) {
+            (VOID)InterlockedExchange(
+                &Adapter->LifecycleRestartStatus, (LONG)FailureStatus);
+            return STATUS_SUCCESS;
+        }
+        return stopStatus;
     }
     /* Completion timers were canceled before display/no-DMA quiescence.  If
      * that later preflight refuses the stop, re-arm every retained scheduler
      * owner before reopening public DDIs.  A resume failure cannot safely
      * expose an adapter with accepted work and no completion pump. */
+    /* A failed open-drain attempt leaves CLOSED published so a canceled
+     * WAIT_APP owner cannot outlive StopDevice. Reopen only the mailbox while
+     * Stopping still excludes public DDIs, then restore completion producers. */
+    if (!AgxwMailboxAbortDrainAndClose(Adapter) ||
+        InterlockedCompareExchange(
+            &Adapter->PagingPoisoned, 0, 0) != 0 ||
+        InterlockedCompareExchange(
+            &Adapter->CompletionPoisoned, 0, 0) != 0 ||
+        InterlockedCompareExchange(
+            &Adapter->MailboxPoisoned, 0, 0) != 0)
+        goto fail_closed;
+    AgxwMailboxOpen(Adapter);
     if (AgxwCompletionResumeDeferred(Adapter)) {
         /* Timer state is visible before public DDIs can admit another fence.
          * Then repeat the idempotent arm after opening the gate: if the 10-ms
@@ -1474,6 +2024,18 @@ static NTSTATUS AgxwRollbackPrePhysicalStop(
         Adapter->Stopping = TRUE;
         KeMemoryBarrier();
     }
+    /* The first resume may have reopened the mailbox and armed a timer before
+     * the second snapshot discovered a new retained owner. This branch is
+     * terminal: cancel those producers and publish CLOSED before Started is
+     * retracted, otherwise the ISR/DPC can keep reacquiring ACTIVE forever on
+     * an adapter the lifecycle already considers fail-closed. */
+fail_closed:
+    (VOID)InterlockedExchange(&Adapter->PagingPoisoned, 1);
+    (VOID)InterlockedExchange(&Adapter->CompletionPoisoned, 1);
+    (VOID)InterlockedExchange(&Adapter->MailboxPoisoned, 1);
+    (void)AgxwCompletionQuiesceDeferred(Adapter);
+    (void)AgxwMailboxAbortDrainAndClose(Adapter);
+    KeMemoryBarrier();
     Adapter->Started = FALSE;
     KeEnterCriticalRegion();
     ExAcquirePushLockExclusive(&Adapter->DeviceLock);
@@ -1497,11 +2059,12 @@ static NTSTATUS AgxwRollbackPrePhysicalStop(
  * ordinary DxgkDdiStopDevice call, so putting this drain only in StopDevice
  * leaves the POST path free to release firmware/UAT state underneath DWM.
  *
- * A timeout is a refusal to stop, never permission to continue teardown.
- * Reopen the gate before returning because no physical-stop stage has run and
- * the live adapter still owns all of its completion producers. */
+ * A timeout is a refusal to stop, never permission to continue teardown. A
+ * live reversible epoch reopens the gate; an already failed-closed epoch keeps
+ * it shut so the next Stop retry cannot admit new work. */
 static NTSTATUS AgxwCloseAndDrainSubmissions(PAGXW_ADAPTER Adapter)
 {
+    BOOLEAN failClosedRetry;
     LONG polls;
     LONG remaining;
 
@@ -1510,6 +2073,12 @@ static NTSTATUS AgxwCloseAndDrainSubmissions(PAGXW_ADAPTER Adapter)
     if (KeGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_INVALID_DEVICE_STATE;
 
+    KeEnterCriticalRegion();
+    ExAcquirePushLockShared(&Adapter->DeviceLock);
+    failClosedRetry = Adapter->Lifecycle.phase ==
+        AGXW_LIFECYCLE_STOP_FAILED_CLOSED;
+    ExReleasePushLockShared(&Adapter->DeviceLock);
+    KeLeaveCriticalRegion();
     (VOID)InterlockedExchange(&Adapter->SubmitStopping, 1);
     KeMemoryBarrier();
     for (polls = 0;
@@ -1527,8 +2096,13 @@ static NTSTATUS AgxwCloseAndDrainSubmissions(PAGXW_ADAPTER Adapter)
     (VOID)InterlockedExchange(
         &Adapter->SubmitDrainRemaining, remaining);
     if (remaining != 0) {
-        KeMemoryBarrier();
-        (VOID)InterlockedExchange(&Adapter->SubmitStopping, 0);
+        /* A live, still-reversible adapter reopens this gate in rollback. A
+         * failed-closed epoch must keep it shut while the in-flight DDI
+         * unwinds so a repeated Stop can finish the physical fail-stop. */
+        if (!failClosedRetry) {
+            KeMemoryBarrier();
+            (VOID)InterlockedExchange(&Adapter->SubmitStopping, 0);
+        }
         return STATUS_DEVICE_BUSY;
     }
     /* No dependency worker can enter after SubmitStopping is published and
@@ -1537,8 +2111,10 @@ static NTSTATUS AgxwCloseAndDrainSubmissions(PAGXW_ADAPTER Adapter)
      * placement wait can never pin a PnP stop indefinitely or disappear
      * without a terminal SubmissionFenceId. */
     if (!AgxwSubmitFenceDependencyAbort(Adapter)) {
-        KeMemoryBarrier();
-        (VOID)InterlockedExchange(&Adapter->SubmitStopping, 0);
+        if (!failClosedRetry) {
+            KeMemoryBarrier();
+            (VOID)InterlockedExchange(&Adapter->SubmitStopping, 0);
+        }
         return STATUS_DEVICE_BUSY;
     }
     return STATUS_SUCCESS;
@@ -1556,6 +2132,7 @@ static VOID AgxwReopenSubmissionsAfterReversibleStopFailure(
 
 static NTSTATUS AgxwStopGpuDevice(PAGXW_ADAPTER adapter)
 {
+    BOOLEAN failClosedRetry;
     int lifecycleResult;
 
     if (adapter == NULL) {
@@ -1574,6 +2151,8 @@ static NTSTATUS AgxwStopGpuDevice(PAGXW_ADAPTER adapter)
         KeLeaveCriticalRegion();
         return STATUS_DEVICE_BUSY;
     }
+    failClosedRetry = adapter->Lifecycle.phase ==
+        AGXW_LIFECYCLE_STOP_FAILED_CLOSED;
     lifecycleResult = agxw_lifecycle_begin_stop(&adapter->Lifecycle);
     if (lifecycleResult == AGXW_LIFECYCLE_ALREADY) {
         ExReleasePushLockExclusive(&adapter->DeviceLock);
@@ -1594,6 +2173,9 @@ static NTSTATUS AgxwStopGpuDevice(PAGXW_ADAPTER adapter)
         &adapter->LifecycleRestartStatus, (LONG)STATUS_PENDING);
     ExReleasePushLockExclusive(&adapter->DeviceLock);
     KeLeaveCriticalRegion();
+
+    if (failClosedRetry)
+        return AgxwFinishFailClosedPnpStop(adapter);
 
     /* Stop the two scheduler timer producers before draining their owners.
      * This deliberately does not KeFlushQueuedDpcs while dxgkrnl owns its PnP
@@ -1648,7 +2230,7 @@ static NTSTATUS AgxwStopGpuDevice(PAGXW_ADAPTER adapter)
      * synchronized VSYNC/flip request after the first completion quiesce.
      * Prove that final request generation acknowledged before crossing into
      * the retained firmware epoch. */
-    if (!AgxwCompletionQuiesceDeferred(adapter)) {
+    if (!AgxwCompletionCloseDeferredForPnpSleep(adapter)) {
         (VOID)InterlockedExchange(
             &adapter->LifecycleRestartStatus, (LONG)STATUS_DEVICE_BUSY);
         return AgxwRollbackPrePhysicalStop(
@@ -1664,18 +2246,17 @@ static NTSTATUS AgxwStopGpuDevice(PAGXW_ADAPTER adapter)
          * state which a later live PnP Start is allowed to wake. */
         sleepStatus = AgxwSleepPnpRetainedFirmware(adapter);
         if (!NT_SUCCESS(sleepStatus)) {
+            NTSTATUS failStopStatus;
+
             (VOID)InterlockedExchange(
                 &adapter->LifecycleRestartStatus, (LONG)sleepStatus);
-            adapter->Started = FALSE;
-            KeEnterCriticalRegion();
-            ExAcquirePushLockExclusive(&adapter->DeviceLock);
-            (VOID)agxw_lifecycle_stop_fail_closed(
-                &adapter->Lifecycle, (int32_t)sleepStatus);
-            ExReleasePushLockExclusive(&adapter->DeviceLock);
-            KeLeaveCriticalRegion();
-            adapter->Stopping = FALSE;
-            AgxwPersistTdrPagingDiagnostics(adapter);
-            return sleepStatus;
+            failStopStatus = AgxwFinishFailClosedPnpStop(adapter);
+            if (NT_SUCCESS(failStopStatus)) {
+                (VOID)InterlockedExchange(
+                    &adapter->LifecycleRestartStatus, (LONG)sleepStatus);
+                return STATUS_SUCCESS;
+            }
+            return failStopStatus;
         }
         adapter->Started = FALSE;
         KeEnterCriticalRegion();
@@ -1707,7 +2288,7 @@ static NTSTATUS AgxwStopGpuDevice(PAGXW_ADAPTER adapter)
 
     AgxwNoteFirmwareDown(adapter);
     adapter->Started = FALSE;
-    (VOID)InterlockedExchange(&adapter->MailboxQuiescing, 1);
+    AgxwMailboxClose(adapter);
     (VOID)InterlockedExchange(
         &adapter->LifecycleRestartStatus, (LONG)STATUS_SUCCESS);
     (VOID)InterlockedIncrement(&adapter->PnpStopSuccesses);
@@ -2031,8 +2612,12 @@ static VOID AgxwDpcRoutine(const PVOID MiniportDeviceContext)
          * outer Start and Stop windows where the GPU work is gated. */
         if (adapter->DisplayStarted)
             AppleDisplayLibraryDpcRoutine(&adapter->Display);
+        /* Stopping closes new submissions, not the RTKit receive path. Keep
+         * draining raw and retained application messages until MailboxClose
+         * publishes the explicit CLOSED boundary. This is also the wake path
+         * for a retry whose shared completion timer Stop just canceled. */
+        AgxwMailboxQueueWorker(adapter);
         if (!stopping) {
-            AgxwMailboxQueueWorker(adapter);
             if (adapter->DisplayStarted) {
                 /* Queue newly published flips and exact completions without
                  * promoting panel-off deferred slots.  Only successful child
@@ -2360,8 +2945,9 @@ static uint32_t AgxwTdrTransientOwnerMask(PAGXW_ADAPTER Adapter)
     if (Adapter == NULL)
         return UINT32_MAX;
     return agxw_tdr_transient_owner_mask_make(
-        (uint32_t)InterlockedCompareExchange(
-            &Adapter->MailboxWorkQueued, 0, 0),
+        (uint32_t)(InterlockedCompareExchange(
+            &Adapter->MailboxWorkQueued, 0, 0) &
+            AGXW_MAILBOX_WORK_ACTIVE),
         (uint32_t)InterlockedCompareExchange(
             &Adapter->HardwareCompletionPollWorkQueued, 0, 0) |
         (uint32_t)InterlockedCompareExchange(
@@ -2417,7 +3003,7 @@ static NTSTATUS AgxwPrepareInPlaceTdrBoundary(PAGXW_ADAPTER Adapter)
     (void)InterlockedExchange(&Adapter->PagingPoisoned, 1);
     (void)InterlockedExchange(&Adapter->CompletionPoisoned, 1);
     (void)InterlockedExchange(&Adapter->MailboxPoisoned, 1);
-    (void)InterlockedExchange(&Adapter->MailboxQuiescing, 1);
+    AgxwMailboxClose(Adapter);
     (void)InterlockedExchange(&Adapter->TdrDmaQuiesced, 0);
     AgxwNoteFirmwareDown(Adapter);
     Adapter->FirmwareState.recovery_required = 1u;
@@ -2628,7 +3214,6 @@ static NTSTATUS AgxwRestartInPlaceGpuEpoch(PAGXW_ADAPTER Adapter)
     (void)InterlockedExchange(&Adapter->CompletionPoisoned, 0);
     (void)InterlockedExchange(&Adapter->MailboxPoisoned, 0);
     (void)InterlockedExchange(&Adapter->PagingPoisoned, 0);
-    (void)InterlockedExchange(&Adapter->MailboxQuiescing, 0);
     (void)InterlockedExchange(&Adapter->TdrInPlaceRecoveryPrepared, 0);
     (void)InterlockedExchange(&Adapter->TdrInPlaceRecoveryReady, 0);
     (void)InterlockedExchange(
@@ -2638,7 +3223,7 @@ static NTSTATUS AgxwRestartInPlaceGpuEpoch(PAGXW_ADAPTER Adapter)
      * the retained queue epoch and every producer are proven live again. */
     (void)InterlockedIncrement(&Adapter->TdrInPlaceRecoverySuccesses);
     KeMemoryBarrier();
-    AgxwMailboxQueueWorker(Adapter);
+    AgxwMailboxOpen(Adapter);
     return STATUS_SUCCESS;
 }
 
@@ -2677,7 +3262,7 @@ static BOOLEAN AgxwQuiesceGpuDmaFailStop(
     (VOID)InterlockedExchange(&Adapter->PagingPoisoned, 1);
     (VOID)InterlockedExchange(&Adapter->CompletionPoisoned, 1);
     (VOID)InterlockedExchange(&Adapter->MailboxPoisoned, 1);
-    (VOID)InterlockedExchange(&Adapter->MailboxQuiescing, 1);
+    AgxwMailboxClose(Adapter);
     (VOID)InterlockedExchange(
         &Adapter->LifecycleRestartStage,
         AGXW_LIFECYCLE_RESTART_STOP_ENTRY);
@@ -2704,14 +3289,16 @@ static BOOLEAN AgxwQuiesceGpuDmaFailStop(
      * and bounded; wait only for ownership of the preallocated work item, not
      * for an unbounded executive event. */
     for (attempt = 0u; attempt < AGXW_DMA_STOP_POLL_LIMIT; attempt++) {
-        if (InterlockedCompareExchange(
-                &Adapter->MailboxWorkQueued, 0, 0) == 0) {
+        if ((InterlockedCompareExchange(
+                 &Adapter->MailboxWorkQueued, 0, 0) &
+             AGXW_MAILBOX_WORK_ACTIVE) == 0) {
             break;
         }
         KeStallExecutionProcessor(AGXW_DMA_STOP_POLL_STALL_US);
     }
-    workerIdle = InterlockedCompareExchange(
-        &Adapter->MailboxWorkQueued, 0, 0) == 0;
+    workerIdle = (InterlockedCompareExchange(
+        &Adapter->MailboxWorkQueued, 0, 0) &
+        AGXW_MAILBOX_WORK_ACTIVE) == 0;
 
     /* A prior lifecycle failure can already have established the stronger
      * PMGR-off no-DMA state. In that state the ASC registers are not a legal

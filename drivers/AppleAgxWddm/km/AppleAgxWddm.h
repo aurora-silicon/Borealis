@@ -206,6 +206,10 @@ _Static_assert(
 #define AGXW_MAILBOX_DRAIN_LIMIT 1024u
 #define AGXW_MAILBOX_RING_CAPACITY 8193u
 #define AGXW_APPLICATION_RING_CAPACITY 1025u
+#define AGXW_MAILBOX_WORK_ACTIVE   0x1L
+#define AGXW_MAILBOX_WORK_WAKE     0x2L
+#define AGXW_MAILBOX_WORK_CLOSED   0x4L
+#define AGXW_MAILBOX_WORK_WAIT_APP 0x8L
 #define AGXW_LEGACY_NOTIFICATION_CAPACITY 256u
 #define AGXW_SCHEDULER_DPC_NOTIFICATION_BUDGET 64u
 
@@ -1284,6 +1288,9 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG ApplicationRingHead;
     volatile LONG ApplicationRingTail;
     volatile LONG MailboxOverflow;
+    /* One atomic admission and ownership state. ACTIVE is the only lifetime
+     * owner; WAKE coalesces producers, CLOSED excludes teardown races, and
+     * WAIT_APP parks raw consumption behind a retained firmware doorbell. */
     volatile LONG MailboxWorkQueued;
     volatile LONG MailboxQuiescing;
     volatile LONG MailboxPoisoned;
@@ -3251,6 +3258,17 @@ typedef struct _AGXW_ADAPTER {
     struct agxw_visibility_event VidPnVisibilityEvents[
         AGXW_VISIBILITY_EVENT_RING_COUNT];
 
+    /* Append-only v119 mailbox-flow proof. Keep these below every frozen
+     * crash-decoder anchor; they observe the worker but do not control it. */
+    volatile LONG MailboxApplicationRingHighWater;
+    volatile LONG MailboxApplicationDrainCount;
+    volatile LONG MailboxApplicationDrainSuccessCount;
+    volatile LONG MailboxApplicationDrainRetryCount;
+    volatile LONG MailboxApplicationDrainFailureCount;
+    volatile LONG MailboxWorkerRerunRequestCount;
+    volatile LONG MailboxWorkerRetryParkCount;
+    volatile LONG MailboxWorkerRetryArmFailureCount;
+
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Take the firmware down and record where. Use INSTEAD OF assigning
@@ -3372,8 +3390,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsCountersEnabled(
  * -> 0x582c0 for the submit-scoped direct flush run;
  * -> 0x582d0 for the pending set-address flags and the zero-cookie refusals;
  * -> 0x582f0 for the v117 occluded-ownership census;
- * -> 0x58440 for the v118 display lifecycle census and visibility ring. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x58440u,
+ * -> 0x58440 for the v118 display lifecycle census and visibility ring;
+ * -> 0x58460 for the v119 mailbox-flow proof. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x58460u,
                 "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, CreateAllocationFailureCount) == 0x57338u,
@@ -3393,6 +3412,12 @@ _Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitRenderTdrGeneration) == 0x496e0u
                "AGXW_ADAPTER render TDR offset");
 _Static_assert(FIELD_OFFSET(AGXW_ADAPTER, CompletionPoisoned) == 0x559e8u,
                "AGXW_ADAPTER completion offset");
+_Static_assert(
+    FIELD_OFFSET(AGXW_ADAPTER, MailboxApplicationRingHighWater) == 0x58440u,
+    "AGXW_ADAPTER v119 mailbox tail offset");
+_Static_assert(
+    FIELD_OFFSET(AGXW_ADAPTER, MailboxWorkerRetryArmFailureCount) == 0x5845cu,
+    "AGXW_ADAPTER v119 mailbox tail end");
 
 #define AGXW_DEVICE_MAGIC 0x44565847u /* 'GXVD' */
 #define AGXW_CONTEXT_MAGIC 0x54584347u /* 'GCXT' */
@@ -4564,6 +4589,8 @@ NTSTATUS AgxwQueueUnmapProcessRootGenerationLocked(
 NTSTATUS AgxwSubmitCommandVirtual(
     _In_ CONST HANDLE hAdapter,
     _In_ CONST DXGKARG_SUBMITCOMMANDVIRTUAL *pSubmitCommand);
+BOOLEAN AgxwSubmitDrainGateAcquire(_Inout_ PAGXW_ADAPTER Adapter);
+VOID AgxwSubmitDrainGateRelease(_Inout_ PAGXW_ADAPTER Adapter);
 VOID AgxwSubmitFenceDependencyInitialize(_Inout_ PAGXW_ADAPTER Adapter);
 ULONG AgxwSubmitFenceDependencyPump(_Inout_ PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwSubmitFenceDependencyAbort(_Inout_ PAGXW_ADAPTER Adapter);
@@ -4600,6 +4627,8 @@ VOID AgxwCompletionInitializeDeferred(_Inout_ PAGXW_ADAPTER Adapter);
 /* PnP stop cancels both timer producers without globally flushing unrelated
  * DPCs while dxgkrnl owns its synchronization boundary. */
 BOOLEAN AgxwCompletionQuiesceDeferred(_Inout_ PAGXW_ADAPTER Adapter);
+BOOLEAN AgxwCompletionCloseDeferredForPnpSleep(
+    _Inout_ PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwCompletionCancelDeferred(_Inout_ PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwCompletionResumeDeferred(_Inout_ PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwCompletionKickFenceDependencies(
@@ -4730,6 +4759,14 @@ NTSTATUS AgxwRestartFirmwareRetained(
 BOOLEAN AgxwMailboxRingPop(_Inout_ PAGXW_ADAPTER Adapter,
                            _Out_ struct ntasi_asc_message *Message);
 VOID AgxwMailboxQueueWorker(_Inout_ PAGXW_ADAPTER Adapter);
+VOID AgxwMailboxClose(_Inout_ PAGXW_ADAPTER Adapter);
+VOID AgxwMailboxOpen(_Inout_ PAGXW_ADAPTER Adapter);
+VOID AgxwMailboxCompletionProgress(_Inout_ PAGXW_ADAPTER Adapter);
+BOOLEAN AgxwMailboxDrainAfterCompletionQuiesce(
+    _Inout_ PAGXW_ADAPTER Adapter);
+BOOLEAN AgxwMailboxAbortDrainAndClose(
+    _Inout_ PAGXW_ADAPTER Adapter);
+BOOLEAN AgxwCompletionArmMailboxRetry(_Inout_ PAGXW_ADAPTER Adapter);
 /* Read the I2A FIFO purely to deassert vector 46 when the ASC CPU is stopped.
  * Keeps the power and mapping checks; drops only the firmware-liveness one. */
 BOOLEAN AgxwMailboxReceiveForSilence(_Inout_ PAGXW_ADAPTER Adapter,

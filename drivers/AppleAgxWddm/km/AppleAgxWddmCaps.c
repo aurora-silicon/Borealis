@@ -3046,6 +3046,30 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
                 diagnostics.display_direct_v3_diagnostics,
                 &displayDiagnostics, sizeof(displayDiagnostics));
         }
+        diagnostics.mailbox_application_ring_high_water =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->MailboxApplicationRingHighWater, 0, 0);
+        diagnostics.mailbox_application_drain_count =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->MailboxApplicationDrainCount, 0, 0);
+        diagnostics.mailbox_application_drain_success_count =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->MailboxApplicationDrainSuccessCount, 0, 0);
+        diagnostics.mailbox_application_drain_retry_count =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->MailboxApplicationDrainRetryCount, 0, 0);
+        diagnostics.mailbox_application_drain_failure_count =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->MailboxApplicationDrainFailureCount, 0, 0);
+        diagnostics.mailbox_worker_rerun_request_count =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->MailboxWorkerRerunRequestCount, 0, 0);
+        diagnostics.mailbox_worker_retry_park_count =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->MailboxWorkerRetryParkCount, 0, 0);
+        diagnostics.mailbox_worker_retry_arm_failure_count =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->MailboxWorkerRetryArmFailureCount, 0, 0);
         /* v52: exact AGBP bitmap census and last CreateAllocation failure. */
         AgxwFillMemoryDiagnostics(Adapter, diagnosticsOutput);
         /* v51: adoption counters + the on-demand read of the latched

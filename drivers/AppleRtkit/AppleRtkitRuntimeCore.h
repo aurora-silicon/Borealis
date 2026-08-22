@@ -368,6 +368,10 @@ int ntasi_rtkit_runtime_service(struct ntasi_rtkit_runtime *runtime,
                                 struct ntasi_asc_message *application_message);
 
 int ntasi_rtkit_runtime_sleep(struct ntasi_rtkit_runtime *runtime);
+/* m1n1-compatible shutdown policy: consume application-endpoint messages
+ * which interleave with the AP/IOP power acknowledgements. */
+int ntasi_rtkit_runtime_sleep_drain_application(
+    struct ntasi_rtkit_runtime *runtime);
 int ntasi_rtkit_runtime_quiesce(struct ntasi_rtkit_runtime *runtime);
 void ntasi_rtkit_runtime_release_buffers(struct ntasi_rtkit_runtime *runtime);
 

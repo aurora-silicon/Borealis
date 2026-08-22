@@ -42,10 +42,10 @@ static void test_layout(void)
     check(sizeof(struct agxw_sync) == 16, "agxw_sync is 16 bytes");
     check(sizeof(struct agxw_submit_private) == 24, "submit_private is 24 bytes");
     check(sizeof(struct agxw_escape_header) == 24, "escape_header is 24 bytes");
-    check(sizeof(struct agxw_paging_diagnostics) == 11352,
-          "paging diagnostics v118 is 11352 bytes");
-    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 118,
-          "paging diagnostics version 118");
+    check(sizeof(struct agxw_paging_diagnostics) == 11384,
+          "paging diagnostics v119 is 11384 bytes");
+    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 119,
+          "paging diagnostics version 119");
     check(sizeof(struct agxw_visibility_event) == 24,
           "visibility event is 24 bytes");
     check(offsetof(struct agxw_paging_diagnostics,
@@ -91,6 +91,12 @@ static void test_layout(void)
                          ->display_direct_v3_diagnostics) ==
               11352,
           "AppleDisplay DV3D snapshot ends v118 at +11352");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   mailbox_application_ring_high_water) == 11352,
+          "mailbox flow diagnostics append v119 at +11352");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   mailbox_worker_retry_arm_failure_count) == 11380,
+          "mailbox flow diagnostics end v119 at +11384");
     check(AGXW_DISPLAY_DIRECT_V3_DIAGNOSTICS_BYTES == 488u,
           "AppleDisplay DV3D snapshot is 488 bytes");
     /* v108 appended the first-frame publication gate census. */

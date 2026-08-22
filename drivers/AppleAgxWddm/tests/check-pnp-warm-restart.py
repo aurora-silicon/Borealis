@@ -48,10 +48,11 @@ require("AgxwSleepPnpRetainedFirmware(adapter)" in stop,
         "StopDevice does not establish acknowledged RTKit sleep")
 require("AgxwQuiesceGpuDmaFailStop" not in stop,
         "PnP Stop reuses TDR's raw physical fail-stop")
-require(stop.count("AgxwCompletionQuiesceDeferred(adapter)") == 2,
+require(stop.count("AgxwCompletionQuiesceDeferred(adapter)") == 1 and
+        stop.count("AgxwCompletionCloseDeferredForPnpSleep(adapter)") == 1,
         "StopDevice leaves scheduler timer producers armed")
 require(stop.index("AgxwQuiesceDisplayFlip(adapter)") <
-        stop.rindex("AgxwCompletionQuiesceDeferred(adapter)"),
+        stop.index("AgxwCompletionCloseDeferredForPnpSleep(adapter)"),
         "StopDevice crosses epochs before final display DPC acknowledgement")
 require(stop.count("AgxwRollbackPrePhysicalStop(") == 3,
         "a pre-physical-stop refusal can reopen with completion polls canceled")
@@ -66,20 +67,23 @@ require(stop.index("AgxwSleepPnpRetainedFirmware(adapter)") <
 
 sleep = function("AgxwSleepPnpRetainedFirmware")
 for token in (
-    "ntasi_rtkit_runtime_sleep(",
+    "ntasi_rtkit_runtime_sleep_drain_application(",
     "AgxwTdrTransientOwnerMask(Adapter)",
-    "Adapter->MailboxRingHead != Adapter->MailboxRingTail",
     "Adapter->ApplicationRingHead != Adapter->ApplicationRingTail",
     "Adapter->MailboxReplayActive",
+    "!Adapter->MailboxReplayConsumed",
+    "&Adapter->MailboxPoisoned, 0, 0",
     "AgxwCompletionAbandonAfterDmaStopLocked(Adapter, FALSE)",
     "&Adapter->TdrDmaQuiesced, 1",
     "Adapter->FirmwareState.recovery_required = 1u",
 ):
     require(token in sleep, f"retained sleep omits {token}")
-require(sleep.index("ntasi_rtkit_runtime_sleep(") <
+require(sleep.index("ntasi_rtkit_runtime_sleep_drain_application(") <
         sleep.index("&Adapter->TdrDmaQuiesced, 1") <
         sleep.index("AgxwCompletionAbandonAfterDmaStopLocked"),
         "PnP publishes no-DMA before firmware ACK or retires work before STOP")
+require("Adapter->MailboxRingHead != Adapter->MailboxRingTail" not in sleep,
+        "retained sleep rejects raw FIFO entries owned by synchronous RTKit")
 for forbidden in (
     "AgxwQuiesceGpuDmaFailStop",
     "ntasi_rtkit_runtime_quiesce",
@@ -136,7 +140,7 @@ for poison in (
 require(start.index("AgxwEnableQueueBackend(adapter)") <
         start.index("AgxwStartDisplayFlip(adapter)") <
         start.index("CompletionPoisoned, 0") <
-        start.index("MailboxQuiescing, 0"),
+        start.index("AgxwMailboxOpen(adapter)"),
         "fresh Start opens producers before queue/display readiness")
 
 abandon = function("AgxwCompletionAbandonAfterDmaStopLocked", COMPLETION)
@@ -261,6 +265,7 @@ for token in (
 # zero in-flight count before either one can touch display/firmware state.
 drain = function("AgxwCloseAndDrainSubmissions")
 for token in (
+    "AGXW_LIFECYCLE_STOP_FAILED_CLOSED",
     "SubmitStopping, 1",
     "SubmitInFlight, 0, 0",
     "SubmitDrainRemaining, remaining",
@@ -269,10 +274,18 @@ for token in (
     "return STATUS_DEVICE_BUSY",
 ):
     require(token in drain, f"submit rundown omits {token}")
-require(drain.index("if (remaining != 0)") <
-        drain.index("SubmitStopping, 0") <
-        drain.index("return STATUS_DEVICE_BUSY"),
-        "timed-out submit rundown continues teardown or stays spuriously closed")
+remaining_failure = drain[
+    drain.index("if (remaining != 0)"):
+    drain.index("AgxwSubmitFenceDependencyAbort(Adapter)")
+]
+dependency_failure = drain[
+    drain.index("if (!AgxwSubmitFenceDependencyAbort(Adapter))"):
+]
+for block in (remaining_failure, dependency_failure):
+    require(block.index("if (!failClosedRetry)") <
+            block.index("SubmitStopping, 0") <
+            block.index("return STATUS_DEVICE_BUSY"),
+            "submit rundown reopens a terminal epoch or tears down while busy")
 
 stop_ddi = function("AgxwStopDevice")
 require(stop_ddi.index("AgxwCloseAndDrainSubmissions(adapter)") <

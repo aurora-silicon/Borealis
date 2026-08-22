@@ -4794,7 +4794,8 @@ unlock:
     return status;
 }
 
-static BOOLEAN AgxwSubmitDrainGateAcquire(PAGXW_ADAPTER Adapter)
+_Use_decl_annotations_
+BOOLEAN AgxwSubmitDrainGateAcquire(PAGXW_ADAPTER Adapter)
 {
     if (Adapter == NULL || InterlockedCompareExchange(
             &Adapter->SubmitStopping, 0, 0) != 0)
@@ -4809,7 +4810,8 @@ static BOOLEAN AgxwSubmitDrainGateAcquire(PAGXW_ADAPTER Adapter)
     return TRUE;
 }
 
-static VOID AgxwSubmitDrainGateRelease(PAGXW_ADAPTER Adapter)
+_Use_decl_annotations_
+VOID AgxwSubmitDrainGateRelease(PAGXW_ADAPTER Adapter)
 {
     if (Adapter != NULL)
         (void)InterlockedDecrement(&Adapter->SubmitInFlight);

@@ -728,11 +728,11 @@ for token in (
     require(f"diagnostics.{token}" in CAPS,
             f"QueryAdapterInfo does not export {token}")
     checks += 2
-require("#define AGXW_PAGING_DIAGNOSTICS_VERSION 118u" in CONTRACT and
-        "sizeof(struct agxw_paging_diagnostics) == 11352" in CONTRACT,
+require("#define AGXW_PAGING_DIAGNOSTICS_VERSION 119u" in CONTRACT and
+        "sizeof(struct agxw_paging_diagnostics) == 11384" in CONTRACT,
         "direct-scanout bridge diagnostics do not match the current ABI")
 checks += 1
-require("sizeof(AGXW_ADAPTER) == 0x58440u" in HEADER,
+require("sizeof(AGXW_ADAPTER) == 0x58460u" in HEADER,
         "display lifecycle fields are not covered by the adapter size anchor")
 checks += 1
 require("AGXW_DISPLAY_DIRECT_V3_DIAGNOSTICS_BYTES 488u" in CONTRACT and

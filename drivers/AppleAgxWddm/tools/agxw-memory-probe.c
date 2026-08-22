@@ -2203,6 +2203,18 @@ paging_diagnostics:
                diagnostics.completion_drain_not_ready_count,
                diagnostics.completion_drain_not_ready_streak,
                (uint32_t)diagnostics.mailbox_drain_fail_status);
+        printf("MAILBOX_FLOW app_high_water=%" PRIu32
+               " drains=%" PRIu32 "/%" PRIu32 "/%" PRIu32 "/%" PRIu32
+               " worker_wake=%" PRIu32 " retry_park=%" PRIu32
+               " retry_arm_fail=%" PRIu32 "\n",
+               diagnostics.mailbox_application_ring_high_water,
+               diagnostics.mailbox_application_drain_count,
+               diagnostics.mailbox_application_drain_success_count,
+               diagnostics.mailbox_application_drain_retry_count,
+               diagnostics.mailbox_application_drain_failure_count,
+               diagnostics.mailbox_worker_rerun_request_count,
+               diagnostics.mailbox_worker_retry_park_count,
+               diagnostics.mailbox_worker_retry_arm_failure_count);
         printf("CREATE_ALLOC_ENTRY_REASON 0x%02" PRIx32
                " (1=null_args 2=stopping 4=not_started 8=no_hardware"
                " 16=no_firmware 32=no_uat 64=no_pool 128=bad_flags)\n",

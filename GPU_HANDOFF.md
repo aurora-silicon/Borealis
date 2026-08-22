@@ -1,4 +1,4 @@
-# GPU handoff - AppleAgxWddm, as of 0.1.783 (2026-08-22)
+# GPU handoff - AppleAgxWddm, as of 0.1.784 (2026-08-22)
 
 Target: J414s (M2 Pro MacBook Pro), profile `internal-storage`, driver
 `AppleAgxWddm` on `ACPI\NTAS0024`. Unified GPU + display miniport, WDDM 2.1.
@@ -6,6 +6,103 @@ Target: J414s (M2 Pro MacBook Pro), profile `internal-storage`, driver
 Everything below is measured on hardware unless it says otherwise. Tick values
 are the ARM generic timer at **24 MHz**, so 1 tick = 41.67 ns. Every number in
 this file has been converted for you.
+
+### Current operator state: 0.1.784 mailbox fix is hardware-tested
+
+0.1.784 is installed on the target. The package is built, signed, locally
+verified, and accepted for its mailbox fix. The KMD SHA-256 is
+`91799DA9569F8FC388462D169E49A822D9DE25F773E04605E97528DFDBAB9AE1`.
+Diagnostics are v119 and 11384 bytes. Triton, DXVK D3D11/DXGI, Honeykrisp,
+the Vulkan ICD, and its JSON remain byte-for-byte identical to the preserved
+0.1.778 userspace package.
+
+The isolated change replaces the overflowing secondary application mailbox
+queue with a lossless fixed-point drain. One atomic state word now owns mailbox
+admission, active drain ownership, wakeups, closure, and a retained application
+head. The worker services the application ring before consuming more raw
+messages, closes the lost-wake window, and retains ownership across a bounded
+retry if the timer cannot be armed. The same ownership rules now cover
+preemption, legacy scheduling, PnP quiesce, and RTKit power-state replies.
+Asahi's continuous receive-channel drain is the reference behavior.
+
+The first GPU-enabled cold boot reached the desktop normally. Its clean
+baseline reported:
+
+- driver 0.1.784.0 at 3024x1964;
+- live DWM and Explorer;
+- paging fallback capacity 41084, in use 4836, high-water 4892, exhaustion 0;
+- direct scanout mode 2 with four mappings;
+- presents 68/68, 68 completions, 68 completed, no uncertain or abandoned
+  present;
+- submit generation 303 and 303 successful completion notifications;
+- no mailbox poison, GPU fault, or visible corruption in that baseline.
+
+The second GPU-enabled cold boot ran 30 Start cycles, 30 Search cycles, and 30
+Control Center cycles. Across those 90 cycles:
+
+- all 156 new presents completed and retired;
+- all 1,555 new GPU submissions completed;
+- the mailbox handled 45,783 drain attempts at application-ring high-water 1,
+  with zero hard drain failure or retry-arm failure;
+- mailbox overflow, mailbox poison, TDR attempts, GPU fault reports, compositor
+  faults, and new dumps remained zero;
+- DWM stayed responsive in the same process for the full test.
+
+The local WDDM suite also passed, including 329 contract checks, 653 completion
+checks, 363 hardware-backend checks, lifecycle tests, and TDR gates. The RTKit
+mailbox and runtime suites passed. This proves that 0.1.783's boot-time
+application-ring overflow is fixed under the shell workloads that previously
+triggered failure.
+
+It does not claim that desktop performance is fixed. The same run measured
+only 1.20 to 2.27 completed presents per second. A clean baseline averaged
+16.93 ms per GPU submit, including 9.83 ms of read flushing. The Start and
+Control Center windows also copied 0.86 GB and 0.71 GB through shadow backing
+in 30 seconds. Those numbers set the baseline for the memory work below.
+
+#### Invalid hang: debugger break-in, not driver evidence
+
+After the valid baseline, the host ran one `gpu-triage.sh` baseline, three
+`agx-probe.sh --paging-diagnostics` captures, one compositor-health check, and
+one final fast triage. No UI workload, registry change, redeploy, or reboot was
+requested by those commands. SSH was already unavailable when the final fast
+triage began.
+
+The subsequent attempt to preserve the state with `abg hv state --all
+--symbols` entered the m1n1 hypervisor shell and stalled inside
+`win_cpu_states` while switching through all guest CPUs. A second state request
+queued behind the first. The capture clients timed out, but the in-process
+operation kept the guest paused and monopolized the hypervisor command loop, so
+even `abg hv continue` could not run. The resulting persistent on-screen hang
+was caused by the debugger break-in path and is invalid as GPU-driver evidence.
+
+The deadlocked launcher was terminated by its exact process group and the same
+sealed `internal-storage --gpu-initdata` artifacts were cold-booted again. That
+boot reached Windows and SSH readiness. No post-boot probe or workload was run
+because the user stopped the test. Do not use `abg hv state` again until its
+active-operation timeout can cancel or unwind an in-progress all-CPU capture.
+Normal SSH/serial telemetry must not enter the hypervisor shell.
+
+#### Exact next work
+
+Continue from the tested 0.1.784 baseline without debugger break-ins. The next
+version is observation-only. It must count repeated unchanged read ranges,
+range and page reuse, backing leases, shadow bytes, map and unmap work, and the
+time spent in each submit phase under the same bounded shell workloads. Change
+one proven bottleneck per later version and ship a counter that proves the
+changed path executed. Compare the current design with `../GPU_MEM_PLAN.md` and
+Asahi's BO and VM lifecycle before deciding whether to repair or replace it. Do
+not combine memory work with display policy, 120 Hz, brightness, VRR, HDR,
+capability advertising, or WDDM-version changes.
+
+Two static follow-ups remain outside this hardware iteration. The powered-off
+completion-abandon path must not read ASC `CPU_CONTROL` after both PMGR domains
+are off, and the lifecycle test must stop endorsing a return from
+`STOP_FAILED_CLOSED` to `LIVE` after retry failure. Full TDR restart remains a
+separate unproved iteration.
+
+The worktree also contains unrelated user changes under `drivers/AppleSdHost`.
+Do not stage, modify, or discard them. A safety stash exists as `stash@{0}`.
 
 ### 0.1.783 hardware result: DCP ownership clean, GPU boot rejected
 

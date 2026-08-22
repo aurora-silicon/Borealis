@@ -928,18 +928,18 @@ static int32_t AgxwFirmwareQuiesceRtkit(void *Context)
     if (adapter == NULL || !adapter->RtkitInitialized) {
         return (int32_t)STATUS_INVALID_DEVICE_STATE;
     }
-    (VOID)InterlockedExchange(&adapter->MailboxQuiescing, 1);
+    AgxwMailboxClose(adapter);
     for (attempt = 0; attempt < 2000u; attempt++) {
-        if (InterlockedCompareExchange(
-                &adapter->MailboxWorkQueued, 0, 0) == 0) {
+        if ((InterlockedCompareExchange(
+                 &adapter->MailboxWorkQueued, 0, 0) &
+             AGXW_MAILBOX_WORK_ACTIVE) == 0) {
             break;
         }
         KeStallExecutionProcessor(50u);
     }
-    if (InterlockedCompareExchange(
-            &adapter->MailboxWorkQueued, 0, 0) != 0) {
-        (VOID)InterlockedExchange(&adapter->MailboxQuiescing, 0);
-        AgxwMailboxQueueWorker(adapter);
+    if ((InterlockedCompareExchange(
+             &adapter->MailboxWorkQueued, 0, 0) &
+         AGXW_MAILBOX_WORK_ACTIVE) != 0) {
         return (int32_t)STATUS_IO_TIMEOUT;
     }
     if (!adapter->RtkitTransportState.rtkit.booted) {
@@ -950,15 +950,10 @@ static int32_t AgxwFirmwareQuiesceRtkit(void *Context)
         if (adapter->AscCpuStarted) {
             ntasi_asc_cpu_stop(&adapter->AscTransport);
             if (ntasi_asc_cpu_running(&adapter->AscTransport)) {
-                (VOID)InterlockedExchange(
-                    &adapter->MailboxQuiescing, 0);
-                AgxwMailboxQueueWorker(adapter);
                 return (int32_t)STATUS_DEVICE_HARDWARE_ERROR;
             }
             adapter->AscCpuStarted = FALSE;
         } else if (ntasi_asc_cpu_running(&adapter->AscTransport)) {
-            (VOID)InterlockedExchange(&adapter->MailboxQuiescing, 0);
-            AgxwMailboxQueueWorker(adapter);
             return (int32_t)STATUS_DEVICE_HARDWARE_ERROR;
         }
         (VOID)ntasi_agx_rtkit_transport_mark_firmware_quiesced(
@@ -983,9 +978,6 @@ static int32_t AgxwFirmwareQuiesceRtkit(void *Context)
         (VOID)InterlockedExchange(&adapter->MailboxRingTail, 0);
         (VOID)InterlockedExchange(&adapter->ApplicationRingHead, 0);
         (VOID)InterlockedExchange(&adapter->ApplicationRingTail, 0);
-    } else {
-        (VOID)InterlockedExchange(&adapter->MailboxQuiescing, 0);
-        AgxwMailboxQueueWorker(adapter);
     }
     return AgxwFirmwareRtkitStatus(result);
 }
@@ -1167,7 +1159,6 @@ int32_t AgxwAcquireFirmwareHandoff(void *Context)
         !adapter->HandoffValidated || adapter->FirmwareBooted) {
         return (int32_t)STATUS_INVALID_DEVICE_STATE;
     }
-    (VOID)InterlockedExchange(&adapter->MailboxQuiescing, 0);
     (VOID)InterlockedExchange(&adapter->MailboxPoisoned, 0);
     (VOID)InterlockedExchange(&adapter->MailboxOverflow, 0);
     result = agxw_firmware_start(
@@ -1175,7 +1166,6 @@ int32_t AgxwAcquireFirmwareHandoff(void *Context)
     if (result == AGXW_FIRMWARE_OK) {
         adapter->InitData = &adapter->InitdataPlan;
         adapter->FirmwareBooted = TRUE;
-        AgxwMailboxQueueWorker(adapter);
         return 0;
     }
     AgxwMailboxQueueWorker(adapter);
@@ -1242,7 +1232,6 @@ NTSTATUS AgxwRestartFirmwareRetained(PAGXW_ADAPTER Adapter)
     if (result == AGXW_FIRMWARE_OK) {
         Adapter->InitData = &Adapter->InitdataPlan;
         Adapter->FirmwareBooted = TRUE;
-        AgxwMailboxQueueWorker(Adapter);
         return STATUS_SUCCESS;
     }
     AgxwNoteFirmwareDown(Adapter);

@@ -88,7 +88,7 @@ for token in (
     "PagingPoisoned",
     "CompletionPoisoned",
     "MailboxPoisoned",
-    "MailboxQuiescing",
+    "AgxwMailboxClose(Adapter)",
     "AgxwNoteFirmwareDown(Adapter)",
     "AgxwTdrTransientOwnersIdle",
 ):
@@ -203,7 +203,7 @@ require(
     inplace_restart.index("AgxwQueuePublishInPlaceFirmwareEpochLocked")
     < inplace_restart.index("FirmwareBooted = TRUE")
     < inplace_restart.index("CompletionPoisoned, 0")
-    < inplace_restart.index("MailboxQuiescing, 0"),
+    < inplace_restart.index("AgxwMailboxOpen(Adapter)"),
     "Restart publishes producer liveness before total retained-epoch proof",
 )
 require(
@@ -227,8 +227,8 @@ require(
 )
 
 require(
-    "#define AGXW_PAGING_DIAGNOSTICS_VERSION 118u" in CONTRACT
-    and "sizeof(struct agxw_paging_diagnostics) == 11352" in CONTRACT
+    "#define AGXW_PAGING_DIAGNOSTICS_VERSION 119u" in CONTRACT
+    and "sizeof(struct agxw_paging_diagnostics) == 11384" in CONTRACT
     and CONTRACT.index("render_barrier_destination_barrier_stamp")
         < CONTRACT.index("tdr_recovery_attempts")
         < CONTRACT.index("tdr_recovery_restart_status")

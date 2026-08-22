@@ -384,6 +384,41 @@ static void test_boot_service_and_sleep(void)
           "shared system buffers released and cleared");
 }
 
+static void test_sleep_drains_interleaved_application_messages(void)
+{
+    struct fake_runtime fake;
+    struct ntasi_asc_transport asc;
+    struct ntasi_rtkit_runtime runtime;
+
+    memset(&fake, 0, sizeof(fake));
+    prepare_successful_boot(&fake);
+    check(ntasi_asc_init(&asc, &g_asc_ops, &fake, 8) == 0,
+          "sleep-app ASC init");
+    check(ntasi_rtkit_runtime_init(
+              &runtime, &asc, &g_runtime_ops, &fake, 16) == 0,
+          "sleep-app runtime init");
+    check(ntasi_rtkit_runtime_boot(&runtime) == 0,
+          "sleep-app boot succeeds");
+
+    /* m1n1's shutdown loop consumes non-system traffic while it waits for
+     * each power acknowledgement. A final AGX RX doorbell is therefore not a
+     * protocol error and cannot prevent the no-DMA boundary. */
+    enqueue(&fake, NTASI_RTKIT_SYSTEM_ENDPOINT_LIMIT,
+            UINT64_C(0x4200000000000001));
+    enqueue(&fake, NTASI_RTKIT_EP_MGMT,
+            power(0x0b, NTASI_RTKIT_POWER_QUIESCED));
+    enqueue(&fake, NTASI_RTKIT_SYSTEM_ENDPOINT_LIMIT + 1u,
+            UINT64_C(0x4200000000000002));
+    enqueue(&fake, NTASI_RTKIT_EP_MGMT,
+            power(7, NTASI_RTKIT_POWER_SLEEP));
+    check(ntasi_rtkit_runtime_sleep_drain_application(&runtime) == 0,
+          "sleep consumes APP traffic interleaved with both power ACKs");
+    check(fake.incoming_head == fake.incoming_count,
+          "sleep consumes every interleaved application message and ACK");
+    check(!runtime.booted && !ntasi_asc_cpu_running(&asc),
+          "interleaved APP traffic cannot prevent the verified ASC stop");
+}
+
 static void test_fail_closed_paths(void)
 {
     struct fake_runtime fake;
@@ -984,6 +1019,7 @@ int main(void)
     test_the_first_management_message_is_byte_exact();
     test_the_boot_mode_selects_the_reference_shape();
     test_boot_service_and_sleep();
+    test_sleep_drains_interleaved_application_messages();
     test_the_release_shape_is_selectable_and_recorded();
     test_boot_step_trace_separates_the_timeout_sites();
     test_missing_ap_power_ack_is_reported_not_fatal();

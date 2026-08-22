@@ -546,9 +546,10 @@ require(
     "adapter->Stopping || adapter->PnpRetainedStop ||" in dpc
     and "!adapter->Started" in dpc
     and dpc.index("AppleDisplayLibraryDpcRoutine(&adapter->Display)")
+        < dpc.index("AgxwMailboxQueueWorker(adapter)")
         < dpc.index("if (!stopping)")
-        < dpc.index("AgxwMailboxQueueWorker(adapter)"),
-    "display DPC rundown is gated with GPU producers during StopDevice",
+        < dpc.index("AgxwQueueDisplayFlipWorker(adapter)"),
+    "StopDevice suppresses the mailbox drain before CLOSED or admits flips",
 )
 require(
     "if (residual_generation)" in dpc
@@ -639,9 +640,15 @@ require(
     and "AgxwCompletionNotePagingActivity(adapter);" in PAGING,
     "later CPU paging operations do not extend the retained terminal quiet interval",
 )
+timer_callback_start = deferred.rindex(
+    "static VOID AgxwCompletionDeferredTimer("
+)
 timer_callback = deferred[
-    deferred.rindex("static VOID AgxwCompletionDeferredTimer(") :
-    deferred.index("VOID AgxwCompletionInitializeDeferred(")
+    timer_callback_start :
+    deferred.index(
+        "static VOID AgxwCompletionHardwarePollTimer(",
+        timer_callback_start,
+    )
 ]
 require(
     timer_callback.index("SchedulerCompletionTimerArmed, 0")
@@ -737,12 +744,16 @@ require(
     preempt_entry.index("AgxwPreemptNotificationEnqueue(")
         < preempt_entry.index("AgxwPreemptNotificationTryDdi(")
         < preempt_entry.index("AgxwPreemptNotificationPopExact(")
-    and "PreemptNotificationDrainOwner" in preempt_entry
+    and preempt_entry.index("AgxwSubmitDrainGateAcquire(adapter)")
+        < preempt_entry.index("PreemptCommandCount")
+    and "&drain_owned" in preempt_entry
+    and preempt_entry.count("AgxwSubmitDrainGateRelease(adapter)") == 3
     and "AgxwPreemptCanAcknowledge(adapter)" in preempt_entry
     and "AgxwCompletionQueueDpc(adapter)" in preempt_entry
     and "AgxwCompletionArmDeferred(adapter)" in preempt_entry
+    and preempt_entry.index("AgxwPreemptDrainRelease(adapter)")
+        < preempt_entry.rindex("AgxwSubmitDrainGateRelease(adapter)")
     and "PreemptImmediateCanAcknowledge" in preempt_entry
-    and "PreemptImmediateDrainBusy" in preempt_entry
     and "PreemptImmediatePopFailures" in preempt_entry,
     "preempt DDI can reorder, duplicate, or strand a synchronized terminal",
 )
@@ -795,10 +806,15 @@ require(
 )
 require(
     "AgxwLegacyNotificationRetainPagingOwned(" in abandon
-    and abandon.index("LegacySchedulerDrainOwner, 1, 0")
+    and abandon.index("AgxwLegacyDrainAcquireOrWake(Adapter)")
         < abandon.index("AgxwLegacyNotificationRetainPagingOwned(")
-    and "RtlZeroMemory(\n            Adapter->LegacySchedulerNotifications" not in abandon
-    and "AgxwCompletionArmDeferred(Adapter)" in abandon,
+    and abandon.index("if (RetainPagingTerminals)")
+        < abandon.index("AgxwLegacyNotificationRetainPagingOwned(")
+        < abandon.index("} else {")
+        < abandon.index(
+            "RtlZeroMemory(\n                Adapter->LegacySchedulerNotifications")
+    and abandon.index("AgxwCompletionArmDeferred(Adapter)")
+        < abandon.rindex("AgxwLegacyDrainRelease(Adapter)"),
     "TDR abandonment can erase or race a reset-recovery paging terminal",
 )
 require(
@@ -850,19 +866,54 @@ preempt_retry = COMPLETION[
     COMPLETION.index("BOOLEAN AgxwCompletionRetryPreemptNotification(") :
     COMPLETION.index("NTSTATUS AgxwCompletionAbandonAfterDmaStopLocked(")
 ]
-for retry, label in ((legacy_retry, "legacy"),
-                     (preempt_retry, "preempt")):
+for retry, label, release in (
+    (legacy_retry, "legacy", "AgxwLegacyDrainRelease(Adapter)"),
+    (preempt_retry, "preempt", "AgxwPreemptDrainRelease(Adapter)"),
+):
     require(
         "KeGetCurrentIrql() != PASSIVE_LEVEL" in retry
         and "completed < AGXW_SCHEDULER_DPC_NOTIFICATION_BUDGET" in retry
         and "completed++" in retry
-        and "if (completed != 0u" in retry
-        and retry.index("DrainOwner, 0")
-            < retry.index("completed < AGXW_SCHEDULER_DPC_NOTIFICATION_BUDGET",
-                          retry.index("DrainOwner, 0"))
-            < retry.index("goto drain_owned;")
+        and "if (notified)" in retry
+        and retry.index("AgxwCompletionQueueDpc(Adapter)")
+            < retry.rindex(release)
+        and retry.index("AgxwCompletionArmDeferred(Adapter)")
+            < retry.rindex(release)
         and "return pending;" in retry,
         f"{label} scheduler drain is not PASSIVE-only and progress-bounded",
+    )
+
+# Both scheduler FIFOs use one atomic ACTIVE/WAKE word. A producer which beats
+# ACTIVE->0 forces a rerun; a producer which loses that race acquires ACTIVE and
+# owns its own timer publication. A timer spent while ACTIVE also leaves WAKE.
+ACTIVE = 1
+WAKE = 2
+
+
+def acquire_or_wake(state: int) -> tuple[int, bool]:
+    if state & ACTIVE:
+        return state | WAKE, False
+    return ACTIVE, True
+
+
+state, owned = acquire_or_wake(ACTIVE)  # producer before release
+require(state == ACTIVE | WAKE and not owned,
+        "scheduler producer did not transfer a durable rerun")
+state &= ~WAKE                         # owner consumes rerun and re-arms
+require(state == ACTIVE,
+        "scheduler owner dropped ACTIVE while consuming rerun")
+state = 0                              # final ACTIVE->0
+state, owned = acquire_or_wake(state)  # producer after release
+require(state == ACTIVE and owned,
+        "post-release scheduler producer did not acquire publication")
+
+for prefix in ("Legacy", "Preempt"):
+    require(
+        f"#define AGXW_{prefix.upper()}_DRAIN_ACTIVE 0x1L" in COMPLETION
+        and f"#define AGXW_{prefix.upper()}_DRAIN_WAKE 0x2L" in COMPLETION
+        and f"Agxw{prefix}DrainAcquireOrWake" in COMPLETION
+        and f"Agxw{prefix}DrainRelease" in COMPLETION,
+        f"{prefix.lower()} drain lacks atomic ACTIVE/WAKE handoff",
     )
 
 # Continuous refill cannot extend one retry invocation past the fixed budget;

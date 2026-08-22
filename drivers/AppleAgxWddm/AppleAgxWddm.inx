@@ -1966,6 +1966,26 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
+; 0.1.784 fixes the GPU mailbox overflow isolated by 0.1.783. The worker now
+; drains each retained application doorbell before consuming the next raw
+; RTKit message, matching Asahi's per-doorbell channel service order. A
+; STATUS_RETRY retains both FIFO heads and parks until the existing 2 ms
+; completion poll observes progress. One atomic active/wake/closed/wait state
+; makes worker admission contend with teardown and makes the final ACTIVE
+; release lossless. Stop transfers a canceled timer retry back to ACTIVE and
+; proves both software rings idle before crossing the display boundary; DPC
+; draining continues until CLOSED. CLOSED/quiescing also terminates the shared
+; 2 ms poll instead of permitting an empty 500 Hz TDR timer loop. Diagnostics
+; v119 record application-ring high water, drain outcomes, wake requests,
+; delayed retry parks and retry-arm failures.
+; Queue sizes, transport protocol, display ownership, memory policy, timeout
+; policy and userspace remain unchanged.
+; Hardware result: accepted on J414s. One GPU-enabled cold boot reached the
+; desktop, then 30 Start, 30 Search and 30 Control Center cycles completed with
+; 156/156 presents retired and 1,555 GPU submissions completed. The mailbox
+; drained 45,783 application attempts at high-water 1 with zero hard drain
+; failure, retry-arm failure, overflow or poison. TDRs, GPU fault reports, DWM
+; faults and new dumps all remained zero; DWM kept the same PID throughout.
 ; 0.1.783 fixes the asynchronous DCP ownership race measured by 0.1.782.
 ; One serialized transaction owner now holds the shared A407/A408 command
 ; context, queues primary scanout updates in FIFO order, and coalesces cursor
@@ -3223,7 +3243,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/22/2026,0.1.783.0
+DriverVer   = 08/22/2026,0.1.784.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
