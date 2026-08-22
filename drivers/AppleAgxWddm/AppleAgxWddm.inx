@@ -1966,6 +1966,29 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
+; 0.1.735 stops refusing allocations while firmware is already running, which
+; is what pushed the compositor onto the CDD blt fallback and kept it there.
+;
+; StartDevice completed every hardware stage through FIRMWARE_HANDOFF, then ran
+; the display start, and only AFTER that set HardwarePrepared/FirmwareBooted.
+; For the whole of that window the adapter reported "no firmware" while
+; firmware was factually up, and DxgkDdiCreateAllocation refuses outright in
+; that state.
+;
+; CreateAllocation is not retried, so a refusal is permanent for that surface.
+; The flip-model primaries DXGI creates in this window are simply lost, and the
+; compositor falls back to blt for the life of the session. Measured on
+; 0.1.734: CREATE_ALLOCATION_FAILURE count=8 stage=ENTRY
+; status=STATUS_INVALID_PARAMETER, entry reason 0x10 with ONLY the no-firmware
+; bit set -- Started, HardwarePrepared, UAT and the backing pool were all ready
+; -- followed by CREATE_SCANOUT shareable=0 candidate=0 primary=0 and
+; FLIP_PRESENT entry=0 for the whole boot while DWM ran and presented nothing.
+;
+; Readiness is published the moment it becomes true, before the display start,
+; and retracted on rollback. Nothing is weakened: the gate still refuses
+; caps-probe and disabled adapters, which genuinely never boot firmware. It
+; just stops lying about a FULL adapter whose firmware is already alive.
+;
 ; 0.1.734 makes the DCP interrupt the primary wake for the dcpep pump instead
 ; of a decoration on a 100 us poll.
 ;
@@ -2149,7 +2172,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/21/2026,0.1.734.0
+DriverVer   = 08/21/2026,0.1.735.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

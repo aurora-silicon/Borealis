@@ -453,6 +453,12 @@ static NTSTATUS AgxwRollbackFailedFullStart(
         return STATUS_INVALID_PARAMETER;
     Adapter->Started = FALSE;
     Adapter->Stopping = TRUE;
+    /* Readiness is published before the display start now, so a rollback
+     * has to retract it here. Started/Stopping alone would already close
+     * every gate, but leaving these set would make the adapter describe
+     * firmware it is in the middle of tearing down. */
+    Adapter->HardwarePrepared = FALSE;
+    Adapter->FirmwareBooted = FALSE;
     (VOID)InterlockedExchange(&Adapter->PagingPoisoned, 1);
     (VOID)InterlockedExchange(&Adapter->CompletionPoisoned, 1);
     (VOID)InterlockedExchange(&Adapter->MailboxPoisoned, 1);
@@ -1167,6 +1173,32 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
             return startStatus;
         }
 
+        /* Publish hardware/firmware readiness HERE, the moment it becomes
+         * true, not after the display half has also started.
+         *
+         * The hardware start above completed every stage through
+         * FIRMWARE_HANDOFF, so firmware is running by this line. Setting the
+         * flag only after AppleDisplayLibraryStartDevice left a window in
+         * which the adapter reported "no firmware" while firmware was up, and
+         * DxgkDdiCreateAllocation refuses outright in that state.
+         *
+         * That is not a cosmetic ordering bug. CreateAllocation is not
+         * retried: a refusal is permanent for that surface, so the flip-model
+         * primaries DXGI creates in this window are lost and the compositor
+         * falls back to the CDD blt path for the life of the session.
+         * Measured on 0.1.734: CREATE_ALLOCATION_FAILURE count=8, stage=ENTRY,
+         * status=STATUS_INVALID_PARAMETER, entry reason 0x10 with ONLY the
+         * no-firmware bit set (Started, HardwarePrepared, UAT and the backing
+         * pool were all ready), then CREATE_SCANOUT shareable=0 candidate=0
+         * primary=0 and FLIP_PRESENT entry=0 for the rest of the boot while
+         * DWM ran and presented nothing.
+         *
+         * Nothing is weakened. The gate still refuses caps-probe and disabled
+         * adapters, which genuinely never boot firmware; it just stops lying
+         * about a FULL adapter whose firmware is already alive. */
+        adapter->HardwarePrepared = TRUE;
+        adapter->FirmwareBooted = TRUE;
+
         /* A render-only AGX FDO plus a separate KMDOD was proven unusable:
          * LogonUI selected AGX while DWM remained on WARP.  FULL mode is now
          * one adapter.  The same translated resource transaction must carry
@@ -1246,6 +1278,9 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
             return startStatus;
         }
 
+        /* Already published before the display start, deliberately. Kept as
+         * an idempotent restatement so the successful-start path still reads
+         * as a complete statement of the adapter's terminal state. */
         adapter->HardwarePrepared = TRUE;
         adapter->FirmwareBooted = TRUE;
         adapter->DisplayStarted = TRUE;
