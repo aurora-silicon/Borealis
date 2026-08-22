@@ -1966,6 +1966,52 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
+; 0.1.755 stops blanking the panel on StopDevice, and records the complete
+; anatomy of a present's 40 ms.
+;
+; THE PRESENT, measured over 242 presents on 0.1.754:
+;     lock acquire     0.145 ms
+;     swap_start       9.389 ms
+;     swap_submit     15.202 ms
+;     await D589      15.442 ms
+;     drain            0.011 ms
+;     PresentScanout  40.190 ms   -> a 25 fps ceiling
+; The mutex and the drain are noise; it is three serialised waits of about one
+; 16.7 ms frame each. swap_start waits for DCP to be ready to accept a swap,
+; which it is not while the previous frame is still scanning; swap_submit's ACK
+; is vblank aligned; and AppleDisplayAwaitPollingSwap then polls at 100 us until
+; D589 says the panel has actually scanned the frame out. That last wait is
+; physically real -- it IS the scanout -- which is exactly why it must not be
+; done with the present BLOCKED. Nothing overlaps, so the pipeline is one frame
+; deep and every frame costs two and a half.
+;
+; The fix is to return after A408 and complete the flip when D589 arrives. The
+; miniport already models submit-then-complete: presents and completions are
+; separate counters, DisplayPendingPresent guards exactly one outstanding, and
+; a present completion callback is registered. What is missing is a poller --
+; AppleDisplayProbeSwapCompletion runs once at StartDevice, and the DCP
+; interrupt never delivers (msg1=0 across 141,771 interrupts), so today the
+; await loop IS the only thing driving D589. That needs a dedicated self-paced
+; worker, not the vsync tick: queueing from the vsync tick at 60 Hz in front of
+; a lock held for 40 ms starved the critical work queue and hung the machine
+; twice on 0.1.747. It is its own change.
+;
+; SEPARATELY, and shipped here: StopDevice no longer blacks the panel. On a
+; normal PC a stopping display miniport hands the head to Basic Display, which
+; keeps drawing. Nothing does that here -- this is a unified GPU-and-display
+; miniport on ACPI\NTAS0024, and when it stops no other driver is bound to that
+; node. Blanking the inherited framebuffer therefore does not hand the screen
+; over, it destroys it, and the panel stays black until something re-starts the
+; devnode. The inherited surface is already restored for handoff immediately
+; above, so leaving it lit means firmware keeps scanning the last composed
+; frame. A stale frame beats no frame.
+;
+; The deploy script also now guarantees the devnode comes up ENABLED, verifying
+; the ConfigFlags readback rather than trusting the write. The clear used to
+; live in reboot-into.sh after the shutdown, behind an ssh probe that fails once
+; the guest is down, so it silently never ran and three boots this session came
+; up with the GPU disabled and a black panel.
+;
 ; 0.1.754 actually PUBLISHES the lock and drain timings 0.1.753 collected.
 ;
 ; 0.1.753 added the counters and the extern declarations but never carried them
@@ -2514,7 +2560,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/21/2026,0.1.754.0
+DriverVer   = 08/21/2026,0.1.755.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

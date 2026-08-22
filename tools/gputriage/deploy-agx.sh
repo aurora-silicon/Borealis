@@ -222,5 +222,32 @@ Write-Output ('  cleared ' + \$cleared +
               ' log file(s); verified empty; epoch=' + \$epoch)
 "
 
+# The devnode must come up ENABLED on the next boot, whoever disabled it.
+#
+# Disable-PnpDevice persists the stop as ConfigFlags=1, and a boot that comes up
+# with the GPU disabled leaves the panel black -- there is no Basic Display to
+# fall back to on this platform, so the user simply loses their screen. That
+# happened three times in one session because the clear lived in reboot-into.sh
+# AFTER the shutdown, behind an ssh probe that fails once the guest is down, so
+# it silently never ran.
+#
+# Clear it here instead, where the guest is definitely still up, and VERIFY the
+# readback rather than trusting the write: these sessions end in an m1n1-level
+# reset and Windows never writes the hive on a hard reset, so an unflushed or
+# failed write is lost without a word.
+echo "--- ensuring the devnode comes up enabled next boot ---"
+"$HERE/guest-ps.sh" '
+  try {
+    $k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey(
+           "SYSTEM\CurrentControlSet\Enum\ACPI\NTAS0024\0", $true)
+    if ($k -eq $null) { "  FAILED: enum key not found"; exit }
+    $k.SetValue("ConfigFlags", 0, [Microsoft.Win32.RegistryValueKind]::DWord)
+    $k.Flush()
+    $read = $k.GetValue("ConfigFlags", -1)
+    $k.Close()
+    if ($read -eq 0) { "  ConfigFlags=0 written and verified" }
+    else { "  FAILED: ConfigFlags reads back " + $read }
+  } catch { "  FAILED: " + $_.Exception.Message }' | sed 's/^/  /'
+
 echo "Deployed. The devnode was NOT restarted -- cold boot to bind:"
 echo "  abg boot run --profile internal-storage --gpu-initdata"

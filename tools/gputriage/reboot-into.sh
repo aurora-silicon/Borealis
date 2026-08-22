@@ -105,16 +105,6 @@ for pid in $(pgrep -f 'proxyclient/tools/run_guest.py' || true); do kill "$pid" 
 sleep 3
 for pid in $(pgrep -f 'proxyclient/tools/run_guest.py' || true); do kill -9 "$pid" 2>/dev/null || true; done
 
-echo "==> re-enabling the GPU devnode for the next boot"
-if timeout 10 ssh -o ConnectTimeout=5 -o BatchMode=yes "$GUEST" 'exit' 2>/dev/null; then
-  AURORA_GUEST_TIMEOUT=90 "$HERE/guest-ps.sh" '
-    $d = Get-PnpDevice -InstanceId "ACPI\NTAS0024\0" -ErrorAction SilentlyContinue
-    if ($d -and $d.Problem -eq "CM_PROB_DISABLED") {
-      try { Enable-PnpDevice -InstanceId "ACPI\NTAS0024\0" -Confirm:$false -ErrorAction Stop; "    gpu devnode re-enabled" }
-      catch { "    enable failed: " + $_.Exception.Message }
-    } else { "    gpu devnode not disabled" }' 2>/dev/null || true
-fi
-
 echo "==> booting profile: $profile $*"
 # Never swallow this: when the boot refuses (a resident launcher still owns
 # m1n1, artifacts fail validation, the daemon is stale) the only evidence is on

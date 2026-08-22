@@ -2015,14 +2015,26 @@ static NTSTATUS AppleDisplayStopDevice(_In_ const PVOID MiniportDeviceContext)
         ExReleaseFastMutex(&Device->DcpRuntimeLock);
         return Status;
     }
+    /* Do NOT black the panel on StopDevice.
+     *
+     * On a normal PC a stopping display miniport hands the head to Basic
+     * Display, which keeps drawing. Nothing does that here: this is a unified
+     * GPU-and-display miniport on ACPI\NTAS0024, and when it stops there is no
+     * other driver bound to that node. So blanking the inherited framebuffer
+     * does not hand the screen over, it destroys it -- the panel stays black
+     * until something re-starts the devnode, which is exactly what a user sees
+     * as "the display never came back".
+     *
+     * The inherited surface has already been restored for handoff just above,
+     * so leaving it alone means the firmware keeps scanning the last frame the
+     * desktop composed. A stale frame is strictly better than no frame: it is
+     * the user's own desktop on their own machine, and the alternative is an
+     * unusable screen.
+     *
+     * SourceVisible still goes false, because dxgkrnl must be told the source
+     * is gone whether or not the pixels remain lit. */
     if (Device->FrameBuffer.base != NULL) {
         Device->SourceVisible = FALSE;
-        Status = AppleDisplayBlackInheritedFrameBuffer(Device);
-        if (!NT_SUCCESS(Status)) {
-            ExReleaseFastMutex(&Device->DcpRuntimeLock);
-            return Status;
-        }
-        Device->SourceVisible = TRUE;
     }
     Status = AppleDisplayDcpPlatformRelease(&Device->DcpPlatform);
     if (NT_SUCCESS(Status)) {
