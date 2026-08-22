@@ -3320,6 +3320,24 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG SchedulerWorkerPublishedBeforeDpc;
     volatile LONG SchedulerWorkerOrderFailures;
 
+    /* Append-only v122 timing attribution. Submit phase calls count distinct
+     * submits that completed an interval in the phase; ticks sum every interval
+     * so the two backing-retention intervals around a gate wait remain exact.
+     * Completion lock counters cover acquisitions made by the completion
+     * subsystem, not callers that already own DeviceLock. */
+    volatile LONG64 SubmitPerfPhaseCalls[AGXW_SUBMIT_PERF_PHASE_COUNT];
+    volatile LONG64 SubmitPerfPhaseTicks[AGXW_SUBMIT_PERF_PHASE_COUNT];
+    volatile LONG64 SubmitPerfDeviceLockHoldSegments;
+    volatile LONG64 SubmitPerfDeviceLockHoldTicks;
+    volatile LONG64 CompletionPerfDeviceLockWaitCalls;
+    volatile LONG64 CompletionPerfDeviceLockWaitTicks;
+    volatile LONG64 CompletionPerfDeviceLockHoldCalls;
+    volatile LONG64 CompletionPerfDeviceLockHoldTicks;
+    volatile LONG64 ReadRetentionReleaseCalls;
+    volatile LONG64 ReadRetentionReleaseRefs;
+    volatile LONG64 ReadRetentionReleaseSlots;
+    volatile LONG64 ReadRetentionReleaseTicks;
+
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Take the firmware down and record where. Use INSTEAD OF assigning
@@ -3369,6 +3387,29 @@ static __forceinline BOOLEAN AgxwDiagnosticsCountersEnabled(
     _In_opt_ const AGXW_ADAPTER *Adapter)
 {
     return AgxwDiagnosticsLevel(Adapter) >= AGXW_DIAG_LEVEL_COUNTERS;
+}
+
+/* Record one already-delimited QPC interval. Callers take the two timestamps
+ * at their actual ownership boundaries so these interlocked updates are not
+ * charged to the interval they publish. */
+static __forceinline VOID AgxwPerfRecordQpcInterval(
+    _Inout_ volatile LONG64 *Calls,
+    _Inout_ volatile LONG64 *Ticks,
+    LARGE_INTEGER Start,
+    LARGE_INTEGER End)
+{
+    uint64_t elapsed;
+
+    if (Calls == NULL || Ticks == NULL || Start.QuadPart < 0 ||
+        End.QuadPart < 0 ||
+        agxw_perf_elapsed(
+            (uint64_t)Start.QuadPart, (uint64_t)End.QuadPart,
+            &elapsed) != 0 ||
+        elapsed > (uint64_t)MAXLONGLONG) {
+        return;
+    }
+    (VOID)InterlockedIncrement64(Calls);
+    (VOID)InterlockedExchangeAdd64(Ticks, (LONG64)elapsed);
 }
 
 static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
@@ -3453,8 +3494,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x58460 for the v119 mailbox-flow proof;
  * -> 0x58de0 for the v120 read-set reuse census and per-VM signatures;
  * -> 0x58e00 for the v121 final-completion preempt handoff proof;
- * -> 0x58e20 for the v121 PASSIVE scheduler-worker transaction. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x58e20u,
+ * -> 0x58e20 for the v121 PASSIVE scheduler-worker transaction;
+ * -> 0x58f10 for the v122 submit/completion timing attribution. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x58f10u,
                 "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, CreateAllocationFailureCount) == 0x57338u,
@@ -3499,6 +3541,12 @@ _Static_assert(
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, SchedulerWorkerOrderFailures) == 0x58e1cu,
     "AGXW_ADAPTER v121 scheduler-worker tail offset");
+_Static_assert(
+    FIELD_OFFSET(AGXW_ADAPTER, SubmitPerfPhaseCalls) == 0x58e20u,
+    "AGXW_ADAPTER v122 submit phases offset");
+_Static_assert(
+    FIELD_OFFSET(AGXW_ADAPTER, ReadRetentionReleaseTicks) == 0x58f08u,
+    "AGXW_ADAPTER v122 attribution tail end");
 
 #define AGXW_DEVICE_MAGIC 0x44565847u /* 'GXVD' */
 #define AGXW_CONTEXT_MAGIC 0x54584347u /* 'GCXT' */

@@ -14,6 +14,69 @@
 
 #include "agxw_contract.h"
 
+int agxw_perf_elapsed(uint64_t start, uint64_t end, uint64_t *out_ticks)
+{
+    if (out_ticks == NULL || end < start)
+        return -1;
+    *out_ticks = end - start;
+    return 0;
+}
+
+int agxw_perf_scope_begin(struct agxw_perf_scope *scope, uint64_t start,
+                          uint32_t initial_phase)
+{
+    if (scope == NULL || initial_phase >= AGXW_SUBMIT_PERF_PHASE_COUNT)
+        return -1;
+    scope->start = start;
+    scope->active_phase = initial_phase;
+    scope->visited_mask = 0u;
+    scope->active = 1u;
+    return 0;
+}
+
+static int agxw_perf_scope_close_interval(
+    struct agxw_perf_scope *scope, uint64_t now,
+    struct agxw_perf_interval *out_interval)
+{
+    uint64_t ticks;
+    uint32_t bit;
+
+    if (scope == NULL || out_interval == NULL || scope->active == 0u ||
+        scope->active_phase >= AGXW_SUBMIT_PERF_PHASE_COUNT ||
+        agxw_perf_elapsed(scope->start, now, &ticks) != 0) {
+        return -1;
+    }
+    bit = UINT32_C(1) << scope->active_phase;
+    out_interval->ticks = ticks;
+    out_interval->phase = scope->active_phase;
+    out_interval->first_sample =
+        (scope->visited_mask & bit) == 0u ? 1u : 0u;
+    scope->visited_mask |= bit;
+    scope->start = now;
+    return 0;
+}
+
+int agxw_perf_scope_transition(struct agxw_perf_scope *scope, uint64_t now,
+                               uint32_t next_phase,
+                               struct agxw_perf_interval *out_interval)
+{
+    if (next_phase >= AGXW_SUBMIT_PERF_PHASE_COUNT ||
+        agxw_perf_scope_close_interval(scope, now, out_interval) != 0) {
+        return -1;
+    }
+    scope->active_phase = next_phase;
+    return 0;
+}
+
+int agxw_perf_scope_finish(struct agxw_perf_scope *scope, uint64_t now,
+                           struct agxw_perf_interval *out_interval)
+{
+    if (agxw_perf_scope_close_interval(scope, now, out_interval) != 0)
+        return -1;
+    scope->active = 0u;
+    return 0;
+}
+
 int agxw_diagnostics_should_persist(
     uint32_t diagnostics_level,
     enum agxw_diagnostics_persistence_reason reason)

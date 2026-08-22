@@ -3151,6 +3151,53 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
                 &Adapter->SchedulerWorkerPublishedBeforeDpc);
         diagnostics.scheduler_worker_order_failures =
             AgxwDiagRead32(&Adapter->SchedulerWorkerOrderFailures);
+        {
+            uint32_t phase;
+
+            for (phase = 0u;
+                 phase < AGXW_SUBMIT_PERF_PHASE_COUNT; phase++) {
+                diagnostics.submit_perf_phase_calls[phase] =
+                    (uint64_t)InterlockedCompareExchange64(
+                        &Adapter->SubmitPerfPhaseCalls[phase], 0, 0);
+                diagnostics.submit_perf_phase_ticks[phase] =
+                    (uint64_t)InterlockedCompareExchange64(
+                        &Adapter->SubmitPerfPhaseTicks[phase], 0, 0);
+            }
+        }
+#define AGXW_COPY_ATTRIBUTION_U64(Field, Member)                         \
+        diagnostics.Field = (uint64_t)InterlockedCompareExchange64(      \
+            &Adapter->Member, 0, 0)
+        AGXW_COPY_ATTRIBUTION_U64(
+            submit_perf_device_lock_hold_segments,
+            SubmitPerfDeviceLockHoldSegments);
+        AGXW_COPY_ATTRIBUTION_U64(
+            submit_perf_device_lock_hold_ticks,
+            SubmitPerfDeviceLockHoldTicks);
+        AGXW_COPY_ATTRIBUTION_U64(
+            completion_perf_device_lock_wait_calls,
+            CompletionPerfDeviceLockWaitCalls);
+        AGXW_COPY_ATTRIBUTION_U64(
+            completion_perf_device_lock_wait_ticks,
+            CompletionPerfDeviceLockWaitTicks);
+        AGXW_COPY_ATTRIBUTION_U64(
+            completion_perf_device_lock_hold_calls,
+            CompletionPerfDeviceLockHoldCalls);
+        AGXW_COPY_ATTRIBUTION_U64(
+            completion_perf_device_lock_hold_ticks,
+            CompletionPerfDeviceLockHoldTicks);
+        AGXW_COPY_ATTRIBUTION_U64(
+            read_retention_release_calls,
+            ReadRetentionReleaseCalls);
+        AGXW_COPY_ATTRIBUTION_U64(
+            read_retention_release_refs,
+            ReadRetentionReleaseRefs);
+        AGXW_COPY_ATTRIBUTION_U64(
+            read_retention_release_slots,
+            ReadRetentionReleaseSlots);
+        AGXW_COPY_ATTRIBUTION_U64(
+            read_retention_release_ticks,
+            ReadRetentionReleaseTicks);
+#undef AGXW_COPY_ATTRIBUTION_U64
         /* v52: exact AGBP bitmap census and last CreateAllocation failure. */
         AgxwFillMemoryDiagnostics(Adapter, diagnosticsOutput);
         /* v51: adoption counters + the on-demand read of the latched

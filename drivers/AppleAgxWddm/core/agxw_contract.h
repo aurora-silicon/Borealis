@@ -153,7 +153,7 @@ _Static_assert(sizeof(struct agxw_adapter_identity) == 48, "sizeof adapter_ident
  * public paging failure actionable without logging or registry I/O from the
  * paging callback. */
 #define AGXW_PAGING_DIAGNOSTICS_MAGIC   0x44504741u /* 'AGPD' */
-#define AGXW_PAGING_DIAGNOSTICS_VERSION 121u
+#define AGXW_PAGING_DIAGNOSTICS_VERSION 122u
 
 /* v96: small crash-resilient event rings for the first desktop frames.  A
  * compositor can fill several full-screen buffers before its first flip is
@@ -168,6 +168,43 @@ _Static_assert(sizeof(struct agxw_adapter_identity) == 48, "sizeof adapter_ident
 #define AGXW_DISPLAY_DIAG_FLIP_SLOT_COUNT 8u
 #define AGXW_VISIBILITY_EVENT_RING_COUNT 8u
 #define AGXW_DISPLAY_DIRECT_V3_DIAGNOSTICS_BYTES 488u
+
+/* v122 submit wall-time partition. Each phase owns disjoint wall-clock
+ * intervals. A gated submit can enter BACKING_RETENTION twice, before and
+ * after the DeviceLock drop, but its phase call count advances only once. */
+enum agxw_submit_perf_phase {
+    AGXW_SUBMIT_PERF_PHASE_SETUP = 0u,
+    AGXW_SUBMIT_PERF_PHASE_DEVICE_LOCK_WAIT = 1u,
+    AGXW_SUBMIT_PERF_PHASE_PREFLIGHT_PLAN = 2u,
+    AGXW_SUBMIT_PERF_PHASE_BACKING_RETENTION = 3u,
+    AGXW_SUBMIT_PERF_PHASE_SHADOW_GATE_WAIT = 4u,
+    AGXW_SUBMIT_PERF_PHASE_DEVICE_LOCK_REACQUIRE_WAIT = 5u,
+    AGXW_SUBMIT_PERF_PHASE_FINAL_SYNC = 6u,
+    AGXW_SUBMIT_PERF_PHASE_MATERIALIZATION = 7u,
+    AGXW_SUBMIT_PERF_PHASE_PUBLICATION = 8u,
+    AGXW_SUBMIT_PERF_PHASE_CLEANUP = 9u,
+    AGXW_SUBMIT_PERF_PHASE_COUNT = 10u,
+};
+
+/* Small per-submit state used to split one QPC timeline without storing a
+ * timestamp for every phase on the kernel stack. transition() returns the
+ * completed interval and tells the caller whether to advance that phase's
+ * call count. */
+struct agxw_perf_scope {
+    uint64_t start;
+    uint32_t active_phase;
+    uint32_t visited_mask;
+    uint32_t active;
+};
+
+struct agxw_perf_interval {
+    uint64_t ticks;
+    uint32_t phase;
+    uint32_t first_sample;
+};
+
+_Static_assert(AGXW_SUBMIT_PERF_PHASE_COUNT <= 32u,
+               "performance phase visit mask capacity");
 
 enum agxw_display_completion_mismatch_reason {
     AGXW_DISPLAY_COMPLETION_MISMATCH_NONE = 0u,
@@ -2477,6 +2514,23 @@ struct agxw_paging_diagnostics {
     uint32_t scheduler_worker_dpc_requests;
     uint32_t scheduler_worker_published_before_dpc;
     uint32_t scheduler_worker_order_failures;
+
+    /* v122: disjoint SubmitCommandVirtual wall-time intervals plus overlapping
+     * lock-ownership totals. Completion lock totals cover every DeviceLock
+     * acquisition in AppleAgxWddmCompletion.c. Read-release slots count the
+     * full hash capacity scanned, while refs count live entries released. */
+    uint64_t submit_perf_phase_calls[AGXW_SUBMIT_PERF_PHASE_COUNT];
+    uint64_t submit_perf_phase_ticks[AGXW_SUBMIT_PERF_PHASE_COUNT];
+    uint64_t submit_perf_device_lock_hold_segments;
+    uint64_t submit_perf_device_lock_hold_ticks;
+    uint64_t completion_perf_device_lock_wait_calls;
+    uint64_t completion_perf_device_lock_wait_ticks;
+    uint64_t completion_perf_device_lock_hold_calls;
+    uint64_t completion_perf_device_lock_hold_ticks;
+    uint64_t read_retention_release_calls;
+    uint64_t read_retention_release_refs;
+    uint64_t read_retention_release_slots;
+    uint64_t read_retention_release_ticks;
 };
 
 /* Why AgxwCreateAllocation refused at stage AGXW_CREATE_ALLOCATION_FAILURE_ENTRY
@@ -2498,7 +2552,7 @@ struct agxw_paging_diagnostics {
 #define AGXW_SUBMIT_WALK_SITE_RETAIN_WRITE   2u
 #define AGXW_SUBMIT_WALK_SITE_RETAIN_READ    3u
 
-_Static_assert(sizeof(struct agxw_paging_diagnostics) == 11568,
+_Static_assert(sizeof(struct agxw_paging_diagnostics) == 11808,
                "sizeof paging_diagnostics");
 
 /* Why an AGXW_ALLOC_ADOPT_EXISTING CreateAllocation was refused (v51
@@ -3415,6 +3469,17 @@ int agxw_wddm_pages_to_uat_pages(uint64_t offset_in_wddm_pages,
                                  uint64_t size_in_wddm_pages,
                                  uint64_t *out_uat_page_index,
                                  uint64_t *out_uat_page_count);
+
+/* Observation-only QPC accounting. The helpers reject a backwards clock or
+ * invalid phase without changing Scope. They never allocate or read a clock. */
+int agxw_perf_elapsed(uint64_t start, uint64_t end, uint64_t *out_ticks);
+int agxw_perf_scope_begin(struct agxw_perf_scope *scope, uint64_t start,
+                          uint32_t initial_phase);
+int agxw_perf_scope_transition(struct agxw_perf_scope *scope, uint64_t now,
+                               uint32_t next_phase,
+                               struct agxw_perf_interval *out_interval);
+int agxw_perf_scope_finish(struct agxw_perf_scope *scope, uint64_t now,
+                           struct agxw_perf_interval *out_interval);
 
 #if defined(__cplusplus)
 }

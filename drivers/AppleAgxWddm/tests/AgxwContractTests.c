@@ -42,10 +42,10 @@ static void test_layout(void)
     check(sizeof(struct agxw_sync) == 16, "agxw_sync is 16 bytes");
     check(sizeof(struct agxw_submit_private) == 24, "submit_private is 24 bytes");
     check(sizeof(struct agxw_escape_header) == 24, "escape_header is 24 bytes");
-    check(sizeof(struct agxw_paging_diagnostics) == 11568,
-          "paging diagnostics v121 is 11568 bytes");
-    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 121,
-          "paging diagnostics version 121");
+    check(sizeof(struct agxw_paging_diagnostics) == 11808,
+          "paging diagnostics v122 is 11808 bytes");
+    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 122,
+          "paging diagnostics version 122");
     check(sizeof(struct agxw_visibility_event) == 24,
           "visibility event is 24 bytes");
     check(offsetof(struct agxw_paging_diagnostics,
@@ -115,6 +115,21 @@ static void test_layout(void)
     check(offsetof(struct agxw_paging_diagnostics,
                    scheduler_worker_order_failures) == 11564,
           "scheduler worker diagnostics end v121 at +11568");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   submit_perf_phase_calls) == 11568,
+          "submit phase calls append v122 at +11568");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   submit_perf_phase_ticks) == 11648,
+          "submit phase ticks begin at +11648");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   submit_perf_device_lock_hold_segments) == 11728,
+          "submit lock totals follow phase arrays at +11728");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   completion_perf_device_lock_wait_calls) == 11744,
+          "completion lock totals begin at +11744");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   read_retention_release_ticks) == 11800,
+          "completion read release ends v122 at +11808");
     check(AGXW_DISPLAY_DIRECT_V3_DIAGNOSTICS_BYTES == 488u,
           "AppleDisplay DV3D snapshot is 488 bytes");
     /* v108 appended the first-frame publication gate census. */
@@ -1430,6 +1445,132 @@ static void test_page_conversion(void)
           "one UAT page past the 39-bit space is rejected");
 }
 
+static void account_perf_interval(
+    const struct agxw_perf_interval *interval,
+    uint64_t calls[AGXW_SUBMIT_PERF_PHASE_COUNT],
+    uint64_t ticks[AGXW_SUBMIT_PERF_PHASE_COUNT])
+{
+    check(interval != NULL &&
+              interval->phase < AGXW_SUBMIT_PERF_PHASE_COUNT,
+          "performance interval names a valid phase");
+    ticks[interval->phase] += interval->ticks;
+    calls[interval->phase] += interval->first_sample;
+}
+
+static void test_perf_attribution(void)
+{
+    struct agxw_perf_scope scope;
+    struct agxw_perf_scope before_failure;
+    struct agxw_perf_interval interval;
+    struct agxw_perf_interval unchanged;
+    uint64_t calls[AGXW_SUBMIT_PERF_PHASE_COUNT];
+    uint64_t ticks[AGXW_SUBMIT_PERF_PHASE_COUNT];
+    uint64_t elapsed = UINT64_MAX;
+    uint32_t index;
+
+    memset(&scope, 0, sizeof(scope));
+    memset(&interval, 0, sizeof(interval));
+    memset(calls, 0, sizeof(calls));
+    memset(ticks, 0, sizeof(ticks));
+
+    check(agxw_perf_elapsed(10u, 25u, &elapsed) == 0 && elapsed == 15u,
+          "QPC elapsed accepts a monotonic interval");
+    check(agxw_perf_elapsed(25u, 24u, &elapsed) == -1 && elapsed == 15u,
+          "QPC elapsed rejects a backwards clock without changing output");
+    check(agxw_perf_elapsed(0u, UINT64_MAX, &elapsed) == 0 &&
+              elapsed == UINT64_MAX,
+          "QPC elapsed preserves the full unsigned range");
+    check(agxw_perf_elapsed(0u, 1u, NULL) == -1,
+          "QPC elapsed rejects a NULL output");
+
+    check(agxw_perf_scope_begin(
+              &scope, 100u, AGXW_SUBMIT_PERF_PHASE_SETUP) == 0,
+          "performance scope begins in setup");
+#define TRANSITION(Now, Next)                                                \
+    do {                                                                      \
+        check(agxw_perf_scope_transition(                                    \
+                  &scope, (Now), (Next), &interval) == 0,                    \
+              "performance scope accepts a monotonic phase transition");   \
+        account_perf_interval(&interval, calls, ticks);                      \
+    } while (0)
+    TRANSITION(110u, AGXW_SUBMIT_PERF_PHASE_DEVICE_LOCK_WAIT);
+    TRANSITION(125u, AGXW_SUBMIT_PERF_PHASE_PREFLIGHT_PLAN);
+    TRANSITION(200u, AGXW_SUBMIT_PERF_PHASE_BACKING_RETENTION);
+    TRANSITION(230u, AGXW_SUBMIT_PERF_PHASE_SHADOW_GATE_WAIT);
+    TRANSITION(250u, AGXW_SUBMIT_PERF_PHASE_DEVICE_LOCK_REACQUIRE_WAIT);
+    TRANSITION(260u, AGXW_SUBMIT_PERF_PHASE_BACKING_RETENTION);
+    TRANSITION(300u, AGXW_SUBMIT_PERF_PHASE_FINAL_SYNC);
+#undef TRANSITION
+
+    before_failure = scope;
+    unchanged.ticks = UINT64_C(0x1111111111111111);
+    unchanged.phase = UINT32_C(0x22222222);
+    unchanged.first_sample = UINT32_C(0x33333333);
+    interval = unchanged;
+    check(agxw_perf_scope_transition(
+              &scope, 299u, AGXW_SUBMIT_PERF_PHASE_MATERIALIZATION,
+              &interval) == -1,
+          "performance scope rejects a backwards transition");
+    check(memcmp(&scope, &before_failure, sizeof(scope)) == 0 &&
+              memcmp(&interval, &unchanged, sizeof(interval)) == 0,
+          "a rejected backwards transition changes no state");
+    check(agxw_perf_scope_transition(
+              &scope, 301u, AGXW_SUBMIT_PERF_PHASE_COUNT,
+              &interval) == -1,
+          "performance scope rejects an invalid next phase");
+    check(memcmp(&scope, &before_failure, sizeof(scope)) == 0,
+          "an invalid phase changes no scope state");
+
+#define TRANSITION(Now, Next)                                                \
+    do {                                                                      \
+        check(agxw_perf_scope_transition(                                    \
+                  &scope, (Now), (Next), &interval) == 0,                    \
+              "performance scope resumes after a rejected transition");    \
+        account_perf_interval(&interval, calls, ticks);                      \
+    } while (0)
+    TRANSITION(360u, AGXW_SUBMIT_PERF_PHASE_MATERIALIZATION);
+    TRANSITION(390u, AGXW_SUBMIT_PERF_PHASE_PUBLICATION);
+    TRANSITION(440u, AGXW_SUBMIT_PERF_PHASE_CLEANUP);
+#undef TRANSITION
+    check(agxw_perf_scope_finish(&scope, 500u, &interval) == 0,
+          "performance scope finishes cleanup");
+    account_perf_interval(&interval, calls, ticks);
+    check(agxw_perf_scope_finish(&scope, 501u, &interval) == -1,
+          "performance scope cannot finish twice");
+
+    for (index = 0u; index < AGXW_SUBMIT_PERF_PHASE_COUNT; index++) {
+        check(calls[index] == 1u,
+              "each visited phase counts one submit, not interval entries");
+    }
+    check(ticks[AGXW_SUBMIT_PERF_PHASE_SETUP] == 10u,
+          "setup owns its exact interval");
+    check(ticks[AGXW_SUBMIT_PERF_PHASE_DEVICE_LOCK_WAIT] == 15u,
+          "initial lock wait owns its exact interval");
+    check(ticks[AGXW_SUBMIT_PERF_PHASE_PREFLIGHT_PLAN] == 75u,
+          "preflight and plan own their exact interval");
+    check(ticks[AGXW_SUBMIT_PERF_PHASE_BACKING_RETENTION] == 70u,
+          "split backing intervals accumulate under one submit call");
+    check(ticks[AGXW_SUBMIT_PERF_PHASE_SHADOW_GATE_WAIT] == 20u,
+          "shadow gate wait owns its exact interval");
+    check(ticks[AGXW_SUBMIT_PERF_PHASE_DEVICE_LOCK_REACQUIRE_WAIT] == 10u,
+          "lock reacquire wait owns its exact interval");
+    check(ticks[AGXW_SUBMIT_PERF_PHASE_FINAL_SYNC] == 60u,
+          "final sync owns its exact interval");
+    check(ticks[AGXW_SUBMIT_PERF_PHASE_MATERIALIZATION] == 30u,
+          "materialization owns its exact interval");
+    check(ticks[AGXW_SUBMIT_PERF_PHASE_PUBLICATION] == 50u,
+          "publication owns its exact interval");
+    check(ticks[AGXW_SUBMIT_PERF_PHASE_CLEANUP] == 60u,
+          "cleanup owns its exact interval");
+
+    check(agxw_perf_scope_begin(
+              NULL, 0u, AGXW_SUBMIT_PERF_PHASE_SETUP) == -1,
+          "performance scope rejects NULL state");
+    check(agxw_perf_scope_begin(
+              &scope, 0u, AGXW_SUBMIT_PERF_PHASE_COUNT) == -1,
+          "performance scope rejects an invalid initial phase");
+}
+
 int main(void)
 {
     test_layout();
@@ -1448,6 +1589,7 @@ int main(void)
     test_submit_private();
     test_escape();
     test_page_conversion();
+    test_perf_attribution();
 
     printf("agxw-contract: OK (%d checks)\n", g_checks);
     return 0;

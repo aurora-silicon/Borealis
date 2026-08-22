@@ -5913,10 +5913,24 @@ static VOID AgxwQueueSubmitReadReleaseLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _Inout_ PAGXW_SUBMIT_BACKING Backing)
 {
+    LARGE_INTEGER perf_start;
+    LARGE_INTEGER perf_end;
+    BOOLEAN perf_measure;
+    uint64_t released_refs;
+    uint64_t scanned_slots;
     uint32_t index;
 
     if (Adapter == NULL || Backing == NULL)
         return;
+    if (Backing->ReadCapacity == 0u && Backing->ReadCount == 0u &&
+        Backing->ReadReferences == NULL) {
+        return;
+    }
+    perf_measure = AgxwDiagnosticsCountersEnabled(Adapter);
+    perf_start.QuadPart = perf_measure ?
+        KeQueryPerformanceCounter(NULL).QuadPart : 0;
+    released_refs = Backing->ReadCount;
+    scanned_slots = Backing->ReadCapacity;
     for (index = 0u; index < Backing->ReadCapacity; index++) {
         if (Backing->ReadReferences[index].Allocation == NULL)
             continue;
@@ -5934,6 +5948,17 @@ static VOID AgxwQueueSubmitReadReleaseLocked(
     Backing->ReadReferences = NULL;
     Backing->ReadCount = 0u;
     Backing->ReadCapacity = 0u;
+    if (perf_measure) {
+        perf_end = KeQueryPerformanceCounter(NULL);
+        AgxwPerfRecordQpcInterval(
+            &Adapter->ReadRetentionReleaseCalls,
+            &Adapter->ReadRetentionReleaseTicks,
+            perf_start, perf_end);
+        (VOID)InterlockedExchangeAdd64(
+            &Adapter->ReadRetentionReleaseRefs, (LONG64)released_refs);
+        (VOID)InterlockedExchangeAdd64(
+            &Adapter->ReadRetentionReleaseSlots, (LONG64)scanned_slots);
+    }
 }
 
 _Use_decl_annotations_

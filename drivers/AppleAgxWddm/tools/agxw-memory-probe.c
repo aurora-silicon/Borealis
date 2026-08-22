@@ -2273,6 +2273,75 @@ paging_diagnostics:
                    diagnostics.submit_read_set_stable_backing_direct_pages,
                    diagnostics.submit_read_set_stable_backing_shadow_pages);
         }
+        if (diagnostics.version >= 122u) {
+#define AGXW_PHASE_CALLS(Phase) \
+            diagnostics.submit_perf_phase_calls[(Phase)]
+#define AGXW_PHASE_TICKS(Phase) \
+            diagnostics.submit_perf_phase_ticks[(Phase)]
+            printf("SUBMIT_PHASE_A setup=%" PRIu64 "/%" PRIu64
+                   " lock_wait=%" PRIu64 "/%" PRIu64
+                   " preflight_plan=%" PRIu64 "/%" PRIu64
+                   " backing_retention=%" PRIu64 "/%" PRIu64
+                   " shadow_gate=%" PRIu64 "/%" PRIu64
+                   " (calls/ticks)\n",
+                   AGXW_PHASE_CALLS(AGXW_SUBMIT_PERF_PHASE_SETUP),
+                   AGXW_PHASE_TICKS(AGXW_SUBMIT_PERF_PHASE_SETUP),
+                   AGXW_PHASE_CALLS(
+                       AGXW_SUBMIT_PERF_PHASE_DEVICE_LOCK_WAIT),
+                   AGXW_PHASE_TICKS(
+                       AGXW_SUBMIT_PERF_PHASE_DEVICE_LOCK_WAIT),
+                   AGXW_PHASE_CALLS(
+                       AGXW_SUBMIT_PERF_PHASE_PREFLIGHT_PLAN),
+                   AGXW_PHASE_TICKS(
+                       AGXW_SUBMIT_PERF_PHASE_PREFLIGHT_PLAN),
+                   AGXW_PHASE_CALLS(
+                       AGXW_SUBMIT_PERF_PHASE_BACKING_RETENTION),
+                   AGXW_PHASE_TICKS(
+                       AGXW_SUBMIT_PERF_PHASE_BACKING_RETENTION),
+                   AGXW_PHASE_CALLS(
+                       AGXW_SUBMIT_PERF_PHASE_SHADOW_GATE_WAIT),
+                   AGXW_PHASE_TICKS(
+                       AGXW_SUBMIT_PERF_PHASE_SHADOW_GATE_WAIT));
+            printf("SUBMIT_PHASE_B lock_reacquire=%" PRIu64 "/%" PRIu64
+                   " final_sync=%" PRIu64 "/%" PRIu64
+                   " materialize=%" PRIu64 "/%" PRIu64
+                   " publication=%" PRIu64 "/%" PRIu64
+                   " cleanup=%" PRIu64 "/%" PRIu64
+                   " (calls/ticks)\n",
+                   AGXW_PHASE_CALLS(
+                       AGXW_SUBMIT_PERF_PHASE_DEVICE_LOCK_REACQUIRE_WAIT),
+                   AGXW_PHASE_TICKS(
+                       AGXW_SUBMIT_PERF_PHASE_DEVICE_LOCK_REACQUIRE_WAIT),
+                   AGXW_PHASE_CALLS(AGXW_SUBMIT_PERF_PHASE_FINAL_SYNC),
+                   AGXW_PHASE_TICKS(AGXW_SUBMIT_PERF_PHASE_FINAL_SYNC),
+                   AGXW_PHASE_CALLS(
+                       AGXW_SUBMIT_PERF_PHASE_MATERIALIZATION),
+                   AGXW_PHASE_TICKS(
+                       AGXW_SUBMIT_PERF_PHASE_MATERIALIZATION),
+                   AGXW_PHASE_CALLS(AGXW_SUBMIT_PERF_PHASE_PUBLICATION),
+                   AGXW_PHASE_TICKS(AGXW_SUBMIT_PERF_PHASE_PUBLICATION),
+                   AGXW_PHASE_CALLS(AGXW_SUBMIT_PERF_PHASE_CLEANUP),
+                   AGXW_PHASE_TICKS(AGXW_SUBMIT_PERF_PHASE_CLEANUP));
+#undef AGXW_PHASE_TICKS
+#undef AGXW_PHASE_CALLS
+            printf("DEVICE_LOCK_PERF submit_hold=%" PRIu64 "/%" PRIu64
+                   " completion_wait=%" PRIu64 "/%" PRIu64
+                   " completion_hold=%" PRIu64 "/%" PRIu64
+                   " (segments-or-calls/ticks)\n",
+                   diagnostics.submit_perf_device_lock_hold_segments,
+                   diagnostics.submit_perf_device_lock_hold_ticks,
+                   diagnostics.completion_perf_device_lock_wait_calls,
+                   diagnostics.completion_perf_device_lock_wait_ticks,
+                   diagnostics.completion_perf_device_lock_hold_calls,
+                   diagnostics.completion_perf_device_lock_hold_ticks);
+            printf("READ_RETENTION_RELEASE calls=%" PRIu64
+                   " refs=%" PRIu64 " slots=%" PRIu64
+                   " ticks=%" PRIu64 "\n",
+                   diagnostics.read_retention_release_calls,
+                   diagnostics.read_retention_release_refs,
+                   diagnostics.read_retention_release_slots,
+                   diagnostics.read_retention_release_ticks);
+        }
         printf("CREATE_ALLOC_ENTRY_REASON 0x%02" PRIx32
                " (1=null_args 2=stopping 4=not_started 8=no_hardware"
                " 16=no_firmware 32=no_uat 64=no_pool 128=bad_flags)\n",

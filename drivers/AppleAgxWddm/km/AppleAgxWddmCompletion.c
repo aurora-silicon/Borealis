@@ -1674,9 +1674,49 @@ static bool AgxwCompletionPreemptTailRequestDpc(void *Context)
     return AgxwCompletionQueueDpc(context->Adapter) ? true : false;
 }
 
+typedef struct _AGXW_COMPLETION_LOCK_PERF {
+    BOOLEAN Measure;
+    LARGE_INTEGER WaitStart;
+    LARGE_INTEGER HoldStart;
+} AGXW_COMPLETION_LOCK_PERF, *PAGXW_COMPLETION_LOCK_PERF;
+
+static __forceinline VOID AgxwCompletionDeviceLockAcquire(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _Out_ PAGXW_COMPLETION_LOCK_PERF Perf)
+{
+    Perf->Measure = AgxwDiagnosticsCountersEnabled(Adapter);
+    Perf->WaitStart.QuadPart = Perf->Measure ?
+        KeQueryPerformanceCounter(NULL).QuadPart : 0;
+    ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+    Perf->HoldStart.QuadPart = Perf->Measure ?
+        KeQueryPerformanceCounter(NULL).QuadPart : 0;
+}
+
+static __forceinline VOID AgxwCompletionDeviceLockRelease(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ const AGXW_COMPLETION_LOCK_PERF *Perf)
+{
+    LARGE_INTEGER hold_end;
+
+    hold_end.QuadPart = Perf->Measure ?
+        KeQueryPerformanceCounter(NULL).QuadPart : 0;
+    ExReleasePushLockExclusive(&Adapter->DeviceLock);
+    if (!Perf->Measure)
+        return;
+    AgxwPerfRecordQpcInterval(
+        &Adapter->CompletionPerfDeviceLockWaitCalls,
+        &Adapter->CompletionPerfDeviceLockWaitTicks,
+        Perf->WaitStart, Perf->HoldStart);
+    AgxwPerfRecordQpcInterval(
+        &Adapter->CompletionPerfDeviceLockHoldCalls,
+        &Adapter->CompletionPerfDeviceLockHoldTicks,
+        Perf->HoldStart, hold_end);
+}
+
 static NTSTATUS AgxwCompletionDispatchOutcomesOwned(PAGXW_ADAPTER Adapter)
 {
     for (;;) {
+        AGXW_COMPLETION_LOCK_PERF lock_perf;
         struct agxw_completion_notification notification;
         uint32_t receipt_target_stamp[NTASI_AGX_QUEUE_PIPE_COUNT];
         uint8_t receipt_pipe_mask = 0u;
@@ -1689,7 +1729,7 @@ static NTSTATUS AgxwCompletionDispatchOutcomesOwned(PAGXW_ADAPTER Adapter)
         RtlZeroMemory(
             receipt_target_stamp, sizeof(receipt_target_stamp));
         KeEnterCriticalRegion();
-        ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+        AgxwCompletionDeviceLockAcquire(Adapter, &lock_perf);
         result = AgxwQueueCompletionNotificationBeginLocked(
             Adapter, &Adapter->CompletionStore, &notification);
         status = STATUS_SUCCESS;
@@ -1728,7 +1768,7 @@ static NTSTATUS AgxwCompletionDispatchOutcomesOwned(PAGXW_ADAPTER Adapter)
                 receipt_snapshot_valid = TRUE;
             }
         }
-        ExReleasePushLockExclusive(&Adapter->DeviceLock);
+        AgxwCompletionDeviceLockRelease(Adapter, &lock_perf);
         KeLeaveCriticalRegion();
         if (result == AGXW_COMPLETION_EMPTY)
             return STATUS_SUCCESS;
@@ -1752,10 +1792,10 @@ static NTSTATUS AgxwCompletionDispatchOutcomesOwned(PAGXW_ADAPTER Adapter)
                 int cancel_result;
 
                 KeEnterCriticalRegion();
-                ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+                AgxwCompletionDeviceLockAcquire(Adapter, &lock_perf);
                 cancel_result = agxw_completion_notification_cancel(
                     &Adapter->CompletionStore, &notification);
-                ExReleasePushLockExclusive(&Adapter->DeviceLock);
+                AgxwCompletionDeviceLockRelease(Adapter, &lock_perf);
                 KeLeaveCriticalRegion();
                 if (cancel_result != AGXW_COMPLETION_OK)
                     return STATUS_DEVICE_HARDWARE_ERROR;
@@ -1768,11 +1808,11 @@ static NTSTATUS AgxwCompletionDispatchOutcomesOwned(PAGXW_ADAPTER Adapter)
              * one-way boundary before any fallible backing cleanup so a
              * retry can resume without reporting the fence twice. */
             KeEnterCriticalRegion();
-            ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+            AgxwCompletionDeviceLockAcquire(Adapter, &lock_perf);
             result =
                 agxw_completion_notification_mark_scheduler_notified(
                     &Adapter->CompletionStore, &notification);
-            ExReleasePushLockExclusive(&Adapter->DeviceLock);
+            AgxwCompletionDeviceLockRelease(Adapter, &lock_perf);
             KeLeaveCriticalRegion();
             if (result != AGXW_COMPLETION_OK)
                 return STATUS_DEVICE_HARDWARE_ERROR;
@@ -1782,7 +1822,7 @@ static NTSTATUS AgxwCompletionDispatchOutcomesOwned(PAGXW_ADAPTER Adapter)
         }
 
         KeEnterCriticalRegion();
-        ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+        AgxwCompletionDeviceLockAcquire(Adapter, &lock_perf);
         status = AgxwQueueSubmitBackingRetireTokenLocked(
             Adapter, notification.token);
         (void)InterlockedExchange(
@@ -1790,7 +1830,7 @@ static NTSTATUS AgxwCompletionDispatchOutcomesOwned(PAGXW_ADAPTER Adapter)
         if (!NT_SUCCESS(status)) {
             (void)InterlockedIncrement(
                 &Adapter->CompletionPostNotifyRetireFailures);
-            ExReleasePushLockExclusive(&Adapter->DeviceLock);
+            AgxwCompletionDeviceLockRelease(Adapter, &lock_perf);
             KeLeaveCriticalRegion();
             /* The fence/outcome and AcceptedSubmissionCount remain intact,
              * but scheduler_notified prevents callback replay.  Operation
@@ -1818,7 +1858,7 @@ static NTSTATUS AgxwCompletionDispatchOutcomesOwned(PAGXW_ADAPTER Adapter)
                 Adapter, &notification, receipt_target_stamp,
                 receipt_pipe_mask, TRUE, TRUE);
         }
-        ExReleasePushLockExclusive(&Adapter->DeviceLock);
+        AgxwCompletionDeviceLockRelease(Adapter, &lock_perf);
         KeLeaveCriticalRegion();
         if (!NT_SUCCESS(status)) {
             /* NotifyInterrupt cannot be replayed after dxgkrnl accepted it.
@@ -1899,6 +1939,7 @@ static NTSTATUS AgxwCompletionDispatchOutcomes(PAGXW_ADAPTER Adapter)
 static NTSTATUS AgxwCompletionPoisonAcceptedWorkSite(
     PAGXW_ADAPTER Adapter, NTSTATUS Failure, ULONG Site)
 {
+    AGXW_COMPLETION_LOCK_PERF lock_perf;
     int result;
     NTSTATUS dispatch_status;
 
@@ -1910,10 +1951,10 @@ static NTSTATUS AgxwCompletionPoisonAcceptedWorkSite(
     }
 
     KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+    AgxwCompletionDeviceLockAcquire(Adapter, &lock_perf);
     result = AgxwQueueCompletionFailAllLocked(
         Adapter, NTASI_AGX_QUEUE_FAULT_TRANSPORT);
-    ExReleasePushLockExclusive(&Adapter->DeviceLock);
+    AgxwCompletionDeviceLockRelease(Adapter, &lock_perf);
     KeLeaveCriticalRegion();
     dispatch_status = result == AGXW_COMPLETION_OK ?
         AgxwCompletionDispatchOutcomes(Adapter) :
@@ -1958,6 +1999,7 @@ static NTSTATUS AgxwCompletionDrainEventChannelOwned(
     NTSTATUS status;
 
     for (;;) {
+        AGXW_COMPLETION_LOCK_PERF lock_perf;
         struct ntasi_agx_event_channel_live live;
         AGXW_COMPLETION_TIMEOUT_ACTION timeout_action =
             AgxwCompletionTimeoutApply;
@@ -1967,7 +2009,7 @@ static NTSTATUS AgxwCompletionDrainEventChannelOwned(
         int result;
 
         KeEnterCriticalRegion();
-        ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+        AgxwCompletionDeviceLockAcquire(Adapter, &lock_perf);
         status = AgxwCompletionEventLiveLocked(Adapter, &live);
         if (NT_SUCCESS(status)) {
             result = AgxwQueueCompletionEventPrepareLocked(
@@ -2074,7 +2116,7 @@ static NTSTATUS AgxwCompletionDrainEventChannelOwned(
         } else {
             result = AGXW_COMPLETION_ERR_EVENT;
         }
-        ExReleasePushLockExclusive(&Adapter->DeviceLock);
+        AgxwCompletionDeviceLockRelease(Adapter, &lock_perf);
         KeLeaveCriticalRegion();
         if (timeout_recovery_raced)
             return STATUS_RETRY;

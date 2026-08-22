@@ -161,6 +161,63 @@ static VOID AgxwSubmitPerfMaximum64(
     }
 }
 
+static __forceinline VOID AgxwSubmitPerfPublishInterval(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ const struct agxw_perf_interval *Interval)
+{
+    if (Adapter == NULL || Interval == NULL ||
+        Interval->phase >= AGXW_SUBMIT_PERF_PHASE_COUNT ||
+        Interval->ticks > (uint64_t)MAXLONGLONG) {
+        return;
+    }
+    if (Interval->first_sample != 0u) {
+        (VOID)InterlockedIncrement64(
+            &Adapter->SubmitPerfPhaseCalls[Interval->phase]);
+    }
+    (VOID)InterlockedExchangeAdd64(
+        &Adapter->SubmitPerfPhaseTicks[Interval->phase],
+        (LONG64)Interval->ticks);
+}
+
+static __forceinline LARGE_INTEGER AgxwSubmitPerfTransition(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _Inout_ struct agxw_perf_scope *Scope,
+    uint32_t NextPhase)
+{
+    struct agxw_perf_interval interval;
+    LARGE_INTEGER now;
+
+    now.QuadPart = 0;
+    if (Adapter == NULL || Scope == NULL || Scope->active == 0u)
+        return now;
+    now = KeQueryPerformanceCounter(NULL);
+    if (now.QuadPart >= 0 &&
+        agxw_perf_scope_transition(
+            Scope, (uint64_t)now.QuadPart, NextPhase, &interval) == 0) {
+        AgxwSubmitPerfPublishInterval(Adapter, &interval);
+    }
+    return now;
+}
+
+static __forceinline LARGE_INTEGER AgxwSubmitPerfFinish(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _Inout_ struct agxw_perf_scope *Scope)
+{
+    struct agxw_perf_interval interval;
+    LARGE_INTEGER now;
+
+    now.QuadPart = 0;
+    if (Adapter == NULL || Scope == NULL || Scope->active == 0u)
+        return now;
+    now = KeQueryPerformanceCounter(NULL);
+    if (now.QuadPart >= 0 &&
+        agxw_perf_scope_finish(
+            Scope, (uint64_t)now.QuadPart, &interval) == 0) {
+        AgxwSubmitPerfPublishInterval(Adapter, &interval);
+    }
+    return now;
+}
+
 /*
  * VidMm can back one logical 64-KiB allocation with fragmented 4-KiB pages.
  * Those pages are CPU-mapped write-combined by the UMD, while AGX consumes a
@@ -936,7 +993,10 @@ static NTSTATUS AgxwSubmitWaitForPriorEventsRetirementLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ const DXGKARG_SUBMITCOMMANDVIRTUAL *Submit,
     _Inout_ PAGXW_SUBMIT_CONTEXT_VIEW View,
-    _Out_writes_(2) bool PriorEvents[2])
+    _Out_writes_(2) bool PriorEvents[2],
+    _Inout_ struct agxw_perf_scope *PerfScope,
+    _Inout_ BOOLEAN *PerfLockHeld,
+    _Inout_ LARGE_INTEGER *PerfLockHoldStart)
 {
     const uint32_t context_id = View != NULL ? View->ContextId : 0u;
     const uint32_t context_generation =
@@ -948,7 +1008,8 @@ static NTSTATUS AgxwSubmitWaitForPriorEventsRetirementLocked(
     LARGE_INTEGER retry_delay;
 
     if (Adapter == NULL || Submit == NULL || View == NULL ||
-        PriorEvents == NULL ||
+        PriorEvents == NULL || PerfScope == NULL || PerfLockHeld == NULL ||
+        PerfLockHoldStart == NULL ||
         context_id == 0u || context_generation == 0u ||
         queue_generation == 0u || vm_id == 0u)
         return STATUS_INVALID_PARAMETER;
@@ -987,7 +1048,18 @@ static NTSTATUS AgxwSubmitWaitForPriorEventsRetirementLocked(
                                        ? 0
                                        : -(LONGLONG)(deadline - now);
         }
-        ExReleasePushLockExclusive(&Adapter->DeviceLock);
+        if (*PerfLockHeld) {
+            LARGE_INTEGER hold_end = KeQueryPerformanceCounter(NULL);
+
+            ExReleasePushLockExclusive(&Adapter->DeviceLock);
+            AgxwPerfRecordQpcInterval(
+                &Adapter->SubmitPerfDeviceLockHoldSegments,
+                &Adapter->SubmitPerfDeviceLockHoldTicks,
+                *PerfLockHoldStart, hold_end);
+            *PerfLockHeld = FALSE;
+        } else {
+            ExReleasePushLockExclusive(&Adapter->DeviceLock);
+        }
         KeLeaveCriticalRegion();
         /* The hardware poll timer can fire while its dxgkrnl DPC remains
          * coalesced behind an already-queued mailbox worker.  Poll the
@@ -1002,7 +1074,13 @@ static NTSTATUS AgxwSubmitWaitForPriorEventsRetirementLocked(
             &Adapter->SubmitPerfBarrierWaitSleeps,
             &Adapter->PriorEventRetirementEvent);
         KeEnterCriticalRegion();
+        (void)AgxwSubmitPerfTransition(
+            Adapter, PerfScope,
+            AGXW_SUBMIT_PERF_PHASE_DEVICE_LOCK_REACQUIRE_WAIT);
         ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+        *PerfLockHoldStart = AgxwSubmitPerfTransition(
+            Adapter, PerfScope, AGXW_SUBMIT_PERF_PHASE_PREFLIGHT_PLAN);
+        *PerfLockHeld = PerfScope->active != 0u ? TRUE : FALSE;
 
         if (InterlockedCompareExchange(
                 &Adapter->PagingPoisoned, 0, 0) != 0 ||
@@ -5541,7 +5619,12 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
     BOOLEAN need_init_buffer = FALSE;
     BOOLEAN tvb_grew = FALSE;
     BOOLEAN perf_measure = FALSE;
+    BOOLEAN perf_lock_held = FALSE;
+    struct agxw_perf_scope perf_scope = { 0 };
     LARGE_INTEGER perf_start;
+    LARGE_INTEGER perf_end;
+    LARGE_INTEGER perf_lock_hold_start;
+    LARGE_INTEGER perf_lock_hold_end;
     LONG diag_stage = 1;
     uint32_t diag_vm_id = UINT32_MAX;
     uint32_t diag_owner_pid = 0u;
@@ -5586,6 +5669,14 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
     perf_measure = AgxwDiagnosticsCountersEnabled(adapter);
     perf_start.QuadPart = perf_measure ?
         KeQueryPerformanceCounter(NULL).QuadPart : 0;
+    perf_end.QuadPart = 0;
+    perf_lock_hold_start.QuadPart = 0;
+    perf_lock_hold_end.QuadPart = 0;
+    if (perf_measure && perf_start.QuadPart >= 0) {
+        (void)agxw_perf_scope_begin(
+            &perf_scope, (uint64_t)perf_start.QuadPart,
+            AGXW_SUBMIT_PERF_PHASE_SETUP);
+    }
     diag_stage = 4;
     cmdbuf_capacity = pSubmitCommand->DmaBufferSize -
                       sizeof(struct agxw_dma_header);
@@ -5652,7 +5743,13 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
     }
 
     KeEnterCriticalRegion();
+    (void)AgxwSubmitPerfTransition(
+        adapter, &perf_scope,
+        AGXW_SUBMIT_PERF_PHASE_DEVICE_LOCK_WAIT);
     ExAcquirePushLockExclusive(&adapter->DeviceLock);
+    perf_lock_hold_start = AgxwSubmitPerfTransition(
+        adapter, &perf_scope, AGXW_SUBMIT_PERF_PHASE_PREFLIGHT_PLAN);
+    perf_lock_held = perf_scope.active != 0u ? TRUE : FALSE;
     diag_stage = 6;
     if (InterlockedCompareExchange(&adapter->PagingPoisoned, 0, 0) != 0) {
         status = STATUS_DEVICE_HARDWARE_ERROR;
@@ -5692,7 +5789,8 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
         goto unlock;
     }
     status = AgxwSubmitWaitForPriorEventsRetirementLocked(
-        adapter, pSubmitCommand, &view, prior_events);
+        adapter, pSubmitCommand, &view, prior_events, &perf_scope,
+        &perf_lock_held, &perf_lock_hold_start);
     if (!NT_SUCCESS(status))
         goto unlock;
     source.read64 = AgxwSubmitRead64;
@@ -5980,6 +6078,9 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
             goto unlock;
     }
     diag_stage = 15;
+    (void)AgxwSubmitPerfTransition(
+        adapter, &perf_scope,
+        AGXW_SUBMIT_PERF_PHASE_BACKING_RETENTION);
     status = AgxwQueueSubmitBackingPrepareLocked(
         adapter, device, &view, memory, transaction, scene_slot,
         scene_mask, rebind_mask, &backing);
@@ -6008,15 +6109,34 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
                 &adapter->AllocationShadowGateBypassCount);
         }
     } else {
+        LARGE_INTEGER perf_lock_hold_end;
+
         /* Only fragmented native-shadow outputs serialize. Completion needs
          * DeviceLock to copy out and signal this event, so never wait while
          * holding it. The callback is already required to run at PASSIVE. */
+        perf_lock_hold_end = AgxwSubmitPerfTransition(
+            adapter, &perf_scope,
+            AGXW_SUBMIT_PERF_PHASE_SHADOW_GATE_WAIT);
         ExReleasePushLockExclusive(&adapter->DeviceLock);
         KeLeaveCriticalRegion();
+        if (perf_lock_held) {
+            AgxwPerfRecordQpcInterval(
+                &adapter->SubmitPerfDeviceLockHoldSegments,
+                &adapter->SubmitPerfDeviceLockHoldTicks,
+                perf_lock_hold_start, perf_lock_hold_end);
+            perf_lock_held = FALSE;
+        }
         diag_stage = 18;
         status = AgxwAcquireAllocationShadowSubmission(adapter);
         KeEnterCriticalRegion();
+        (void)AgxwSubmitPerfTransition(
+            adapter, &perf_scope,
+            AGXW_SUBMIT_PERF_PHASE_DEVICE_LOCK_REACQUIRE_WAIT);
         ExAcquirePushLockExclusive(&adapter->DeviceLock);
+        perf_lock_hold_start = AgxwSubmitPerfTransition(
+            adapter, &perf_scope,
+            AGXW_SUBMIT_PERF_PHASE_BACKING_RETENTION);
+        perf_lock_held = perf_scope.active != 0u ? TRUE : FALSE;
         if (!NT_SUCCESS(status)) {
             fallback_gate_fault = TRUE;
             goto unlock;
@@ -6067,6 +6187,8 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
     /* This is the sole broad synchronization boundary. It runs after every
      * possible DeviceLock drop and mapping-generation rebuild. The fragmented
      * write gate, when needed, remains owned across this block. */
+    (void)AgxwSubmitPerfTransition(
+        adapter, &perf_scope, AGXW_SUBMIT_PERF_PHASE_FINAL_SYNC);
     status = AgxwSubmitSyncAllInputsForGpuLocked(
         adapter, &source, &view, submit_private, &preflight->plan,
         &diag_stage, &diag_plan_failure_va);
@@ -6075,6 +6197,9 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
             fallback_gate_fault = TRUE;
         goto unlock;
     }
+    (void)AgxwSubmitPerfTransition(
+        adapter, &perf_scope,
+        AGXW_SUBMIT_PERF_PHASE_MATERIALIZATION);
     if (AgxwQueueSubmitBackingHasWritebackLocked(backing)) {
         diag_stage = 23;
         if (!fallback_gate_acquired) {
@@ -6126,6 +6251,8 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
             (LONG)transaction->reservation.target_stamp[2]);
         (void)InterlockedExchange(&adapter->SubmitDiagPhase, 2);
     }
+    (void)AgxwSubmitPerfTransition(
+        adapter, &perf_scope, AGXW_SUBMIT_PERF_PHASE_PUBLICATION);
     diag_stage = 25;
     status = AgxwQueueSubmitBackingPublishLocked(adapter, backing);
     if (!NT_SUCCESS(status))
@@ -6345,6 +6472,9 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
         }
     }
 unlock:
+    perf_lock_hold_end.QuadPart = 0;
+    (void)AgxwSubmitPerfTransition(
+        adapter, &perf_scope, AGXW_SUBMIT_PERF_PHASE_CLEANUP);
     if (ddi_success && queue_published && owner_published &&
         AgxwDiagnosticsCountersEnabled(adapter))
         (void)InterlockedExchange(&adapter->SubmitDiagPhase, 3);
@@ -6442,9 +6572,24 @@ unlock:
         }
         publication_in_flight = FALSE;
     }
+    if (perf_lock_held) {
+        perf_lock_hold_end = KeQueryPerformanceCounter(NULL);
+        perf_lock_held = FALSE;
+    }
     ExReleasePushLockExclusive(&adapter->DeviceLock);
     KeLeaveCriticalRegion();
+    if (perf_lock_hold_end.QuadPart != 0) {
+        AgxwPerfRecordQpcInterval(
+            &adapter->SubmitPerfDeviceLockHoldSegments,
+            &adapter->SubmitPerfDeviceLockHoldTicks,
+            perf_lock_hold_start, perf_lock_hold_end);
+    }
 out:
+    if (perf_scope.active != 0u &&
+        perf_scope.active_phase != AGXW_SUBMIT_PERF_PHASE_CLEANUP) {
+        (void)AgxwSubmitPerfTransition(
+            adapter, &perf_scope, AGXW_SUBMIT_PERF_PHASE_CLEANUP);
+    }
     /* Scrub before free with RtlZeroMemory, not RtlSecureZeroMemory.
      *
      * These five buffers total roughly 210 KiB per submit (64 KiB cmdbuf plus
@@ -6489,8 +6634,9 @@ out:
         }
     }
     if (perf_measure) {
-        LARGE_INTEGER perf_end = KeQueryPerformanceCounter(NULL);
-
+        perf_end = AgxwSubmitPerfFinish(adapter, &perf_scope);
+        if (perf_end.QuadPart == 0)
+            perf_end = KeQueryPerformanceCounter(NULL);
         (void)InterlockedIncrement64(&adapter->SubmitPerfCalls);
         if (perf_end.QuadPart >= perf_start.QuadPart) {
             (void)InterlockedExchangeAdd64(
