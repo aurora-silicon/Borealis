@@ -1966,6 +1966,26 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
+; 0.1.734 makes the DCP interrupt the primary wake for the dcpep pump instead
+; of a decoration on a 100 us poll.
+;
+; Measured on 0.1.733 with the interrupt live: PRESENT_SCANOUT 39.84 ms per
+; present in steady state (delta over a 40 s window, 5 presents), max 81 ms.
+; The pump armed a fresh high-resolution timer every 100 us for the whole of
+; it, so a single A408 acknowledgement cost roughly 400 arm-and-wait cycles
+; that all found nothing. The display DPC already signals the pump event the
+; instant the ISR has pushed, so the timer is a backstop, not the clock: it
+; stretches to 2 ms while armed, still well inside a 16.7 ms frame if a wake
+; is ever missed, and reverts to 100 us when no interrupt is granted.
+;
+; The event is no longer cleared before arming. It is a synchronization event,
+; so a wait consumes exactly one signal; clearing discarded signals the DPC
+; raised while this thread was still processing the previous message, and that
+; is a LOST wake rather than a spurious one, because the message is already in
+; the ring and nothing will signal again for it. A stale signal now costs one
+; extra trip round the poll loop, which is free. The timer is cancelled after
+; an event-satisfied wait so a queued backstop cannot fire into the next one.
+;
 ; 0.1.733 arms the mailbox handoff at the only moment it is safe to.
 ;
 ; 0.1.732 armed it from AppleDisplayStartDevice, and the whole devnode failed
@@ -2129,7 +2149,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/21/2026,0.1.733.0
+DriverVer   = 08/21/2026,0.1.734.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

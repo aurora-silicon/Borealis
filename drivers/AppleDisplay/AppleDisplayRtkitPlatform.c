@@ -574,6 +574,10 @@ static const struct asi_dcp_iboot_runtime_ops AppleDisplayIbootOps = {
  * steady-state swap wait keeps its tick-sleep behaviour byte for byte.
  */
 #define APPLE_DISPLAY_IOMFB_SPIN_STALL_US 10u
+/* Backstop interval once the DCP interrupt is the primary wake. Long enough
+ * that the timer stops dominating the wait, short enough that a missed wake
+ * costs well under one 16.7 ms frame. */
+#define APPLE_DISPLAY_DCPEP_ARMED_BACKSTOP_US 2000u
 
 /* Sub-tick wait state for the DCPEP pump, kept at file scope on purpose.
  *
@@ -666,22 +670,39 @@ static int AppleDisplayDcpepPump(void *Opaque)
         KeStallExecutionProcessor(APPLE_DISPLAY_IOMFB_SPIN_STALL_US);
         return 0;
     }
-    Delay.QuadPart = -(LONGLONG)ASI_DCP_DCPEP_WAIT_INTERVAL_US * 10;
-    /* Sub-tick wait when the high-resolution timer is available.
+    /* How long to sleep before looking again, and what may cut it short.
      *
      * KeDelayExecutionThread cannot sleep for less than the system timer
      * granularity: it rounds up. That turned this 100 us request into a full
      * tick, and since PresentScanout cannot return until DCP reports the swap
      * terminal, the rounding landed directly on the frame time. Measured on
      * 0.1.723 across 222 presents: 41.6 ms mean, 91.2 ms max, against a 16.7 ms
-     * frame period.
+     * frame period. An EX_TIMER_HIGH_RESOLUTION timer signalling an event
+     * honours the requested interval, so the loop converges on real latency.
      *
-     * An EX_TIMER_HIGH_RESOLUTION timer signalling an event honours the
-     * requested interval, so the loop converges on the swap's real latency.
+     * Once the DCP interrupt owns the mailbox the timer stops being the thing
+     * that ends the wait and becomes a backstop, because the display DPC
+     * signals this event the instant the ISR has pushed. Polling every 100 us
+     * then buys nothing and costs a great deal: an A408 acknowledgement
+     * measured at ~40 ms is about 400 arm-and-wait cycles per present, all of
+     * them finding nothing. The backstop stretches to 2 ms while armed, which
+     * is still well inside a 16.7 ms frame if a wake is ever missed.
+     *
      * PASSIVE_LEVEL only, which every caller of this pump already is. */
+    Delay.QuadPart =
+        -(LONGLONG)(AppleDisplayDcpepRingIsArmed()
+                        ? APPLE_DISPLAY_DCPEP_ARMED_BACKSTOP_US
+                        : ASI_DCP_DCPEP_WAIT_INTERVAL_US) * 10;
     if (AppleDisplayDcpepPumpIrqlCanWait() &&
         AppleDisplayDcpepPumpTimerReady()) {
-        KeClearEvent(&AppleDisplayDcpepPumpEvent);
+        /* Deliberately NOT cleared first.
+         *
+         * The event is a synchronization event, so a wait consumes exactly one
+         * signal and re-arms it. Clearing here would discard a signal the DPC
+         * raised while this thread was busy processing the previous message,
+         * and that is a lost wake, not a spurious one: the message is already
+         * in the ring and nothing will signal again for it. At worst a stale
+         * signal costs one extra trip round the poll loop, which is free. */
         if (ExSetTimer(AppleDisplayDcpepPumpTimer, Delay.QuadPart, 0,
                        NULL)) {
             /* Already queued: cancel and fall through rather than wait on a
@@ -691,6 +712,7 @@ static int AppleDisplayDcpepPump(void *Opaque)
             (VOID)KeWaitForSingleObject(
                 &AppleDisplayDcpepPumpEvent, Executive, KernelMode, FALSE,
                 NULL);
+            (VOID)ExCancelTimer(AppleDisplayDcpepPumpTimer, NULL);
             return 0;
         }
     }
