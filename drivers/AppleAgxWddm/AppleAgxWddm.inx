@@ -1966,6 +1966,35 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
+; 0.1.740 makes the never-written primary hold a REAL PARK, which is the
+; app-open blank.
+;
+; A primary created for a new swapchain is zero-filled, because every backing
+; pool lease is zeroed. DWM is damage driven and will not compose into it until
+; the next damage event, which on an otherwise static desktop is seconds away.
+; Publishing it puts a black frame on the panel; that is the blank, and it ends
+; the moment the user touches anything.
+;
+; Holding is the right answer and the code already tried to. What it could not
+; do is hold WITHOUT spinning: holding breaks the dequeue loop and the
+; scheduler DPC re-invokes the worker immediately, so the hold bound was also
+; the only spin bound. 0.1.715 tried a two-second deadline (held=90121) and
+; 0.1.717 tried no bound at all (held=1138296); both starved completion until
+; paging poisoned. The surviving 8-pass budget simply chose how long the panel
+; showed the old frame before showing black anyway.
+;
+; So park instead of bounding. When the address-set carries no content promise
+; (no FlipImmediate, no FlipOnNextVSync -- it is a ModeChange or ownership
+; transition, which promises nothing about pixels) the worker holds and does
+; NOT re-arm. Every wake it needs already exists: a completed GPU write wakes
+; it from the completion finalizer, allocation destroy wakes it from
+; DestroyAllocation, and a new address-set wakes it from the SetAddress path.
+; The panel keeps the previous correct frame until real pixels exist, with no
+; timer and no spin.
+;
+; An address-set that DOES promise content is a different claim -- dxgkrnl says
+; a present happened -- so that case keeps the bounded pass budget unchanged.
+;
 ; 0.1.739 stops paying four physical reads per page to re-derive three
 ; constants during the declared read-set sync.
 ;
@@ -2257,7 +2286,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/21/2026,0.1.739.0
+DriverVer   = 08/21/2026,0.1.740.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
