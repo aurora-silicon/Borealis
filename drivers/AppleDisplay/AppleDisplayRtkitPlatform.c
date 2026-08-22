@@ -840,22 +840,7 @@ static NTSTATUS AppleDisplayAwaitPollingSwap(
         if (Outcome == ASI_DISP_SWAP_OUTCOME_UNCERTAIN)
             return STATUS_IO_TIMEOUT;
 
-        /* Drive the pushed A408 to completion as well as D589.
-         *
-         * service() drains one message and either dispatches a DCP-initiated
-         * callback (D589 among them) or completes the innermost pushed call.
-         * With A408 pushed rather than called, its ACK now lands inside this
-         * wait -- which was already happening -- instead of adding its own
-         * 15.2 ms in front of it. runtime_poll() only handles the callback
-         * direction and would leave the ACK forever outstanding.
-         *
-         * This loop is also the guarantee that nothing escapes: it does not
-         * return until the swap reaches a terminal state, so the pushed call
-         * cannot outlive the present that made it. */
-        CoreStatus =
-            asi_dcp_dcpep_runtime_outstanding(&Platform->Dcpep) != 0u
-                ? asi_dcp_dcpep_runtime_service(&Platform->Dcpep)
-                : asi_dcp_dcpep_runtime_poll(&Platform->Dcpep);
+        CoreStatus = asi_dcp_dcpep_runtime_poll(&Platform->Dcpep);
         if (CoreStatus < 0)
             return AppleDisplayDcpepRuntimeStatus(CoreStatus);
 
@@ -1649,35 +1634,6 @@ volatile LONG64 AppleDisplayPresentDrainTicks;
 volatile LONG64 AppleDisplayPresentDrainCount;
 volatile LONG64 AppleDisplayPresentDrainMax;
 
-/* A408 swap_submit is PUSHED, not called.
- *
- * Its ACK carries nothing the caller needs before the swap completes -- the
- * swap id came from swap_start, and the outcome arrives later on D589 -- so
- * blocking on it buys nothing and costs a frame. Measured on hardware: A408
- * took 15.2 ms of a 40.2 ms present, and the D589 wait that follows it took
- * another 15.4 ms. Pushing A408 lets its ACK land DURING the D589 wait that
- * was already happening, so those two waits overlap instead of stacking.
- *
- * This is the first user of the push transport and deliberately the smallest
- * one: the D589 await loop that follows drives service() to a terminal state
- * before returning, so nothing can be left outstanding when the present
- * returns. The remaining conversions (swap_start, and returning before D589)
- * change who owns completion and need the miniport side to move with them. */
-static volatile LONG AppleDisplaySwapSubmitPushed;
-static volatile LONG AppleDisplaySwapSubmitAcked;
-static int AppleDisplaySwapSubmitStatus;
-
-static void AppleDisplaySwapSubmitDone(void *cookie, int status,
-                                       const uint8_t *output,
-                                       uint32_t output_len)
-{
-    UNREFERENCED_PARAMETER(cookie);
-    UNREFERENCED_PARAMETER(output);
-    UNREFERENCED_PARAMETER(output_len);
-    AppleDisplaySwapSubmitStatus = status;
-    (VOID)InterlockedIncrement(&AppleDisplaySwapSubmitAcked);
-}
-
 VOID AppleDisplayAccountSwapPhase(
     volatile LONG64 *Ticks, volatile LONG64 *Count, volatile LONG64 *Max,
     LONG64 Start)
@@ -2076,15 +2032,11 @@ static NTSTATUS AppleDisplayRtkitPlatformPublishSurfaceTransaction(
         {
             LONG64 phase_start = KeQueryPerformanceCounter(NULL).QuadPart;
 
-            AppleDisplaySwapSubmitStatus = ASI_DCP_DCPEP_RUNTIME_OK;
-            CoreStatus = asi_dcp_dcpep_runtime_push(
+            CoreStatus = asi_dcp_dcpep_runtime_call_build(
                 &Platform->Dcpep, "A408",
                 ASI_DCPEP_SWAP_SUBMIT_V13_5_INPUT_SIZE, sizeof(Response),
                 Response, sizeof(Response),
-                AppleDisplayRtkitPlatformBuildSwapSubmit, &Config,
-                AppleDisplaySwapSubmitDone, NULL);
-            if (CoreStatus == ASI_DCP_DCPEP_RUNTIME_OK)
-                (VOID)InterlockedIncrement(&AppleDisplaySwapSubmitPushed);
+                AppleDisplayRtkitPlatformBuildSwapSubmit, &Config);
             AppleDisplayAccountSwapPhase(
                 &AppleDisplaySwapSubmitTicks, &AppleDisplaySwapSubmitCount,
                 &AppleDisplaySwapSubmitMax, phase_start);
