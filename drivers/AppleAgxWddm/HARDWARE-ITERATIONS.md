@@ -5,6 +5,46 @@ on hardware. Each entry identifies the tested artifact, the bounded test, and
 the observed result. A failed experiment remains here when the next version
 supersedes its implementation.
 
+## 0.1.783 - rejected: DCP ownership fixed, application ring overflowed
+
+- Date: 2026-08-22
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole ranked package `oem346.inf`; running driver
+  `0.1.783.0`; diagnostics v118, 11352 bytes
+- KMD SHA-256:
+  `5749A6AC2E9F741B3771FFF37D7F2EC5F6A9AFE5A9D5E0550136AC34B1BDFBA2`
+- Userspace isolation: Triton, DXVK D3D11/DXGI, Honeykrisp, and the Vulkan ICD
+  JSON match the preserved 0.1.778 package byte-for-byte.
+- Change: serialize all top-level DCP transactions before any shared A407/A408
+  context or token write; retain exact host-token ownership through D589/D592
+  retirement; close ISR, DPC, interface, scanout, cursor, power, and transport
+  lifetimes before releasing resources; and advertise direct scanout only
+  after current-epoch D589 completion proof.
+- DCP result: the passive boot completed two serialized probe/brightness
+  transactions at depth zero. `overlap=0`, `context_overwrite=0`, and
+  `token_overwrite=0`; A407 was 2 pushes and 2 callbacks; A408 was 2 pushes and
+  2 accepted replies. Both D589 messages were length 0x6f0, matched SwapCore,
+  reached the notifier, and mapped to their exact host token. The current-epoch
+  D589 proof selected completion source 1.
+- GPU failure: the mailbox worker received 1,226 messages before draining its
+  1,024-entry application ring. It deferred exactly 1,024 idle doorbells, then
+  `AgxwApplicationRingPush` failed and latched `mailbox_overflow=1`,
+  `mailbox_poisoned=1`, and `FIRMWARE_DOWN count=1 first_site=140`.
+  `CREATE_ALLOC_ENTRY_REASON=0x10` then rejected all work because firmware was
+  down. There were no accepted allocations, submissions, scanout maps, or
+  presents, and a 20-second passive interval showed no progress.
+- Stability result: DWM remained alive and there was no TDR, compositor fault,
+  or current-boot system error, but the desktop was unusable and the captured
+  framebuffer was black. No Start, Search, Control Center, Edge, or other
+  interactive workload was launched.
+- Verdict: reject 0.1.783 as a release. Accept the clean nonzero DCP counters as
+  evidence that the ownership fix executed. The next isolated version must
+  keep that fix and add lossless application-ring backpressure before the raw
+  transport loop consumes a message it cannot retain. A temporary drain-owner
+  collision must retry without dropping or poisoning the current message.
+- Preserved evidence: `build/gputriage/ownership-783/boot1/passive/` and
+  `build/gputriage/logs-20260822-125302-ownership-783-boot1-rejected/`.
+
 ## 0.1.782 - rejected: passive boot proves shared DCP transaction corruption
 
 - Date: 2026-08-22

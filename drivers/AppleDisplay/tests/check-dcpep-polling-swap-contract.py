@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pin polling-only D589 service after A408 has already returned."""
+"""Pin serialized A407/A408 service and exact-token D589 proof."""
 
 from pathlib import Path
 
@@ -25,6 +25,11 @@ def block(source: str, start: str, end: str) -> str:
     return source[begin:source.index(end, begin)]
 
 
+def last_block(source: str, start: str, end: str) -> str:
+    begin = source.rindex(start)
+    return source[begin:source.index(end, begin)]
+
+
 checks = 0
 
 # The poll..stop span covers both the nonblocking poll and the dispatch
@@ -41,7 +46,7 @@ for token in (
     "asi_dcp_dcpep_runtime_dispatch(runtime, message.payload)",
     "ack ||",
     "runtime->unrecognised_messages++",
-    "status = dispatch_callback(runtime, payload);",
+    "return dcpep_async_dispatch_payload(runtime, payload);",
 ):
     require(token in poll, f"nonblocking runtime poll omits {token}")
     checks += 1
@@ -75,6 +80,8 @@ for token in (
     # call consumes nothing and depends on this worker; testing call_pending == 0
     # conflated the two and deadlocked the transport against itself.
     "blocking_call_active",
+    "AppleDisplayRtkitPlatformFailDcpepCommand(",
+    "AppleDisplayArmDcpepWatchdogLocked(Device)",
 ):
     require(token in ring_worker, f"ring worker omits {token}")
     checks += 1
@@ -84,20 +91,78 @@ for token in (
 require("if (!asi_disp_isr_ring_empty(&Device->IsrRing))" in DISPLAY,
         "ring worker is queued without checking the ISR actually pushed")
 checks += 1
+
+# A pushed command cannot depend on an interrupt to enforce its own deadline.
+# The initial publish queues the worker, an empty drain arms an independent
+# high-resolution timer for the runtime's absolute deadline, and the timer
+# queues the same single-instance worker.
+for token in (
+    "asi_dcp_dcpep_runtime_async_deadline_us(",
+    "ExAllocateTimer(",
+    "ExSetTimer(AppleDisplayDcpepWatchdogTimer",
+    "AppleDisplayDcpepWatchdogCallback",
+    "AppleDisplayQueueRingWorker((PAPPLE_DISPLAY_DEVICE)Context)",
+):
+    require(token in DISPLAY, f"async watchdog omits {token}")
+    checks += 1
+present_v3 = block(
+    DISPLAY,
+    "static NTSTATUS AppleDisplayPresentScanoutV3(",
+    "static NTSTATUS AppleDisplayRegisterPresentCompletion(",
+)
+publish = present_v3.index("AppleDisplayRtkitPlatformPublishSurfaceV3(")
+kick = present_v3.index("AppleDisplayQueueRingWorkerLocked(Device)", publish)
+require(publish < kick,
+        "first asynchronous primary does not start the receive watchdog")
+checks += 1
 require("InterlockedCompareExchange(&AppleDisplayRingWorkQueued, 1, 0) != 0"
         in DISPLAY,
         "ring worker is not CAS-guarded against piling up")
 checks += 1
 
-transaction = block(
-    PLATFORM,
-    "static NTSTATUS AppleDisplayRtkitPlatformPublishSurfaceTransaction(",
-    "NTSTATUS AppleDisplayRtkitPlatformPublishSurface(",
+push = block(
+    RUNTIME,
+    "int asi_dcp_dcpep_runtime_push(",
+    "int asi_dcp_dcpep_runtime_service(",
 )
-accept = transaction.index("asi_disp_swap_accept(&Platform->Swap, SwapId)")
-surface = transaction.index("AppleDisplayRtkitPlatformAcceptSurface(", accept)
-require(accept < surface,
-        "surface state is committed before the swap is accepted")
+owner_match = push.index("runtime->call_pending != dcpep_async_depth")
+top_level_guard = push.index(
+    "runtime->call_pending != 0u && runtime->in_callback == 0u",
+    owner_match,
+)
+slot = push.index("slot = &dcpep_async_stack[dcpep_async_depth]", top_level_guard)
+send = push.index("ntasi_rtkit_runtime_send_application(", slot)
+require(owner_match < top_level_guard < slot < send,
+        "the runtime can overwrite an independent top-level command owner")
+checks += 1
+
+overlap_test = block(
+    RUNTIME_TEST,
+    "static void test_async_independent_top_level_overlap_is_refused(void)",
+    "static void test_async_stale_ack_completes_nothing(void)",
+)
+for token in (
+    "ASI_DCP_DCPEP_RUNTIME_ERR_STATE",
+    "asi_dcp_dcpep_runtime_outstanding(&f.dcpep) == 1u",
+    "outer.calls == 1 && inner.calls == 0",
+    "asi_dcp_dcpep_runtime_outstanding(&f.dcpep) == 0u",
+):
+    require(token in overlap_test,
+            f"single-command-owner regression omits {token}")
+    checks += 1
+
+a408_done = last_block(
+    PLATFORM,
+    "static void AppleDisplaySwapSubmitDone(",
+    "static NTSTATUS AppleDisplayDcpepSwapStart(",
+)
+accepted_verdict = a408_done.index("a408_reply_accepted_count")
+accept = a408_done.index(
+    "asi_disp_swap_accept(&Platform->Swap, SwapId)", accepted_verdict)
+surface = a408_done.index("AppleDisplayRtkitPlatformAcceptSurface(", accept)
+advance = a408_done.index("AppleDisplayTransactionAdvance(", surface)
+require(accepted_verdict < accept < surface < advance,
+        "normal A408 path commits surface state before acceptance")
 checks += 1
 
 caps = block(
@@ -106,43 +171,118 @@ caps = block(
     "static NTSTATUS AppleDisplayPresentScanoutV3(",
 )
 # asi_disp_swap_caps derives HasCompletion from DcpepReady alone, which is an
-# assumption rather than evidence. The published pair must be re-gated on a
-# completion this driver actually observed, and the interrupt-backed D589
-# source may never be claimed by polling-only hardware.
-require("Device->DcpPlatform.InterruptsReady" in caps and
+# assumption rather than evidence. The published pair must match the actual
+# submit route and be re-gated on a completion this driver observed. The
+# interrupt-backed D589 source may never be claimed by polling-only hardware.
+require("Device->DcpPlatform.Rtkit.DcpepReady" in caps and
+        "Device->DcpPlatform.Rtkit.IomfbClientOpen" in caps and
+        "Device->DcpPlatform.InterruptsReady" in caps and
         "Device->DcpPlatform.PollingOnly" in caps and
-        "Device->PolledSwapCompletionProven" in caps and
+        "Device->D589CompletionProven" in caps and
         "HasCompletion = false;" in caps and
         "Retirement = ASI_DISP_SWAP_RETIREMENT_QUIESCE;" in caps,
         "polling-only hardware still advertises an unproven completion source")
 checks += 1
 d589 = caps.index("APPLE_DISPLAY_COMPLETION_DCPEP_D589")
 polled = caps.index("APPLE_DISPLAY_COMPLETION_DCPEP_POLLED")
-require(caps.index("Device->DcpPlatform.InterruptsReady") < d589 < polled,
+route = caps.index("Device->DcpPlatform.Rtkit.DcpepReady")
+proof = caps.index("Device->D589CompletionProven", route)
+require(route < proof < caps.index("Device->DcpPlatform.InterruptsReady") <
+        d589 < polled,
         "the interrupt-backed D589 source is not gated on InterruptsReady")
 checks += 1
-require(caps.index("Device->PolledSwapCompletionProven") < polled,
+require(proof < polled,
         "the polled source is not gated on an observed completion")
 checks += 1
 require(caps.index("asi_disp_swap_caps") <
-        caps.index("Device->DcpPlatform.InterruptsReady") <
+        route <
         caps.index("OutCaps->completion_source"),
         "the evidence gate does not govern the published capability pair")
 checks += 1
+require("APPLE_DISPLAY_COMPLETION_IBOOT_SYNC" not in caps,
+        "iBoot command acknowledgement is exposed as physical retirement")
+checks += 1
+surface_switch = caps.index("OutCaps->supports_surface_switch")
+require(caps.index("HasCompletion &&", surface_switch) > surface_switch and
+        caps.index("asi_disp_swap_presents_closed(", surface_switch) >
+        surface_switch,
+        "closed or unproven DCPEP route can still advertise surface switching")
+checks += 1
 
-# The proof flag is a measurement. It may only be set where a real completion
-# was counted, and nowhere else in the driver.
+# The proof flag is a measurement. The platform waits for the exact host token,
+# so a stale or unrelated completed_count cannot prove D589 for this probe.
 probe = block(
     DISPLAY,
     "static VOID AppleDisplayProbeSwapCompletion(\n    _Inout_ PAPPLE_DISPLAY_DEVICE Device)",
     "static NTSTATUS AppleDisplayQueryScanoutCapsV3(",
 )
-require("Swap.completed_count != 0u" in probe and
-        "Device->PolledSwapCompletionProven = TRUE;" in probe,
-        "the swap probe does not require an observed completion")
+probe_call = probe.index("AppleDisplayRtkitPlatformPublishProbeSurfaceV3(")
+proof_gate = probe.index("if (NT_SUCCESS(status) &&", probe_call)
+proof = probe.index("Device->D589CompletionProven = TRUE;", proof_gate)
+source = probe.index("asi_disp_swap_set_completion_source(", proof_gate)
+require(probe_call < proof_gate < source < proof,
+        "the completion proof is not gated on the exact platform probe result")
 checks += 1
-require(DISPLAY.count("PolledSwapCompletionProven = TRUE") == 1,
+require(DISPLAY.count("D589CompletionProven = TRUE") == 1,
         "the polled-completion proof is set outside the swap probe")
+checks += 1
+require("!Device->DcpPlatform.Rtkit.DcpepReady" in probe and
+        "!Device->DcpPlatform.Rtkit.IomfbClientOpen" in probe and
+        "Device->D589CompletionProven = FALSE;" in DISPLAY,
+        "D589 proof can survive an epoch or be manufactured by iBoot")
+checks += 1
+require("asi_disp_swap_set_completion_source(&Platform->Swap, false);" in
+        PLATFORM and
+        PLATFORM.count("asi_disp_swap_set_completion_source") == 1,
+        "boot advertises a completion source before current-epoch D589 proof")
+checks += 1
+
+transaction = block(
+    PLATFORM,
+    "static NTSTATUS AppleDisplayRtkitPlatformPublishSurfaceTransaction(",
+    "NTSTATUS AppleDisplayRtkitPlatformPublishSurface(",
+)
+probe_origin = transaction.index(
+    "Origin == APPLE_DISPLAY_TRANSACTION_ORIGIN_PROBE")
+wait_command = transaction.index(
+    "AppleDisplayTransactionWaitCommand(Platform, SwapId)", probe_origin)
+wait_probe = transaction.index(
+    "AppleDisplayTransactionWaitProbe(Platform, SwapId)", wait_command)
+require(probe_origin < wait_command < wait_probe,
+        "probe publication does not wait for its command and exact terminal")
+checks += 1
+
+probe_wait = block(
+    PLATFORM,
+    "static NTSTATUS AppleDisplayTransactionWaitProbe(",
+    "static VOID AppleDisplayDirectV3IncrementOrigin(",
+)
+exact_wait = probe_wait.index(
+    "while (AppleDisplayProbeTerminalToken != HostToken)")
+service = probe_wait.index(
+    "asi_dcp_dcpep_runtime_service(&Platform->Dcpep)", exact_wait)
+exact_timeout = probe_wait.index(
+    "AppleDisplayProbeTerminalToken != HostToken", service)
+outcome = probe_wait.index("AppleDisplayProbeTerminalOutcome", exact_timeout)
+require(exact_wait < service < exact_timeout < outcome and
+        "ASI_DISP_SWAP_OUTCOME_COMPLETED" in probe_wait,
+        "probe wait can be satisfied by another swap's completion")
+checks += 1
+
+notify_owner = block(
+    PLATFORM,
+    "static VOID AppleDisplayRtkitPlatformNotifyOwner(",
+    "static VOID AppleDisplayTransactionAbandonOwner(",
+)
+origin = notify_owner.index(
+    "Owner->origin == APPLE_DISPLAY_TRANSACTION_ORIGIN_PROBE")
+terminal_outcome = notify_owner.index(
+    "AppleDisplayProbeTerminalOutcome = Event->outcome", origin)
+barrier = notify_owner.index("KeMemoryBarrier();", terminal_outcome)
+terminal_token = notify_owner.index(
+    "AppleDisplayProbeTerminalToken = Owner->host_token", barrier)
+require(origin < terminal_outcome < barrier < terminal_token,
+        "probe terminal token is published before its exact outcome")
 checks += 1
 
 delayed = block(

@@ -382,7 +382,7 @@ if "KeStallExecutionProcessor" in dcpep_pump:
     checks += 1
     bring_up = DISPLAY_RTKIT[
         DISPLAY_RTKIT.index("static NTSTATUS AppleDisplayIomfbClientBringUp"):
-        DISPLAY_RTKIT.index("static VOID AppleDisplayIomfbClientTeardown")
+        DISPLAY_RTKIT.index("static NTSTATUS AppleDisplayIomfbClientTeardown")
     ]
     require(bring_up.index("call_deadline_us =") <
             bring_up.index("Platform->DcpepPumpSpin = TRUE") <

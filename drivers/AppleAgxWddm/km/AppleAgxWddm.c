@@ -1802,11 +1802,12 @@ static NTSTATUS AgxwRemoveDevice(const PVOID MiniportDeviceContext)
         KeLeaveCriticalRegion();
         return STATUS_DEVICE_BUSY;
     }
-    AgxwFinalizeDisplayFlip(adapter);
-    {
-        NTSTATUS displayStatus =
-            AppleDisplayLibraryRemoveEmbedded(&adapter->Display);
+    if (adapter->DisplayInitialized) {
+        NTSTATUS displayStatus;
 
+        AgxwFinalizeDisplayFlip(adapter);
+        displayStatus =
+            AppleDisplayLibraryRemoveEmbedded(&adapter->Display);
         if (!NT_SUCCESS(displayStatus)) {
             KeEnterCriticalRegion();
             ExAcquirePushLockExclusive(&adapter->DeviceLock);
@@ -1894,6 +1895,10 @@ static BOOLEAN AgxwInterruptRoutine(const PVOID MiniportDeviceContext,
             &adapter->Display, MessageNumber)) {
         claimed = TRUE;
         (VOID)InterlockedIncrement(&adapter->IsrDisplayClaims);
+        /* Publish into the outer generation even when dxgkrnl coalesces a DPC
+         * at the callback tail. The child queued bit then has a guaranteed
+         * later consumer and cannot strand teardown rundown. */
+        (void)AgxwCompletionQueueDpc(adapter);
     }
 
     /* Which owner, if any, holds the RTKit handshake right now.  Recorded for
@@ -2021,10 +2026,14 @@ static VOID AgxwDpcRoutine(const PVOID MiniportDeviceContext)
     for (pass = 0u; pass < AGXW_SCHEDULER_DPC_MAX_PASSES; pass++) {
         stopping = adapter->Stopping || adapter->PnpRetainedStop ||
                    !adapter->Started;
+        /* The child owns its queued-DPC bit and rundown reference. Drain it
+         * whenever display ISR forwarding is live, including the narrow
+         * outer Start and Stop windows where the GPU work is gated. */
+        if (adapter->DisplayStarted)
+            AppleDisplayLibraryDpcRoutine(&adapter->Display);
         if (!stopping) {
             AgxwMailboxQueueWorker(adapter);
             if (adapter->DisplayStarted) {
-                AppleDisplayLibraryDpcRoutine(&adapter->Display);
                 /* Queue newly published flips and exact completions without
                  * promoting panel-off deferred slots.  Only successful child
                  * D0 is authoritative permission to retry those presents. */

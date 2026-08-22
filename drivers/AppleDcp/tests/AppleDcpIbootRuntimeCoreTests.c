@@ -15,6 +15,14 @@
 
 #define TEST_BUFFER_SIZE 64u
 
+enum fake_rx_mode {
+    FAKE_RX_REPLY = 0,
+    FAKE_RX_EMPTY,
+    FAKE_RX_WRONG_CHANNEL,
+    FAKE_RX_MALFORMED,
+    FAKE_RX_ERROR,
+};
+
 static void check(int condition, const char *what)
 {
     if (!condition) {
@@ -41,7 +49,12 @@ struct fixture {
     uint32_t reply_rx_length;
     uint32_t reply_header_op;
     uint32_t reply_header_length;
+    uint16_t reply_header_sequence;
     int32_t reply_retcode;
+    enum fake_rx_mode rx_mode;
+    int tx_status;
+    int ack_status;
+    int pump_status;
     unsigned int tx_count;
     unsigned int ack_count;
     unsigned int read_barriers;
@@ -57,7 +70,8 @@ static void build_reply(struct fixture *fixture)
     size_t index;
 
     (void)ntasi_epic_cmd_pack(
-        1, ASI_DCP_IB_SUBTYPE, 0, 0, fixture->reply_dva,
+        fixture->reply_header_sequence, ASI_DCP_IB_SUBTYPE, 0, 0,
+        fixture->reply_dva,
         fixture->reply_rx_length, fixture->reply);
     fixture->reply[sub_base +
                    offsetof(struct ntasi_epic_sub_hdr, category)] =
@@ -79,8 +93,9 @@ static void build_reply(struct fixture *fixture)
 
 static int fake_pump(void *opaque)
 {
-    (void)opaque;
-    return 0;
+    struct fixture *fixture = opaque;
+
+    return fixture->pump_status;
 }
 
 static void fake_read_barrier(void *opaque)
@@ -121,6 +136,12 @@ static void prepare(struct fixture *fixture)
     fixture->runtime.rx.allocation.cpu_address = fixture->rx;
     fixture->runtime.rx.allocation.size = sizeof(fixture->rx);
     fixture->reply_dva = fixture->runtime.rx.iova;
+    /* EPIC hdr.seq is sender-local in Asahi. It is deliberately unrelated
+     * to the first AP command's hdr.seq, which starts at zero. */
+    fixture->reply_header_sequence = UINT16_C(0xa55a);
+    fixture->rx_mode = FAKE_RX_REPLY;
+    fixture->tx_status = NTASI_AFK_RUNTIME_OK;
+    fixture->ack_status = NTASI_AFK_RUNTIME_OK;
     g_fixture = fixture;
 }
 
@@ -138,7 +159,7 @@ int asi_dcp_afk_transport_tx(
     check(payload_size == NTASI_EPIC_CMD_MSG_SIZE, "command descriptor size");
     g_fixture->tx_count++;
     build_reply(g_fixture);
-    return NTASI_AFK_RUNTIME_OK;
+    return g_fixture->tx_status;
 }
 
 int asi_dcp_afk_transport_rx_peek(
@@ -146,9 +167,18 @@ int asi_dcp_afk_transport_rx_peek(
     struct ntasi_afk_runtime_entry *entry)
 {
     (void)transport;
+    if (g_fixture->rx_mode == FAKE_RX_ERROR) {
+        return NTASI_AFK_RUNTIME_ERR_TRANSPORT;
+    }
+    if (g_fixture->rx_mode == FAKE_RX_EMPTY) {
+        return NTASI_AFK_RUNTIME_OK;
+    }
     entry->payload = g_fixture->reply;
-    entry->size = sizeof(g_fixture->reply);
-    entry->channel = g_fixture->runtime.channel;
+    entry->size = g_fixture->rx_mode == FAKE_RX_MALFORMED
+                      ? NTASI_EPIC_CMD_MSG_SIZE - 1u
+                      : (uint32_t)sizeof(g_fixture->reply);
+    entry->channel = g_fixture->runtime.channel +
+                     (g_fixture->rx_mode == FAKE_RX_WRONG_CHANNEL ? 1u : 0u);
     entry->type = NTASI_EPIC_TYPE_REPLY;
     return NTASI_AFK_RUNTIME_DATA_READY;
 }
@@ -157,7 +187,7 @@ int asi_dcp_afk_transport_rx_ack(struct asi_dcp_afk_transport *transport)
 {
     (void)transport;
     g_fixture->ack_count++;
-    return NTASI_AFK_RUNTIME_OK;
+    return g_fixture->ack_status;
 }
 
 int ntasi_dart_handoff_map_pages(
@@ -206,6 +236,9 @@ static void test_no_response_zero_length(void)
           "write-only reply transmitted and acknowledged");
     check(fixture.write_barriers == 1 && fixture.read_barriers == 0,
           "zero-length reply needs no read barrier");
+    check(fixture.runtime.command_active == 0 &&
+              fixture.runtime.channel_dirty == 0,
+          "terminal success releases reusable OOL buffers");
 }
 
 static void test_no_response_optional_header(void)
@@ -291,6 +324,9 @@ static void test_reply_descriptor_validation(void)
               &fixture.runtime, ASI_DCP_IB_OP_SET_POWER, request,
               sizeof(request)) == ASI_DCP_IBOOT_RUNTIME_ERR_RANGE,
           "zero-length reply still validates RX DVA");
+    check(fixture.runtime.command_active == 0 &&
+              fixture.runtime.channel_dirty != 0,
+          "malformed terminal descriptor poisons channel integrity");
 
     prepare(&fixture);
     fixture.reply_rx_length = 0;
@@ -300,6 +336,147 @@ static void test_reply_descriptor_validation(void)
               sizeof(request)) == ASI_DCP_IBOOT_RUNTIME_ERR_FIRMWARE,
           "write-only firmware error retained");
     check(fixture.ack_count == 1, "firmware-error reply acknowledged");
+    check(fixture.runtime.command_active == 0 &&
+              fixture.runtime.channel_dirty == 0,
+          "explicit firmware NAK releases command ownership");
+
+    fixture.reply_retcode = 0;
+    check(asi_dcp_iboot_runtime_command_no_response(
+              &fixture.runtime, ASI_DCP_IB_OP_SET_POWER, request,
+              sizeof(request)) == ASI_DCP_IBOOT_RUNTIME_OK,
+          "explicit firmware NAK permits a clean retry");
+    check(fixture.tx_count == 2,
+          "firmware NAK retry emits exactly one new command");
+}
+
+static void test_timeout_blocks_buffer_reuse(void)
+{
+    struct fixture fixture;
+    uint8_t first_request[ASI_DCP_IB_SET_POWER_MSG_SIZE];
+    uint8_t second_request[ASI_DCP_IB_SET_POWER_MSG_SIZE];
+    uint8_t owned_tx[TEST_BUFFER_SIZE];
+
+    prepare(&fixture);
+    fixture.rx_mode = FAKE_RX_EMPTY;
+    (void)asi_dcp_ib_set_power_pack(true, first_request);
+    (void)asi_dcp_ib_set_power_pack(false, second_request);
+    check(asi_dcp_iboot_runtime_command_no_response(
+              &fixture.runtime, ASI_DCP_IB_OP_SET_POWER, first_request,
+              sizeof(first_request)) == ASI_DCP_IBOOT_RUNTIME_ERR_TIMEOUT,
+          "post-submit timeout is reported");
+    check(fixture.runtime.command_active == 0 &&
+              fixture.runtime.channel_dirty != 0,
+          "post-submit timeout retains an abandoned command owner");
+    memcpy(owned_tx, fixture.tx, sizeof(owned_tx));
+
+    check(asi_dcp_iboot_runtime_command_no_response(
+              &fixture.runtime, ASI_DCP_IB_OP_SET_POWER, second_request,
+              sizeof(second_request)) == ASI_DCP_IBOOT_RUNTIME_ERR_STATE,
+          "dirty channel rejects a second command");
+    check(fixture.tx_count == 1,
+          "dirty channel blocks a second AFK descriptor");
+    check(memcmp(owned_tx, fixture.tx, sizeof(owned_tx)) == 0,
+          "dirty channel preserves firmware-owned TX bytes");
+}
+
+static void test_ambiguous_post_submit_errors_poison(void)
+{
+    struct fixture fixture;
+    uint8_t request[ASI_DCP_IB_SET_POWER_MSG_SIZE];
+    int status;
+
+    (void)asi_dcp_ib_set_power_pack(true, request);
+
+    prepare(&fixture);
+    fixture.rx_mode = FAKE_RX_MALFORMED;
+    status = asi_dcp_iboot_runtime_command_no_response(
+        &fixture.runtime, ASI_DCP_IB_OP_SET_POWER, request,
+        sizeof(request));
+    check(status != ASI_DCP_IBOOT_RUNTIME_OK && fixture.tx_count == 1,
+          "malformed post-submit reply fails after one TX");
+    check(fixture.runtime.command_active == 0 &&
+              fixture.runtime.channel_dirty != 0,
+          "malformed post-submit reply poisons the channel");
+
+    prepare(&fixture);
+    fixture.rx_mode = FAKE_RX_WRONG_CHANNEL;
+    status = asi_dcp_iboot_runtime_command_no_response(
+        &fixture.runtime, ASI_DCP_IB_OP_SET_POWER, request,
+        sizeof(request));
+    check(status != ASI_DCP_IBOOT_RUNTIME_OK && fixture.tx_count == 1,
+          "wrong-channel traffic cannot complete the command");
+    check(fixture.runtime.command_active == 0 &&
+              fixture.runtime.channel_dirty != 0,
+          "unresolved command behind wrong-channel traffic poisons channel");
+
+    prepare(&fixture);
+    fixture.tx_status = NTASI_AFK_RUNTIME_ERR_TRANSPORT;
+    status = asi_dcp_iboot_runtime_command_no_response(
+        &fixture.runtime, ASI_DCP_IB_OP_SET_POWER, request,
+        sizeof(request));
+    check(status == ASI_DCP_IBOOT_RUNTIME_ERR_TRANSPORT &&
+              fixture.tx_count == 1,
+          "post-commit transport failure is reported");
+    check(fixture.runtime.command_active == 0 &&
+              fixture.runtime.channel_dirty != 0,
+          "post-commit transport failure poisons channel");
+
+    prepare(&fixture);
+    fixture.rx_mode = FAKE_RX_EMPTY;
+    fixture.pump_status = -1;
+    status = asi_dcp_iboot_runtime_command_no_response(
+        &fixture.runtime, ASI_DCP_IB_OP_SET_POWER, request,
+        sizeof(request));
+    check(status == ASI_DCP_IBOOT_RUNTIME_ERR_TRANSPORT &&
+              fixture.tx_count == 1,
+          "post-submit pump failure is reported");
+    check(fixture.runtime.command_active == 0 &&
+              fixture.runtime.channel_dirty != 0,
+          "post-submit pump failure poisons channel");
+
+    prepare(&fixture);
+    fixture.rx_mode = FAKE_RX_ERROR;
+    status = asi_dcp_iboot_runtime_command_no_response(
+        &fixture.runtime, ASI_DCP_IB_OP_SET_POWER, request,
+        sizeof(request));
+    check(status == ASI_DCP_IBOOT_RUNTIME_ERR_PROTOCOL &&
+              fixture.tx_count == 1,
+          "post-submit RX failure is reported");
+    check(fixture.runtime.command_active == 0 &&
+              fixture.runtime.channel_dirty != 0,
+          "post-submit RX failure poisons channel");
+
+    prepare(&fixture);
+    fixture.reply_rx_length = 0;
+    fixture.ack_status = NTASI_AFK_RUNTIME_ERR_TRANSPORT;
+    status = asi_dcp_iboot_runtime_command_no_response(
+        &fixture.runtime, ASI_DCP_IB_OP_SET_POWER, request,
+        sizeof(request));
+    check(status == ASI_DCP_IBOOT_RUNTIME_ERR_PROTOCOL &&
+              fixture.tx_count == 1 && fixture.ack_count == 1,
+          "reply ACK failure is reported");
+    check(fixture.runtime.command_active == 0 &&
+              fixture.runtime.channel_dirty != 0,
+          "reply ACK failure retains channel ownership");
+}
+
+static void test_physical_quiesce_clears_command_owner(void)
+{
+    struct fixture fixture;
+
+    prepare(&fixture);
+    fixture.runtime.command_active = 1;
+    fixture.runtime.channel_dirty = 1;
+    fixture.runtime.firmware_has_buffers = 1;
+    check(asi_dcp_iboot_runtime_mark_firmware_quiesced(
+              &fixture.runtime) == ASI_DCP_IBOOT_RUNTIME_OK,
+          "physical quiesce accepted");
+    check(fixture.runtime.command_active == 0 &&
+              fixture.runtime.channel_dirty == 0,
+          "physical quiesce clears active and abandoned command ownership");
+    check(fixture.runtime.firmware_has_buffers == 0 &&
+              fixture.runtime.firmware_quiesced != 0,
+          "physical quiesce clears firmware buffer ownership");
 }
 
 int main(void)
@@ -308,6 +485,9 @@ int main(void)
     test_no_response_optional_header();
     test_response_total_length();
     test_reply_descriptor_validation();
+    test_timeout_blocks_buffer_reuse();
+    test_ambiguous_post_submit_errors_poison();
+    test_physical_quiesce_clears_command_owner();
     printf("apple-dcp-iboot-runtime: PASS\n");
     return 0;
 }

@@ -1416,6 +1416,36 @@ static void async_done(void *cookie, int status, const uint8_t *output,
         memcpy(&probe->first_word, output, 4);
 }
 
+struct async_chain {
+    struct asi_dcp_dcpep_runtime *runtime;
+    struct async_probe a407;
+    struct async_probe a408;
+    uint8_t a408_output[4];
+    int a408_push_status;
+};
+
+static void async_chain_a408_done(void *cookie, int status,
+                                  const uint8_t *output,
+                                  uint32_t output_len)
+{
+    struct async_chain *chain = cookie;
+
+    async_done(&chain->a408, status, output, output_len);
+}
+
+static void async_chain_a407_done(void *cookie, int status,
+                                  const uint8_t *output,
+                                  uint32_t output_len)
+{
+    struct async_chain *chain = cookie;
+
+    async_done(&chain->a407, status, output, output_len);
+    chain->a408_push_status = asi_dcp_dcpep_runtime_push(
+        chain->runtime, "A408", 0, 4, chain->a408_output,
+        sizeof(chain->a408_output), NULL, NULL,
+        async_chain_a408_done, chain);
+}
+
 static void test_async_push_returns_before_ack(void)
 {
     struct fixture f;
@@ -1459,7 +1489,7 @@ static void test_async_push_returns_before_ack(void)
     fixture_stop(&f);
 }
 
-static void test_async_completion_is_lifo(void)
+static void test_async_independent_top_level_overlap_is_refused(void)
 {
     struct fixture f;
     struct async_probe outer = {0};
@@ -1474,25 +1504,54 @@ static void test_async_completion_is_lifo(void)
           "outer push accepted");
     check(asi_dcp_dcpep_runtime_push(&f.dcpep, "A402", 0, 4, out_b,
                                      sizeof(out_b), NULL, NULL, async_done,
-                                     &inner) == ASI_DCP_DCPEP_RUNTIME_OK,
-          "second push stacks behind the first");
-    check(asi_dcp_dcpep_runtime_outstanding(&f.dcpep) == 2u,
-          "two calls outstanding");
+                                     &inner) ==
+              ASI_DCP_DCPEP_RUNTIME_ERR_STATE,
+          "second independent CTX=CMD push is refused");
+    check(asi_dcp_dcpep_runtime_outstanding(&f.dcpep) == 1u,
+          "refused overlap does not alter command ownership");
 
-    /* The wire completes innermost-first, like m1n1's DCPCallChannel. */
     enqueue(&f.fake, ASI_DCPEP_ENDPOINT,
             asi_dcpep_msg(ASI_DCPEP_CTX_CMD, true, 0, 0));
     check(asi_dcp_dcpep_runtime_service(&f.dcpep) ==
-              ASI_DCP_DCPEP_RUNTIME_OK, "first ACK serviced");
-    check(inner.calls == 1 && outer.calls == 0,
-          "the innermost call completed first");
-    enqueue(&f.fake, ASI_DCPEP_ENDPOINT,
-            asi_dcpep_msg(ASI_DCPEP_CTX_CMD, true, 0, 0));
-    check(asi_dcp_dcpep_runtime_service(&f.dcpep) ==
-              ASI_DCP_DCPEP_RUNTIME_OK, "second ACK serviced");
-    check(outer.calls == 1, "the outer call completed second");
+              ASI_DCP_DCPEP_RUNTIME_OK, "owned ACK serviced");
+    check(outer.calls == 1 && inner.calls == 0,
+          "only the admitted owner completed");
     check(asi_dcp_dcpep_runtime_outstanding(&f.dcpep) == 0u,
-          "stack drained");
+          "command owner released");
+    fixture_stop(&f);
+}
+
+static void test_a407_ack_continuation_may_push_a408(void)
+{
+    struct fixture f;
+    struct async_chain chain;
+    uint8_t a407_output[4] = {0};
+
+    memset(&chain, 0, sizeof(chain));
+    fixture_start(&f, 1);
+    chain.runtime = &f.dcpep;
+    check(asi_dcp_dcpep_runtime_push(
+              &f.dcpep, "A407", 0, 4, a407_output,
+              sizeof(a407_output), NULL, NULL,
+              async_chain_a407_done, &chain) ==
+              ASI_DCP_DCPEP_RUNTIME_OK,
+          "A407 chain starts");
+    enqueue(&f.fake, ASI_DCPEP_ENDPOINT,
+            asi_dcpep_msg(ASI_DCPEP_CTX_CMD, true, 0, 0));
+    check(asi_dcp_dcpep_runtime_service(&f.dcpep) ==
+              ASI_DCP_DCPEP_RUNTIME_OK,
+          "A407 ACK runs its continuation");
+    check(chain.a407.calls == 1 &&
+              chain.a408_push_status == ASI_DCP_DCPEP_RUNTIME_OK &&
+              asi_dcp_dcpep_runtime_outstanding(&f.dcpep) == 1u,
+          "A407 slot is popped before its A408 continuation pushes");
+    enqueue(&f.fake, ASI_DCPEP_ENDPOINT,
+            asi_dcpep_msg(ASI_DCPEP_CTX_CMD, true, 0, 0));
+    check(asi_dcp_dcpep_runtime_service(&f.dcpep) ==
+              ASI_DCP_DCPEP_RUNTIME_OK && chain.a408.calls == 1,
+          "A408 continuation completes exactly once");
+    check(asi_dcp_dcpep_runtime_outstanding(&f.dcpep) == 0u,
+          "A407 to A408 chain releases command ownership");
     fixture_stop(&f);
 }
 
@@ -1513,6 +1572,213 @@ static void test_async_stale_ack_completes_nothing(void)
     fixture_stop(&f);
 }
 
+static void test_async_deadline_terminalizes_exact_owner(void)
+{
+    struct fixture f;
+    struct async_probe probe = {0};
+    uint8_t out[4] = {0};
+    uint64_t deadline;
+
+    fixture_start(&f, 1);
+    check(asi_dcp_dcpep_runtime_push(
+              &f.dcpep, "A408", 0, 4, out, sizeof(out), NULL, NULL,
+              async_done, &probe) == ASI_DCP_DCPEP_RUNTIME_OK,
+          "deadline test push accepted");
+    deadline = asi_dcp_dcpep_runtime_async_deadline_us(&f.dcpep);
+    check(deadline == f.observer.now_us + ASI_DCP_DCPEP_ASYNC_TIMEOUT_US,
+          "push records one absolute 500 ms deadline");
+    f.observer.now_us = deadline;
+    check(asi_dcp_dcpep_runtime_service(&f.dcpep) ==
+              ASI_DCP_DCPEP_RUNTIME_ERR_TIMEOUT,
+          "service reports the expired pushed command");
+    check(probe.calls == 0 &&
+              asi_dcp_dcpep_runtime_outstanding(&f.dcpep) == 1u,
+          "deadline does not discard its owner before terminalization");
+    check(asi_dcp_dcpep_runtime_fail_pending(
+              &f.dcpep, ASI_DCP_DCPEP_RUNTIME_ERR_TIMEOUT) ==
+              ASI_DCP_DCPEP_RUNTIME_OK,
+          "expired owner terminalized explicitly");
+    check(probe.calls == 1 &&
+              probe.status == ASI_DCP_DCPEP_RUNTIME_ERR_TIMEOUT &&
+              asi_dcp_dcpep_runtime_outstanding(&f.dcpep) == 0u &&
+              f.dcpep.call_pending == 0u,
+          "timeout completes only the exact pushed owner");
+#if AGXW_ENABLE_IOMFB_CLIENT
+    check(f.dcpep.channel_dirty == 1u,
+          "live timeout poisons the command channel");
+    check(asi_dcp_dcpep_runtime_push(
+              &f.dcpep, "A407", 0, 4, out, sizeof(out), NULL, NULL,
+              async_done, &probe) == ASI_DCP_DCPEP_RUNTIME_ERR_STATE,
+          "poisoned command channel refuses later pushes");
+#endif
+    fixture_stop(&f);
+}
+
+static void test_async_deadline_consumes_queued_ack_first(void)
+{
+    struct fixture f;
+    struct async_probe probe = {0};
+    uint8_t out[4] = {0};
+    uint64_t deadline;
+
+    fixture_start(&f, 1);
+    check(asi_dcp_dcpep_runtime_push(
+              &f.dcpep, "A408", 0, 4, out, sizeof(out), NULL, NULL,
+              async_done, &probe) == ASI_DCP_DCPEP_RUNTIME_OK,
+          "deadline ACK test push accepted");
+    memcpy(f.shmem + asi_dcpep_call_out_off(ASI_DCPEP_CH_CMD_BASE, 0),
+           "\x44\x33\x22\x11", 4);
+    enqueue(&f.fake, ASI_DCPEP_ENDPOINT,
+            asi_dcpep_msg(ASI_DCPEP_CTX_CMD, true, 0, 0));
+    deadline = asi_dcp_dcpep_runtime_async_deadline_us(&f.dcpep);
+    f.observer.now_us = deadline;
+
+    check(asi_dcp_dcpep_runtime_service(&f.dcpep) ==
+              ASI_DCP_DCPEP_RUNTIME_OK,
+          "queued ACK wins at the deadline");
+    check(probe.calls == 1 &&
+              probe.status == ASI_DCP_DCPEP_RUNTIME_OK &&
+              probe.first_word == 0x11223344u &&
+              asi_dcp_dcpep_runtime_outstanding(&f.dcpep) == 0u,
+          "deadline ACK completes its exact owner");
+    fixture_stop(&f);
+}
+
+static void test_async_deadline_consumes_queued_d589_then_times_out(void)
+{
+    struct fixture f;
+    struct async_probe probe = {0};
+    uint8_t callback[ASI_DCPEP_SWAP_COMPLETE_ASAHI_V13_3_INPUT_SIZE] = {0};
+    uint8_t out[4] = {0};
+    uint64_t deadline;
+
+    fixture_start(&f, 1);
+    check(asi_dcp_dcpep_runtime_push(
+              &f.dcpep, "A408", 0, 4, out, sizeof(out), NULL, NULL,
+              async_done, &probe) == ASI_DCP_DCPEP_RUNTIME_OK,
+          "deadline D589 test push accepted");
+    callback[0] = 0x2au;
+    enqueue(&f.fake, ASI_DCPEP_ENDPOINT,
+            place_callback(&f, ASI_DCPEP_CTX_CB, ASI_DCPEP_CH_CB_BASE,
+                           0x100, ASI_DCPEP_CB_SWAP_COMPLETE_TAG,
+                           callback, sizeof(callback), 0));
+    deadline = asi_dcp_dcpep_runtime_async_deadline_us(&f.dcpep);
+    f.observer.now_us = deadline;
+
+    check(asi_dcp_dcpep_runtime_service(&f.dcpep) ==
+              ASI_DCP_DCPEP_RUNTIME_OK,
+          "queued D589 wins at the deadline");
+    check(f.observer.calls == 1 && f.observer.swap_id == 42u &&
+              probe.calls == 0 &&
+              asi_dcp_dcpep_runtime_outstanding(&f.dcpep) == 1u,
+          "D589 is dispatched before its A408 owner times out");
+    check(asi_dcp_dcpep_runtime_service(&f.dcpep) ==
+              ASI_DCP_DCPEP_RUNTIME_ERR_TIMEOUT,
+          "empty service after D589 times out the A408 owner");
+    check(asi_dcp_dcpep_runtime_fail_pending(
+              &f.dcpep, ASI_DCP_DCPEP_RUNTIME_ERR_TIMEOUT) ==
+              ASI_DCP_DCPEP_RUNTIME_OK,
+          "timed-out A408 owner is terminalized after D589");
+    check(probe.calls == 1 &&
+              probe.status == ASI_DCP_DCPEP_RUNTIME_ERR_TIMEOUT,
+          "only the exact A408 owner receives the timeout");
+    fixture_stop(&f);
+}
+
+static void test_async_service_rejects_blocking_owner_without_pop(void)
+{
+    struct fixture f;
+    struct async_probe probe = {0};
+    uint8_t out[4] = {0};
+    unsigned int incoming_head;
+
+    fixture_start(&f, 1);
+    check(asi_dcp_dcpep_runtime_push(
+              &f.dcpep, "A408", 0, 4, out, sizeof(out), NULL, NULL,
+              async_done, &probe) == ASI_DCP_DCPEP_RUNTIME_OK,
+          "blocking exclusion test push accepted");
+    enqueue(&f.fake, ASI_DCPEP_ENDPOINT,
+            asi_dcpep_msg(ASI_DCPEP_CTX_CMD, true, 0, 0));
+    incoming_head = f.fake.incoming_head;
+    f.dcpep.call_pending++;
+
+    check(asi_dcp_dcpep_runtime_service(&f.dcpep) ==
+              ASI_DCP_DCPEP_RUNTIME_ERR_STATE,
+          "async service rejects a blocking command owner");
+    check(f.fake.incoming_head == incoming_head && probe.calls == 0,
+          "blocking exclusion leaves the queued ACK untouched");
+
+    f.dcpep.call_pending--;
+    check(asi_dcp_dcpep_runtime_service(&f.dcpep) ==
+              ASI_DCP_DCPEP_RUNTIME_OK && probe.calls == 1,
+          "the exact async owner later consumes its queued ACK");
+    fixture_stop(&f);
+}
+
+#if AGXW_ENABLE_IOMFB_CLIENT
+static void test_shared_pump_dispatch_completes_pushed_ack(void)
+{
+    struct fixture f;
+    struct async_probe probe = {0};
+    uint8_t out[4] = {0};
+
+    fixture_start(&f, 1);
+    check(asi_dcp_dcpep_runtime_push(
+              &f.dcpep, "A408", 0, 4, out, sizeof(out), NULL, NULL,
+              async_done, &probe) == ASI_DCP_DCPEP_RUNTIME_OK,
+          "shared-pump push accepted");
+    memcpy(f.shmem + asi_dcpep_call_out_off(ASI_DCPEP_CH_CMD_BASE, 0),
+           "\x78\x56\x34\x12", 4);
+    check(asi_dcp_dcpep_runtime_dispatch(
+              &f.dcpep,
+              asi_dcpep_msg(ASI_DCPEP_CTX_CMD, true, 0, 0)) ==
+              ASI_DCP_DCPEP_RUNTIME_OK,
+          "already-received ACK dispatch succeeds");
+    check(probe.calls == 1 && probe.first_word == 0x12345678u &&
+              asi_dcp_dcpep_runtime_outstanding(&f.dcpep) == 0u,
+          "shared pump completes the pushed owner without stealing it");
+    fixture_stop(&f);
+}
+#endif
+
+static void test_stop_releases_file_scope_async_owner(void)
+{
+    struct fixture first;
+    struct fixture second;
+    struct async_probe abandoned = {0};
+    struct async_probe admitted = {0};
+    uint8_t first_out[4] = {0};
+    uint8_t second_out[4] = {0};
+
+    fixture_start(&first, 1);
+    check(asi_dcp_dcpep_runtime_push(
+              &first.dcpep, "A407", 0, 4, first_out, sizeof(first_out),
+              NULL, NULL, async_done, &abandoned) ==
+              ASI_DCP_DCPEP_RUNTIME_OK,
+          "first epoch owns async stack");
+    check(asi_dcp_dcpep_runtime_outstanding(&first.dcpep) == 1u,
+          "first epoch has one outstanding push");
+    asi_dcp_dcpep_runtime_abort_pending_after_quiesce(&first.dcpep);
+    fixture_stop(&first);
+    check(asi_dcp_dcpep_runtime_outstanding(&first.dcpep) == 0u,
+          "post-quiesce abort releases external async ownership");
+    check(abandoned.calls == 0,
+          "physical stop does not invent a command acknowledgement");
+
+    fixture_start(&second, 1);
+    check(asi_dcp_dcpep_runtime_push(
+              &second.dcpep, "A407", 0, 4, second_out, sizeof(second_out),
+              NULL, NULL, async_done, &admitted) ==
+              ASI_DCP_DCPEP_RUNTIME_OK,
+          "next epoch can acquire async stack");
+    enqueue(&second.fake, ASI_DCPEP_ENDPOINT,
+            asi_dcpep_msg(ASI_DCPEP_CTX_CMD, true, 0, 0));
+    check(asi_dcp_dcpep_runtime_service(&second.dcpep) ==
+              ASI_DCP_DCPEP_RUNTIME_OK && admitted.calls == 1,
+          "next epoch completes its own push");
+    fixture_stop(&second);
+}
+
 int main(void)
 {
     test_delayed_init_complete_uses_elapsed_deadline();
@@ -1528,8 +1794,17 @@ int main(void)
     test_nested_void_call_from_callback();
     test_top_level_void_call();
     test_async_push_returns_before_ack();
-    test_async_completion_is_lifo();
+    test_async_independent_top_level_overlap_is_refused();
+    test_a407_ack_continuation_may_push_a408();
     test_async_stale_ack_completes_nothing();
+    test_async_deadline_terminalizes_exact_owner();
+    test_async_deadline_consumes_queued_ack_first();
+    test_async_deadline_consumes_queued_d589_then_times_out();
+    test_async_service_rejects_blocking_owner_without_pop();
+#if AGXW_ENABLE_IOMFB_CLIENT
+    test_shared_pump_dispatch_completes_pushed_ack();
+#endif
+    test_stop_releases_file_scope_async_owner();
     test_iomfb_open_chain_against_real_runtime();
     test_foreign_endpoint_is_ignored_not_fatal();
     test_unmodelled_context_during_call_is_ignored();

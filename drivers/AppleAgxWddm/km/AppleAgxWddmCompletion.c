@@ -572,9 +572,15 @@ static BOOLEAN AgxwCompletionArmDeferredInternal(
      * remain legal after a verified TDR stop, when firmware I/O is quiesced and
      * the ASC is physically stopped.  StopDevice, not mailbox state, is the
      * lifetime boundary for this scheduler-only timer. */
-    if (Adapter == NULL || (Adapter->Stopping && !AllowStopping) ||
-        Adapter->PnpRetainedStop ||
-        !Adapter->Started)
+    if (Adapter == NULL || (Adapter->Stopping && !AllowStopping))
+        return FALSE;
+    /* StopDevice tears the GPU half down before the display half.  A DCP ISR
+     * can therefore publish one final scheduler generation while the outer
+     * adapter is already retained-stopped.  Keep only that display-owned DPC
+     * retry alive until AppleDisplayStopAsyncConsumers drains its queued bit;
+     * hardware polling remains forbidden by its separate lifetime gates. */
+    if ((Adapter->PnpRetainedStop || !Adapter->Started) &&
+        (!AllowStopping || !Adapter->DisplayStarted))
         return FALSE;
     if (InterlockedCompareExchange(
             &Adapter->SchedulerCompletionTimerArmed, 1, 0) != 0)
@@ -851,6 +857,7 @@ static VOID AgxwCompletionDeferredTimer(
     _In_opt_ PVOID SystemArgument2)
 {
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)DeferredContext;
+    BOOLEAN residual_generation;
 
     AGXW_UNUSED(Dpc);
     AGXW_UNUSED(SystemArgument1);
@@ -859,14 +866,23 @@ static VOID AgxwCompletionDeferredTimer(
         return;
     (void)InterlockedExchange(
         &adapter->SchedulerCompletionTimerArmed, 0);
-    if (adapter->PnpRetainedStop || !adapter->Started)
+    residual_generation =
+        InterlockedCompareExchange(
+            &adapter->SchedulerDpcRequestGeneration, 0, 0) !=
+        InterlockedCompareExchange(
+            &adapter->SchedulerDpcAckGeneration, 0, 0);
+    /* QueueDpc(FALSE) can lose the callback-tail race in an otherwise live
+     * epoch too. Retry the already-published generation before considering
+     * synthetic terminals. Once the GPU half is retained-stopped, only a
+     * still-live display half is allowed to keep this scheduler path alive. */
+    if (residual_generation &&
+        ((!adapter->PnpRetainedStop && adapter->Started) ||
+         adapter->DisplayStarted)) {
+        (void)AgxwCompletionRetryDpc(adapter);
         return;
-    if (adapter->Stopping) {
-        if (InterlockedCompareExchange(
-                &adapter->SchedulerDpcRequestGeneration, 0, 0) !=
-            InterlockedCompareExchange(
-                &adapter->SchedulerDpcAckGeneration, 0, 0))
-            (void)AgxwCompletionRetryDpc(adapter);
+    }
+    if (adapter->Stopping || adapter->PnpRetainedStop ||
+        !adapter->Started) {
         return;
     }
     /* The timer is a DISPATCH_LEVEL handoff only.  Terminal delivery calls

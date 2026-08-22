@@ -336,9 +336,11 @@ query_caps = APPLE_DISPLAY[
 ]
 # Polling-only DCP may never claim the interrupt-backed D589 source, and no
 # source at all may be claimed without an observed completion.
-require("Device->DcpPlatform.PollingOnly" in query_caps and
+require("Device->DcpPlatform.Rtkit.DcpepReady" in query_caps and
+        "Device->DcpPlatform.Rtkit.IomfbClientOpen" in query_caps and
+        "Device->DcpPlatform.PollingOnly" in query_caps and
         "Device->DcpPlatform.InterruptsReady" in query_caps and
-        "Device->PolledSwapCompletionProven" in query_caps and
+        "Device->D589CompletionProven" in query_caps and
         "HasCompletion = false;" in query_caps and
         "ASI_DISP_SWAP_RETIREMENT_QUIESCE" in query_caps,
         "polling-only DCP can still advertise exact D589 retirement")

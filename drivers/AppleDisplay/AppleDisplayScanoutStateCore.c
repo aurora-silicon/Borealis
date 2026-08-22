@@ -12,16 +12,27 @@ void asi_disp_scanout_state_init(
     }
 }
 
+int asi_disp_scanout_state_claim(
+    struct asi_disp_scanout_state *state, uint64_t *surface_epoch)
+{
+    if (state == NULL || surface_epoch == NULL ||
+        state->ownership_epoch == 0) {
+        return ASI_DISP_SCANOUT_STATE_ERR_ARGUMENT;
+    }
+    *surface_epoch = state->ownership_epoch;
+    return ASI_DISP_SCANOUT_STATE_OK;
+}
+
 int asi_disp_scanout_state_activate(
     struct asi_disp_scanout_state *state, void *handle,
     uint64_t *surface_epoch)
 {
-    if (state == NULL || handle == NULL || surface_epoch == NULL ||
-        state->ownership_epoch == 0) {
+    if (handle == NULL ||
+        asi_disp_scanout_state_claim(state, surface_epoch) !=
+            ASI_DISP_SCANOUT_STATE_OK) {
         return ASI_DISP_SCANOUT_STATE_ERR_ARGUMENT;
     }
     state->active_handle = handle;
-    *surface_epoch = state->ownership_epoch;
     return ASI_DISP_SCANOUT_STATE_OK;
 }
 

@@ -229,6 +229,7 @@ sources=(
     "$project_dir/drivers/AppleDisplay/AppleDisplayScanoutMapCore.c"
     "$project_dir/drivers/AppleDisplay/AppleDisplayScanoutStateCore.c"
     "$project_dir/drivers/AppleDisplay/AppleDisplaySwapCore.c"
+    "$project_dir/drivers/AppleDisplay/AppleDisplayTransactionCore.c"
     "$project_dir/drivers/AppleDisplay/AppleDisplayIsrCore.c"
     "$project_dir/drivers/AppleDisplay/AppleDisplay.c"
     "$project_dir/drivers/AppleRtkit/AppleAfkCore.c"

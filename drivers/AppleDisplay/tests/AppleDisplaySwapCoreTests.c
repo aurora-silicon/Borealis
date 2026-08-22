@@ -321,6 +321,64 @@ static void test_uncertain_late_verdicts_and_quiesce(void)
     }
 }
 
+static void test_explicit_admission_close_preserves_ownership(void)
+{
+    struct asi_disp_swap_tracker t;
+
+    check(asi_disp_swap_tracker_init(&t, ASI_DISP_SWAP_FRAME_NS_60HZ) ==
+              ASI_DISP_SWAP_OK,
+          "explicit close init");
+    check(asi_disp_swap_begin_epoch(&t, ASI_DISP_SWAP_FRAME_NS_60HZ) ==
+              ASI_DISP_SWAP_OK,
+          "explicit close epoch");
+    check(asi_disp_swap_submitted(&t, 77u, 0x7700u, 100u) ==
+              ASI_DISP_SWAP_OK,
+          "explicit close owns live swap");
+    asi_disp_swap_close_presents(&t);
+    check(asi_disp_swap_presents_closed(&t),
+          "explicit close refuses new presents");
+    check(!asi_disp_swap_surface_retired(&t, 0x7700u),
+          "explicit close does not retire firmware-owned surface");
+    check(asi_disp_swap_reserve(&t, 78u, 0x7800u, 200u) ==
+              ASI_DISP_SWAP_ERR_STATE,
+          "explicit close fails later admission");
+}
+
+static void test_live_ownership_query(void)
+{
+    struct asi_disp_swap_tracker t;
+
+    check(asi_disp_swap_has_live_ownership(NULL),
+          "null live-ownership query fails closed");
+    check(asi_disp_swap_tracker_init(&t, FRAME) == ASI_DISP_SWAP_OK,
+          "live-ownership init");
+    check(!asi_disp_swap_has_live_ownership(&t),
+          "fresh tracker owns no external page");
+    check(asi_disp_swap_submitted(&t, 90u, 0x9000u, 100u) ==
+              ASI_DISP_SWAP_OK,
+          "live-ownership submit");
+    check(asi_disp_swap_has_live_ownership(&t),
+          "pending swap reports live ownership");
+    check(asi_disp_swap_completed(&t, 90u, 200u, NULL) ==
+              ASI_DISP_SWAP_OK,
+          "live-ownership complete");
+    check(asi_disp_swap_has_live_ownership(&t),
+          "active external surface remains owned after completion");
+    check(asi_disp_swap_quiesce(
+              &t, ASI_DISP_SWAP_ABANDON_DEADLINE, NULL, 0u) == 0u,
+          "physical barrier needs no terminal event for completed swap");
+    check(!asi_disp_swap_has_live_ownership(&t),
+          "physical barrier releases external ownership");
+
+    check(asi_disp_swap_tracker_init(&t, FRAME) == ASI_DISP_SWAP_OK,
+          "token-zero live-ownership init");
+    check(asi_disp_swap_submitted(&t, 91u, 0u, 300u) ==
+              ASI_DISP_SWAP_OK,
+          "token-zero transaction submit");
+    check(asi_disp_swap_has_live_ownership(&t),
+          "token-zero transaction is live until its exact verdict");
+}
+
 static void test_reentrant_completion_overrides_a408_error(void)
 {
     struct asi_disp_swap_tracker t;
@@ -688,6 +746,8 @@ int main(void)
     test_capacity_protects_pending();
     test_reentrant_exact_transactions();
     test_uncertain_late_verdicts_and_quiesce();
+    test_explicit_admission_close_preserves_ownership();
+    test_live_ownership_query();
     test_reentrant_completion_overrides_a408_error();
     test_phase_lock_and_jitter_rejection();
     test_phase_discontinuity_resyncs();

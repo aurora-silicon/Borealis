@@ -92,6 +92,7 @@ sources=(
     "$driver/AppleDisplayScanoutMapCore.c"
     "$driver/AppleDisplayScanoutStateCore.c"
     "$driver/AppleDisplaySwapCore.c"
+    "$driver/AppleDisplayTransactionCore.c"
     "$driver/AppleDisplayIsrCore.c"
     "$driver/AppleDisplay.c"
 )

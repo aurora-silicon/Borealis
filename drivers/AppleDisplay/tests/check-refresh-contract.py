@@ -85,21 +85,26 @@ require("asi_disp_swap_tracker_init(&Platform->Swap," in prepare and
         "unselected/POST swap tracker does not default to 60 Hz")
 checks += 1
 
-transaction = block(
+admission = block(
     PLATFORM,
     "static NTSTATUS AppleDisplayRtkitPlatformPublishSurfaceTransaction(",
     "NTSTATUS AppleDisplayRtkitPlatformPublishSurface(",
 )
-decode_rate = transaction.index(
+start_request = block(
+    PLATFORM,
+    "static NTSTATUS AppleDisplayTransactionStartRequest(",
+    "static VOID AppleDisplayTransactionAdvance(",
+)
+decode_rate = start_request.index(
     "asi_disp_j414s_refresh_from_selected_fps(")
 # A407 is PUSHED now, so the swap id, validation and reservation all moved into
 # AppleDisplaySwapStartDone -- a push cannot be separated from the consumers of
 # its reply. The ordering below is unchanged in substance: everything that can
 # be decided before the wire still is, and everything that needs DCP's swap id
 # happens once it exists.
-a407 = transaction.index('"A407"')
-timestamp_policy = transaction.index("asi_dcpep_j414s_uses_timestamps")
-start_done = block(
+a407 = start_request.index('"A407"')
+timestamp_policy = start_request.index("asi_dcpep_j414s_uses_timestamps")
+start_done = last_block(
     PLATFORM,
     "static void AppleDisplaySwapStartDone(",
     "static void AppleDisplaySwapSubmitDone(",
@@ -120,23 +125,23 @@ checks += 1
 # Scoped to the PER-PRESENT transaction. The boot-time A407 during takeover is
 # a one-off and stays a blocking call: it is not on the hot path, and it runs
 # before the interrupt path that completions depend on is even established.
-require("AppleDisplayDcpepSwapStart" not in transaction,
+require("AppleDisplayDcpepSwapStart" not in admission and
+        "AppleDisplayDcpepSwapStart" not in start_request,
         "the per-present A407 is blocking again; it must be pushed")
 checks += 1
-validate = timestamp_policy
-reserve = timestamp_policy
 # A408 is PUSHED now, not called: it submits and returns, and its reply is
 # consumed in AppleDisplaySwapSubmitDone. Blocking on it cost 15.7 ms of a
 # 26.6 ms present and bought nothing the caller needed -- the swap id comes from
 # swap_start above and the outcome arrives later on D589 either way.
-# The ordering this pins is unchanged and is the real contract: the selected
-# rate is decoded, the timestamp policy chosen, the payload validated and the
-# swap reserved, all BEFORE anything reaches the wire.
-push = transaction.index("asi_dcp_dcpep_runtime_push")
+# The selected rate and timestamp policy are fixed before A407 reaches the
+# wire. Payload validation and reservation follow A407's returned DCP id, and
+# both precede the A408 push as pinned above.
 require(decode_rate < timestamp_policy < a407,
         "selected rate is not decoded and timestamp policy chosen before A407")
 checks += 1
-require("asi_dcp_dcpep_runtime_call_build" not in transaction,
+require("asi_dcp_dcpep_runtime_call_build" not in admission and
+        "asi_dcp_dcpep_runtime_call_build" not in start_request and
+        "asi_dcp_dcpep_runtime_call_build" not in start_done,
         "A408 is blocking again; it must be pushed")
 checks += 1
 builder = block(
@@ -148,26 +153,30 @@ require("asi_dcpep_swap_submit_v13_5_pack" in builder and
         "InputLength != ASI_DCPEP_SWAP_SUBMIT_V13_5_INPUT_SIZE" in builder,
         "A408 large payload is not built directly into the serialized channel")
 checks += 1
-require("Width, Height, EffectiveRefreshHz" in transaction and
+require("Request.width, Request.height, EffectiveRefreshHz" in start_request and
         # The config lives in the shared submit context now, because the A408
         # push outlives the transaction's stack frame.
-        "AppleDisplaySwapSubmitCtx.Config.timestamp =\n            AppleDisplaySwapSubmitCtx.Config.use_timestamps" in transaction and
-        ": 0u;" in transaction and
-        "Width, Height, 120u" not in transaction,
+        "AppleDisplaySwapSubmitCtx.Config.timestamp =\n        AppleDisplaySwapSubmitCtx.Config.use_timestamps" in start_request and
+        ": 0u;" in start_request and
+        "Request.width, Request.height, 120u" not in start_request,
         "60 Hz A408 can still carry guessed timestamp fields")
 checks += 1
 # The Ret != 0 verdict moved into the completion with the rest of A408's reply
 # consumers. A pushed call has not filled its response buffer when it returns,
 # so deciding at the call site reads an empty buffer -- that is exactly what
 # stopped every frame in 0.1.761.
-submit_done = block(
+submit_done = last_block(
     PLATFORM,
     "static void AppleDisplaySwapSubmitDone(",
     "static NTSTATUS AppleDisplayDcpepSwapStart(",
 )
-reject = block(submit_done, "if (Ret != 0) {", "if (asi_disp_swap_accept(")
+reject = block(
+    submit_done,
+    "if (Ret != 0) {",
+    "&AppleDisplayDirectV3Diagnostics.a408_reply_accepted_count",
+)
 require("ASI_DISP_SWAP_ABANDON_REJECTED" in reject and
-        "AppleDisplayRtkitPlatformNotifySwap" in reject and
+        "AppleDisplayRtkitPlatformNotifyMappedSwap" in reject and
         "ret == 4u" in DCPEP_TEST,
         "A408 Ret=4 is not pinned as a definitive REJECTED event")
 checks += 1

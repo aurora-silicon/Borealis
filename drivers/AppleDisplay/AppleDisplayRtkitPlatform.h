@@ -16,11 +16,12 @@
 
 /*
  * IOMFB AP-client mode selector, read from the device driver key at
- * StartDevice (never cached across boots).  Default is IBOOT: the current,
- * proven endpoint-0x23 SET_SURFACE path with IBOOT_SYNC completion.  IOMFB
- * runs the full first_client_open bring-up so dcpep D589 swap_complete can be
- * delivered.  Any read failure, wrong type/length, or unknown value resolves
- * to IBOOT -- a driver that cannot read its own configuration must not guess
+ * StartDevice (never cached across boots). Default is IBOOT, which can retain
+ * the inherited framebuffer but does not advertise direct multi-buffer
+ * retirement. IOMFB runs the full first_client_open bring-up so dcpep D589
+ * swap_complete can be delivered and proved before direct scanout is enabled.
+ * Any read failure, wrong type/length, or unknown value resolves to IBOOT,
+ * because a driver that cannot read its own configuration must not guess
  * (the AgxwReadStartMode principle, km/AppleAgxWddmProbe.c:25). */
 enum apple_display_dcp_client_mode {
     APPLE_DISPLAY_DCP_CLIENT_IBOOT = 0,
@@ -221,11 +222,10 @@ typedef struct _APPLE_DISPLAY_RTKIT_PLATFORM {
     BOOLEAN SurfacesCleared;
     /* The iBoot SET_SURFACE pipeline, one deep.
      *
-     * SET_SURFACE is a synchronous EPIC command -- afk_epic_command loops until
-     * a matching CAT_REPLY arrives (m1n1 src/afk.c:533-570) -- so its return is
-     * a hard acknowledgement from DCP, not a post. That makes it a real
-     * completion source, which is what the dcpep D589 path was supposed to
-     * provide and never will without a full IOMFB client bring-up.
+     * SET_SURFACE is a synchronous EPIC command, so its return acknowledges
+     * command processing. It does not prove the physical scanout lifetime
+     * boundary and is never advertised as exact retirement. Asahi uses D589
+     * for that boundary after a full IOMFB client bring-up.
      *
      * Retirement lags by exactly one swap on purpose. A reply proves DCP
      * processed the command; it does not prove the scanout hardware has
@@ -253,8 +253,18 @@ typedef struct _APPLE_DISPLAY_RTKIT_PLATFORM {
     BOOLEAN Fixed120Enabled;
     BOOLEAN Hpd;
     BOOLEAN SurfaceConfigured;
+    /* True only after firmware accepted CurrentSurface in the powered epoch.
+     * A POWER=TRUE acknowledgement alone is not publication. */
+    BOOLEAN SurfacePublished;
     BOOLEAN PanelPowered;
     BOOLEAN RetirementBarrierReady;
+    /* A physical DCP stop completed while the exact inherited framebuffer
+     * remained the only possible scanout. This survives cleanup-release
+     * retries even when an iBoot or AFK DART invalidation fails afterward. */
+    BOOLEAN InheritedScanoutRetained;
+    /* All post-stop buffer and AFK releases completed. Swap.quiesced is only
+     * the physical retirement proof and may become true earlier. */
+    BOOLEAN QuiesceComplete;
 } APPLE_DISPLAY_RTKIT_PLATFORM, *PAPPLE_DISPLAY_RTKIT_PLATFORM;
 
 /* Initializes callbacks and reads CPU state; sends no mailbox traffic. */
@@ -293,11 +303,10 @@ NTSTATUS AppleDisplayRtkitPlatformPublishVisibilitySurface(
     _In_ uint64_t DeviceAddress, _In_ uint32_t Stride,
     _In_ uint32_t Width, _In_ uint32_t Height);
 
-/* v3 dcpep present.  A407 is issued for every call.  The exact transaction is
- * reserved and OutSwapId is written before entering A408, because D589 may be
- * delivered reentrantly from inside that call.  On timeout/parse uncertainty
- * OutSwapId remains valid and both surfaces remain owned until a late exact
- * verdict or AppleDisplayRtkitPlatformQuiesce. */
+/* v3 dcpep present. A nonzero host token is returned after durable admission.
+ * One A407/A408 command owns the wire while later requests wait in a bounded
+ * FIFO. The per-DCP-id ownership survives through D589/D592 or physical
+ * quiesce, so command serialization does not add a frame of retirement delay. */
 NTSTATUS AppleDisplayRtkitPlatformPublishSurfaceV3(
     _Inout_ PAPPLE_DISPLAY_RTKIT_PLATFORM Platform,
     _In_ uint64_t DeviceAddress, _In_ uint32_t Stride,
@@ -330,6 +339,17 @@ NTSTATUS AppleDisplayRtkitPlatformPublishCursor(
 NTSTATUS AppleDisplayRtkitPlatformApplyBrightness(
     _Inout_ PAPPLE_DISPLAY_RTKIT_PLATFORM Platform,
     _In_ uint32_t BrightnessDac);
+
+/* DcpRuntimeLock held. Queued and command-stage ownership exists before
+ * SwapCore has a firmware id, so retirement and cursor writes must consult
+ * both layers. */
+BOOLEAN AppleDisplayRtkitPlatformSurfaceClaimed(
+    _In_ PAPPLE_DISPLAY_RTKIT_PLATFORM Platform,
+    _In_ uint64_t SurfaceToken);
+
+BOOLEAN AppleDisplayRtkitPlatformCursorClaimed(
+    _In_ PAPPLE_DISPLAY_RTKIT_PLATFORM Platform,
+    _In_ uint64_t CursorDeviceAddress);
 
 VOID AppleDisplayRtkitPlatformSetSwapEventCallback(
     _Inout_ PAPPLE_DISPLAY_RTKIT_PLATFORM Platform,
@@ -368,6 +388,22 @@ NTSTATUS AppleDisplayRtkitPlatformSetPanelPower(
 /* Restores m1n1's QUIESCED state, releases buffers, leaves ASC running. */
 NTSTATUS AppleDisplayRtkitPlatformQuiesce(
     _Inout_ PAPPLE_DISPLAY_RTKIT_PLATFORM Platform);
+
+/* Stop transport while the proven inherited surface remains on scanout. */
+NTSTATUS AppleDisplayRtkitPlatformQuiesceForHandoff(
+    _Inout_ PAPPLE_DISPLAY_RTKIT_PLATFORM Platform);
+
+/* Failed Start only: no Windows scanout has been admitted. If an unresolved
+ * iBoot command prevents POWER=FALSE, verify the exact inherited-only state
+ * and use bounded physical DCP stop as the retirement proof. */
+NTSTATUS AppleDisplayRtkitPlatformQuiesceFailedStart(
+    _Inout_ PAPPLE_DISPLAY_RTKIT_PLATFORM Platform);
+
+/* PASSIVE receive worker terminal for a pushed dcpep command. Marks the live
+ * command channel unusable and closes transaction admission before returning. */
+VOID AppleDisplayRtkitPlatformFailDcpepCommand(
+    _Inout_ PAPPLE_DISPLAY_RTKIT_PLATFORM Platform,
+    _In_ int CoreStatus);
 
 NTSTATUS AppleDisplayRtkitPlatformRelease(
     _Inout_ PAPPLE_DISPLAY_RTKIT_PLATFORM Platform);
@@ -473,18 +509,6 @@ VOID AppleDisplayAccountSwapPhase(
  * design and must not be interpreted as one transaction record. */
 VOID AppleDisplayDirectV3Snapshot(
     _Out_ struct apple_display_direct_v3_diagnostics_v1 *Snapshot);
-
-/* Swap identity translation for the pushed A407.
- *
- * A407's REPLY carries DCP's swap id, so once it is pushed the id does not
- * exist when PresentScanout must return one. The display therefore hands the
- * miniport its own monotonic TOKEN and keeps DCP's id internal, translating
- * back when a completion is reported. The interface contract is unchanged:
- * swap_id in a completion is still "the value present_scanout returned".
- *
- * The current implementation retains one pair. DV3D records any outstanding
- * transaction that makes overwriting it unsafe. */
-uint32_t AppleDisplaySwapTokenForDcpId(uint32_t DcpSwapId);
 
 VOID AppleDisplayDirectV3RecordPresentEventEnqueue(VOID);
 VOID AppleDisplayDirectV3RecordPresentEventDrop(

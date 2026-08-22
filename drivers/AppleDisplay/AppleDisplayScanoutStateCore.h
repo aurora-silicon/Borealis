@@ -18,6 +18,8 @@ struct asi_disp_scanout_state {
 
 void asi_disp_scanout_state_init(
     struct asi_disp_scanout_state *state);
+int asi_disp_scanout_state_claim(
+    struct asi_disp_scanout_state *state, uint64_t *surface_epoch);
 int asi_disp_scanout_state_activate(
     struct asi_disp_scanout_state *state, void *handle,
     uint64_t *surface_epoch);

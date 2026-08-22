@@ -91,6 +91,10 @@ enum asi_dcp_dcpep_runtime_status {
  * real elapsed-time contract instead.  The platform wait hook sleeps for this
  * interval; the monotonic clock, not the number of polls, is authoritative. */
 #define ASI_DCP_DCPEP_INIT_TIMEOUT_US UINT64_C(500000)
+/* A pushed command must either receive its ACK or poison the live command
+ * channel within a bounded time. The display worker arms its wake for this
+ * exact deadline, so a lost interrupt cannot leave CTX=CMD owned forever. */
+#define ASI_DCP_DCPEP_ASYNC_TIMEOUT_US UINT64_C(500000)
 #define ASI_DCP_DCPEP_WAIT_INTERVAL_US 100u
 
 /*
@@ -340,10 +344,10 @@ int asi_dcp_dcpep_runtime_call(
  * where DCP-initiated callbacks are dispatched, so one drain point handles
  * both directions exactly as Asahi's receive path does.
  *
- * Completion order is LIFO, matching the existing command_offset stack and
- * m1n1's DCPCallChannel: the innermost outstanding call is the one an ACK
- * completes. That is a property of the wire protocol, not of the old blocking
- * implementation, so it is preserved.
+ * Completion order is LIFO only for explicit callback nesting. Independent
+ * top-level pushes are refused while one owns CTX=CMD, matching Asahi's
+ * dcp_flush check for ch_cmd.depth != 0. The display layer queues independent
+ * work before calling this function again.
  */
 typedef void (*asi_dcp_dcpep_runtime_done_fn)(
     void *cookie, int status, const uint8_t *output, uint32_t output_len);
@@ -371,6 +375,16 @@ int asi_dcp_dcpep_runtime_service(struct asi_dcp_dcpep_runtime *runtime);
 uint32_t asi_dcp_dcpep_runtime_outstanding(
     const struct asi_dcp_dcpep_runtime *runtime);
 
+/* Absolute deadline of the innermost pushed call, or zero when none exists. */
+uint64_t asi_dcp_dcpep_runtime_async_deadline_us(
+    const struct asi_dcp_dcpep_runtime *runtime);
+
+/* Terminalize every pushed call after a live receive-path failure or command
+ * deadline. The command channel is marked dirty before callbacks run, so a
+ * late ACK cannot be mistaken for a newer transaction. */
+int asi_dcp_dcpep_runtime_fail_pending(
+    struct asi_dcp_dcpep_runtime *runtime, int status);
+
 int asi_dcp_dcpep_runtime_call_build(
     struct asi_dcp_dcpep_runtime *runtime, const char tag[4],
     uint32_t input_len, uint32_t output_len, uint8_t *output,
@@ -390,9 +404,10 @@ int asi_dcp_dcpep_runtime_poll(
     struct asi_dcp_dcpep_runtime *runtime);
 
 /*
- * Dispatch one ALREADY-RECEIVED endpoint-0x37 payload while no AP call is
- * outstanding: callbacks are serviced and acknowledged, stale ACKs and
- * unmodelled words follow the governing ignore-and-log rule.
+ * Dispatch one ALREADY-RECEIVED endpoint-0x37 payload while no blocking AP
+ * call is outstanding. Pushed calls may be completed here; callbacks are
+ * serviced and acknowledged, and stale or unmodelled words follow the
+ * governing ignore-and-log rule.
  *
  * This exists for the platform's shared mailbox pumps.  While the iboot
  * endpoint is being pumped, a dcpep word can surface in the same FIFO --
@@ -406,6 +421,12 @@ int asi_dcp_dcpep_runtime_dispatch(
     struct asi_dcp_dcpep_runtime *runtime, uint64_t payload);
 
 void asi_dcp_dcpep_runtime_stop(
+    struct asi_dcp_dcpep_runtime *runtime);
+
+/* Physical RTKit/DCP quiesce has been proven. Drop any pushed command whose
+ * ACK can no longer arrive, including the file-scope async owner used to keep
+ * the embedded runtime ABI fixed. Never call this on a live transport. */
+void asi_dcp_dcpep_runtime_abort_pending_after_quiesce(
     struct asi_dcp_dcpep_runtime *runtime);
 
 #endif

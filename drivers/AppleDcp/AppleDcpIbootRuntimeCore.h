@@ -72,6 +72,16 @@ struct asi_dcp_iboot_runtime {
     uint8_t buffers_ready;
     uint8_t firmware_has_buffers;
     uint8_t firmware_quiesced;
+    /*
+     * m1n1 permits one synchronous EPIC command at a time and never reuses
+     * its OOL buffers before a reply. Current Asahi Linux instead tags each
+     * command and retains its private buffers after timeout. Until this runtime
+     * adopts that architecture, a bounded Windows wait must poison the channel
+     * after any uncertain post-submit exit. Physical DCP quiesce is the only
+     * proof that no late reply can access the reusable TX/RX pages.
+     */
+    uint8_t command_active;
+    uint8_t channel_dirty;
 };
 
 int asi_dcp_iboot_runtime_init(

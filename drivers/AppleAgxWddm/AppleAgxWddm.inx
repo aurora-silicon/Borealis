@@ -1966,6 +1966,32 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
+; 0.1.783 fixes the asynchronous DCP ownership race measured by 0.1.782.
+; One serialized transaction owner now holds the shared A407/A408 command
+; context, queues primary scanout updates in FIFO order, and coalesces cursor
+; and brightness updates. The host present token stays correlated with its DCP
+; id until exact D589/D592 completion or a physical retirement barrier, and no
+; raw DCP id or non-V3 transaction can escape through the GPU callback.
+; Timed-out or ambiguous iBoot commands poison their reusable OOL channel until
+; physical DCP stop, preventing a late reply from completing a later command or
+; allowing its buffers to be overwritten. This is the single-owner equivalent
+; of Asahi's tagged per-command buffer lifetime rule. Failed DART invalidation
+; now retains every mapping and backing page for an idempotent cleanup retry.
+; Start, Stop, Remove, ISR, DPC, worker, interface, cursor, and scanout teardown
+; close admission and drain readers before releasing ownership. The narrow
+; failed-Start physical-stop path requires exact inherited-only proof and is
+; unavailable to a live prior epoch retrying normal teardown.
+; Direct scanout now requires current-epoch D589 proof. An iBoot SET_SURFACE
+; reply is command acknowledgement, not Asahi's physical retirement boundary;
+; an unproved or closed epoch uses the stable CPU-copy fallback.
+; Hardware result: rejected as a release. The first cold boot proved the DCP
+; owner ran cleanly: two serialized transactions completed with overlap,
+; context-overwrite, and token-overwrite counters all zero, and exact D589
+; retirement selected the current-epoch completion source. AGX did not become
+; usable because its worker consumed 1226 messages into the 1024-entry
+; application ring before draining it. AgxwApplicationRingPush overflowed,
+; mailbox poison latched, FIRMWARE_DOWN first_site=140, and DWM created no GPU
+; surface. The next version isolates lossless application-ring backpressure.
 ; 0.1.782 changes observation only. It traces D589 receipt and length class,
 ; SwapCore correlation, platform notification, token translation, the
 ; AppleDisplay event boundary, KMD completion correlation, pending presents,
@@ -3197,7 +3223,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/22/2026,0.1.782.0
+DriverVer   = 08/22/2026,0.1.783.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

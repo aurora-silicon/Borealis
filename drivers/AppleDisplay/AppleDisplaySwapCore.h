@@ -340,6 +340,16 @@ uint32_t asi_disp_swap_quiesce(struct asi_disp_swap_tracker *tracker,
 bool asi_disp_swap_presents_closed(
     const struct asi_disp_swap_tracker *tracker);
 
+/* True while any nonterminal swap or non-retired external surface still owns
+ * physical pages. A NULL tracker fails closed. */
+bool asi_disp_swap_has_live_ownership(
+    const struct asi_disp_swap_tracker *tracker);
+
+/* Fail closed when firmware has opened a transaction that the host cannot
+ * represent safely. Existing records and surfaces remain owned until their
+ * exact verdict or a physical quiesce barrier. */
+void asi_disp_swap_close_presents(struct asi_disp_swap_tracker *tracker);
+
 /* Look up a tracked swap's outcome. */
 int asi_disp_swap_outcome(const struct asi_disp_swap_tracker *tracker,
                           uint32_t swap_id, enum asi_disp_swap_outcome *outcome,

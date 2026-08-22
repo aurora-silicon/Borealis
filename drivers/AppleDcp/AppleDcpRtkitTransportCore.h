@@ -87,6 +87,12 @@ int asi_dcp_rtkit_transport_quiesce(
 int asi_dcp_rtkit_transport_sleep(
     struct asi_dcp_rtkit_transport *transport);
 
+/* Fail-stop an incomplete boot or failed graceful quiesce. Pages remain owned
+ * unless the bounded CPU stop succeeds; an invalidate failure is retained for
+ * an exact retry. */
+int asi_dcp_rtkit_transport_abort_boot(
+    struct asi_dcp_rtkit_transport *transport, uint32_t settle_polls);
+
 /* Call only after the platform independently proves DCP quiesced/reset. */
 int asi_dcp_rtkit_transport_mark_firmware_quiesced(
     struct asi_dcp_rtkit_transport *transport);

@@ -1,4 +1,4 @@
-# GPU handoff - AppleAgxWddm, as of 0.1.782 (2026-08-22)
+# GPU handoff - AppleAgxWddm, as of 0.1.783 (2026-08-22)
 
 Target: J414s (M2 Pro MacBook Pro), profile `internal-storage`, driver
 `AppleAgxWddm` on `ACPI\NTAS0024`. Unified GPU + display miniport, WDDM 2.1.
@@ -6,6 +6,43 @@ Target: J414s (M2 Pro MacBook Pro), profile `internal-storage`, driver
 Everything below is measured on hardware unless it says otherwise. Tick values
 are the ARM generic timer at **24 MHz**, so 1 tick = 41.67 ns. Every number in
 this file has been converted for you.
+
+### 0.1.783 hardware result: DCP ownership clean, GPU boot rejected
+
+0.1.783 implements the single-owner DCP transaction model required by the
+0.1.782 evidence. Its KMD SHA-256 is
+`5749A6AC2E9F741B3771FFF37D7F2EC5F6A9AFE5A9D5E0550136AC34B1BDFBA2`,
+and every userspace artifact still matches the preserved 0.1.778 package
+byte-for-byte. Diagnostics remain v118 and 11352 bytes.
+
+The first cold boot proves the DCP ownership repair executed cleanly. The probe
+and brightness traffic completed as two serialized transactions at queue depth
+zero, with `overlap=0`, `context_overwrite=0`, and `token_overwrite=0`. A407
+reported 2 pushes and 2 callbacks, A408 reported 2 pushes and 2 accepted
+replies, and both D589 messages had the expected 0x6f0 length. Both messages
+matched the tracker, reached the notifier, and mapped to their host token.
+Current-epoch D589 proof selected the exact completion source.
+
+The same boot is rejected because AGX never became usable. Before DWM could
+create a surface, the mailbox worker consumed 1,226 firmware messages while
+deferring 1,024 not-ready application doorbells. Its secondary application
+ring has only 1,024 usable entries and is drained only after the raw mailbox
+loop finishes, so `AgxwApplicationRingPush` overflowed it and poisoned the
+mailbox. The exact result was `FIRMWARE_DOWN count=1 first_site=140`,
+`mailbox_overflow=1`, `mailbox_poisoned=1`, no accepted allocation, no GPU
+submission, and no scanout map or present. A 20-second passive interval changed
+none of those counters, and the captured framebuffer was black. No interactive
+workload was launched.
+
+This is a bounded-buffer scheduling defect, not evidence against the DCP
+serialization. Asahi services firmware messages continuously and does not
+consume an unbounded batch into a smaller undrained queue. The next isolated
+version must retain the 0.1.783 display changes and add lossless application-ring
+backpressure before transport consumption. It must preserve the current raw
+message when the completion drain is temporarily owned elsewhere, poison only
+on a hard drain or protocol failure, and carry counters proving the relief path
+ran. Evidence is under `build/gputriage/ownership-783/boot1/passive/` and
+`build/gputriage/logs-20260822-125302-ownership-783-boot1-rejected/`.
 
 ### 0.1.782 hardware result: shared DCP transaction corruption proved
 

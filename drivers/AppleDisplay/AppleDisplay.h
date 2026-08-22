@@ -91,6 +91,7 @@ typedef struct _APPLE_DISPLAY_SCANOUT {
     uint32_t Format;
     uint64_t LastPresentedEpoch;
     BOOLEAN V3Tracked;
+    BOOLEAN CleanupOnly;
 } APPLE_DISPLAY_SCANOUT, *PAPPLE_DISPLAY_SCANOUT;
 
 
@@ -258,7 +259,7 @@ typedef struct _APPLE_DISPLAY_DEVICE {
     /* Set only by AppleDisplayProbeSwapCompletion, and only after a real D589
      * was observed for a swap this driver submitted.  Gates the polled
      * completion capability so it is reported as evidence, not as hope. */
-    BOOLEAN PolledSwapCompletionProven;
+    BOOLEAN D589CompletionProven;
 
 } APPLE_DISPLAY_DEVICE, *PAPPLE_DISPLAY_DEVICE;
 

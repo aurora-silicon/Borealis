@@ -66,6 +66,27 @@ build_and_run_iboot_runtime() {
     "$out/$name"
 }
 
+build_and_run_transport_lifetime() {
+    compiler=$1
+    name=$2
+    shift 2
+
+    "$compiler" -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
+        "$@" \
+        "$root/../AppleDart/AppleDartCore.c" \
+        "$root/../AppleDart/AppleDartHandoffCore.c" \
+        "$root/../AppleRtkit/AppleAscCore.c" \
+        "$root/../AppleRtkit/AppleRtkitCore.c" \
+        "$root/../AppleRtkit/AppleRtkitRuntimeCore.c" \
+        "$root/../AppleRtkit/AppleAfkCore.c" \
+        "$root/../AppleRtkit/AppleAfkRuntimeCore.c" \
+        "$root/AppleDcpRtkitTransportCore.c" \
+        "$root/AppleDcpAfkTransportCore.c" \
+        "$root/tests/AppleDcpTransportLifetimeTests.c" \
+        -o "$out/$name"
+    "$out/$name"
+}
+
 compiler=${CC:-cc}
 build_and_run "$compiler" dcpep AppleDcpDcpepCore.c AppleDcpDcpepCoreTests.c
 build_and_run "$compiler" dptx AppleDcpDptxCore.c AppleDcpDptxCoreTests.c
@@ -74,6 +95,7 @@ build_and_run "$compiler" iomfb AppleDcpIomfbCore.c AppleDcpIomfbCoreTests.c
 build_and_run_policy "$compiler" iboot-policy
 build_and_run_iboot_runtime "$compiler" iboot-runtime
 build_and_run_dcpep_runtime "$compiler" dcpep-runtime
+build_and_run_transport_lifetime "$compiler" transport-lifetime
 
 if command -v clang >/dev/null 2>&1; then
     build_and_run clang dcpep-sanitize AppleDcpDcpepCore.c \
@@ -87,6 +109,8 @@ if command -v clang >/dev/null 2>&1; then
     build_and_run_dcpep_runtime clang dcpep-runtime-sanitize \
         -fsanitize=address,undefined
     build_and_run_iboot_runtime clang iboot-runtime-sanitize \
+        -fsanitize=address,undefined
+    build_and_run_transport_lifetime clang transport-lifetime-sanitize \
         -fsanitize=address,undefined
     clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
         "$root/AppleDcpIbootCore.c" "$root/AppleDcpIbootPolicyCore.c" \

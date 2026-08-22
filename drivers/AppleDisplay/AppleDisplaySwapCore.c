@@ -606,6 +606,34 @@ bool asi_disp_swap_presents_closed(
            tracker->quiesced != 0;
 }
 
+bool asi_disp_swap_has_live_ownership(
+    const struct asi_disp_swap_tracker *tracker)
+{
+    uint32_t i;
+
+    if (tracker == NULL)
+        return true;
+    for (i = 0u; i < ASI_DISP_SWAP_MAX_TRACKED; i++) {
+        if (tracker->records[i].used != 0u &&
+            !record_is_terminal(&tracker->records[i])) {
+            return true;
+        }
+    }
+    for (i = 0u; i < ASI_DISP_SWAP_MAX_SURFACES; i++) {
+        if (tracker->surfaces[i].used != 0u &&
+            tracker->surfaces[i].retired == 0u) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void asi_disp_swap_close_presents(struct asi_disp_swap_tracker *tracker)
+{
+    if (tracker != NULL)
+        tracker->presents_closed = 1u;
+}
+
 int asi_disp_swap_surface_track(struct asi_disp_swap_tracker *tracker,
                                 uint64_t surface_token)
 {

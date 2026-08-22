@@ -39,10 +39,10 @@
  * is why the budget is safe. What must never happen is draining ZERO messages
  * while claiming the interrupt.
  *
- * The ring is strictly single-producer (ISR) / single-consumer (DPC). It is
- * deliberately NOT lock-free-clever: head is written only by the producer and
- * tail only by the consumer, so on ARM64 the ordering requirement is one
- * release on push and one acquire on pop, which the platform layer supplies.
+ * The ring is strictly single-producer (ISR) / single-consumer (PASSIVE
+ * worker). Head is written only by the producer and tail only by the consumer.
+ * The portable primitive supplies the ARM64 acquire and release operations;
+ * callers do not add a barrier after publication.
  *
  * A full ring DROPS the newest message and counts it. Dropping is the correct
  * failure: the alternative is either blocking at DIRQL, or overwriting a
@@ -107,14 +107,10 @@ bool asi_disp_isr_ring_pop(struct asi_disp_isr_ring *ring,
 uint32_t asi_disp_isr_ring_used(const struct asi_disp_isr_ring *ring);
 bool asi_disp_isr_ring_empty(const struct asi_disp_isr_ring *ring);
 
-/* True when a further push would be dropped.
- *
- * The ISR must consult this BEFORE taking a message off the FIFO. Dropping a
- * captured message is not survivable here: the D589 swap-complete it carries
- * is the only retirement signal a present has, so one lost message is one
- * present that can never complete. Leaving the message in the FIFO instead
- * keeps the level-triggered line asserted, the HAL re-enters once the consumer
- * has drained, and nothing is lost. */
+/* True when a further push would be dropped. The production ISR must still
+ * take the mailbox word first because leaving a level-triggered FIFO asserted
+ * can starve the PASSIVE consumer. A full ring therefore records a drop and
+ * the transaction deadline forces a fail-closed physical quiesce. */
 bool asi_disp_isr_ring_full(const struct asi_disp_isr_ring *ring);
 
 /*

@@ -1310,8 +1310,8 @@ struct agxw_paging_diagnostics {
      * read at StartDevice (0 iboot / 1 iomfb -- AppleDisplayDcpClientMode);
      * display_iomfb_client_open reports whether the A401 -> first_client_open
      * -> is_main_display chain fully succeeded, i.e. whether dcpep D589
-     * delivery is even possible.  mode=1 open=0 alongside an IBOOT_SYNC
-     * completion source is the fail-safe fallback signature. */
+     * delivery is even possible. Mode=1 open=0 alongside no completion source
+     * is the fail-safe CPU-copy fallback signature. */
     uint32_t display_dcp_client_mode;
     uint32_t display_iomfb_client_open;
     /* v51: scanout-donor adoption (AGXW_ALLOC_SCANOUT_DONOR /

@@ -262,6 +262,7 @@ struct dcpep_async_slot {
     uint32_t output_len;
     uint32_t input_len;
     uint32_t call_offset;
+    uint64_t deadline_us;
 };
 
 static struct dcpep_async_slot dcpep_async_stack[ASI_DCP_DCPEP_MAX_CALL_DEPTH];
@@ -274,6 +275,16 @@ uint32_t asi_dcp_dcpep_runtime_outstanding(
     if (runtime == NULL || dcpep_async_owner != runtime)
         return 0u;
     return dcpep_async_depth;
+}
+
+uint64_t asi_dcp_dcpep_runtime_async_deadline_us(
+    const struct asi_dcp_dcpep_runtime *runtime)
+{
+    if (runtime == NULL || dcpep_async_owner != runtime ||
+        dcpep_async_depth == 0u) {
+        return 0u;
+    }
+    return dcpep_async_stack[dcpep_async_depth - 1u].deadline_us;
 }
 
 int asi_dcp_dcpep_runtime_push(
@@ -306,6 +317,13 @@ int asi_dcp_dcpep_runtime_push(
      * blocking wait consumes ACKs itself and would eat this one. */
     if (runtime->call_pending != dcpep_async_depth)
         return ASI_DCP_DCPEP_RUNTIME_ERR_STATE;
+    /* Asahi's command channel is single-owner for independent top-level
+     * flushes: dcp_flush refuses while ch_cmd.depth != 0. Stacking is legal
+     * only from a DCP callback, where CTX=CB makes the wire nesting explicit.
+     * Admitting a second CTX=CMD packet here would make an ordinary FIFO peer
+     * complete it against this runtime's LIFO slot and corrupt both callers. */
+    if (runtime->call_pending != 0u && runtime->in_callback == 0u)
+        return ASI_DCP_DCPEP_RUNTIME_ERR_STATE;
 
     data_size = asi_dcpep_call_data_size(input_len, output_len);
     call_offset = runtime->command_offset;
@@ -328,6 +346,11 @@ int asi_dcp_dcpep_runtime_push(
     slot->output_len = output_len;
     slot->input_len = input_len;
     slot->call_offset = call_offset;
+    slot->deadline_us = runtime->ops.now_us(runtime->opaque);
+    if (slot->deadline_us > UINT64_MAX - ASI_DCP_DCPEP_ASYNC_TIMEOUT_US)
+        slot->deadline_us = UINT64_MAX;
+    else
+        slot->deadline_us += ASI_DCP_DCPEP_ASYNC_TIMEOUT_US;
 
     call_ctx = runtime->in_callback != 0 ? (uint8_t)ASI_DCPEP_CTX_CB
                                          : (uint8_t)ASI_DCPEP_CTX_CMD;
@@ -352,9 +375,9 @@ int asi_dcp_dcpep_runtime_push(
     return ASI_DCP_DCPEP_RUNTIME_OK;
 }
 
-int asi_dcp_dcpep_runtime_service(struct asi_dcp_dcpep_runtime *runtime)
+static int dcpep_async_dispatch_payload(
+    struct asi_dcp_dcpep_runtime *runtime, uint64_t payload)
 {
-    struct ntasi_asc_message message;
     struct dcpep_async_slot slot;
     uint32_t output_offset;
     uint8_t ctx;
@@ -364,28 +387,32 @@ int asi_dcp_dcpep_runtime_service(struct asi_dcp_dcpep_runtime *runtime)
     enum asi_dcpep_rx_route route;
     int status;
 
-    if (runtime == NULL || runtime->initialized == 0)
-        return ASI_DCP_DCPEP_RUNTIME_ERR_ARGUMENT;
-    status = service_once(runtime, &message);
-    if (status != ASI_DCP_DCPEP_RUNTIME_APP_MESSAGE)
-        return status;
-    if (asi_dcpep_msg_parse(message.payload, &ctx, &ack, &message_offset,
+    if (asi_dcpep_msg_type(payload) != ASI_DCPEP_TYPE_MSG) {
+        if (runtime->unrecognised_messages == 0)
+            runtime->first_unrecognised_payload = payload;
+        runtime->unrecognised_messages++;
+        return ASI_DCP_DCPEP_RUNTIME_OK;
+    }
+    if (asi_dcpep_msg_parse(payload, &ctx, &ack, &message_offset,
                             &message_length) != ASI_DCPEP_OK)
         return ASI_DCP_DCPEP_RUNTIME_ERR_PROTOCOL;
     if (!ack) {
         if (asi_dcpep_rx_classify(ctx, false, &route) != ASI_DCPEP_OK) {
             if (runtime->unrecognised_messages == 0)
-                runtime->first_unrecognised_payload = message.payload;
+                runtime->first_unrecognised_payload = payload;
             runtime->unrecognised_messages++;
             return ASI_DCP_DCPEP_RUNTIME_OK;
         }
         /* A DCP-initiated callback -- D589 swap-complete arrives this way. */
-        return dispatch_callback(runtime, message.payload);
+        return dispatch_callback(runtime, payload);
     }
     if (dcpep_async_owner != runtime || dcpep_async_depth == 0u) {
         /* An ACK with nothing pushed is stale traffic from a prior epoch, or
          * belongs to a blocking call that is consuming its own ACKs. Neither
          * is ours to complete. */
+        if (runtime->unrecognised_messages == 0)
+            runtime->first_unrecognised_payload = payload;
+        runtime->unrecognised_messages++;
         return ASI_DCP_DCPEP_RUNTIME_OK;
     }
     if (asi_dcpep_rx_classify(ctx, true, &route) != ASI_DCPEP_OK ||
@@ -413,6 +440,72 @@ int asi_dcp_dcpep_runtime_service(struct asi_dcp_dcpep_runtime *runtime)
                    slot.output_len);
     }
     slot.done(slot.cookie, status, slot.output, slot.output_len);
+    return ASI_DCP_DCPEP_RUNTIME_OK;
+}
+
+int asi_dcp_dcpep_runtime_service(struct asi_dcp_dcpep_runtime *runtime)
+{
+    struct ntasi_asc_message message;
+    uint64_t deadline_us;
+    uint32_t outstanding;
+    int status;
+
+    if (runtime == NULL || runtime->initialized == 0)
+        return ASI_DCP_DCPEP_RUNTIME_ERR_ARGUMENT;
+    outstanding = asi_dcp_dcpep_runtime_outstanding(runtime);
+    /* A blocking call consumes its own ACK. An async service running under it
+     * would steal that ACK before the caller can validate the command stack. */
+    if (runtime->call_pending != outstanding)
+        return ASI_DCP_DCPEP_RUNTIME_ERR_STATE;
+    deadline_us = asi_dcp_dcpep_runtime_async_deadline_us(runtime);
+    status = service_once(runtime, &message);
+    /* The deadline forbids waiting for a future word. Evidence already
+     * captured by the ISR still wins: consume one queued ACK or callback
+     * before declaring an otherwise empty command timed out. */
+    if (status == ASI_DCP_DCPEP_RUNTIME_NO_MESSAGE &&
+        deadline_us != 0u &&
+        runtime->ops.now_us(runtime->opaque) >= deadline_us) {
+        return ASI_DCP_DCPEP_RUNTIME_ERR_TIMEOUT;
+    }
+    if (status != ASI_DCP_DCPEP_RUNTIME_APP_MESSAGE)
+        return status;
+    return dcpep_async_dispatch_payload(runtime, message.payload);
+}
+
+int asi_dcp_dcpep_runtime_fail_pending(
+    struct asi_dcp_dcpep_runtime *runtime, int status)
+{
+    struct dcpep_async_slot pending[ASI_DCP_DCPEP_MAX_CALL_DEPTH];
+    uint32_t count;
+    uint32_t index;
+
+    if (runtime == NULL || status >= ASI_DCP_DCPEP_RUNTIME_OK ||
+        dcpep_async_owner != runtime || dcpep_async_depth == 0u) {
+        return ASI_DCP_DCPEP_RUNTIME_ERR_STATE;
+    }
+    if (runtime->call_pending != dcpep_async_depth)
+        return ASI_DCP_DCPEP_RUNTIME_ERR_STATE;
+    count = dcpep_async_depth;
+    memcpy(pending, dcpep_async_stack,
+           (size_t)count * sizeof(pending[0]));
+    memset(dcpep_async_stack, 0, sizeof(dcpep_async_stack));
+    dcpep_async_depth = 0u;
+    dcpep_async_owner = NULL;
+    runtime->call_pending =
+        runtime->call_pending >= count
+            ? (uint8_t)(runtime->call_pending - count)
+            : 0u;
+    runtime->command_offset = pending[0].call_offset;
+#if AGXW_ENABLE_IOMFB_CLIENT
+    runtime->channel_dirty = 1u;
+    if (status == ASI_DCP_DCPEP_RUNTIME_ERR_TIMEOUT)
+        runtime->deadline_abandoned_calls++;
+#endif
+    for (index = count; index != 0u; index--) {
+        struct dcpep_async_slot *slot = &pending[index - 1u];
+
+        slot->done(slot->cookie, status, slot->output, slot->output_len);
+    }
     return ASI_DCP_DCPEP_RUNTIME_OK;
 }
 
@@ -724,41 +817,16 @@ int asi_dcp_dcpep_runtime_poll(
 int asi_dcp_dcpep_runtime_dispatch(
     struct asi_dcp_dcpep_runtime *runtime, uint64_t payload)
 {
-    enum asi_dcpep_rx_route route;
-    uint16_t offset;
-    uint32_t length;
-    uint8_t ctx;
-    bool ack;
-    int status;
+    uint32_t pushed;
 
     if (runtime == NULL || runtime->rtkit == NULL ||
-        runtime->shmem == NULL || runtime->initialized == 0 ||
-        runtime->call_pending != 0) {
+        runtime->shmem == NULL || runtime->initialized == 0) {
         return ASI_DCP_DCPEP_RUNTIME_ERR_STATE;
     }
-    if (asi_dcpep_msg_type(payload) != ASI_DCPEP_TYPE_MSG) {
-        if (runtime->unrecognised_messages == 0)
-            runtime->first_unrecognised_payload = payload;
-        runtime->unrecognised_messages++;
-        return ASI_DCP_DCPEP_RUNTIME_OK;
-    }
-    if (asi_dcpep_msg_parse(payload, &ctx, &ack, &offset,
-                            &length) != ASI_DCPEP_OK) {
-        return ASI_DCP_DCPEP_RUNTIME_ERR_PROTOCOL;
-    }
-    /* An ACK with no call outstanding is either stale traffic from a prior
-     * owner or the late ACK of a deadline-abandoned call.  Either way there
-     * is no packet it may legally complete; ignore-and-log. */
-    if (ack || asi_dcpep_rx_classify(ctx, false, &route) != ASI_DCPEP_OK) {
-        if (runtime->unrecognised_messages == 0)
-            runtime->first_unrecognised_payload = payload;
-        runtime->unrecognised_messages++;
-        return ASI_DCP_DCPEP_RUNTIME_OK;
-    }
-    (void)offset;
-    (void)length;
-    status = dispatch_callback(runtime, payload);
-    return status;
+    pushed = asi_dcp_dcpep_runtime_outstanding(runtime);
+    if (runtime->call_pending != pushed)
+        return ASI_DCP_DCPEP_RUNTIME_ERR_STATE;
+    return dcpep_async_dispatch_payload(runtime, payload);
 }
 #endif /* AGXW_ENABLE_IOMFB_CLIENT */
 
@@ -780,4 +848,19 @@ void asi_dcp_dcpep_runtime_stop(
         runtime->shmem_dva = 0;
         runtime->shmem_size = 0;
     }
+}
+
+void asi_dcp_dcpep_runtime_abort_pending_after_quiesce(
+    struct asi_dcp_dcpep_runtime *runtime)
+{
+    if (runtime == NULL)
+        return;
+    if (dcpep_async_owner == runtime) {
+        memset(dcpep_async_stack, 0, sizeof(dcpep_async_stack));
+        dcpep_async_depth = 0u;
+        dcpep_async_owner = NULL;
+    }
+    runtime->call_pending = 0u;
+    runtime->in_callback = 0u;
+    runtime->command_offset = 0u;
 }

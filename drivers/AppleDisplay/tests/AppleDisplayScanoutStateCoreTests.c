@@ -24,6 +24,14 @@ int main(void)
     check(asi_disp_scanout_state_can_unmap(&state, &first, first_epoch) ==
               ASI_DISP_SCANOUT_STATE_OK,
           "inherited surface permits mapped-surface release");
+    check(asi_disp_scanout_state_claim(&state, &first_epoch) ==
+              ASI_DISP_SCANOUT_STATE_OK,
+          "attempted publication claims the current ownership epoch");
+    check(state.active_handle == NULL &&
+              asi_disp_scanout_state_can_unmap(
+                  &state, &first, first_epoch) ==
+                  ASI_DISP_SCANOUT_STATE_ERR_RETIREMENT,
+          "ambiguous publication is pinned without becoming active");
     check(asi_disp_scanout_state_activate(
               &state, &first, &first_epoch) ==
               ASI_DISP_SCANOUT_STATE_OK,

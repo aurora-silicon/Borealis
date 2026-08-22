@@ -97,6 +97,20 @@ static int pump_once(struct asi_dcp_iboot_runtime *runtime)
                : ASI_DCP_IBOOT_RUNTIME_ERR_TRANSPORT;
 }
 
+static int command_uncertain(
+    struct asi_dcp_iboot_runtime *runtime, int status)
+{
+    runtime->command_active = 0;
+    runtime->channel_dirty = 1;
+    return status;
+}
+
+static void command_terminal(struct asi_dcp_iboot_runtime *runtime)
+{
+    runtime->command_active = 0;
+    runtime->channel_dirty = 0;
+}
+
 int asi_dcp_iboot_runtime_init(
     struct asi_dcp_iboot_runtime *runtime,
     struct asi_dcp_afk_transport *afk,
@@ -198,7 +212,8 @@ static int command(
     }
     if (runtime->service_ready == 0 || runtime->buffers_ready == 0 ||
         runtime->afk->afk.state != NTASI_AFK_STATE_STARTED ||
-        runtime->firmware_quiesced != 0) {
+        runtime->firmware_quiesced != 0 ||
+        runtime->command_active != 0 || runtime->channel_dirty != 0) {
         return ASI_DCP_IBOOT_RUNTIME_ERR_STATE;
     }
     if (request_size < ASI_DCP_IB_TXHDR_SIZE ||
@@ -223,14 +238,16 @@ static int command(
         (uint32_t)request_size, runtime->rx.iova,
         (uint32_t)runtime->rx.mapped_length, command);
     /* Once the descriptor is committed to the AFK producer path, retain the
-     * OOL pages until AFK shutdown or a proven DCP quiesce—even if the
+     * OOL pages until AFK shutdown or a proven DCP quiesce, even if the
      * mailbox doorbell itself fails. */
     runtime->firmware_has_buffers = 1;
+    runtime->command_active = 1;
     status = asi_dcp_afk_transport_tx(
         runtime->afk, runtime->channel, NTASI_EPIC_TYPE_COMMAND, command,
         sizeof(command));
     if (status != NTASI_AFK_RUNTIME_OK) {
-        return ASI_DCP_IBOOT_RUNTIME_ERR_TRANSPORT;
+        return command_uncertain(
+            runtime, ASI_DCP_IBOOT_RUNTIME_ERR_TRANSPORT);
     }
 
     for (attempt = 0; attempt < runtime->poll_limit; attempt++) {
@@ -254,16 +271,23 @@ static int command(
 
                     if (acknowledge(runtime) !=
                         ASI_DCP_IBOOT_RUNTIME_OK) {
-                        return ASI_DCP_IBOOT_RUNTIME_ERR_PROTOCOL;
+                        return command_uncertain(
+                            runtime, ASI_DCP_IBOOT_RUNTIME_ERR_PROTOCOL);
                     }
                     if (retcode != 0) {
+                        /* An explicit firmware NAK is terminal. EPIC hdr.seq
+                         * is an endpoint-local transmit sequence, not a
+                         * correlation cookie. m1n1 relies on the same
+                         * one-owner rule instead of matching it. */
+                        command_terminal(runtime);
                         return ASI_DCP_IBOOT_RUNTIME_ERR_FIRMWARE;
                     }
                     if (rx_dva != runtime->rx.iova ||
                         rx_length > runtime->rx.mapped_length ||
                         (no_response == 0 &&
                          rx_length > response_capacity)) {
-                        return ASI_DCP_IBOOT_RUNTIME_ERR_RANGE;
+                        return command_uncertain(
+                            runtime, ASI_DCP_IBOOT_RUNTIME_ERR_RANGE);
                     }
                     /* m1n1's write-only iBoot calls accept the canonical
                      * successful EPIC reply with no OOL bytes.  POWER is the
@@ -271,10 +295,12 @@ static int command(
                      * header here makes the panel visibly switch and then
                      * falsely reports a protocol failure. */
                     if (no_response != 0 && rx_length == 0) {
+                        command_terminal(runtime);
                         return ASI_DCP_IBOOT_RUNTIME_OK;
                     }
                     if (rx_length < ASI_DCP_IB_RXHDR_SIZE) {
-                        return ASI_DCP_IBOOT_RUNTIME_ERR_RANGE;
+                        return command_uncertain(
+                            runtime, ASI_DCP_IBOOT_RUNTIME_ERR_RANGE);
                     }
                     if (runtime->ops.read_barrier != NULL) {
                         runtime->ops.read_barrier(runtime->opaque);
@@ -288,30 +314,40 @@ static int command(
                          * resp[8:rlen]).  Requiring equality also rejects
                          * stale/trailing bytes in the reusable RX buffer. */
                         reply_length != rx_length) {
-                        return ASI_DCP_IBOOT_RUNTIME_ERR_PROTOCOL;
+                        return command_uncertain(
+                            runtime, ASI_DCP_IBOOT_RUNTIME_ERR_PROTOCOL);
                     }
                     if (no_response != 0) {
-                        return rx_length == ASI_DCP_IB_RXHDR_SIZE
-                                   ? ASI_DCP_IBOOT_RUNTIME_OK
-                                   : ASI_DCP_IBOOT_RUNTIME_ERR_PROTOCOL;
+                        if (rx_length != ASI_DCP_IB_RXHDR_SIZE) {
+                            return command_uncertain(
+                                runtime,
+                                ASI_DCP_IBOOT_RUNTIME_ERR_PROTOCOL);
+                        }
+                        command_terminal(runtime);
+                        return ASI_DCP_IBOOT_RUNTIME_OK;
                     }
                     memcpy(response, runtime->rx.allocation.cpu_address,
                            rx_length);
                     *response_size = rx_length;
+                    command_terminal(runtime);
                     return ASI_DCP_IBOOT_RUNTIME_OK;
                 }
             }
             if (acknowledge(runtime) != ASI_DCP_IBOOT_RUNTIME_OK) {
-                return ASI_DCP_IBOOT_RUNTIME_ERR_PROTOCOL;
+                return command_uncertain(
+                    runtime, ASI_DCP_IBOOT_RUNTIME_ERR_PROTOCOL);
             }
         } else if (status != NTASI_AFK_RUNTIME_OK) {
-            return ASI_DCP_IBOOT_RUNTIME_ERR_PROTOCOL;
+            return command_uncertain(
+                runtime, ASI_DCP_IBOOT_RUNTIME_ERR_PROTOCOL);
         }
         if (pump_once(runtime) != ASI_DCP_IBOOT_RUNTIME_OK) {
-            return ASI_DCP_IBOOT_RUNTIME_ERR_TRANSPORT;
+            return command_uncertain(
+                runtime, ASI_DCP_IBOOT_RUNTIME_ERR_TRANSPORT);
         }
     }
-    return ASI_DCP_IBOOT_RUNTIME_ERR_TIMEOUT;
+    return command_uncertain(
+        runtime, ASI_DCP_IBOOT_RUNTIME_ERR_TIMEOUT);
 }
 
 int asi_dcp_iboot_runtime_command(
@@ -339,6 +375,8 @@ int asi_dcp_iboot_runtime_mark_firmware_quiesced(
     }
     runtime->firmware_has_buffers = 0;
     runtime->firmware_quiesced = 1;
+    runtime->command_active = 0;
+    runtime->channel_dirty = 0;
     return ASI_DCP_IBOOT_RUNTIME_OK;
 }
 
@@ -364,6 +402,8 @@ int asi_dcp_iboot_runtime_release(
     runtime->buffers_ready = 0;
     runtime->channel = 0;
     runtime->sequence = 0;
+    runtime->command_active = 0;
+    runtime->channel_dirty = 0;
     return ASI_DCP_IBOOT_RUNTIME_OK;
 }
 
@@ -393,6 +433,10 @@ int asi_dcp_iboot_runtime_retry_release(
     if (result == ASI_DCP_IBOOT_RUNTIME_OK) {
         runtime->service_ready = 0;
         runtime->buffers_ready = 0;
+        runtime->channel = 0;
+        runtime->sequence = 0;
+        runtime->command_active = 0;
+        runtime->channel_dirty = 0;
     }
     return result;
 }

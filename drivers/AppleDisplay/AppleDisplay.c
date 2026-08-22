@@ -73,6 +73,32 @@ static VOID AppleDisplayChildConnectTimerDpc(
     _In_opt_ PVOID DeferredContext,
     _In_opt_ PVOID SystemArgument1,
     _In_opt_ PVOID SystemArgument2);
+static NTSTATUS AppleDisplayRingWorkerInitialize(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device);
+static VOID AppleDisplayQueueRingWorker(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device);
+static VOID AppleDisplayRingWorker(_In_ PVOID Context);
+static VOID AppleDisplayQueueRingWorkerLocked(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device);
+static VOID AppleDisplayCancelDcpepWatchdog(VOID);
+static VOID AppleDisplayRingWorkerTeardown(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device);
+static VOID AppleDisplayArmIsrRingInternal(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device, _In_ BOOLEAN Arm);
+static NTSTATUS AppleDisplayStopAsyncConsumers(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device);
+static BOOLEAN AppleDisplayReleaseAsyncOwner(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device);
+static NTSTATUS AppleDisplayBeginScanoutQuiesce(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device);
+static BOOLEAN AppleDisplayInterfaceTryReference(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device);
+static VOID AppleDisplayInterfaceOpenAdmission(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device);
+static LONG AppleDisplayInterfaceCloseAdmission(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device);
+static LONG AppleDisplayInterfaceReferenceCount(
+    _In_ PAPPLE_DISPLAY_DEVICE Device);
 
 /* {B5E8A7C4-3D41-4A08-9C56-7E014414D15F}.  Keep byte-identical to the
  * public declaration in AppleDisplayGpuInterface.h. */
@@ -148,6 +174,8 @@ static const GUID GUID_APPLE_DISPLAY_BRIGHTNESS_INTERFACE_3 = {
 
 #define APPLE_DISPLAY_CALLBACK_CLOSED ((LONG)0x80000000u)
 #define APPLE_DISPLAY_CALLBACK_INFLIGHT_MASK ((LONG)0x7fffffffu)
+#define APPLE_DISPLAY_INTERFACE_CLOSED ((LONG)0x80000000u)
+#define APPLE_DISPLAY_INTERFACE_REFERENCE_MASK ((LONG)0x7fffffffu)
 
 static VOID AppleDisplayRtkitSwapEvent(
     _In_opt_ PVOID Context,
@@ -276,10 +304,9 @@ static VOID AppleDisplayRtkitSwapEvent(
         return;
     }
     RtlZeroMemory(&Completion, sizeof(Completion));
-    /* Report the token PresentScanout returned, not DCP's internal id. With
-     * A407 pushed those differ, and the interface contract says swap_id is
-     * "the value present_scanout returned". */
-    Completion.swap_id = AppleDisplaySwapTokenForDcpId(Event->swap_id);
+    /* The RTKit layer resolves DCP's internal id before this callback and
+     * suppresses every non-V3 transaction. */
+    Completion.swap_id = Event->swap_id;
     Completion.status = Event->outcome == ASI_DISP_SWAP_OUTCOME_COMPLETED
                             ? APPLE_DISPLAY_PRESENT_COMPLETED
                             : APPLE_DISPLAY_PRESENT_ABANDONED;
@@ -833,9 +860,15 @@ static NTSTATUS AppleDisplayBrightnessApplyDesiredLocked(
 {
     NTSTATUS Status;
 
+    if (!Device->Started || Device->ScanoutQuiescing ||
+        !Device->DcpTakeoverActive ||
+        !Device->BrightnessInterfaceEnabled) {
+        return STATUS_DEVICE_NOT_READY;
+    }
     AppleDisplayBrightnessMarkPendingLocked(Device);
     Status = AppleDisplayRtkitPlatformApplyBrightness(
         &Device->DcpPlatform.Rtkit, Device->DesiredBrightnessDac);
+    AppleDisplayQueueRingWorkerLocked(Device);
     if (NT_SUCCESS(Status))
         AppleDisplayBrightnessRecordAcceptedLocked(Device);
     return Status;
@@ -1096,9 +1129,7 @@ static NTSTATUS AppleDisplayRestoreInheritedForHandoffLocked(
     }
     Crashed = AppleDisplayRtkitPlatformHasCrashed(
         &Device->DcpPlatform.Rtkit);
-    if ((!Device->DcpPlatform.Rtkit.IbootReady || Crashed) &&
-        (Device->DcpPlatform.Rtkit.Booted ||
-         Device->DcpPlatform.Rtkit.Transport.rtkit.booted)) {
+    if (!Device->DcpPlatform.Rtkit.QuiesceComplete) {
         Status = AppleDisplayRtkitPlatformQuiesce(
             &Device->DcpPlatform.Rtkit);
         if (!NT_SUCCESS(Status)) {
@@ -1119,7 +1150,8 @@ static NTSTATUS AppleDisplayRestoreInheritedForHandoffLocked(
         Device->DcpPlatform.Rtkit.IomfbBreadcrumbContext = Device;
 #endif
         Status = AppleDisplayRtkitPlatformBoot(&Device->DcpPlatform.Rtkit);
-    } else if (!Device->DcpPlatform.Rtkit.PanelPowered) {
+    } else if (!Device->DcpPlatform.Rtkit.PanelPowered ||
+               !Device->DcpPlatform.Rtkit.SurfacePublished) {
         Status = AppleDisplayRtkitPlatformSetPanelPower(
             &Device->DcpPlatform.Rtkit, TRUE);
     } else {
@@ -1128,6 +1160,139 @@ static NTSTATUS AppleDisplayRestoreInheritedForHandoffLocked(
     if (NT_SUCCESS(Status)) {
         asi_disp_scanout_state_restore_inherited(&Device->ScanoutState);
     }
+    return Status;
+}
+
+/* Caller holds DcpRuntimeLock and has already closed new scanout admission.
+ * Powering the panel off before RTKit quiesce is the physical retirement proof
+ * for accepted cursor pages and every transaction whose D589/D592 was lost.
+ * The later handoff boot republishes only the driver-owned inherited surface. */
+static NTSTATUS AppleDisplayEnsureRetirementBarrierLocked(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device,
+    _In_ BOOLEAN AllowFailedStartStop)
+{
+    NTSTATUS Status;
+
+    if (Device == NULL)
+        return STATUS_INVALID_PARAMETER;
+    if (!Device->DcpTakeoverActive)
+        return STATUS_SUCCESS;
+    if (Device->ScanoutQuiesced &&
+        Device->DcpPlatform.Rtkit.QuiesceComplete)
+        return STATUS_SUCCESS;
+    if (!Device->DcpPlatform.Rtkit.Initialized)
+        return STATUS_DEVICE_BUSY;
+    /* Quiesce owns the full partial-Boot decision. Before POWER it can release
+     * an unbooted transport directly. After a possibly accepted POWER=TRUE it
+     * uses the AFK service gate to obtain an acknowledged OFF barrier. Keeping
+     * those cases in one state machine avoids rejecting a retry merely because
+     * Boot never reached IbootReady or even the RTKit booted boundary. */
+    if (!Device->DcpPlatform.Rtkit.QuiesceComplete) {
+        Status = AllowFailedStartStop
+                     ? AppleDisplayRtkitPlatformQuiesceFailedStart(
+                           &Device->DcpPlatform.Rtkit)
+                     : AppleDisplayRtkitPlatformQuiesce(
+                           &Device->DcpPlatform.Rtkit);
+        if (!NT_SUCCESS(Status))
+            return Status;
+    }
+    if (!Device->DcpPlatform.Rtkit.QuiesceComplete ||
+        Device->DcpPlatform.Rtkit.Swap.quiesced == 0u)
+        return STATUS_DEVICE_BUSY;
+    asi_disp_scanout_state_retire_all(&Device->ScanoutState);
+    Device->ScanoutQuiesced = TRUE;
+    return STATUS_SUCCESS;
+}
+
+/* Caller holds DcpRuntimeLock with ScanoutQuiescing already sticky. The first
+ * quiesce retires every external page. The handoff boot then publishes the
+ * inherited surface, and the final quiesce stops all firmware and MMIO users
+ * while the display engine continues scanning that surface. */
+static NTSTATUS AppleDisplayPrepareFinalHandoffLocked(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device,
+    _In_ BOOLEAN BlackInherited,
+    _In_ BOOLEAN AllowFailedStartStop)
+{
+    BOOLEAN HandoffCommitted;
+    BOOLEAN HadTakeover;
+    NTSTATUS Status;
+
+    HadTakeover = Device->DcpTakeoverActive;
+    /* ScanoutQuiesced is set by the first panel-off barrier and is not reset
+     * until a new Start epoch. Combined with takeover ownership being cleared,
+     * it records that a prior attempt already published the inherited surface
+     * and entered the final handoff quiesce. */
+    HandoffCommitted = !HadTakeover && Device->ScanoutQuiesced &&
+                       Device->DcpPlatform.Rtkit.Initialized &&
+                       !Device->DcpPlatform.Rtkit.QuiesceComplete;
+    Status = AppleDisplayEnsureRetirementBarrierLocked(
+        Device, AllowFailedStartStop);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    Status = AppleDisplayReleaseCursorLocked(Device);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    if (BlackInherited && Device->FrameBuffer.base != NULL) {
+        Device->SourceVisible = FALSE;
+        Status = AppleDisplayBlackInheritedFrameBuffer(Device);
+        if (!NT_SUCCESS(Status))
+            return Status;
+    }
+    Status = AppleDisplayRestoreInheritedForHandoffLocked(Device);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    /* The inherited surface is now the physical owner. Commit that handoff
+     * before the final quiesce, because the transport may stop successfully
+     * and still retain DART cleanup after an invalidate failure. A retry must
+     * resume cleanup through PlatformRelease, not try to boot the stopped DCP
+     * merely to recreate a retirement barrier that already completed. */
+    Device->DcpTakeoverActive = FALSE;
+    if ((HadTakeover || HandoffCommitted) &&
+        !Device->DcpPlatform.Rtkit.QuiesceComplete) {
+        Status = AppleDisplayRtkitPlatformQuiesceForHandoff(
+            &Device->DcpPlatform.Rtkit);
+        if (!NT_SUCCESS(Status))
+            return Status;
+    }
+    if (BlackInherited && Device->FrameBuffer.base != NULL)
+        Device->SourceVisible = TRUE;
+    return STATUS_SUCCESS;
+}
+
+/* StartDevice has already closed external admission. A failed or incomplete
+ * takeover must restore the inherited surface before releasing DCP, DART, or
+ * the async reader. The ownership latch and handoff phase remain intact on
+ * every failure so the next Start/Stop/Remove call resumes the same cleanup. */
+static NTSTATUS AppleDisplayCleanupStartTakeover(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device)
+{
+    NTSTATUS Status;
+
+    if (Device == NULL)
+        return STATUS_INVALID_PARAMETER;
+    ExAcquireFastMutex(&Device->DcpRuntimeLock);
+    Device->ScanoutQuiescing = TRUE;
+    (VOID)AppleDisplayInterfaceCloseAdmission(Device);
+    if (!IsListEmpty(&Device->ScanoutList) ||
+        Device->ScanoutState.active_handle != NULL) {
+        ExReleaseFastMutex(&Device->DcpRuntimeLock);
+        return STATUS_DEVICE_BUSY;
+    }
+    Status = AppleDisplayPrepareFinalHandoffLocked(
+        Device, FALSE, TRUE);
+    ExReleaseFastMutex(&Device->DcpRuntimeLock);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    Status = AppleDisplayStopAsyncConsumers(Device);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    ExAcquireFastMutex(&Device->DcpRuntimeLock);
+    Status = AppleDisplayDcpPlatformRelease(&Device->DcpPlatform);
+    if (NT_SUCCESS(Status))
+        asi_disp_scanout_state_restore_inherited(&Device->ScanoutState);
+    ExReleaseFastMutex(&Device->DcpRuntimeLock);
     return Status;
 }
 
@@ -1201,6 +1366,7 @@ static NTSTATUS AppleDisplaySetSourceVisibilityLocked(
             Device->DcpPlatform.InheritedFramebufferDva,
             Device->FrameBuffer.stride, Device->FrameBuffer.width,
             Device->FrameBuffer.height);
+        AppleDisplayQueueRingWorkerLocked(Device);
         if (!NT_SUCCESS(Status)) {
             return Status;
         }
@@ -1314,6 +1480,9 @@ static NTSTATUS AppleDisplayInitializeDeviceStorage(
         return STATUS_INVALID_PARAMETER;
     }
     RtlZeroMemory(Device, sizeof(*Device));
+    (VOID)InterlockedExchange(
+        &Device->InterfaceReferenceCount,
+        APPLE_DISPLAY_INTERFACE_CLOSED);
     Device->PhysicalDeviceObject = PhysicalDeviceObject;
     ExInitializeFastMutex(&Device->DcpRuntimeLock);
     InitializeListHead(&Device->ScanoutList);
@@ -1379,6 +1548,7 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
     uint64_t RetainedLength = 0;
     uint32_t RefreshHz;
     BOOLEAN TakeoverActive = FALSE;
+    BOOLEAN AllowFailedStartStop;
     BOOLEAN Fixed120Enabled;
     BOOLEAN BrightnessV1Enabled;
 
@@ -1388,7 +1558,75 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
         NumberOfVideoPresentSources == NULL || NumberOfChildren == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
+    ExAcquireFastMutex(&Device->DcpRuntimeLock);
+    if (Device->Started && !Device->ScanoutQuiescing) {
+        ExReleaseFastMutex(&Device->DcpRuntimeLock);
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    ExReleaseFastMutex(&Device->DcpRuntimeLock);
     AppleDisplayInitializeStartTelemetry(Device);
+
+    /* Complete any retained Stop or failed-Start teardown before resetting
+     * per-start state. This is the same ordered phase machine as StopDevice:
+     * close publication, restore inherited scanout, drain all async readers,
+     * then retry the idempotent platform release. */
+    ExAcquireFastMutex(&Device->DcpRuntimeLock);
+    Device->ScanoutQuiescing = TRUE;
+    (VOID)AppleDisplayInterfaceCloseAdmission(Device);
+    ExReleaseFastMutex(&Device->DcpRuntimeLock);
+    AppleDisplayClosePresentCallback(Device);
+
+    ExAcquireFastMutex(&Device->DcpRuntimeLock);
+    /* Only an incomplete Start owns the narrow failed-Start physical-stop
+     * escape. A live prior epoch that is retrying normal Stop cleanup must
+     * preserve its stronger panel-off retirement requirement. */
+    AllowFailedStartStop = Device->Started ? FALSE : TRUE;
+    if (!IsListEmpty(&Device->ScanoutList) ||
+        Device->ScanoutState.active_handle != NULL) {
+        ExReleaseFastMutex(&Device->DcpRuntimeLock);
+        AppleDisplayPublishStartTelemetry(
+            Device, APPLE_DISPLAY_START_STAGE_ENTERED,
+            STATUS_DEVICE_BUSY, TRUE);
+        return STATUS_DEVICE_BUSY;
+    }
+    Status = AppleDisplayPrepareFinalHandoffLocked(
+        Device, FALSE, AllowFailedStartStop);
+    ExReleaseFastMutex(&Device->DcpRuntimeLock);
+    if (!NT_SUCCESS(Status)) {
+        AppleDisplayPublishStartTelemetry(
+            Device, APPLE_DISPLAY_START_STAGE_ENTERED, Status, TRUE);
+        return Status;
+    }
+    Status = AppleDisplayStopAsyncConsumers(Device);
+    if (!NT_SUCCESS(Status)) {
+        AppleDisplayPublishStartTelemetry(
+            Device, APPLE_DISPLAY_START_STAGE_ENTERED, Status, TRUE);
+        return Status;
+    }
+    ExAcquireFastMutex(&Device->DcpRuntimeLock);
+    Status = AppleDisplayDcpPlatformRelease(&Device->DcpPlatform);
+    if (NT_SUCCESS(Status)) {
+        Device->Started = FALSE;
+        Device->DcpTakeoverActive = FALSE;
+        asi_disp_scanout_state_restore_inherited(&Device->ScanoutState);
+    }
+    ExReleaseFastMutex(&Device->DcpRuntimeLock);
+    if (!NT_SUCCESS(Status)) {
+        AppleDisplayPublishStartTelemetry(
+            Device, APPLE_DISPLAY_START_STAGE_ENTERED, Status, TRUE);
+        return Status;
+    }
+    AppleDisplayUnmapFrameBuffer(Device);
+    Status = AppleDisplayRingWorkerInitialize(Device);
+    if (!NT_SUCCESS(Status)) {
+        AppleDisplayPublishStartTelemetry(
+            Device, APPLE_DISPLAY_START_STAGE_ENTERED, Status, TRUE);
+        return Status;
+    }
+    ExAcquireFastMutex(&Device->DcpRuntimeLock);
+    Device->ScanoutQuiescing = FALSE;
+    ExReleaseFastMutex(&Device->DcpRuntimeLock);
+
     Fixed120Enabled = AppleDisplayFixed120Enabled(Device);
     /* Runtime counters are per-start: a StopDevice -> StartDevice cycle
      * must not carry stale present/visibility history into the new epoch. */
@@ -1417,6 +1655,7 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
     Device->ActiveVsyncPeriod100ns = 0;
     Device->ActiveDcpTimingFps16_16 = 0;
     Device->ActiveFixed120Enabled = FALSE;
+    Device->D589CompletionProven = FALSE;
     (VOID)InterlockedExchange(&Device->RefreshResumeSuccessCount, 0);
     (VOID)InterlockedExchange(&Device->RefreshResumeRateMismatchCount, 0);
     (VOID)InterlockedExchange(&Device->RefreshResumeLastStatus,
@@ -1427,21 +1666,6 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
     AppleDisplayPublishStartTelemetry(
         Device, APPLE_DISPLAY_START_STAGE_ENTERED, STATUS_PENDING, TRUE);
 
-    /* The same context can be restarted after StopDevice. Publish an offline
-     * state before rebuilding the platform so retained interface clients fail
-     * closed instead of observing a half-prepared firmware epoch. */
-    ExAcquireFastMutex(&Device->DcpRuntimeLock);
-    if (!IsListEmpty(&Device->ScanoutList)) {
-        ExReleaseFastMutex(&Device->DcpRuntimeLock);
-        AppleDisplayPublishStartTelemetry(
-            Device, APPLE_DISPLAY_START_STAGE_ENTERED,
-            STATUS_DEVICE_BUSY, TRUE);
-        return STATUS_DEVICE_BUSY;
-    }
-    Device->Started = FALSE;
-    Device->DcpTakeoverActive = FALSE;
-    asi_disp_scanout_state_restore_inherited(&Device->ScanoutState);
-    ExReleaseFastMutex(&Device->DcpRuntimeLock);
     Device->DxgkInterface = *DxgkInterface;
     /* Disarmed until the boot handshake is done. That handshake is a sequence
      * of synchronous request/reply exchanges driven from PASSIVE, and it owns
@@ -1698,7 +1922,14 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
         AppleDisplayWriteDiagValue(Device, L"AgxDiagIomfbBoot1Step", 0,
                                    TRUE);
 #endif
+        /* Boot can change panel power or mode before it returns an error.
+         * Publish rollback ownership first, under the same runtime lock as
+         * the firmware transaction. Only the inherited-handoff state machine
+         * may clear this latch. */
+        ExAcquireFastMutex(&Device->DcpRuntimeLock);
+        Device->DcpTakeoverActive = TRUE;
         Status = AppleDisplayRtkitPlatformBoot(&Device->DcpPlatform.Rtkit);
+        ExReleaseFastMutex(&Device->DcpRuntimeLock);
         /* Bring-up outcome, durable even when a later start stage fails:
          * with the breadcrumbs above, one boot distinguishes "died at step
          * N" (BringUpFailed absent/0 and OpenStep short of 6) from "failed
@@ -1861,10 +2092,9 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
             DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_ERROR_LEVEL,
                        "AppleDisplay: opt-in DCP takeover failed stage=%lu "
                        "status=%x; "
-                       "quiescing and returning to POST-only scanout\n",
+                       "recovering inherited scanout\n",
                        Device->DcpPlatform.Rtkit.BootStage, Status);
-            ReleaseStatus =
-                AppleDisplayDcpPlatformRelease(&Device->DcpPlatform);
+            ReleaseStatus = AppleDisplayCleanupStartTakeover(Device);
             Device->StartTelemetry.dcp_cleanup_status =
                 (int32_t)ReleaseStatus;
             /* v2 returned a failed cleanup here while the durable record
@@ -1880,9 +2110,25 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
                            "AppleDisplay: DCP takeover cleanup failed "
                            "status=%x\n",
                            ReleaseStatus);
-                AppleDisplayUnmapFrameBuffer(Device);
                 return ReleaseStatus;
             }
+            /* Cleanup closed the async epoch before releasing its platform.
+             * A successful POST-only fallback is a new, independent epoch. */
+            ReleaseStatus = AppleDisplayRingWorkerInitialize(Device);
+            if (!NT_SUCCESS(ReleaseStatus)) {
+                Device->StartTelemetry.dcp_cleanup_status =
+                    (int32_t)ReleaseStatus;
+                return ReleaseStatus;
+            }
+            ExAcquireFastMutex(&Device->DcpRuntimeLock);
+            if (Device->DcpTakeoverActive ||
+                Device->ScanoutState.active_handle != NULL) {
+                ExReleaseFastMutex(&Device->DcpRuntimeLock);
+                return STATUS_DEVICE_BUSY;
+            }
+            Device->ScanoutQuiesced = FALSE;
+            Device->ScanoutQuiescing = FALSE;
+            ExReleaseFastMutex(&Device->DcpRuntimeLock);
         }
     } else if (Device->DcpPlatform.Present) {
         DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_INFO_LEVEL,
@@ -1905,9 +2151,9 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
         AppleDisplayPublishStartTelemetry(
             Device, APPLE_DISPLAY_START_STAGE_TIMING,
             STATUS_GRAPHICS_INVALID_FREQUENCY, TRUE);
-        ReleaseStatus =
-            AppleDisplayDcpPlatformRelease(&Device->DcpPlatform);
-        AppleDisplayUnmapFrameBuffer(Device);
+        ReleaseStatus = AppleDisplayCleanupStartTakeover(Device);
+        if (NT_SUCCESS(ReleaseStatus))
+            AppleDisplayUnmapFrameBuffer(Device);
         return NT_SUCCESS(ReleaseStatus)
                    ? STATUS_GRAPHICS_INVALID_FREQUENCY
                    : ReleaseStatus;
@@ -1927,9 +2173,12 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
         AppleDisplayPublishStartTelemetry(
             Device, APPLE_DISPLAY_START_STAGE_EDID,
             STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE, TRUE);
-        AppleDisplayUnmapFrameBuffer(Device);
-        (void)AppleDisplayDcpPlatformRelease(&Device->DcpPlatform);
-        return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
+        Status = AppleDisplayCleanupStartTakeover(Device);
+        if (NT_SUCCESS(Status))
+            AppleDisplayUnmapFrameBuffer(Device);
+        return NT_SUCCESS(Status)
+                   ? STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE
+                   : Status;
     }
     if (asi_disp_timing_j414s_fixed(RefreshHz,
                                     &Device->NativeTiming) != ASI_DISP_OK ||
@@ -1938,9 +2187,12 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
         AppleDisplayPublishStartTelemetry(
             Device, APPLE_DISPLAY_START_STAGE_TIMING,
             STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE, TRUE);
-        AppleDisplayUnmapFrameBuffer(Device);
-        (void)AppleDisplayDcpPlatformRelease(&Device->DcpPlatform);
-        return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
+        Status = AppleDisplayCleanupStartTakeover(Device);
+        if (NT_SUCCESS(Status))
+            AppleDisplayUnmapFrameBuffer(Device);
+        return NT_SUCCESS(Status)
+                   ? STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE
+                   : Status;
     }
     Device->ActiveRefreshMilliHz = RefreshHz * 1000u;
     Device->ActiveRefreshHz = RefreshHz;
@@ -2007,6 +2259,7 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
     if (Device->BrightnessInterfaceEnabled)
         AppleDisplayBrightnessMarkPendingLocked(Device);
     Device->Started = TRUE;
+    AppleDisplayInterfaceOpenAdmission(Device);
     ExReleaseFastMutex(&Device->DcpRuntimeLock);
     AppleDisplayProbeSwapCompletion(Device);
     DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_INFO_LEVEL,
@@ -2055,6 +2308,8 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
         APPLE_DISPLAY_CHILD_CONNECT_CONNECTED);
     AppleDisplayPublishStartTelemetry(
         Device, APPLE_DISPLAY_START_STAGE_COMPLETE, STATUS_SUCCESS, TRUE);
+    if (!Device->EmbeddedSuppressNotifyDpc)
+        AppleDisplayArmIsrRingInternal(Device, TRUE);
     return STATUS_SUCCESS;
 }
 
@@ -2066,7 +2321,19 @@ static NTSTATUS AppleDisplayStopDevice(_In_ const PVOID MiniportDeviceContext)
     if (Device == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_DEVICE_STATE;
+
+    /* Close every path that can publish new device-backed ownership before
+     * waiting for callbacks or inspecting the scanout list. The gate remains
+     * closed after a retryable failure, so the set cannot refill underneath
+     * the next StopDevice attempt. */
+    ExAcquireFastMutex(&Device->DcpRuntimeLock);
+    Device->ScanoutQuiescing = TRUE;
+    (VOID)AppleDisplayInterfaceCloseAdmission(Device);
+    ExReleaseFastMutex(&Device->DcpRuntimeLock);
     AppleDisplayClosePresentCallback(Device);
+
     ExAcquireFastMutex(&Device->DcpRuntimeLock);
     if (!IsListEmpty(&Device->ScanoutList)) {
         ExReleaseFastMutex(&Device->DcpRuntimeLock);
@@ -2075,12 +2342,8 @@ static NTSTATUS AppleDisplayStopDevice(_In_ const PVOID MiniportDeviceContext)
                    "scanout surfaces\n");
         return STATUS_DEVICE_BUSY;
     }
-    Status = AppleDisplayReleaseCursorLocked(Device);
-    if (!NT_SUCCESS(Status)) {
-        ExReleaseFastMutex(&Device->DcpRuntimeLock);
-        return Status;
-    }
-    Status = AppleDisplayRestoreInheritedForHandoffLocked(Device);
+    Status = AppleDisplayPrepareFinalHandoffLocked(
+        Device, FALSE, FALSE);
     if (!NT_SUCCESS(Status)) {
         ExReleaseFastMutex(&Device->DcpRuntimeLock);
         return Status;
@@ -2106,10 +2369,20 @@ static NTSTATUS AppleDisplayStopDevice(_In_ const PVOID MiniportDeviceContext)
     if (Device->FrameBuffer.base != NULL) {
         Device->SourceVisible = FALSE;
     }
+    /* Handoff is complete. From this point a retry owns only idempotent
+     * platform/DART release and must not reboot DCP or admit another DDI. */
+    Device->BrightnessInterfaceEnabled = FALSE;
+    ExReleaseFastMutex(&Device->DcpRuntimeLock);
+
+    /* The final firmware quiesce above makes the FIFO finite. Close the ISR,
+     * timer, DPC, and PASSIVE reader before releasing any MMIO or DART state. */
+    Status = AppleDisplayStopAsyncConsumers(Device);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    ExAcquireFastMutex(&Device->DcpRuntimeLock);
     Status = AppleDisplayDcpPlatformRelease(&Device->DcpPlatform);
     if (NT_SUCCESS(Status)) {
-        Device->DcpTakeoverActive = FALSE;
-        Device->BrightnessInterfaceEnabled = FALSE;
         asi_disp_scanout_state_restore_inherited(&Device->ScanoutState);
         /* Publish offline state before dropping the mutex. Present and GPU
          * interface clients take the same lock, so none can race the MMIO
@@ -2132,45 +2405,45 @@ static NTSTATUS AppleDisplayStopDeviceAndReleasePostDisplayOwnership(
     _Out_ PDXGK_DISPLAY_INFORMATION DisplayInfo)
 {
     PAPPLE_DISPLAY_DEVICE Device = AppleDisplayFromContext(MiniportDeviceContext);
+    NTSTATUS Status;
 
     if (Device == NULL || DisplayInfo == NULL ||
         TargetId != APPLE_DISPLAY_VIDPN_TARGET_ID) {
         return STATUS_INVALID_PARAMETER;
     }
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_DEVICE_STATE;
+
+    ExAcquireFastMutex(&Device->DcpRuntimeLock);
+    Device->ScanoutQuiescing = TRUE;
+    (VOID)AppleDisplayInterfaceCloseAdmission(Device);
+    ExReleaseFastMutex(&Device->DcpRuntimeLock);
     AppleDisplayClosePresentCallback(Device);
+
     ExAcquireFastMutex(&Device->DcpRuntimeLock);
     if (!IsListEmpty(&Device->ScanoutList)) {
         ExReleaseFastMutex(&Device->DcpRuntimeLock);
         return STATUS_DEVICE_BUSY;
     }
-    if (!NT_SUCCESS(AppleDisplayReleaseCursorLocked(Device))) {
+    Status = AppleDisplayPrepareFinalHandoffLocked(
+        Device, TRUE, FALSE);
+    if (!NT_SUCCESS(Status)) {
         ExReleaseFastMutex(&Device->DcpRuntimeLock);
-        return STATUS_DEVICE_BUSY;
+        return Status;
     }
-    if (!NT_SUCCESS(AppleDisplayRestoreInheritedForHandoffLocked(Device))) {
-        ExReleaseFastMutex(&Device->DcpRuntimeLock);
-        return STATUS_DEVICE_BUSY;
-    }
-    /* Fill before advertising visibility and before quiescing/releasing the
-     * controller.  The next owner must inherit a powered, visible, linear
-     * black surface rather than stale desktop contents. */
-    if (Device->FrameBuffer.base != NULL) {
-        NTSTATUS BlackStatus;
-
-        Device->SourceVisible = FALSE;
-        BlackStatus = AppleDisplayBlackInheritedFrameBuffer(Device);
-        if (!NT_SUCCESS(BlackStatus)) {
-            ExReleaseFastMutex(&Device->DcpRuntimeLock);
-            return BlackStatus;
-        }
-        Device->SourceVisible = TRUE;
-    }
-    if (!NT_SUCCESS(AppleDisplayDcpPlatformRelease(&Device->DcpPlatform))) {
-        ExReleaseFastMutex(&Device->DcpRuntimeLock);
-        return STATUS_DEVICE_BUSY;
-    }
-    Device->DcpTakeoverActive = FALSE;
     Device->BrightnessInterfaceEnabled = FALSE;
+    ExReleaseFastMutex(&Device->DcpRuntimeLock);
+
+    Status = AppleDisplayStopAsyncConsumers(Device);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    ExAcquireFastMutex(&Device->DcpRuntimeLock);
+    Status = AppleDisplayDcpPlatformRelease(&Device->DcpPlatform);
+    if (!NT_SUCCESS(Status)) {
+        ExReleaseFastMutex(&Device->DcpRuntimeLock);
+        return Status;
+    }
     asi_disp_scanout_state_restore_inherited(&Device->ScanoutState);
     /* Hand back the inherited physical address, geometry, and format.  The
      * TargetId returned by AcquirePostDisplayOwnership is explicitly allowed
@@ -2202,16 +2475,28 @@ static NTSTATUS AppleDisplayRemoveDeviceCommon(
     _In_ BOOLEAN FreeStorage)
 {
     if (Device != NULL) {
+        NTSTATUS Status;
+        LONG InterfaceReferences;
+
+        if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+            return STATUS_INVALID_DEVICE_STATE;
+
+        ExAcquireFastMutex(&Device->DcpRuntimeLock);
+        Device->ScanoutQuiescing = TRUE;
+        (VOID)AppleDisplayInterfaceCloseAdmission(Device);
+        ExReleaseFastMutex(&Device->DcpRuntimeLock);
         AppleDisplayClosePresentCallback(Device);
-        if (InterlockedCompareExchange(&Device->InterfaceReferenceCount, 0, 0) !=
-            0) {
+
+        ExAcquireFastMutex(&Device->DcpRuntimeLock);
+        InterfaceReferences = AppleDisplayInterfaceReferenceCount(Device);
+        if (InterfaceReferences != 0) {
+            ExReleaseFastMutex(&Device->DcpRuntimeLock);
             DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_ERROR_LEVEL,
                        "AppleDisplay: refusing RemoveDevice with %ld active "
                        "GPU interface references\n",
-                       Device->InterfaceReferenceCount);
+                       InterfaceReferences);
             return STATUS_DEVICE_BUSY;
         }
-        ExAcquireFastMutex(&Device->DcpRuntimeLock);
         if (!IsListEmpty(&Device->ScanoutList)) {
             ExReleaseFastMutex(&Device->DcpRuntimeLock);
             DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_ERROR_LEVEL,
@@ -2219,28 +2504,31 @@ static NTSTATUS AppleDisplayRemoveDeviceCommon(
                        "scanout surfaces\n");
             return STATUS_DEVICE_BUSY;
         }
-        if (!NT_SUCCESS(AppleDisplayReleaseCursorLocked(Device))) {
+        Status = AppleDisplayPrepareFinalHandoffLocked(
+            Device, FALSE, FALSE);
+        if (!NT_SUCCESS(Status)) {
             ExReleaseFastMutex(&Device->DcpRuntimeLock);
-            return STATUS_DEVICE_BUSY;
+            return Status;
         }
-        if (!NT_SUCCESS(
-                AppleDisplayRestoreInheritedForHandoffLocked(Device))) {
+        Device->BrightnessInterfaceEnabled = FALSE;
+        ExReleaseFastMutex(&Device->DcpRuntimeLock);
+
+        Status = AppleDisplayStopAsyncConsumers(Device);
+        if (!NT_SUCCESS(Status))
+            return Status;
+
+        ExAcquireFastMutex(&Device->DcpRuntimeLock);
+        Status = AppleDisplayDcpPlatformRelease(&Device->DcpPlatform);
+        if (!NT_SUCCESS(Status)) {
             ExReleaseFastMutex(&Device->DcpRuntimeLock);
-            return STATUS_DEVICE_BUSY;
-        }
-        if (!NT_SUCCESS(AppleDisplayDcpPlatformRelease(
-                &Device->DcpPlatform))) {
-            ExReleaseFastMutex(&Device->DcpRuntimeLock);
-            return STATUS_DEVICE_BUSY;
+            return Status;
         }
         Device->Started = FALSE;
         ExReleaseFastMutex(&Device->DcpRuntimeLock);
         AppleDisplayQuiesceChildConnect(Device);
         AppleDisplayUnmapFrameBuffer(Device);
-        /* Detach before the storage goes away. A stale ring pointer would
-         * outlive the device and the next mailbox read would follow it into
-         * freed or zeroed memory. */
-        AppleDisplayDcpepRingAttach(NULL);
+        if (!AppleDisplayReleaseAsyncOwner(Device))
+            return STATUS_DEVICE_BUSY;
         if (FreeStorage) {
             ExFreePoolWithTag(Device, APPLE_DISPLAY_POOL_TAG);
         } else {
@@ -5263,11 +5551,54 @@ volatile LONG AppleDisplayIsrGateDiscards;
 volatile LONG AppleDisplayIsrGateReason;
 volatile LONG64 AppleDisplayIsrGateSinceTime;
 
-static BOOLEAN AppleDisplayInterruptRoutine(_In_ const PVOID MiniportDeviceContext,
-                                            _In_ ULONG MessageNumber)
+#define APPLE_DISPLAY_ISR_ADMISSION_CLOSED ((LONG64)(1ull << 63))
+static volatile LONG64 AppleDisplayIsrAdmissionGate =
+    APPLE_DISPLAY_ISR_ADMISSION_CLOSED;
+static PAPPLE_DISPLAY_DEVICE volatile AppleDisplayAsyncOwner;
+static volatile LONG AppleDisplayDpcQueued;
+
+/* EX_RUNDOWN_REF is limited to DISPATCH_LEVEL. The display ISR runs at DIRQL,
+ * so its lifetime gate uses only interlocked operations. The high bit closes
+ * admission and the remaining bits count ISR calls that may still touch MMIO. */
+static BOOLEAN AppleDisplayIsrEnter(
+    _In_ PAPPLE_DISPLAY_DEVICE Device)
 {
-    PAPPLE_DISPLAY_DEVICE Device =
-        AppleDisplayFromContext((PVOID)MiniportDeviceContext);
+    LONG64 Gate;
+
+    if (Device == NULL ||
+        InterlockedCompareExchangePointer(
+            (PVOID volatile *)&AppleDisplayAsyncOwner, NULL, NULL) != Device) {
+        return FALSE;
+    }
+    for (;;) {
+        Gate = InterlockedCompareExchange64(
+            &AppleDisplayIsrAdmissionGate, 0, 0);
+        if ((Gate & APPLE_DISPLAY_ISR_ADMISSION_CLOSED) != 0)
+            return FALSE;
+        if (InterlockedCompareExchange64(
+                &AppleDisplayIsrAdmissionGate, Gate + 1, Gate) == Gate) {
+            break;
+        }
+    }
+    if (InterlockedCompareExchangePointer(
+            (PVOID volatile *)&AppleDisplayAsyncOwner, NULL, NULL) != Device ||
+        (InterlockedCompareExchange64(
+             &AppleDisplayIsrAdmissionGate, 0, 0) &
+         APPLE_DISPLAY_ISR_ADMISSION_CLOSED) != 0) {
+        (VOID)InterlockedDecrement64(&AppleDisplayIsrAdmissionGate);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static VOID AppleDisplayIsrLeave(VOID)
+{
+    (VOID)InterlockedDecrement64(&AppleDisplayIsrAdmissionGate);
+}
+
+static BOOLEAN AppleDisplayInterruptRoutineOwned(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device, _In_ ULONG MessageNumber)
+{
     PAPPLE_DISPLAY_RTKIT_PLATFORM Rtkit;
     uint32_t Drained = 0;
     uint32_t Gate = 0;
@@ -5275,9 +5606,6 @@ static BOOLEAN AppleDisplayInterruptRoutine(_In_ const PVOID MiniportDeviceConte
     enum asi_disp_isr_action Action;
 
     UNREFERENCED_PARAMETER(MessageNumber);
-    if (Device == NULL) {
-        return FALSE;
-    }
     Rtkit = &Device->DcpPlatform.Rtkit;
 
     /* Why a declined DCP interrupt cannot simply return FALSE.
@@ -5392,9 +5720,7 @@ static BOOLEAN AppleDisplayInterruptRoutine(_In_ const PVOID MiniportDeviceConte
             Drained++;
             continue;
         }
-        /* The slot must be visible before the index that publishes it. */
         (VOID)asi_disp_isr_ring_push(&Device->IsrRing, Payload, Endpoint);
-        KeMemoryBarrier();
         Drained++;
     }
     MorePending = AppleDisplayRtkitPlatformIsrPeek(Rtkit);
@@ -5403,8 +5729,30 @@ static BOOLEAN AppleDisplayInterruptRoutine(_In_ const PVOID MiniportDeviceConte
         Device->IsrEntriesNotOurs++;
         return FALSE;
     }
-    Device->DxgkInterface.DxgkCbQueueDpc(Device->DxgkInterface.DeviceHandle);
+    if (InterlockedCompareExchange(&AppleDisplayDpcQueued, 1, 0) == 0) {
+        /* The unified miniport publishes this request through its scheduler
+         * generation after this routine returns. Standalone AppleDisplay has
+         * no outer producer, so it queues dxgkrnl directly. */
+        if (!Device->EmbeddedSuppressNotifyDpc) {
+            Device->DxgkInterface.DxgkCbQueueDpc(
+                Device->DxgkInterface.DeviceHandle);
+        }
+    }
     return TRUE;
+}
+
+static BOOLEAN AppleDisplayInterruptRoutine(
+    _In_ const PVOID MiniportDeviceContext, _In_ ULONG MessageNumber)
+{
+    PAPPLE_DISPLAY_DEVICE Device =
+        AppleDisplayFromContext((PVOID)MiniportDeviceContext);
+    BOOLEAN Claimed;
+
+    if (!AppleDisplayIsrEnter(Device))
+        return FALSE;
+    Claimed = AppleDisplayInterruptRoutineOwned(Device, MessageNumber);
+    AppleDisplayIsrLeave();
+    return Claimed;
 }
 
 /*
@@ -5443,21 +5791,305 @@ static BOOLEAN AppleDisplayInterruptRoutine(_In_ const PVOID MiniportDeviceConte
  * Work that only exists when a message really arrived cannot do either: no
  * traffic, no worker.
  *
- * Single instance, CAS-guarded, so it can never pile up -- the same discipline
- * AgxwQueueDisplayFlipWorker uses. File scope because APPLE_DISPLAY_DEVICE is
- * embedded in AGXW_ADAPTER ahead of every crash-decoder anchor. */
+ * At most one instance is queued. A dequeued worker can admit one successor,
+ * and DcpRuntimeLock serializes their mailbox reads. File scope is required
+ * because APPLE_DISPLAY_DEVICE is embedded in AGXW_ADAPTER ahead of every
+ * crash-decoder anchor. */
 static WORK_QUEUE_ITEM AppleDisplayRingWorkItem;
 static volatile LONG AppleDisplayRingWorkQueued;
-static PAPPLE_DISPLAY_DEVICE AppleDisplayRingWorkDevice;
+static EX_RUNDOWN_REF AppleDisplayRingWorkRundown;
+static volatile LONG AppleDisplayRingWorkRundownCompleted;
+static PEX_TIMER AppleDisplayDcpepWatchdogTimer;
+static volatile LONG AppleDisplayDcpepWatchdogState;
+
+static VOID AppleDisplayDcpepWatchdogCallback(
+    PEX_TIMER Timer, PVOID Context)
+{
+    UNREFERENCED_PARAMETER(Timer);
+    AppleDisplayQueueRingWorker((PAPPLE_DISPLAY_DEVICE)Context);
+}
+
+static NTSTATUS AppleDisplayRingWorkerInitialize(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device)
+{
+    PVOID Owner;
+    LONG State;
+
+    if (Device == NULL)
+        return STATUS_INVALID_PARAMETER;
+    Owner = InterlockedCompareExchangePointer(
+        (PVOID volatile *)&AppleDisplayAsyncOwner, Device, NULL);
+    if (Owner != NULL && Owner != Device)
+        return STATUS_DEVICE_BUSY;
+    State = InterlockedCompareExchange(
+        &AppleDisplayDcpepWatchdogState, 1, 0);
+    if (State == 2)
+        return STATUS_SUCCESS;
+    if (State != 0) {
+        return STATUS_DEVICE_BUSY;
+    }
+    if (InterlockedCompareExchange(
+            &AppleDisplayRingWorkRundownCompleted, 0, 0) != 0) {
+        ExReInitializeRundownProtection(&AppleDisplayRingWorkRundown);
+        (VOID)InterlockedExchange(
+            &AppleDisplayRingWorkRundownCompleted, 0);
+    } else {
+        ExInitializeRundownProtection(&AppleDisplayRingWorkRundown);
+    }
+    /* A WORK_QUEUE_ITEM is reusable once its callback has been dequeued.
+     * Initialize it once per fully drained async epoch so concurrent DPC and
+     * watchdog producers only queue it and never rewrite its storage. */
+    ExInitializeWorkItem(&AppleDisplayRingWorkItem, AppleDisplayRingWorker,
+                         Device);
+    (VOID)InterlockedExchange64(
+        &AppleDisplayIsrAdmissionGate, APPLE_DISPLAY_ISR_ADMISSION_CLOSED);
+    (VOID)InterlockedExchange(&AppleDisplayRingWorkQueued, 0);
+    (VOID)InterlockedExchange(&AppleDisplayDpcQueued, 0);
+    asi_disp_isr_ring_init(&Device->IsrRing);
+    AppleDisplayDcpepWatchdogTimer = ExAllocateTimer(
+        AppleDisplayDcpepWatchdogCallback, Device,
+        EX_TIMER_HIGH_RESOLUTION);
+    if (AppleDisplayDcpepWatchdogTimer == NULL) {
+        ExWaitForRundownProtectionRelease(&AppleDisplayRingWorkRundown);
+        (VOID)InterlockedExchange(
+            &AppleDisplayRingWorkRundownCompleted, 1);
+        (VOID)InterlockedExchange(&AppleDisplayDcpepWatchdogState, 0);
+        (VOID)InterlockedCompareExchangePointer(
+            (PVOID volatile *)&AppleDisplayAsyncOwner, NULL, Device);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    (VOID)InterlockedExchange(&AppleDisplayDcpepWatchdogState, 2);
+    return STATUS_SUCCESS;
+}
+
+static VOID AppleDisplayArmDcpepWatchdogLocked(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device)
+{
+    LARGE_INTEGER Due;
+    ULONG64 Qpc = 0;
+    uint64_t DeadlineUs;
+    uint64_t NowUs;
+    uint64_t RemainingUs;
+
+    if (Device == NULL ||
+        InterlockedCompareExchange(
+            &AppleDisplayDcpepWatchdogState, 0, 0) != 2 ||
+        AppleDisplayDcpepWatchdogTimer == NULL) {
+        return;
+    }
+    DeadlineUs = asi_dcp_dcpep_runtime_async_deadline_us(
+        &Device->DcpPlatform.Rtkit.Dcpep);
+    if (DeadlineUs == 0u) {
+        (VOID)ExCancelTimer(AppleDisplayDcpepWatchdogTimer, NULL);
+        return;
+    }
+    NowUs = (uint64_t)KeQueryInterruptTimePrecise(&Qpc) / 10u;
+    RemainingUs = DeadlineUs > NowUs ? DeadlineUs - NowUs : 1u;
+    Due.QuadPart = -(LONGLONG)(RemainingUs * 10u);
+    (VOID)ExSetTimer(AppleDisplayDcpepWatchdogTimer, Due.QuadPart, 0, NULL);
+}
+
+static VOID AppleDisplayCancelDcpepWatchdog(VOID)
+{
+    if (InterlockedCompareExchange(
+            &AppleDisplayDcpepWatchdogState, 0, 0) == 2 &&
+        AppleDisplayDcpepWatchdogTimer != NULL) {
+        (VOID)ExCancelTimer(AppleDisplayDcpepWatchdogTimer, NULL);
+    }
+}
+
+static BOOLEAN AppleDisplayRingConsumerEnter(
+    _In_ PAPPLE_DISPLAY_DEVICE Device)
+{
+    if (Device == NULL ||
+        InterlockedCompareExchange(
+            &AppleDisplayDcpepWatchdogState, 0, 0) != 2 ||
+        InterlockedCompareExchangePointer(
+            (PVOID volatile *)&AppleDisplayAsyncOwner, NULL, NULL) != Device ||
+        !ExAcquireRundownProtection(&AppleDisplayRingWorkRundown)) {
+        return FALSE;
+    }
+    if (InterlockedCompareExchange(
+            &AppleDisplayDcpepWatchdogState, 0, 0) != 2 ||
+        InterlockedCompareExchangePointer(
+            (PVOID volatile *)&AppleDisplayAsyncOwner, NULL, NULL) != Device) {
+        ExReleaseRundownProtection(&AppleDisplayRingWorkRundown);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static VOID AppleDisplayRingConsumerLeave(VOID)
+{
+    ExReleaseRundownProtection(&AppleDisplayRingWorkRundown);
+}
+
+static VOID AppleDisplayRingWorkerTeardown(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device)
+{
+    PEX_TIMER Timer;
+    LONG State;
+
+    if (Device == NULL ||
+        InterlockedCompareExchangePointer(
+            (PVOID volatile *)&AppleDisplayAsyncOwner, NULL, NULL) != Device) {
+        return;
+    }
+    State = InterlockedCompareExchange(
+        &AppleDisplayDcpepWatchdogState, 3, 2);
+    if (State == 2 || State == 3) {
+        Timer = (PEX_TIMER)InterlockedExchangePointer(
+            (PVOID volatile *)&AppleDisplayDcpepWatchdogTimer, NULL);
+        if (Timer != NULL)
+            (VOID)ExDeleteTimer(Timer, TRUE, TRUE, NULL);
+    }
+    if (InterlockedCompareExchange(
+            &AppleDisplayRingWorkRundownCompleted, 1, 0) == 0) {
+        ExWaitForRundownProtectionRelease(&AppleDisplayRingWorkRundown);
+    }
+    (VOID)InterlockedExchange(&AppleDisplayDcpepWatchdogState, 0);
+}
+
+static VOID AppleDisplayArmIsrRingInternal(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device, _In_ BOOLEAN Arm)
+{
+    LONG64 Gate;
+    LONG64 ClosedGate;
+
+    if (Device == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        InterlockedCompareExchangePointer(
+            (PVOID volatile *)&AppleDisplayAsyncOwner, NULL, NULL) != Device) {
+        return;
+    }
+    if (Arm) {
+        ExAcquireFastMutex(&Device->DcpRuntimeLock);
+        if (InterlockedCompareExchange(
+                &AppleDisplayDcpepWatchdogState, 0, 0) != 2 ||
+            !Device->DcpPlatform.InterruptsReady ||
+            Device->DcpPlatform.PollingOnly) {
+            AppleDisplayDcpepRingAttach(NULL);
+            ExReleaseFastMutex(&Device->DcpRuntimeLock);
+            return;
+        }
+        Gate = InterlockedCompareExchange64(
+            &AppleDisplayIsrAdmissionGate, 0, 0);
+        if ((Gate & APPLE_DISPLAY_ISR_ADMISSION_CLOSED) == 0) {
+            ExReleaseFastMutex(&Device->DcpRuntimeLock);
+            return;
+        }
+        if (Gate != APPLE_DISPLAY_ISR_ADMISSION_CLOSED) {
+            ExReleaseFastMutex(&Device->DcpRuntimeLock);
+            return;
+        }
+        AppleDisplayDcpepRingAttach(&Device->IsrRing);
+        if (InterlockedCompareExchange64(
+                &AppleDisplayIsrAdmissionGate, 0,
+                APPLE_DISPLAY_ISR_ADMISSION_CLOSED) !=
+            APPLE_DISPLAY_ISR_ADMISSION_CLOSED) {
+            AppleDisplayDcpepRingAttach(NULL);
+        }
+        ExReleaseFastMutex(&Device->DcpRuntimeLock);
+        return;
+    }
+
+    for (;;) {
+        Gate = InterlockedCompareExchange64(
+            &AppleDisplayIsrAdmissionGate, 0, 0);
+        ClosedGate = Gate | APPLE_DISPLAY_ISR_ADMISSION_CLOSED;
+        if (InterlockedCompareExchange64(
+                &AppleDisplayIsrAdmissionGate, ClosedGate, Gate) == Gate) {
+            break;
+        }
+    }
+    while ((InterlockedCompareExchange64(
+                &AppleDisplayIsrAdmissionGate, 0, 0) &
+            ~APPLE_DISPLAY_ISR_ADMISSION_CLOSED) != 0) {
+        LARGE_INTEGER Delay;
+
+        Delay.QuadPart = -1000;
+        (VOID)KeDelayExecutionThread(KernelMode, FALSE, &Delay);
+    }
+}
+
+static NTSTATUS AppleDisplayStopAsyncConsumers(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device)
+{
+    ULONG Attempt;
+    PVOID Owner;
+
+    if (Device == NULL)
+        return STATUS_INVALID_PARAMETER;
+    Owner = InterlockedCompareExchangePointer(
+        (PVOID volatile *)&AppleDisplayAsyncOwner, NULL, NULL);
+    if (Owner == NULL)
+        return STATUS_SUCCESS;
+    if (Owner != Device)
+        return STATUS_DEVICE_BUSY;
+    /* Reject new timer, DPC, and work-item references before closing the ISR.
+     * The ring remains attached until every PASSIVE reader has left, so a
+     * read32/read64 pair can never switch to the physical FIFO halfway. */
+    (VOID)InterlockedCompareExchange(
+        &AppleDisplayDcpepWatchdogState, 3, 2);
+    AppleDisplayArmIsrRingInternal(Device, FALSE);
+    /* DxgkCbQueueDpc coalesces requests, so the ISR publishes at most one
+     * queued callback at a time. Wait for that callback to enter and either
+     * acquire rundown or reject the closed epoch before the device can be
+     * reused at the same address. */
+    for (Attempt = 0; Attempt < 10000u; Attempt++) {
+        LARGE_INTEGER Delay;
+
+        if (InterlockedCompareExchange(
+                &AppleDisplayDpcQueued, 0, 0) == 0) {
+            break;
+        }
+        Delay.QuadPart = -1000;
+        (VOID)KeDelayExecutionThread(KernelMode, FALSE, &Delay);
+    }
+    if (Attempt == 10000u)
+        return STATUS_DEVICE_BUSY;
+    AppleDisplayRingWorkerTeardown(Device);
+    ExAcquireFastMutex(&Device->DcpRuntimeLock);
+    AppleDisplayDcpepRingAttach(NULL);
+    ExReleaseFastMutex(&Device->DcpRuntimeLock);
+    /* ISR, timer, DPC, and PASSIVE worker ownership is closed. No producer can
+     * repopulate the software ring before a later Start reinitializes it. */
+    asi_disp_isr_ring_init(&Device->IsrRing);
+    return STATUS_SUCCESS;
+}
+
+static BOOLEAN AppleDisplayReleaseAsyncOwner(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device)
+{
+    PVOID Owner;
+
+    if (Device == NULL)
+        return FALSE;
+    Owner = InterlockedCompareExchangePointer(
+        (PVOID volatile *)&AppleDisplayAsyncOwner, NULL, NULL);
+    if (Owner == NULL)
+        return TRUE;
+    if (Owner != Device ||
+        InterlockedCompareExchange(
+            &AppleDisplayDcpepWatchdogState, 0, 0) != 0 ||
+        InterlockedCompareExchange(
+            &AppleDisplayRingWorkRundownCompleted, 0, 0) == 0) {
+        return FALSE;
+    }
+    return InterlockedCompareExchangePointer(
+               (PVOID volatile *)&AppleDisplayAsyncOwner, NULL, Device) ==
+           Device;
+}
 
 static VOID AppleDisplayRingWorker(_In_ PVOID Context)
 {
     PAPPLE_DISPLAY_DEVICE Device = (PAPPLE_DISPLAY_DEVICE)Context;
+    BOOLEAN NeedPhysicalQuiesce = FALSE;
     uint32_t budget;
 
-    if (Device == NULL)
-        goto Done;
     ExAcquireFastMutex(&Device->DcpRuntimeLock);
+    /* This work item has been dequeued. Permit one successor to cover a DPC,
+     * timer expiry, or command publication that arrives during this run. */
+    (VOID)InterlockedExchange(&AppleDisplayRingWorkQueued, 0);
     {
         uint32_t pushed = asi_dcp_dcpep_runtime_outstanding(
             &Device->DcpPlatform.Rtkit.Dcpep);
@@ -5482,37 +6114,64 @@ static VOID AppleDisplayRingWorker(_In_ PVOID Context)
              * runtime_poll does not do -- poll only handles the callback
              * direction, so a pushed ACK would sit forever. */
             for (budget = 0u; budget < 64u; budget++) {
-                if (asi_dcp_dcpep_runtime_service(
-                        &Device->DcpPlatform.Rtkit.Dcpep) !=
-                    ASI_DCP_DCPEP_RUNTIME_OK)
+                int CoreStatus = asi_dcp_dcpep_runtime_service(
+                    &Device->DcpPlatform.Rtkit.Dcpep);
+
+                if (CoreStatus == ASI_DCP_DCPEP_RUNTIME_NO_MESSAGE)
                     break;
+                if (CoreStatus != ASI_DCP_DCPEP_RUNTIME_OK) {
+                    AppleDisplayRtkitPlatformFailDcpepCommand(
+                        &Device->DcpPlatform.Rtkit, CoreStatus);
+                    Device->ScanoutQuiescing = TRUE;
+                    NeedPhysicalQuiesce = TRUE;
+                    break;
+                }
             }
+            AppleDisplayArmDcpepWatchdogLocked(Device);
+            if (!NeedPhysicalQuiesce && budget == 64u &&
+                !asi_disp_isr_ring_empty(&Device->IsrRing)) {
+                AppleDisplayQueueRingWorker(Device);
+            }
+        } else {
+            AppleDisplayCancelDcpepWatchdog();
         }
     }
     ExReleaseFastMutex(&Device->DcpRuntimeLock);
+    if (NeedPhysicalQuiesce)
+        (VOID)AppleDisplayBeginScanoutQuiesce(Device);
     AppleDisplayDrainPresentCallbacks(Device);
-Done:
-    (VOID)InterlockedExchange(&AppleDisplayRingWorkQueued, 0);
+    AppleDisplayRingConsumerLeave();
 }
 
 static VOID AppleDisplayQueueRingWorker(_Inout_ PAPPLE_DISPLAY_DEVICE Device)
 {
-    if (Device == NULL || !Device->Started)
+    if (!AppleDisplayRingConsumerEnter(Device))
         return;
-    if (InterlockedCompareExchange(&AppleDisplayRingWorkQueued, 1, 0) != 0)
+    if (!Device->Started || Device->ScanoutQuiescing ||
+        InterlockedCompareExchange(&AppleDisplayRingWorkQueued, 1, 0) != 0) {
+        AppleDisplayRingConsumerLeave();
         return;
-    AppleDisplayRingWorkDevice = Device;
-    ExInitializeWorkItem(&AppleDisplayRingWorkItem, AppleDisplayRingWorker,
-                         Device);
+    }
+    /* The queued worker owns the rundown reference acquired above. */
     ExQueueWorkItem(&AppleDisplayRingWorkItem, DelayedWorkQueue);
+}
+
+static VOID AppleDisplayQueueRingWorkerLocked(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device)
+{
+    AppleDisplayArmDcpepWatchdogLocked(Device);
+    AppleDisplayQueueRingWorker(Device);
 }
 
 static VOID AppleDisplayDpcRoutine(_In_ const PVOID MiniportDeviceContext)
 {
     PAPPLE_DISPLAY_DEVICE Device =
         AppleDisplayFromContext((PVOID)MiniportDeviceContext);
+    BOOLEAN Entered;
 
-    if (Device == NULL) {
+    Entered = AppleDisplayRingConsumerEnter(Device);
+    (VOID)InterlockedExchange(&AppleDisplayDpcQueued, 0);
+    if (!Entered) {
         return;
     }
     AppleDisplayDcpepPumpWake();
@@ -5525,6 +6184,7 @@ static VOID AppleDisplayDpcRoutine(_In_ const PVOID MiniportDeviceContext)
         Device->DxgkInterface.DxgkCbNotifyDpc(
             Device->DxgkInterface.DeviceHandle);
     }
+    AppleDisplayRingConsumerLeave();
 }
 
 static NTSTATUS AppleDisplaySetPowerState(_In_ const PVOID MiniportDeviceContext,
@@ -5563,7 +6223,7 @@ static NTSTATUS AppleDisplaySetPowerState(_In_ const PVOID MiniportDeviceContext
      * display driver is starting.  An inactive miniport owns no hardware and
      * must not let stale D3 bookkeeping turn that notification into a
      * DEVICE_NOT_READY failure. */
-    if (!Device->Started) {
+    if (!Device->Started || Device->ScanoutQuiescing) {
         ExReleaseFastMutex(&Device->DcpRuntimeLock);
         return STATUS_SUCCESS;
     }
@@ -5638,12 +6298,14 @@ static NTSTATUS AppleDisplaySetPowerState(_In_ const PVOID MiniportDeviceContext
                 Status = STATUS_GRAPHICS_INVALID_FREQUENCY;
                 PowerStatus = AppleDisplayRtkitPlatformSetPanelPower(
                     &Device->DcpPlatform.Rtkit, FALSE);
-                QuiesceStatus = AppleDisplayRtkitPlatformQuiesce(
-                    &Device->DcpPlatform.Rtkit);
-                if (!NT_SUCCESS(PowerStatus))
+                if (!NT_SUCCESS(PowerStatus)) {
                     Status = PowerStatus;
-                if (!NT_SUCCESS(QuiesceStatus))
-                    Status = QuiesceStatus;
+                } else {
+                    QuiesceStatus = AppleDisplayRtkitPlatformQuiesce(
+                        &Device->DcpPlatform.Rtkit);
+                    if (!NT_SUCCESS(QuiesceStatus))
+                        Status = QuiesceStatus;
+                }
                 if (IsResume) {
                     (VOID)InterlockedIncrement(
                         &Device->RefreshResumeRateMismatchCount);
@@ -5712,13 +6374,15 @@ static NTSTATUS AppleDisplaySetPowerState(_In_ const PVOID MiniportDeviceContext
 
                 PowerStatus = AppleDisplayRtkitPlatformSetPanelPower(
                     &Device->DcpPlatform.Rtkit, FALSE);
-                QuiesceStatus = AppleDisplayRtkitPlatformQuiesce(
-                    &Device->DcpPlatform.Rtkit);
-                Status = !NT_SUCCESS(PowerStatus)
-                             ? PowerStatus
-                             : (!NT_SUCCESS(QuiesceStatus)
-                                    ? QuiesceStatus
-                                    : MismatchStatus);
+                if (!NT_SUCCESS(PowerStatus)) {
+                    Status = PowerStatus;
+                } else {
+                    QuiesceStatus = AppleDisplayRtkitPlatformQuiesce(
+                        &Device->DcpPlatform.Rtkit);
+                    Status = !NT_SUCCESS(QuiesceStatus)
+                                 ? QuiesceStatus
+                                 : MismatchStatus;
+                }
                 if (IsResume) {
                     (VOID)InterlockedIncrement(
                         &Device->RefreshResumeRateMismatchCount);
@@ -5765,26 +6429,28 @@ static NTSTATUS AppleDisplaySetPowerState(_In_ const PVOID MiniportDeviceContext
         PowerStatus = AppleDisplayRtkitPlatformSetPanelPower(
             &Device->DcpPlatform.Rtkit, FALSE);
     }
+    if (!NT_SUCCESS(PowerStatus)) {
+        Status = PowerStatus;
+        goto Exit;
+    }
     QuiesceStatus =
         AppleDisplayRtkitPlatformQuiesce(&Device->DcpPlatform.Rtkit);
     if (!NT_SUCCESS(QuiesceStatus)) {
         Status = QuiesceStatus;
         goto Exit;
     }
-    if (NT_SUCCESS(PowerStatus)) {
-        /* Only a successful panel power-off followed by transport quiesce is
-         * a conservative retirement barrier without flip-complete IRQs. */
-        asi_disp_scanout_state_retire_all(&Device->ScanoutState);
-        if (Device->BrightnessInterfaceEnabled) {
-            AppleDisplayBrightnessMarkPendingLocked(Device);
-            Device->RuntimeTelemetry.last_brightness_status =
-                (int32_t)STATUS_PENDING;
-            Device->RuntimeTelemetry.sampled |=
-                APPLE_DISPLAY_RUNTIME_SAMPLED_BRIGHTNESS;
-            PublishBrightness = TRUE;
-        }
+    /* Only a successful panel power-off followed by transport quiesce is
+     * a conservative retirement barrier without flip-complete IRQs. */
+    asi_disp_scanout_state_retire_all(&Device->ScanoutState);
+    if (Device->BrightnessInterfaceEnabled) {
+        AppleDisplayBrightnessMarkPendingLocked(Device);
+        Device->RuntimeTelemetry.last_brightness_status =
+            (int32_t)STATUS_PENDING;
+        Device->RuntimeTelemetry.sampled |=
+            APPLE_DISPLAY_RUNTIME_SAMPLED_BRIGHTNESS;
+        PublishBrightness = TRUE;
     }
-    Status = PowerStatus;
+    Status = STATUS_SUCCESS;
 
 Exit:
     if (NT_SUCCESS(Status) && DeviceUid == DISPLAY_ADAPTER_HW_ID) {
@@ -5837,7 +6503,6 @@ Exit:
 NTSTATUS AppleDisplayBeginScanoutQuiesce(
     _Inout_ PAPPLE_DISPLAY_DEVICE Device)
 {
-    NTSTATUS PowerStatus = STATUS_SUCCESS;
     NTSTATUS QuiesceStatus = STATUS_SUCCESS;
 
     if (Device == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
@@ -5848,33 +6513,18 @@ NTSTATUS AppleDisplayBeginScanoutQuiesce(
         return STATUS_DEVICE_NOT_READY;
     }
     Device->ScanoutQuiescing = TRUE;
-    if (Device->ScanoutQuiesced) {
+    (VOID)AppleDisplayInterfaceCloseAdmission(Device);
+    if (Device->ScanoutQuiesced &&
+        Device->DcpPlatform.Rtkit.QuiesceComplete) {
         ExReleaseFastMutex(&Device->DcpRuntimeLock);
         AppleDisplayDrainPresentCallbacks(Device);
         return STATUS_SUCCESS;
     }
-    if (Device->DcpTakeoverActive &&
-        Device->DcpPlatform.Rtkit.IbootReady) {
-        PowerStatus = AppleDisplayRtkitPlatformSetPanelPower(
-            &Device->DcpPlatform.Rtkit, FALSE);
-    }
-    if (NT_SUCCESS(PowerStatus) && Device->DcpTakeoverActive &&
-        (Device->DcpPlatform.Rtkit.Booted ||
-         Device->DcpPlatform.Rtkit.Transport.rtkit.booted)) {
-        QuiesceStatus = AppleDisplayRtkitPlatformQuiesce(
-            &Device->DcpPlatform.Rtkit);
-    }
-    if (NT_SUCCESS(PowerStatus) && NT_SUCCESS(QuiesceStatus) &&
-        (!Device->DcpTakeoverActive ||
-         Device->DcpPlatform.Rtkit.Swap.quiesced != 0)) {
-        asi_disp_scanout_state_retire_all(&Device->ScanoutState);
-        Device->ScanoutQuiesced = TRUE;
-    } else if (NT_SUCCESS(PowerStatus) && NT_SUCCESS(QuiesceStatus)) {
-        QuiesceStatus = STATUS_DEVICE_BUSY;
-    }
+    QuiesceStatus = AppleDisplayEnsureRetirementBarrierLocked(
+        Device, FALSE);
     ExReleaseFastMutex(&Device->DcpRuntimeLock);
     AppleDisplayDrainPresentCallbacks(Device);
-    return !NT_SUCCESS(PowerStatus) ? PowerStatus : QuiesceStatus;
+    return QuiesceStatus;
 }
 
 static NTSTATUS AppleDisplayNotifyAcpiEvent(_In_ const PVOID MiniportDeviceContext,
@@ -5913,28 +6563,128 @@ static VOID AppleDisplayUnload(VOID)
 {
 }
 
+/* InterfaceReferenceCount is also the admission gate. The high bit closes
+ * new QueryInterface publications; the low bits count every returned or
+ * subsequently duplicated interface. Existing holders may add a reference
+ * after closure, but Remove cannot free the context until the low bits reach
+ * zero. */
+static BOOLEAN AppleDisplayInterfaceReferenceInternal(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device, _In_ BOOLEAN AllowClosed)
+{
+    LONG Desired;
+    LONG Observed;
+    LONG References;
+
+    if (Device == NULL)
+        return FALSE;
+    for (;;) {
+        Observed = InterlockedCompareExchange(
+            &Device->InterfaceReferenceCount, 0, 0);
+        References = Observed & APPLE_DISPLAY_INTERFACE_REFERENCE_MASK;
+        if ((!AllowClosed &&
+             (Observed & APPLE_DISPLAY_INTERFACE_CLOSED) != 0) ||
+            (AllowClosed && References == 0 &&
+             (Observed & APPLE_DISPLAY_INTERFACE_CLOSED) != 0) ||
+            References == APPLE_DISPLAY_INTERFACE_REFERENCE_MASK) {
+            return FALSE;
+        }
+        Desired = (Observed & APPLE_DISPLAY_INTERFACE_CLOSED) |
+                  (References + 1);
+        if (InterlockedCompareExchange(
+                &Device->InterfaceReferenceCount, Desired, Observed) ==
+            Observed) {
+            return TRUE;
+        }
+    }
+}
+
+static BOOLEAN AppleDisplayInterfaceTryReference(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device)
+{
+    return AppleDisplayInterfaceReferenceInternal(Device, FALSE);
+}
+
+static VOID AppleDisplayInterfaceOpenAdmission(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device)
+{
+    LONG Desired;
+    LONG Observed;
+
+    if (Device == NULL)
+        return;
+    do {
+        Observed = InterlockedCompareExchange(
+            &Device->InterfaceReferenceCount, 0, 0);
+        Desired = Observed & APPLE_DISPLAY_INTERFACE_REFERENCE_MASK;
+    } while (InterlockedCompareExchange(
+                 &Device->InterfaceReferenceCount, Desired, Observed) !=
+             Observed);
+}
+
+static LONG AppleDisplayInterfaceCloseAdmission(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device)
+{
+    LONG Desired;
+    LONG Observed;
+
+    if (Device == NULL)
+        return 0;
+    do {
+        Observed = InterlockedCompareExchange(
+            &Device->InterfaceReferenceCount, 0, 0);
+        Desired = Observed | APPLE_DISPLAY_INTERFACE_CLOSED;
+    } while (InterlockedCompareExchange(
+                 &Device->InterfaceReferenceCount, Desired, Observed) !=
+             Observed);
+    return Desired & APPLE_DISPLAY_INTERFACE_REFERENCE_MASK;
+}
+
+static LONG AppleDisplayInterfaceReferenceCount(
+    _In_ PAPPLE_DISPLAY_DEVICE Device)
+{
+    if (Device == NULL)
+        return 0;
+    return InterlockedCompareExchange(
+               &Device->InterfaceReferenceCount, 0, 0) &
+           APPLE_DISPLAY_INTERFACE_REFERENCE_MASK;
+}
+
 static VOID AppleDisplayInterfaceReference(_In_ PVOID Context)
 {
     PAPPLE_DISPLAY_DEVICE Device = AppleDisplayFromContext(Context);
 
-    if (Device != NULL) {
-        (VOID)InterlockedIncrement(&Device->InterfaceReferenceCount);
+    if (!AppleDisplayInterfaceReferenceInternal(Device, TRUE)) {
+        DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_ERROR_LEVEL,
+                   "AppleDisplay: GPU interface reference overflow\n");
     }
 }
 
 static VOID AppleDisplayInterfaceDereference(_In_ PVOID Context)
 {
     PAPPLE_DISPLAY_DEVICE Device = AppleDisplayFromContext(Context);
-    LONG Count;
+    LONG Desired;
+    LONG Observed;
+    LONG References;
 
     if (Device == NULL) {
         return;
     }
-    Count = InterlockedDecrement(&Device->InterfaceReferenceCount);
-    if (Count < 0) {
-        DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_ERROR_LEVEL,
-                   "AppleDisplay: GPU interface reference underflow\n");
-        (VOID)InterlockedExchange(&Device->InterfaceReferenceCount, 0);
+    for (;;) {
+        Observed = InterlockedCompareExchange(
+            &Device->InterfaceReferenceCount, 0, 0);
+        References = Observed & APPLE_DISPLAY_INTERFACE_REFERENCE_MASK;
+        if (References == 0) {
+            DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_ERROR_LEVEL,
+                       "AppleDisplay: GPU interface reference underflow\n");
+            return;
+        }
+        Desired = (Observed & APPLE_DISPLAY_INTERFACE_CLOSED) |
+                  (References - 1);
+        if (InterlockedCompareExchange(
+                &Device->InterfaceReferenceCount, Desired, Observed) ==
+            Observed) {
+            return;
+        }
     }
 }
 
@@ -5989,7 +6739,8 @@ static NTSTATUS AppleDisplaySetBrightness(_In_ PVOID Context,
 
     ExAcquireFastMutex(&Device->DcpRuntimeLock);
     Device->RuntimeTelemetry.brightness_set_calls++;
-    if (!Device->Started || !Device->DcpTakeoverActive ||
+    if (!Device->Started || Device->ScanoutQuiescing ||
+        !Device->DcpTakeoverActive ||
         !Device->BrightnessInterfaceEnabled) {
         Status = STATUS_DEVICE_NOT_READY;
     } else {
@@ -6106,7 +6857,8 @@ static NTSTATUS AppleDisplayBrightnessApplyNitsLocked(
         ASI_DISP_BRIGHTNESS_OK) {
         return STATUS_INVALID_PARAMETER;
     }
-    if (!Device->Started || !Device->DcpTakeoverActive ||
+    if (!Device->Started || Device->ScanoutQuiescing ||
+        !Device->DcpTakeoverActive ||
         !Device->BrightnessInterfaceEnabled) {
         return STATUS_DEVICE_NOT_READY;
     }
@@ -6190,6 +6942,11 @@ static NTSTATUS AppleDisplaySetBrightnessState(
         return STATUS_INVALID_PARAMETER;
     }
     ExAcquireFastMutex(&Device->DcpRuntimeLock);
+    if (!Device->Started || Device->ScanoutQuiescing ||
+        !Device->BrightnessInterfaceEnabled) {
+        return AppleDisplayBrightnessRecord(
+            Device, STATUS_DEVICE_NOT_READY, TRUE);
+    }
     if (BrightnessState->SmoothBrightness)
         Device->BrightnessPolicy |= APPLE_DISPLAY_BRIGHTNESS_POLICY_SMOOTH;
     else
@@ -6211,6 +6968,11 @@ static NTSTATUS AppleDisplayBrightnessSetOptimizationCommon(
     if ((ULONG)Level > 4u)
         return STATUS_INVALID_PARAMETER;
     ExAcquireFastMutex(&Device->DcpRuntimeLock);
+    if (!Device->Started || Device->ScanoutQuiescing ||
+        !Device->BrightnessInterfaceEnabled) {
+        return AppleDisplayBrightnessRecord(
+            Device, STATUS_DEVICE_NOT_READY, TRUE);
+    }
     /* Recorded, not acted on: this panel has no driver-side content-adaptive
      * dimming, so every level is honoured as "no reduction" and
      * GetBacklightReduction reports the user setting unchanged.  Accepting the
@@ -6358,7 +7120,8 @@ static NTSTATUS AppleDisplayQueryScanoutCaps(
         return STATUS_INVALID_DEVICE_STATE;
     }
     ExAcquireFastMutex(&Device->DcpRuntimeLock);
-    if (!Device->Started || Device->FrameBuffer.base == NULL) {
+    if (!Device->Started || Device->ScanoutQuiescing ||
+        Device->FrameBuffer.base == NULL) {
         ExReleaseFastMutex(&Device->DcpRuntimeLock);
         return STATUS_DEVICE_NOT_READY;
     }
@@ -6405,7 +7168,8 @@ static NTSTATUS AppleDisplayQueryScanoutCapsV2(
         return STATUS_INVALID_DEVICE_STATE;
     }
     ExAcquireFastMutex(&Device->DcpRuntimeLock);
-    if (!Device->Started || Device->FrameBuffer.base == NULL) {
+    if (!Device->Started || Device->ScanoutQuiescing ||
+        Device->FrameBuffer.base == NULL) {
         ExReleaseFastMutex(&Device->DcpRuntimeLock);
         return STATUS_DEVICE_NOT_READY;
     }
@@ -6529,10 +7293,24 @@ static NTSTATUS AppleDisplayMapScanoutCommon(
                            &Device->DcpPlatform.Rtkit.Swap,
                            (uint64_t)(ULONG_PTR)Scanout) !=
                            ASI_DISP_SWAP_OK) {
-            (void)asi_disp_scanout_unmap(
+            CoreStatus = asi_disp_scanout_unmap(
                 &Device->DcpPlatform.DcpDart.Runtime,
                 &Device->DcpPlatform.ScanoutDart.Runtime,
                 &Scanout->Mapping);
+            if (CoreStatus != ASI_DISP_SCANOUT_MAP_OK &&
+                (Scanout->Mapping.dcp_owned != 0 ||
+                 Scanout->Mapping.disp_owned != 0)) {
+                /* The swap table was full, but a failed DART invalidate still
+                 * owns this mapping. Return a cleanup-only handle so the GPU
+                 * owner cannot recycle its pages before Unmap retries. */
+                InsertTailList(&Device->ScanoutList, &Scanout->ListEntry);
+                Scanout->CleanupOnly = TRUE;
+                *OutHandle = Scanout;
+                *OutDva = Scanout->Mapping.iova;
+                Scanout = NULL;
+                Status = STATUS_DEVICE_BUSY;
+                goto MapExit;
+            }
             Status = STATUS_INSUFFICIENT_RESOURCES;
             goto MapExit;
         }
@@ -6551,6 +7329,7 @@ static NTSTATUS AppleDisplayMapScanoutCommon(
         /* A TLB invalidation failure means ownership remains real even though
          * the surface is not presentable. Return a cleanup-only handle. */
         InsertTailList(&Device->ScanoutList, &Scanout->ListEntry);
+        Scanout->CleanupOnly = TRUE;
         *OutHandle = Scanout;
         *OutDva = Scanout->Mapping.iova;
         Scanout = NULL;
@@ -6681,8 +7460,19 @@ static NTSTATUS AppleDisplayPresentScanout(
         Width = Scanout->Width;
         Height = Scanout->Height;
     }
+    /* Claim this epoch before the command reaches DCP. A lost SET_SURFACE or
+     * A408 reply is ambiguous: firmware may already scan the attempted pages,
+     * so Unmap must retain them until the panel-off retirement barrier. */
+    if (Scanout != NULL &&
+        asi_disp_scanout_state_claim(
+            &Device->ScanoutState, &Scanout->LastPresentedEpoch) !=
+            ASI_DISP_SCANOUT_STATE_OK) {
+        Status = STATUS_INVALID_DEVICE_STATE;
+        goto PresentExit;
+    }
     Status = AppleDisplayRtkitPlatformPublishSurface(
         &Device->DcpPlatform.Rtkit, Dva, Stride, Width, Height);
+    AppleDisplayQueueRingWorkerLocked(Device);
     if (NT_SUCCESS(Status)) {
         AppleDisplayBrightnessRecordAcceptedLocked(Device);
         if (Scanout == NULL) {
@@ -6739,6 +7529,8 @@ static VOID AppleDisplayProbeSwapCompletion(
     if (!Device->Started || Device->ScanoutQuiescing ||
         !Device->DcpTakeoverActive ||
         !Device->DcpPlatform.Rtkit.IbootReady ||
+        !Device->DcpPlatform.Rtkit.DcpepReady ||
+        !Device->DcpPlatform.Rtkit.IomfbClientOpen ||
         !Device->DcpPlatform.Rtkit.PanelPowered ||
         !Device->DcpPlatform.InheritedFramebufferReady ||
         AppleDisplayRtkitPlatformHasCrashed(&Device->DcpPlatform.Rtkit)) {
@@ -6750,21 +7542,26 @@ static VOID AppleDisplayProbeSwapCompletion(
         Device->DcpPlatform.InheritedFramebufferDva,
         Device->FrameBuffer.stride, Device->FrameBuffer.width,
         Device->FrameBuffer.height, 0u, &swapId);
+    AppleDisplayQueueRingWorkerLocked(Device);
     ExReleaseFastMutex(&Device->DcpRuntimeLock);
     AppleDisplayDrainPresentCallbacks(Device);
-    /* The whole point of the probe: a completed swap is the only thing that
-     * licenses advertising exact retirement over the polling pump. */
-    if (NT_SUCCESS(status) &&
-        Device->DcpPlatform.Rtkit.Swap.completed_count != 0u) {
-        Device->PolledSwapCompletionProven = TRUE;
+    /* The platform returns success only after this exact probe token reaches
+     * D589. A global completion count can be stale or belong to another swap. */
+    ExAcquireFastMutex(&Device->DcpRuntimeLock);
+    if (NT_SUCCESS(status) && Device->Started &&
+        !Device->ScanoutQuiescing) {
+        asi_disp_swap_set_completion_source(
+            &Device->DcpPlatform.Rtkit.Swap, true);
+        Device->D589CompletionProven = TRUE;
     }
+    ExReleaseFastMutex(&Device->DcpRuntimeLock);
     DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_WARNING_LEVEL,
                "AppleDisplay: swap-completion probe swap_id=%u status=%x "
                "submitted=%u completed=%u proven=%u\n",
                swapId, (unsigned)status,
                Device->DcpPlatform.Rtkit.Swap.submitted_count,
                Device->DcpPlatform.Rtkit.Swap.completed_count,
-               Device->PolledSwapCompletionProven ? 1u : 0u);
+               Device->D589CompletionProven ? 1u : 0u);
     AppleDisplayPublishStartTelemetry(
         Device, APPLE_DISPLAY_START_STAGE_COMPLETE, STATUS_SUCCESS, TRUE);
 }
@@ -6782,7 +7579,8 @@ static NTSTATUS AppleDisplayQueryScanoutCapsV3(
         return STATUS_INVALID_PARAMETER;
     }
     ExAcquireFastMutex(&Device->DcpRuntimeLock);
-    if (!Device->Started || Device->FrameBuffer.base == NULL) {
+    if (!Device->Started || Device->ScanoutQuiescing ||
+        Device->FrameBuffer.base == NULL) {
         ExReleaseFastMutex(&Device->DcpRuntimeLock);
         return STATUS_DEVICE_NOT_READY;
     }
@@ -6791,9 +7589,9 @@ static NTSTATUS AppleDisplayQueryScanoutCapsV3(
                        &Retirement);
     /*
      * DCPEP readiness proves that synchronous A407/A408 calls work; it does
-     * not prove that D589 is deliverable, and asi_disp_swap_caps derives
-     * HasCompletion from DcpepReady alone.  So the tracker's answer is an
-     * assumption and must be re-gated here on evidence.
+     * not prove that D589 is deliverable. The swap tracker remains disabled
+     * until the exact current-epoch probe completes, and this publication
+     * independently rechecks the route and proof so those facts cannot drift.
      *
      * What changed: this gate used to require an interrupt-backed source,
      * because .296/.297 measured A408 switching the physical surface while no
@@ -6816,18 +7614,23 @@ static NTSTATUS AppleDisplayQueryScanoutCapsV3(
      * coherent NONE+QUIESCE_BARRIER contract is unchanged: GPU rendering stays
      * native and only the final display transfer is a CPU copy.
      */
-    if (Device->DcpPlatform.Rtkit.IomfbClientOpen &&
-        Device->DcpPlatform.InterruptsReady &&
-        !Device->DcpPlatform.PollingOnly) {
-        CompletionSource = APPLE_DISPLAY_COMPLETION_DCPEP_D589;
-    } else if (Device->DcpPlatform.Rtkit.IomfbClientOpen &&
-               Device->PolledSwapCompletionProven) {
-        CompletionSource = APPLE_DISPLAY_COMPLETION_DCPEP_POLLED;
-    } else if (Device->DcpTakeoverActive && !Device->ScanoutQuiescing) {
-        /* The iboot present route, which is what actually runs today. Its
-         * SET_SURFACE acknowledgement is synchronous, so unlike the dcpep
-         * route it cannot strand a SetAddress generation. */
-        CompletionSource = APPLE_DISPLAY_COMPLETION_IBOOT_SYNC;
+    if (Device->DcpPlatform.Rtkit.DcpepReady &&
+        Device->DcpPlatform.Rtkit.IomfbClientOpen) {
+        /* This is the route PublishSurfaceTransaction will use. A live DCPEP
+         * client without proof of its exact D589 completion cannot fall back
+         * to iBoot, because the probe may have closed the shared swap epoch.
+         * Report no direct path and let the GPU use its CPU-copy fallback. */
+        if (Device->D589CompletionProven &&
+            Device->DcpPlatform.InterruptsReady &&
+            !Device->DcpPlatform.PollingOnly) {
+            CompletionSource = APPLE_DISPLAY_COMPLETION_DCPEP_D589;
+        } else if (Device->D589CompletionProven) {
+            CompletionSource = APPLE_DISPLAY_COMPLETION_DCPEP_POLLED;
+        } else {
+            CompletionSource = APPLE_DISPLAY_COMPLETION_NONE;
+            HasCompletion = false;
+            Retirement = ASI_DISP_SWAP_RETIREMENT_QUIESCE;
+        }
     } else {
         CompletionSource = APPLE_DISPLAY_COMPLETION_NONE;
         HasCompletion = false;
@@ -6845,6 +7648,8 @@ static NTSTATUS AppleDisplayQueryScanoutCapsV3(
     OutCaps->format = APPLE_DISPLAY_FMT_BGRA8888;
     OutCaps->dart_page_size = NTASI_DART_PAGE_SIZE;
     OutCaps->supports_surface_switch =
+        HasCompletion && !asi_disp_swap_presents_closed(
+                             &Device->DcpPlatform.Rtkit.Swap) &&
         Device->DcpTakeoverActive && !Device->ScanoutQuiescing &&
         Device->Committed && Device->SourceVisible &&
         Device->DcpPlatform.Rtkit.IbootReady &&
@@ -6987,6 +7792,7 @@ static NTSTATUS AppleDisplayPresentScanoutV3(
     Status = AppleDisplayRtkitPlatformPublishSurfaceV3(
         &Device->DcpPlatform.Rtkit, Dva, Stride, Width, Height,
         SurfaceToken, OutSwapId);
+    AppleDisplayQueueRingWorkerLocked(Device);
     if (NT_SUCCESS(Status))
         AppleDisplayBrightnessRecordAcceptedLocked(Device);
 
@@ -7021,11 +7827,17 @@ static NTSTATUS AppleDisplayRegisterPresentCompletion(
     KeReleaseSpinLock(&Device->PresentEventLock, OldIrql);
     if (Callback == NULL)
         return STATUS_SUCCESS;
+    ExAcquireFastMutex(&Device->DcpRuntimeLock);
+    if (!Device->Started || Device->ScanoutQuiescing) {
+        ExReleaseFastMutex(&Device->DcpRuntimeLock);
+        return STATUS_DEVICE_NOT_READY;
+    }
     (VOID)InterlockedExchangePointer(
         (PVOID volatile *)&Device->PresentCallbackContext, CallbackContext);
     (VOID)InterlockedExchangePointer(
         (PVOID volatile *)&Device->PresentCallback, (PVOID)Callback);
     (VOID)InterlockedExchange(&Device->PresentCallbackGate, 0);
+    ExReleaseFastMutex(&Device->DcpRuntimeLock);
     return STATUS_SUCCESS;
 }
 
@@ -7047,13 +7859,22 @@ static NTSTATUS AppleDisplayQuerySurfaceRetired(
         ExReleaseFastMutex(&Device->DcpRuntimeLock);
         return STATUS_INVALID_HANDLE;
     }
+    if (Scanout->CleanupOnly) {
+        *OutRetired = 1u;
+        ExReleaseFastMutex(&Device->DcpRuntimeLock);
+        return STATUS_SUCCESS;
+    }
     if (!Scanout->V3Tracked) {
         ExReleaseFastMutex(&Device->DcpRuntimeLock);
         return STATUS_INVALID_DEVICE_STATE;
     }
-    *OutRetired = asi_disp_swap_surface_retired(
-                      &Device->DcpPlatform.Rtkit.Swap,
-                      (uint64_t)(ULONG_PTR)Scanout)
+    *OutRetired =
+        asi_disp_swap_surface_retired(
+            &Device->DcpPlatform.Rtkit.Swap,
+            (uint64_t)(ULONG_PTR)Scanout) &&
+                !AppleDisplayRtkitPlatformSurfaceClaimed(
+                    &Device->DcpPlatform.Rtkit,
+                    (uint64_t)(ULONG_PTR)Scanout)
                       ? 1u
                       : 0u;
     ExReleaseFastMutex(&Device->DcpRuntimeLock);
@@ -7078,15 +7899,35 @@ static NTSTATUS AppleDisplayUnmapScanout(
         Status = STATUS_INVALID_HANDLE;
         goto UnmapExit;
     }
-    if ((Scanout->V3Tracked && !asi_disp_swap_surface_retired(
-                                  &Device->DcpPlatform.Rtkit.Swap,
-                                  (uint64_t)(ULONG_PTR)Scanout)) ||
-        (!Scanout->V3Tracked &&
-         asi_disp_scanout_state_can_unmap(
-             &Device->ScanoutState, Scanout,
-             Scanout->LastPresentedEpoch) != ASI_DISP_SCANOUT_STATE_OK)) {
+    if (!Scanout->CleanupOnly &&
+        ((Scanout->V3Tracked &&
+          (!asi_disp_swap_surface_retired(
+               &Device->DcpPlatform.Rtkit.Swap,
+               (uint64_t)(ULONG_PTR)Scanout) ||
+           AppleDisplayRtkitPlatformSurfaceClaimed(
+               &Device->DcpPlatform.Rtkit,
+               (uint64_t)(ULONG_PTR)Scanout))) ||
+         (!Scanout->V3Tracked &&
+          asi_disp_scanout_state_can_unmap(
+              &Device->ScanoutState, Scanout,
+              Scanout->LastPresentedEpoch) !=
+              ASI_DISP_SCANOUT_STATE_OK))) {
         Status = STATUS_DEVICE_BUSY;
         goto UnmapExit;
+    }
+    /* Forget exact-retirement bookkeeping before destroying the physical
+     * mapping. If the later DART invalidate fails, CleanupOnly preserves the
+     * handle for an idempotent unmap retry without resurrecting the tracker. */
+    if (Scanout->V3Tracked) {
+        CoreStatus = asi_disp_swap_surface_forget(
+            &Device->DcpPlatform.Rtkit.Swap,
+            (uint64_t)(ULONG_PTR)Scanout);
+        if (CoreStatus != ASI_DISP_SWAP_OK) {
+            Status = STATUS_DEVICE_BUSY;
+            goto UnmapExit;
+        }
+        Scanout->V3Tracked = FALSE;
+        Scanout->CleanupOnly = TRUE;
     }
     CoreStatus = asi_disp_scanout_unmap(
         &Device->DcpPlatform.DcpDart.Runtime,
@@ -7096,15 +7937,6 @@ static NTSTATUS AppleDisplayUnmapScanout(
                      ? STATUS_DEVICE_BUSY
                      : STATUS_DEVICE_HARDWARE_ERROR;
         goto UnmapExit;
-    }
-    if (Scanout->V3Tracked) {
-        CoreStatus = asi_disp_swap_surface_forget(
-            &Device->DcpPlatform.Rtkit.Swap,
-            (uint64_t)(ULONG_PTR)Scanout);
-        if (CoreStatus != ASI_DISP_SWAP_OK) {
-            Status = STATUS_DEVICE_BUSY;
-            goto UnmapExit;
-        }
     }
     RemoveEntryList(&Scanout->ListEntry);
     ExFreePoolWithTag(Scanout, APPLE_DISPLAY_SCANOUT_POOL_TAG);
@@ -7179,7 +8011,6 @@ static NTSTATUS AppleDisplayQueryBrightnessInterface(
         Interface3->GetNitRanges = AppleDisplayGetNitRanges;
         Interface3->SetBacklightOptimization =
             AppleDisplaySetBacklightOptimization3;
-        AppleDisplayInterfaceReference(Device);
         Status = STATUS_SUCCESS;
     } else if (QueryInterface->Version ==
                DXGK_BRIGHTNESS_INTERFACE_VERSION_2) {
@@ -7200,7 +8031,6 @@ static NTSTATUS AppleDisplayQueryBrightnessInterface(
             AppleDisplaySetBacklightOptimization;
         Interface2->GetBacklightReduction =
             AppleDisplayGetBacklightReduction;
-        AppleDisplayInterfaceReference(Device);
         Status = STATUS_SUCCESS;
     } else {
         Interface = (PDXGK_BRIGHTNESS_INTERFACE)QueryInterface->Interface;
@@ -7214,7 +8044,6 @@ static NTSTATUS AppleDisplayQueryBrightnessInterface(
             AppleDisplayGetPossibleBrightness;
         Interface->SetBrightness = AppleDisplaySetBrightness;
         Interface->GetBrightness = AppleDisplayGetBrightness;
-        AppleDisplayInterfaceReference(Device);
         Status = STATUS_SUCCESS;
     }
     if (!NT_SUCCESS(Status))
@@ -7236,37 +8065,53 @@ static NTSTATUS AppleDisplayQueryInterface(_In_ const PVOID MiniportDeviceContex
     PAPPLE_DISPLAY_GPU_KERNEL_INTERFACE_V1 InterfaceV1;
     PAPPLE_DISPLAY_GPU_KERNEL_INTERFACE_V2 InterfaceV2;
     PAPPLE_DISPLAY_GPU_KERNEL_INTERFACE_V3 InterfaceV3;
+    NTSTATUS Status;
 
     if (Device == NULL || QueryInterface == NULL ||
         QueryInterface->InterfaceType == NULL ||
         QueryInterface->Interface == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_DEVICE_STATE;
+    /* This temporary reference linearizes QueryInterface against Stop/Remove.
+     * A successful query transfers it to the returned interface; every other
+     * exit releases it. */
+    if (!AppleDisplayInterfaceTryReference(Device))
+        return STATUS_DEVICE_NOT_READY;
+
     if (RtlCompareMemory(QueryInterface->InterfaceType,
                          &GUID_APPLE_DISPLAY_BRIGHTNESS_INTERFACE,
                          sizeof(GUID)) == sizeof(GUID)) {
-        return AppleDisplayQueryBrightnessInterface(
+        Status = AppleDisplayQueryBrightnessInterface(
             Device, QueryInterface, DXGK_BRIGHTNESS_INTERFACE_VERSION_1);
+        goto QueryInterfaceExit;
     }
     if (RtlCompareMemory(QueryInterface->InterfaceType,
                          &GUID_APPLE_DISPLAY_BRIGHTNESS_INTERFACE_2,
                          sizeof(GUID)) == sizeof(GUID)) {
-        return AppleDisplayQueryBrightnessInterface(
+        Status = AppleDisplayQueryBrightnessInterface(
             Device, QueryInterface, DXGK_BRIGHTNESS_INTERFACE_VERSION_2);
+        goto QueryInterfaceExit;
     }
     if (RtlCompareMemory(QueryInterface->InterfaceType,
                          &GUID_APPLE_DISPLAY_BRIGHTNESS_INTERFACE_3,
                          sizeof(GUID)) == sizeof(GUID)) {
-        return AppleDisplayQueryBrightnessInterface(
+        Status = AppleDisplayQueryBrightnessInterface(
             Device, QueryInterface, DXGK_BRIGHTNESS_INTERFACE_VERSION_3);
+        goto QueryInterfaceExit;
     }
     if (RtlCompareMemory(QueryInterface->InterfaceType,
                          &GUID_APPLE_DISPLAY_GPU_INTERFACE_V3,
                          sizeof(GUID)) == sizeof(GUID)) {
-        if (QueryInterface->Version < APPLE_DISPLAY_GPU_INTERFACE_VERSION_3)
-            return STATUS_NOT_SUPPORTED;
-        if (QueryInterface->Size < sizeof(*InterfaceV3))
-            return STATUS_BUFFER_TOO_SMALL;
+        if (QueryInterface->Version < APPLE_DISPLAY_GPU_INTERFACE_VERSION_3) {
+            Status = STATUS_NOT_SUPPORTED;
+            goto QueryInterfaceExit;
+        }
+        if (QueryInterface->Size < sizeof(*InterfaceV3)) {
+            Status = STATUS_BUFFER_TOO_SMALL;
+            goto QueryInterfaceExit;
+        }
         InterfaceV3 = (PAPPLE_DISPLAY_GPU_KERNEL_INTERFACE_V3)
             QueryInterface->Interface;
         RtlZeroMemory(InterfaceV3, sizeof(*InterfaceV3));
@@ -7285,17 +8130,19 @@ static NTSTATUS AppleDisplayQueryInterface(_In_ const PVOID MiniportDeviceContex
         InterfaceV3->RegisterPresentCompletion =
             AppleDisplayRegisterPresentCompletion;
         InterfaceV3->QuerySurfaceRetired = AppleDisplayQuerySurfaceRetired;
-        AppleDisplayInterfaceReference(Device);
-        return STATUS_SUCCESS;
+        Status = STATUS_SUCCESS;
+        goto QueryInterfaceExit;
     }
     if (RtlCompareMemory(QueryInterface->InterfaceType,
                          &GUID_APPLE_DISPLAY_GPU_INTERFACE_V2,
                          sizeof(GUID)) == sizeof(GUID)) {
         if (QueryInterface->Version < APPLE_DISPLAY_GPU_INTERFACE_VERSION_2) {
-            return STATUS_NOT_SUPPORTED;
+            Status = STATUS_NOT_SUPPORTED;
+            goto QueryInterfaceExit;
         }
         if (QueryInterface->Size < sizeof(*InterfaceV2)) {
-            return STATUS_BUFFER_TOO_SMALL;
+            Status = STATUS_BUFFER_TOO_SMALL;
+            goto QueryInterfaceExit;
         }
         InterfaceV2 = (PAPPLE_DISPLAY_GPU_KERNEL_INTERFACE_V2)
             QueryInterface->Interface;
@@ -7312,17 +8159,19 @@ static NTSTATUS AppleDisplayQueryInterface(_In_ const PVOID MiniportDeviceContex
         InterfaceV2->MapScanout = AppleDisplayMapScanout;
         InterfaceV2->PresentScanout = AppleDisplayPresentScanout;
         InterfaceV2->UnmapScanout = AppleDisplayUnmapScanout;
-        AppleDisplayInterfaceReference(Device);
-        return STATUS_SUCCESS;
+        Status = STATUS_SUCCESS;
+        goto QueryInterfaceExit;
     }
     if (RtlCompareMemory(QueryInterface->InterfaceType,
                          &GUID_APPLE_DISPLAY_GPU_INTERFACE,
                          sizeof(GUID)) == sizeof(GUID)) {
         if (QueryInterface->Version < APPLE_DISPLAY_GPU_INTERFACE_VERSION_1) {
-            return STATUS_NOT_SUPPORTED;
+            Status = STATUS_NOT_SUPPORTED;
+            goto QueryInterfaceExit;
         }
         if (QueryInterface->Size < sizeof(*InterfaceV1)) {
-            return STATUS_BUFFER_TOO_SMALL;
+            Status = STATUS_BUFFER_TOO_SMALL;
+            goto QueryInterfaceExit;
         }
         InterfaceV1 = (PAPPLE_DISPLAY_GPU_KERNEL_INTERFACE_V1)
             QueryInterface->Interface;
@@ -7336,10 +8185,15 @@ static NTSTATUS AppleDisplayQueryInterface(_In_ const PVOID MiniportDeviceContex
         InterfaceV1->InterfaceHeader.InterfaceDereference =
             AppleDisplayInterfaceDereference;
         InterfaceV1->QueryScanoutCaps = AppleDisplayQueryScanoutCaps;
-        AppleDisplayInterfaceReference(Device);
-        return STATUS_SUCCESS;
+        Status = STATUS_SUCCESS;
+        goto QueryInterfaceExit;
     }
-    return STATUS_NOT_SUPPORTED;
+    Status = STATUS_NOT_SUPPORTED;
+
+QueryInterfaceExit:
+    if (!NT_SUCCESS(Status))
+        AppleDisplayInterfaceDereference(Device);
+    return Status;
 }
 
 static VOID AppleDisplayControlEtwLogging(_In_ BOOLEAN Enable, _In_ ULONG Flags,
@@ -7391,6 +8245,7 @@ static NTSTATUS AppleDisplaySetPointerPosition(
         Status = AppleDisplayRtkitPlatformPublishCursor(
             &Device->DcpPlatform.Rtkit, FALSE, 0u, 0u, 0u, 0u,
             0u, 0u, 0u, 0u, 0u, 0u);
+        AppleDisplayQueueRingWorkerLocked(Device);
         if (NT_SUCCESS(Status)) {
             Cursor->Visible = FALSE;
             Cursor->RequestedVisible = FALSE;
@@ -7419,6 +8274,7 @@ static NTSTATUS AppleDisplaySetPointerPosition(
         HardwareVisible ? Cursor->Shape.stride : 0u,
         Rects.src_x, Rects.src_y, Rects.dst_x, Rects.dst_y,
         Rects.width, Rects.height);
+    AppleDisplayQueueRingWorkerLocked(Device);
     if (NT_SUCCESS(Status)) {
         Cursor->Visible = HardwareVisible;
         Cursor->RequestedVisible = TRUE;
@@ -7472,6 +8328,11 @@ static NTSTATUS AppleDisplayAllocateCursorLocked(
     }
     if (Cursor->Allocated)
         return STATUS_SUCCESS;
+    /* A failed rollback can leave one or both DART mappings and their backing
+     * allocation owned even though the cursor never became publishable. Only
+     * the retirement-barrier release path may consume that retained state. */
+    if (Cursor->RawAllocation != NULL || Cursor->Uncertain)
+        return STATUS_DEVICE_BUSY;
     RawSize = APPLE_DISPLAY_CURSOR_BUFFER_COUNT *
                   ASI_DISP_CURSOR_BUFFER_SIZE +
               (NTASI_DART_PAGE_SIZE - 1u);
@@ -7543,7 +8404,6 @@ static NTSTATUS AppleDisplayReleaseCursorLocked(
     PAPPLE_DISPLAY_CURSOR_CONTEXT Cursor;
     ULONG Index;
     int CoreStatus;
-    NTSTATUS Status;
 
     if (Device == NULL)
         return STATUS_INVALID_PARAMETER;
@@ -7554,41 +8414,13 @@ static NTSTATUS AppleDisplayReleaseCursorLocked(
         RtlZeroMemory(&AppleDisplayCursor, sizeof(AppleDisplayCursor));
         return STATUS_SUCCESS;
     }
-    if (Cursor->Uncertain && !Device->ScanoutQuiesced) {
-        Status = AppleDisplayRtkitPlatformQuiesce(
-            &Device->DcpPlatform.Rtkit);
-        if (!NT_SUCCESS(Status))
-            return Status;
-        Device->ScanoutQuiesced = TRUE;
-    }
-    if (Cursor->Visible && !Device->ScanoutQuiesced &&
-        !Device->DcpPlatform.Rtkit.Booted &&
-        !Device->DcpPlatform.Rtkit.Transport.rtkit.booted) {
-        /* Adapter D3 already established the physical firmware barrier but
-         * deliberately leaves cursor pages mapped for a possible D0 resume.
-         * A later StopDevice can therefore reclaim them without issuing an
-         * impossible A408 against the stopped transport. */
-        Cursor->Visible = FALSE;
-    }
-    if (Cursor->Visible && !Device->ScanoutQuiesced) {
-        Status = AppleDisplayRtkitPlatformPublishCursor(
-            &Device->DcpPlatform.Rtkit, FALSE, 0u, 0u, 0u, 0u,
-            0u, 0u, 0u, 0u, 0u, 0u);
-        if (!NT_SUCCESS(Status)) {
-            if (Status != STATUS_IO_TIMEOUT &&
-                Status != STATUS_DEVICE_PROTOCOL_ERROR) {
-                return Status;
-            }
-            Cursor->Uncertain = TRUE;
-            Status = AppleDisplayRtkitPlatformQuiesce(
-                &Device->DcpPlatform.Rtkit);
-            if (!NT_SUCCESS(Status))
-                return Status;
-            Device->ScanoutQuiesced = TRUE;
-        } else {
-            Cursor->Visible = FALSE;
-        }
-    }
+    /* The generic stop phase must establish this proof even when no cursor was
+     * ever allocated. Never make cursor release the operation that powers off
+     * or stops DCP; it only consumes the already-established barrier. */
+    if (Device->DcpTakeoverActive &&
+        Device->DcpPlatform.Rtkit.Swap.quiesced == 0u)
+        return STATUS_DEVICE_BUSY;
+    Cursor->Visible = FALSE;
     for (Index = 0; Index < APPLE_DISPLAY_CURSOR_BUFFER_COUNT; Index++) {
         if (Cursor->Buffers[Index].Mapping.dcp_owned == 0u &&
             Cursor->Buffers[Index].Mapping.disp_owned == 0u) {
@@ -7613,6 +8445,7 @@ static NTSTATUS AppleDisplaySetPointerShape(
     PAPPLE_DISPLAY_CURSOR_CONTEXT Cursor;
     struct asi_disp_cursor_shape NewShape;
     struct asi_disp_cursor_rects NewRects;
+    ULONG AlternateIndex;
     ULONG BufferIndex;
     BOOLEAN HardwareVisible;
     NTSTATUS Status;
@@ -7647,6 +8480,18 @@ static NTSTATUS AppleDisplaySetPointerShape(
     BufferIndex = Cursor->ShapeValid
                       ? (Cursor->ActiveBuffer ^ 1u)
                       : Cursor->ActiveBuffer;
+    if (AppleDisplayRtkitPlatformCursorClaimed(
+            &Device->DcpPlatform.Rtkit,
+            Cursor->Buffers[BufferIndex].Mapping.iova)) {
+        AlternateIndex = BufferIndex ^ 1u;
+        if (AppleDisplayRtkitPlatformCursorClaimed(
+                &Device->DcpPlatform.Rtkit,
+                Cursor->Buffers[AlternateIndex].Mapping.iova)) {
+            Status = STATUS_DEVICE_BUSY;
+            goto PointerShapeExit;
+        }
+        BufferIndex = AlternateIndex;
+    }
     __try {
         CoreStatus = asi_disp_cursor_copy_argb(
             pSetPointerShape->pPixels, pSetPointerShape->Width,
@@ -7688,6 +8533,7 @@ static NTSTATUS AppleDisplaySetPointerShape(
         HardwareVisible ? NewShape.stride : 0u,
         NewRects.src_x, NewRects.src_y, NewRects.dst_x, NewRects.dst_y,
         NewRects.width, NewRects.height);
+    AppleDisplayQueueRingWorkerLocked(Device);
     if (NT_SUCCESS(Status)) {
         Cursor->Shape = NewShape;
         Cursor->Rects = NewRects;
@@ -7988,11 +8834,7 @@ VOID AppleDisplayLibraryArmIsrRing(const PVOID Context, BOOLEAN Arm)
 
     if (Device == NULL)
         return;
-    AppleDisplayDcpepRingAttach(
-        Arm && Device->DcpPlatform.InterruptsReady &&
-                !Device->DcpPlatform.PollingOnly
-            ? &Device->IsrRing
-            : NULL);
+    AppleDisplayArmIsrRingInternal(Device, Arm);
 }
 
 #define APPLE_DISPLAY_LIBRARY_FORWARD_STATUS(Name, Target, Params, Args) \

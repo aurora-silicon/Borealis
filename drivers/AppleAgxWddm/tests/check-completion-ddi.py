@@ -481,6 +481,22 @@ require(
     and "AgxwCompletionArmDeferredInternal(Adapter, TRUE)" in queue_dpc,
     "scheduler DPC FALSE fallback is missing or can call KeSetTimer at DIRQL",
 )
+arm_deferred_start = COMPLETION.index(
+    "static BOOLEAN AgxwCompletionArmDeferredInternal(",
+    COMPLETION.index("static BOOLEAN AgxwCompletionArmDeferredInternal(") + 1,
+)
+arm_deferred = COMPLETION[
+    arm_deferred_start :
+    COMPLETION.index(
+        "static BOOLEAN AgxwCompletionArmDeferred(PAGXW_ADAPTER Adapter)\n{",
+        arm_deferred_start,
+    )
+]
+require(
+    "Adapter->DisplayStarted" in arm_deferred
+    and "!AllowStopping || !Adapter->DisplayStarted" in arm_deferred,
+    "retained StopDevice cannot arm the final display-owned DPC retry",
+)
 require(
     "KeInsertQueueDpc(" in queue_dpc
     and "SchedulerDpcRetryDpc" in queue_dpc
@@ -529,9 +545,10 @@ require(
 require(
     "adapter->Stopping || adapter->PnpRetainedStop ||" in dpc
     and "!adapter->Started" in dpc
-    and dpc.index("if (!stopping)")
-        < dpc.index("AppleDisplayLibraryDpcRoutine(&adapter->Display)"),
-    "a queued DPC can touch scheduler/display producers after StopDevice",
+    and dpc.index("AppleDisplayLibraryDpcRoutine(&adapter->Display)")
+        < dpc.index("if (!stopping)")
+        < dpc.index("AgxwMailboxQueueWorker(adapter)"),
+    "display DPC rundown is gated with GPU producers during StopDevice",
 )
 require(
     "if (residual_generation)" in dpc
@@ -631,6 +648,18 @@ require(
     < timer_callback.index("AgxwCompletionQueueHardwarePollWorker(adapter)")
     and "AgxwCompletionQueueDpc(adapter)" not in timer_callback,
     "the deferred callback does not hand scheduler terminals to PASSIVE work",
+)
+require(
+    "residual_generation =" in timer_callback
+    and "SchedulerDpcRequestGeneration" in timer_callback
+    and "SchedulerDpcAckGeneration" in timer_callback
+    and "!adapter->PnpRetainedStop && adapter->Started" in timer_callback
+    and "adapter->DisplayStarted" in timer_callback
+    and "adapter->PnpRetainedStop" in timer_callback
+    and "AgxwCompletionRetryDpc(adapter)" in timer_callback
+    and timer_callback.index("if (residual_generation &&")
+        < timer_callback.index("AgxwCompletionQueueHardwarePollWorker(adapter)"),
+    "deferred timer strands a callback-tail scheduler generation",
 )
 require(
     "AgxwCompletionInitializeDeferred(adapter);" in DRIVER

@@ -228,8 +228,18 @@ int asi_dcp_afk_transport_mark_firmware_quiesced(
 int asi_dcp_afk_transport_release(
     struct asi_dcp_afk_transport *transport)
 {
+    int status;
+
     if (transport == NULL) {
         return ASI_DCP_AFK_TRANSPORT_ERR_ARGUMENT;
+    }
+    /* ntasi_afk_runtime_release clears its descriptor after the void release
+     * callback. A failed invalidate therefore has to resume from the
+     * transport-owned retry record before the runtime can be released again. */
+    if (transport->release_pending != 0) {
+        status = asi_dcp_afk_transport_retry_release(transport);
+        if (status != ASI_DCP_AFK_TRANSPORT_OK)
+            return status;
     }
     if (transport->allocation_active != 0 &&
         transport->firmware_has_buffer != 0) {

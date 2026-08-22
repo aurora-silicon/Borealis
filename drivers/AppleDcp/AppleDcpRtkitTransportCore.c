@@ -238,9 +238,27 @@ int asi_dcp_rtkit_transport_release(
     struct asi_dcp_rtkit_transport *transport)
 {
     size_t index;
+    int status;
 
     if (transport == NULL) {
         return ASI_DCP_RTKIT_TRANSPORT_ERR_ARGUMENT;
+    }
+    /* The runtime clears its shared-buffer descriptors after invoking the
+     * void release callback. If a DART invalidate failed there, only the
+     * transport still owns the retry cookie. Resume those retained releases
+     * before asking the already-cleared runtime to release again. */
+    for (index = 0; index < ASI_DCP_RTKIT_BUFFER_COUNT; index++) {
+        if (transport->buffers[index].release_pending != 0) {
+            status = asi_dcp_rtkit_transport_retry_release(transport);
+            if (status != ASI_DCP_RTKIT_TRANSPORT_OK)
+                return status;
+            break;
+        }
+    }
+    if (transport->application.release_pending != 0) {
+        status = asi_dcp_rtkit_transport_retry_release(transport);
+        if (status != ASI_DCP_RTKIT_TRANSPORT_OK)
+            return status;
     }
     for (index = 0; index < ASI_DCP_RTKIT_BUFFER_COUNT; index++) {
         if (transport->buffers[index].firmware_has_buffer != 0) {
@@ -290,6 +308,26 @@ int asi_dcp_rtkit_transport_sleep(
     struct asi_dcp_rtkit_transport *transport)
 {
     return stop_transport(transport, 1);
+}
+
+int asi_dcp_rtkit_transport_abort_boot(
+    struct asi_dcp_rtkit_transport *transport, uint32_t settle_polls)
+{
+    if (transport == NULL || transport->rtkit.asc == NULL ||
+        settle_polls == 0u) {
+        return ASI_DCP_RTKIT_TRANSPORT_ERR_ARGUMENT;
+    }
+    /* booted becomes true only after HELLO, EPMAP, endpoint start, and both
+     * power transitions. The CPU run bit can be live throughout those waits.
+     * Stop and verify it before clearing firmware buffer ownership. */
+    if (ntasi_asc_cpu_stop_bounded(
+            transport->rtkit.asc, settle_polls) != NTASI_ASC_OK ||
+        ntasi_asc_cpu_running(transport->rtkit.asc)) {
+        return ASI_DCP_RTKIT_TRANSPORT_ERR_STATE;
+    }
+    transport->rtkit.booted = false;
+    (void)asi_dcp_rtkit_transport_mark_firmware_quiesced(transport);
+    return asi_dcp_rtkit_transport_release(transport);
 }
 
 int asi_dcp_rtkit_transport_retry_release(
