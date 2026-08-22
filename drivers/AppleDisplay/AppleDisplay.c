@@ -6371,24 +6371,28 @@ static NTSTATUS AppleDisplayPresentScanout(
         Status = STATUS_DEVICE_HARDWARE_ERROR;
         goto PresentExit;
     }
-    /* A hidden source REFUSES its presents, and that refusal is load-bearing.
+    /* A hidden source reports OCCLUDED, not NOT_READY.
      *
-     * 0.1.757 tried accepting and dropping them instead, to stop dxgkrnl
-     * stalling while a taskbar flyout hid the source. It froze the machine at
-     * the logon-to-desktop handoff and took five TDRs with it
-     * (FIRMWARE_DOWN count=5, mailbox_poisoned=1). The reason is that a
-     * dropped present still returns *OutSwapId = 0, so the caller has a
-     * present it believes was submitted and a swap id that will never reach a
-     * terminal state; the pending present is stranded and the deadline turns
-     * into a TDR.
+     * Both refuse the present, but they mean different things to the caller
+     * and only one of them is true here. NOT_READY says the device cannot
+     * present; OCCLUDED says the present had nowhere visible to land, which is
+     * exactly the case when Windows has hidden the source for a taskbar
+     * flyout. The miniport retires an occluded flip immediately, so dxgkrnl
+     * gets its completion and moves on instead of stalling -- that stall is
+     * the frozen desktop, and it is why Search never rendered: it holds the
+     * source hidden for as long as it is open.
      *
-     * Accepting a present is a promise that a swap exists. Until a dropped
-     * present can be retired immediately and explicitly -- completing the flip
-     * at the miniport without inventing a swap -- refusing is the honest
-     * answer, even though it costs the freeze. */
-    if (Handle != NULL &&
-        (!Device->Committed || !Device->SourceVisible)) {
+     * 0.1.757 tried to fix the same stall by returning SUCCESS, which strands
+     * the caller on a swap id that never completes and TDRs the adapter. This
+     * invents no swap: it names the real outcome and lets the miniport retire
+     * the flip without one. */
+    if (Handle != NULL && !Device->Committed) {
         Status = STATUS_DEVICE_NOT_READY;
+        goto PresentExit;
+    }
+    if (Handle != NULL && !Device->SourceVisible) {
+        Device->FullscreenPresentPending = TRUE;
+        Status = STATUS_GRAPHICS_PRESENT_OCCLUDED;
         goto PresentExit;
     }
     if (Handle == NULL) {
@@ -6668,24 +6672,28 @@ static NTSTATUS AppleDisplayPresentScanoutV3(
         Status = STATUS_GRAPHICS_PRESENT_OCCLUDED;
         goto PresentV3Exit;
     }
-    /* A hidden source REFUSES its presents, and that refusal is load-bearing.
+    /* A hidden source reports OCCLUDED, not NOT_READY.
      *
-     * 0.1.757 tried accepting and dropping them instead, to stop dxgkrnl
-     * stalling while a taskbar flyout hid the source. It froze the machine at
-     * the logon-to-desktop handoff and took five TDRs with it
-     * (FIRMWARE_DOWN count=5, mailbox_poisoned=1). The reason is that a
-     * dropped present still returns *OutSwapId = 0, so the caller has a
-     * present it believes was submitted and a swap id that will never reach a
-     * terminal state; the pending present is stranded and the deadline turns
-     * into a TDR.
+     * Both refuse the present, but they mean different things to the caller
+     * and only one of them is true here. NOT_READY says the device cannot
+     * present; OCCLUDED says the present had nowhere visible to land, which is
+     * exactly the case when Windows has hidden the source for a taskbar
+     * flyout. The miniport retires an occluded flip immediately, so dxgkrnl
+     * gets its completion and moves on instead of stalling -- that stall is
+     * the frozen desktop, and it is why Search never rendered: it holds the
+     * source hidden for as long as it is open.
      *
-     * Accepting a present is a promise that a swap exists. Until a dropped
-     * present can be retired immediately and explicitly -- completing the flip
-     * at the miniport without inventing a swap -- refusing is the honest
-     * answer, even though it costs the freeze. */
-    if (Handle != NULL &&
-        (!Device->Committed || !Device->SourceVisible)) {
+     * 0.1.757 tried to fix the same stall by returning SUCCESS, which strands
+     * the caller on a swap id that never completes and TDRs the adapter. This
+     * invents no swap: it names the real outcome and lets the miniport retire
+     * the flip without one. */
+    if (Handle != NULL && !Device->Committed) {
         Status = STATUS_DEVICE_NOT_READY;
+        goto PresentV3Exit;
+    }
+    if (Handle != NULL && !Device->SourceVisible) {
+        Device->FullscreenPresentPending = TRUE;
+        Status = STATUS_GRAPHICS_PRESENT_OCCLUDED;
         goto PresentV3Exit;
     }
     if (Handle == NULL) {

@@ -1966,6 +1966,43 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
+; 0.1.759 fixes the flyout freeze properly: an occluded flip RETIRES.
+;
+; This is the fix 0.1.757 should have been. That build tried to stop dxgkrnl
+; stalling by returning SUCCESS for a hidden-source present, which strands the
+; caller on *OutSwapId = 0 -- a swap that can never reach a terminal state --
+; and TDRs the adapter. Measured: FIRMWARE_DOWN count=5, mailbox_poisoned=1,
+; frozen at the logon-to-desktop handoff.
+;
+; Two changes, and neither invents a swap.
+;
+; 1. A hidden source reports STATUS_GRAPHICS_PRESENT_OCCLUDED rather than
+;    STATUS_DEVICE_NOT_READY. Both refuse the present, but only one is true:
+;    NOT_READY says the device cannot present, OCCLUDED says the present had
+;    nowhere visible to land, which is precisely what Windows hiding the source
+;    for a flyout means.
+;
+; 2. An occluded flip advances DisplayFlipCompletedGeneration instead of
+;    leaving it unadvanced. The old reasoning is stale and says so: it was
+;    written when publishing a generation cost a full-frame CPU copy into a
+;    buffer the panel was not scanning, so leaving it unadvanced was the
+;    cheaper of two bad options. DIRECT_V3 has no copy; advancing is free now.
+;    Leaving it unadvanced is the freeze -- dxgkrnl holds a flip that never
+;    retires, stops issuing SetVidPnSourceAddress, and the panel sits on its
+;    last frame until the source returns. Search keeps the source hidden the
+;    whole time it is open, which is why it never rendered once.
+;
+; Retiring is truthful rather than convenient. The flip IS finished: it had
+; nowhere visible to land and never will, so there is nothing left to wait for.
+; The displayed address is deliberately left alone, because nothing new reached
+; the panel and the retirement cookie must keep naming what is actually on it.
+;
+; Path note: this driver runs the IOMFB client (DCP_CLIENT mode=1
+; iomfb_open=1, completion_source=DCPEP_D589), so a present is swap_start plus
+; A408 plus the D589 await. The IBOOT_SYNC branch is cited in the code only as
+; the existing precedent for retiring a flip that has no async completion to
+; wait on; it is not the path taken here.
+;
 ; 0.1.758 reverts half of 0.1.757. Accepting hidden-source presents froze the
 ; machine at the logon-to-desktop handoff and took five TDRs with it.
 ;
@@ -2642,7 +2679,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/22/2026,0.1.758.0
+DriverVer   = 08/22/2026,0.1.759.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

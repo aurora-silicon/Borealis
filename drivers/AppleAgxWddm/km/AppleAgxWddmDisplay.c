@@ -2618,6 +2618,37 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
                     if (completedGeneration < (LONG64)generation) {
                         (VOID)InterlockedIncrement(
                             &adapter->DisplayCompatCopySkippedCount);
+                        /* RETIRE the occluded flip instead of leaving the
+                         * generation unadvanced.
+                         *
+                         * The reasoning above was written when publishing a
+                         * generation cost a full-frame CPU copy into a buffer
+                         * the panel was not scanning, so leaving it unadvanced
+                         * was the cheaper of two bad options. DIRECT_V3 has no
+                         * copy: advancing costs nothing now.
+                         *
+                         * Leaving it unadvanced is what freezes the desktop.
+                         * dxgkrnl holds an outstanding flip that never retires,
+                         * stops issuing SetVidPnSourceAddress, and the panel
+                         * sits on its last frame until the source comes back --
+                         * measured as a hard freeze for as long as Search is
+                         * open, because Search keeps the source hidden.
+                         *
+                         * Retiring is truthful. The flip IS finished: it had
+                         * nowhere visible to land and never will, so there is
+                         * nothing left to wait for. No swap is invented, which
+                         * is what made 0.1.757's SUCCESS return strand the
+                         * caller and TDR the adapter. The displayed address is
+                         * deliberately NOT touched, because nothing new
+                         * reached the panel and the retirement cookie must
+                         * keep naming what is actually on it. */
+                        (VOID)InterlockedIncrement(
+                            &adapter->DisplayScanoutCompletionCount);
+                        (VOID)InterlockedIncrement(
+                            &adapter->DisplayScanoutCompletionCompletedCount);
+                        (VOID)InterlockedExchange64(
+                            &adapter->DisplayFlipCompletedGeneration,
+                            (LONG64)generation);
                     }
                     deferred = TRUE;
                 }
