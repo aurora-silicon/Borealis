@@ -7497,8 +7497,26 @@ static NTSTATUS AgxwCddCopyLinearApertureLocked(
          * global-IPI overhead and is exactly where the hardware capture sat.
          * Preserve the WDDM cache-ownership boundary for genuinely cached
          * allocations only. */
-        if (Source->Plan.cached != 0u)
+        if (Source->Plan.cached != 0u) {
+        /* CLEAN THEN INVALIDATE, because this source was written by the GPU.
+         *
+         * KeFlushIoBuffers' second argument is ReadOperation: FALSE cleans CPU
+         * writes out before a device READ, TRUE invalidates CPU state so the
+         * CPU can see what the device WROTE. A CDD blt copies a surface the GPU
+         * just rendered, so the CPU is the reader and only the invalidate can
+         * discard stale lines. Cleaning alone leaves them, and the copy
+         * faithfully propagates whatever the CPU already had cached.
+         *
+         * Measured 0.1.775 on the boot spinner: CDD_PRESENT entry=47 blt=47
+         * accepted=47 executed=47 failures=0 with CDD_COPY_SOURCE byte_or=0x00
+         * over every sampled chunk -- 47 successful copies of nothing.
+         *
+         * The clean is KEPT and ordered first rather than replaced. Invalidate
+         * alone would discard any genuinely pending CPU write to this source;
+         * clean-then-invalidate is correct whichever side wrote it last. */
             KeFlushIoBuffers(batch.SourceAlias.Mdl, FALSE, TRUE);
+            KeFlushIoBuffers(batch.SourceAlias.Mdl, TRUE, TRUE);
+        }
         if (Destination->Plan.cached != 0u)
             KeFlushIoBuffers(batch.DestinationAlias.Mdl, TRUE, TRUE);
         KeMemoryBarrier();
@@ -7795,7 +7813,24 @@ static NTSTATUS AgxwCddCopyRowLocked(
             AgxwCddUnmapSpan(&source_storage, &source_span);
             return STATUS_INVALID_BUFFER_SIZE;
         }
+        /* CLEAN THEN INVALIDATE, because this source was written by the GPU.
+         *
+         * KeFlushIoBuffers' second argument is ReadOperation: FALSE cleans CPU
+         * writes out before a device READ, TRUE invalidates CPU state so the
+         * CPU can see what the device WROTE. A CDD blt copies a surface the GPU
+         * just rendered, so the CPU is the reader and only the invalidate can
+         * discard stale lines. Cleaning alone leaves them, and the copy
+         * faithfully propagates whatever the CPU already had cached.
+         *
+         * Measured 0.1.775 on the boot spinner: CDD_PRESENT entry=47 blt=47
+         * accepted=47 executed=47 failures=0 with CDD_COPY_SOURCE byte_or=0x00
+         * over every sampled chunk -- 47 successful copies of nothing.
+         *
+         * The clean is KEPT and ordered first rather than replaced. Invalidate
+         * alone would discard any genuinely pending CPU write to this source;
+         * clean-then-invalidate is correct whichever side wrote it last. */
         KeFlushIoBuffers(source_span.Mdl, FALSE, TRUE);
+        KeFlushIoBuffers(source_span.Mdl, TRUE, TRUE);
         KeFlushIoBuffers(destination_span.Mdl, TRUE, TRUE);
         KeMemoryBarrier();
         RtlCopyMemory(destination_span.Bytes, source_span.Bytes, chunk);
@@ -8023,7 +8058,24 @@ static NTSTATUS AgxwCddCopyFallbackRowLocked(
                 adapter, &source_record->Alias, source_mapping, 0u);
             return STATUS_INSUFFICIENT_RESOURCES;
         }
+        /* CLEAN THEN INVALIDATE, because this source was written by the GPU.
+         *
+         * KeFlushIoBuffers' second argument is ReadOperation: FALSE cleans CPU
+         * writes out before a device READ, TRUE invalidates CPU state so the
+         * CPU can see what the device WROTE. A CDD blt copies a surface the GPU
+         * just rendered, so the CPU is the reader and only the invalidate can
+         * discard stale lines. Cleaning alone leaves them, and the copy
+         * faithfully propagates whatever the CPU already had cached.
+         *
+         * Measured 0.1.775 on the boot spinner: CDD_PRESENT entry=47 blt=47
+         * accepted=47 executed=47 failures=0 with CDD_COPY_SOURCE byte_or=0x00
+         * over every sampled chunk -- 47 successful copies of nothing.
+         *
+         * The clean is KEPT and ordered first rather than replaced. Invalidate
+         * alone would discard any genuinely pending CPU write to this source;
+         * clean-then-invalidate is correct whichever side wrote it last. */
         KeFlushIoBuffers(source_record->Alias.Mdl, FALSE, TRUE);
+        KeFlushIoBuffers(source_record->Alias.Mdl, TRUE, TRUE);
         KeFlushIoBuffers(destination_record->Alias.Mdl, TRUE, TRUE);
         KeFlushIoBuffers(destination_record->Backing.Mdl, TRUE, TRUE);
         KeMemoryBarrier();

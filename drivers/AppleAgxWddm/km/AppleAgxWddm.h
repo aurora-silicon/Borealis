@@ -3172,6 +3172,38 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG64 SubmitPerfWritebackDeferredRefs;
     volatile LONG64 SubmitPerfWritebackCanonicalRefs;
 
+    /* --- Flip park: what makes an unbounded content-free hold affordable ----
+     *
+     * Holding a never-written primary only breaks the dequeue loop, and the
+     * scheduler DPC re-invokes the worker immediately -- so whatever bounds the
+     * hold also bounds the spin. That is why 0.1.715 and 0.1.717 measured
+     * held=90121 and held=1138296 and starved completion.
+     *
+     * The hold is now unbounded for an address-set that promises no content, so
+     * the spin has to be answered directly rather than by a budget. These
+     * record WHICH allocation is parked and the completion generation it was
+     * parked at; while that generation has not moved, the worker returns
+     * without re-walking anything. A completed GPU write is the only thing that
+     * can change the answer, and it is exactly what advances the generation. */
+    /* The DXGK_SETVIDPNSOURCEADDRESS_FLAGS of the present now pending, so the
+     * completion can tell a real flip from an ownership transition.
+     *
+     * At the adapter TAIL and not inside AGXW_DISPLAY_PENDING_PRESENT: that
+     * struct is embedded, so growing it shifts every crash-decoder offset
+     * after it and breaks CreateAllocationFailureCount, TdrInPlaceRecoveryStage
+     * and Identity at once.
+     *
+     * The ADDRESS cannot answer this question: the first primary legitimately
+     * sits at aperture offset 0, so a zero is a real surface exactly as often
+     * as it is none. Keying on the value refused the logon flip and hung
+     * bring-up; keying on the promise does not. */
+    volatile LONG DisplayPendingPresentSetAddressFlags;
+
+    /* How many times a zero PrimaryAddress was refused as a retirement cookie.
+     * Non-zero means dxgkrnl handed us an ownership transition naming no
+     * surface and we declined to tell it a vblank retired nothing. */
+    volatile LONG64 DisplayFlipZeroCookieRefusals;
+
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Take the firmware down and record where. Use INSTEAD OF assigning
@@ -3290,8 +3322,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsCountersEnabled(
  * -> 0x58298 for the preallocated per-submission scratch;
  * -> 0x582b0 for PresentScanout wall time;
  * -> 0x582b8 for the flip cookie validity flag;
- * -> 0x582c0 for the submit-scoped direct flush run. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x582c0u,
+ * -> 0x582c0 for the submit-scoped direct flush run;
+ * -> 0x582d0 for the pending set-address flags and the zero-cookie refusals. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x582d0u,
                 "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, CreateAllocationFailureCount) == 0x57338u,

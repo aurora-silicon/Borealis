@@ -39,9 +39,20 @@ state=$("$HERE/guest-ps.sh" '
 echo "gpu node: $state"
 case "$state" in
   CM_PROB_NONE)
-    echo "REFUSING: the GPU devnode is live. Boot a no-GPU profile first," >&2
-    echo "  e.g. abg boot run --profile internal-storage-gpu-noacpi --no-gpu-initdata" >&2
-    exit 3 ;;
+    # The refusal exists because pnputil /install triggers an automatic devnode
+    # restart that races the driver's own start. Measured on this target that
+    # restart does NOT happen for this package, so an operator who knows the
+    # node will not be hot-restarted can stage onto a live GPU and cold boot
+    # afterwards. Still opt-in: the default stays the safe path.
+    if [ "${AURORA_ALLOW_LIVE_DEPLOY:-0}" = "1" ]; then
+      echo "gpu node: LIVE, staging anyway (AURORA_ALLOW_LIVE_DEPLOY=1)"
+      echo "  the devnode is NOT restarted; a cold boot is still required"
+    else
+      echo "REFUSING: the GPU devnode is live. Boot a no-GPU profile first," >&2
+      echo "  e.g. abg boot run --profile internal-storage-gpu-noacpi --no-gpu-initdata" >&2
+      echo "  (or set AURORA_ALLOW_LIVE_DEPLOY=1 if this node will not hot-restart)" >&2
+      exit 3
+    fi ;;
 esac
 
 # A no-GPU ACPI profile leaves the prior NTAS0024 devnode as a phantom. Merely

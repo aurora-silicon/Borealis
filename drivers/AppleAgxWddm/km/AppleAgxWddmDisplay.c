@@ -2029,11 +2029,39 @@ static BOOLEAN AgxwDisplayDrainOneCompletion(_Inout_ PAGXW_ADAPTER Adapter)
             (VOID)InterlockedExchange64(
                 &Adapter->DisplayFlipCompletedGeneration,
                 (LONG64)Adapter->DisplayPendingPresent.Generation);
-            (VOID)InterlockedExchange64(
-                &Adapter->DisplayFlipDisplayedAddress,
-                Adapter->DisplayPendingPresent.PrimaryAddress.QuadPart);
-            (VOID)InterlockedExchange(
-                &Adapter->DisplayFlipDisplayedAddressValid, 1);
+            /* A ZERO PrimaryAddress is not a surface, so it must never become
+             * the retirement cookie.
+             *
+             * DisplayFlipDisplayedAddress is what DxgkDdiNotifyInterrupt hands
+             * dxgkrnl as DXGK_INTERRUPT_CRTC_VSYNC PhysicalAddress, and a
+             * legacy flip is retired ONLY by matching that cookie. Zero matches
+             * nothing, so every outstanding flip stops retiring, DWM's present
+             * queue never drains, and DWM stops submitting entirely.
+             *
+             * Captured 0.1.776 with the Start menu open: SET_ADDRESS went
+             * flags=0x04 primary=0x2d60000 -> flags=0x01 primary=0x0,
+             * DISPLAY_FIRST_FRAME forced went 32 -> 78 (46 forced publications
+             * of that zero primary), VSYNC_NOTIFY reported_address became
+             * 0x0 while notify kept climbing 5740 -> 14280, and FLIP_PRESENT
+             * froze at 255 for the entire time the flyout was up. The panel was
+             * not black -- it held the last real frame -- which is exactly what
+             * a stalled retirement looks like from the user's side.
+             *
+             * The panel is still scanning out whatever the last real
+             * publication put there, so the honest cookie is the one already
+             * recorded. Leave it, and leave Valid alone with it. */
+            if (((ULONG)InterlockedCompareExchange(
+                     &Adapter->DisplayPendingPresentSetAddressFlags, 0, 0) &
+                 AGXW_DISPLAY_FLIP_FLAG_CONTENT_PROMISED) != 0u) {
+                (VOID)InterlockedExchange64(
+                    &Adapter->DisplayFlipDisplayedAddress,
+                    Adapter->DisplayPendingPresent.PrimaryAddress.QuadPart);
+                (VOID)InterlockedExchange(
+                    &Adapter->DisplayFlipDisplayedAddressValid, 1);
+            } else {
+                (VOID)InterlockedIncrement64(
+                    &Adapter->DisplayFlipZeroCookieRefusals);
+            }
             (VOID)InterlockedExchange64(
                 &Adapter->DisplayFlipReportedScanoutPa,
                 Adapter->DisplayPendingPresent.PrimaryAddress.QuadPart);
@@ -2516,6 +2544,9 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
                     adapter->DisplayPendingPresent.SwapId = swap_id;
                     adapter->DisplayPendingPresent.Surface = surface;
                     adapter->DisplayPendingPresent.PrimaryAddress = address;
+                    (VOID)InterlockedExchange(
+                        &adapter->DisplayPendingPresentSetAddressFlags,
+                        (LONG)set_address_flags);
                     /* The physical base DCP is actually scanning for this
                      * present -- what dxgkrnl must be handed at vsync to
                      * retire the flip.  Captured by value here. */

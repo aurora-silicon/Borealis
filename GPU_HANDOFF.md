@@ -1,0 +1,371 @@
+# GPU handoff — AppleAgxWddm, as of 0.1.778 (2026-08-22)
+
+Target: J414s (M2 Pro MacBook Pro), profile `internal-storage`, driver
+`AppleAgxWddm` on `ACPI\NTAS0024`. Unified GPU + display miniport, WDDM 2.1.
+
+Everything below is measured on hardware unless it says otherwise. Tick values
+are the ARM generic timer at **24 MHz**, so 1 tick = 41.67 ns. Every number in
+this file has been converted for you.
+
+---
+
+## 1. Read this first: how to not waste a day
+
+Four fixes shipped this session were **wrong**, and each one was only caught
+because the fix shipped a counter alongside it that then read zero. That habit
+is the single most valuable thing to keep.
+
+- `SWAP_START_FAIL count=0` → 0.1.771's code never ran.
+- `isr_ring_backpressure=0` → 0.1.772's code never ran.
+- `DISPLAY_ISR_GATE gated=0` → 0.1.773's code never ran (and it bugchecked boot).
+- `AgxwDirectFlushPolicy` → knob theory refuted only after the flush-on control.
+
+**Ship the counter with the fix.** If the counter reads zero after a boot, the
+theory is dead, no matter how good the reasoning was.
+
+Two more hard-won rules:
+
+- **Bound things by wall clock, not by entry count.** 0.1.773 bounded an ISR
+  gate at 4096 entries. During the firmware boot handshake the level line is
+  asserted continuously, so the ISR re-enters tens of thousands of times per
+  second and blew that bound in under a second, ate the handshake's replies,
+  and hung boot. Use `KeQueryInterruptTime`.
+- **Never key a decision on an address VALUE being zero.** The first primary
+  legitimately sits at aperture offset 0. 0.1.777 did this and hung LogonUI.
+  `AgxwDisplayResyncAddress` has carried a comment warning about it the whole
+  time.
+
+---
+
+## 2. Current state
+
+### Fixed and verified this session
+
+| version | what | evidence |
+| --- | --- | --- |
+| 0.1.770 | Pushed A407 `swap_start`; the whole per-present DCP path is async | `swap_start` 11.76 ms → **4.76 us**; `PresentScanout` 12.01 ms → **6.97 us** |
+| 0.1.775 | Drain a stopped-but-powered ASC so vector 46 stops storming | `ISR entries/claims` 446135/680 → **12749/3979**; TDR attempts 1 → **0** |
+| 0.1.776 | CDD blt source was cleaned but never invalidated, so it copied stale zeros | `CDD_COPY_SOURCE byte_or=0x00` over 47 "successful" blts |
+| 0.1.778 | Retirement cookie keys on the content promise, not the address value (fixes 0.1.777's LogonUI hang; does NOT fix the freeze) | see §3.1 |
+
+Committed through 0.1.775 (`e651dc8`); 0.1.776–0.1.778 committed after hardware
+test. 0.1.778 boots to desktop cleanly (`presents=184/184`, `TDR attempts=0`) but
+does **not** fix the Start-menu freeze — see §3.1.
+
+### The 0.1.775 storm, because it explains a lot of old noise
+
+Vector 46 is the AGX ASC doorbell, level-triggered. Failed in-place TDR recovery
+stops the ASC CPU with the I2A FIFO still non-empty. `AgxwMailboxReceiveRaw`
+refuses to read a stopped ASC, so the ISR drained nothing, claimed nothing, and
+**nothing on the machine could deassert the line** — ~22k interrupts/sec forever,
+with two CPUs parked in `HalExtAppleInterruptController.dll+0x6d6c` (the
+instruction right after its AIC_EVENT read). `AgxwMailboxReceiveForSilence`
+drops only the firmware-liveness check and keeps the power/mapping checks.
+
+Consequence worth remembering: **the submit timeout that fired the TDR was
+caused by the storm starving the completion DPC**, not an independent bug. If
+you see a TDR, check `ISR_SOURCE unclaimed` before assuming the GPU hung.
+
+---
+
+## 3. Open issues, in priority order
+
+### 3.1 Start-menu freeze — TOP PRIORITY, still unfixed after 0.1.777/0.1.778
+
+**Symptom (operator's words): the screen FREEZES, it does not go black.** It
+holds the last real frame for exactly as long as the flyout is open, and clears
+the instant the menu closes.
+
+Bracketed capture on 0.1.776, operator opening then closing the Start menu:
+
+```
+                     before        flyout open        after close
+SET_ADDRESS          flags=0x04    flags=0x01         flags=0x04
+                     pa=0x2d60000  pa=0x0             pa=0x2d60000
+FLIP_PRESENT         206           255 (FROZEN)       257
+VSYNC_NOTIFY report  0x2d60000     0x0                0x2d60000
+vsync notify count   3021          5740 -> 14280      14280
+DISPLAY_FIRST_FRAME  forced=32     forced=78          forced=78
+MPO                  checks=0      checks=0           checks=0
+```
+
+Chain: opening the flyout makes dxgkrnl transfer scanout ownership with a
+**ModeChange** (`flags=0x01`) naming `PrimaryAddress = 0`. The first-frame hold
+budget expired 46 times, each expiry **forced** that zero primary to publish, it
+"completed", and latched `DisplayFlipDisplayedAddress = 0`. That field is what
+`DxgkDdiNotifyInterrupt` hands dxgkrnl as `DXGK_INTERRUPT_CRTC_VSYNC
+PhysicalAddress`, and a legacy flip retires **only** by matching that cookie.
+Zero matches nothing → no flip retires → DWM's present queue never drains → DWM
+stops submitting entirely (`FLIP_PRESENT` frozen at 255). The panel keeps
+scanning the last real surface, which is why it reads as a freeze.
+
+MPO is not involved (`MPO checks=0 supported=0` throughout). Every flip is the
+legacy `SetVidPnSourceAddress` path.
+
+0.1.778 carries the address-set flags to the completion and latches the
+displayed address only when `AGXW_DISPLAY_FLIP_FLAG_CONTENT_PROMISED` (0x6,
+FlipImmediate|FlipOnNextVSync) is set. That constant already existed and was
+never consulted.
+
+#### THE RETIREMENT-COOKIE THEORY IS REFUTED. Do not re-run it.
+
+**0.1.778 did not fix the freeze.** Operator tested it directly: "yes it still
+froze on display while start menu was toggled on. same behavior." Desktop boots
+fine otherwise.
+
+The guard itself works as designed — verified across two probes 45 s apart:
+
+```
+probe 1:  SET_ADDRESS flags=0x01 pa=0x0        reported_address=0x0
+probe 2:  SET_ADDRESS flags=0x04 pa=0x16b0000  reported_address=0x16b0000
+```
+
+So the cookie is correctly withheld for a ModeChange and correctly recovers on
+the next content-promising flip. The freeze is unchanged anyway.
+
+**Conclusion: `reported_address=0x0` is a CORRELATE of the flyout transition,
+not its cause.** The real question is unanswered and should be attacked from the
+other end:
+
+> Why does DWM stop submitting flips (`FLIP_PRESENT` frozen) for the entire
+> duration the flyout is open?
+
+We are not dropping or rejecting frames — `reject=0` throughout, and dxgkrnl
+simply stops calling us. So the next step is to find what DWM is blocked on,
+which means looking at the DWM side rather than at our present path:
+
+- Get DWM's user-mode thread stacks while the flyout is open (`abg hv state`
+  only gives kernel stacks; something like a user-mode sampler or a WinDbg
+  attach via `abg windbg` is needed).
+- Check whether DWM is waiting on a D3DKMT sync object / fence we never signal —
+  `TDR_FENCE_CENSUS`, `SCHEDULER_DPC` and the syncobj paths during the flyout.
+- Check whether the flyout causes an allocation/resource operation we fail
+  silently (`CREATE_ALLOCATION_FAILURE`, `BACKING_POOL failures`,
+  `ALIAS_MAP_FAIL`) — none were non-zero in the captures taken, but they were
+  not sampled *during* the transition specifically.
+- Consider that DWM may be waiting for the ModeChange address-set to be
+  *acknowledged* in a way we never complete, since we hold it rather than
+  publishing it.
+
+The last bullet is the most promising and connects to the unimplemented work
+below: we accept the ModeChange into a flip slot and then hold it. If dxgkrnl
+expects that transition to retire before it will issue further flips, holding it
+is itself the stall — and the correct behaviour would be to complete the
+ownership transition without ever putting its zeroed content on the panel.
+
+**Still not done, and documented in-tree as the real answer:** an address-set
+with no content promise should hold the previous surface **indefinitely** rather
+than for a pass budget. DWM is damage-driven and will not compose into a freshly
+zeroed chain member — the operator confirmed "DWM won't submit while idle
+either" — so any budget only chooses how long until the bad frame. This needs a
+**real park**: holding currently just breaks the dequeue loop and the scheduler
+DPC re-invokes the worker immediately, so whatever bounds the hold also bounds
+the spin (0.1.715 measured held=90121, 0.1.717 held=1138296, both starved
+completion). Park on `DisplayFlipCompletedGeneration` and return O(1) until it
+moves. The reason this was historically fatal — starvation poisoning paging and
+gating the ISR — is the storm that 0.1.775 fixed, so it is now affordable.
+
+### 3.2 Intermittent boot wedge — ~4 of 8 boots, UNDIAGNOSED
+
+Presents freeze at 9–13 and never advance, while **render stays healthy**
+(submits keep climbing, `TDR attempts=0`, no storm). Restarting DWM does **not**
+clear it (tested: fresh dwm pid, presents still frozen at 13/13). A reboot does.
+
+Signature: `presents=N/N completions=N-1`, `FLIP_PRESENT` frozen, `flags=0x01`.
+
+Ruled out already, do not re-run these:
+- Not the coherency knob — reproduces with the flush fully on.
+- Not fast-startup state — `HiberbootEnabled=0`, `boot type 0x0`, genuine cold boots.
+- Not stale coprocessor state — reproduces after a full `abg vdm reboot` power cycle.
+- `seeds=0` vs `seeds=1`, `maps=1` vs `maps=4`, and `SET_ADDRESS primary=0x0`
+  all correlate but are **not causal** — each appears on healthy boots too. The
+  operator notes seed variance is just driver-start timing.
+
+The only reliable wedge signal is whether `presents` advances across two probes
+~60 s apart. Everything else misled.
+
+This may be the same root cause as §3.1 (a stalled retirement cookie); check
+whether 0.1.778 changes the wedge rate before investigating separately.
+
+### 3.3 Submit cost — the performance work
+
+On a healthy boot: **submit 16.33 ms**, of which `SUBMIT_PERF_READ_FLUSH` is
+**8.81 ms (53.9%)** over ~15k pages in ~32 runs.
+
+`PresentScanout` is no longer the bottleneck (6.97 us after 0.1.770). Submit is.
+
+**The waste is temporal, not spatial.** The read set is already CPU-scoped — the
+contract requires naming "every CPU-writable GPU range" firmware may read, so
+GPU-only render targets and textures are already excluded. The waste is that a
+CPU-writable BO is re-cleaned **on every submit** even when the CPU has not
+touched it since its last clean. A shader pool written once and read for 1000
+frames is cleaned 1000 times. Only a handful of BOs are actually dirtied per
+frame, so the realistic cut is ~99%, not ~76%.
+
+**The KMD structurally cannot compute this.** A CPU write never touches the UAT
+— the CPU writes through CPU page tables and the UAT is the GPU's page table, so
+no UAT leaf bit can ever record it. The direct path is also deliberately
+handleless (`STATUS_NOT_FOUND` from the shadow lookup means "no allocation
+identity, just clean it").
+
+**The signal already exists and we stopped trusting it.** From
+`gpu/honeykrisp-port/README.md`:
+
+> Patch 0061: "D3DKMT executable BOs are created write-back, then each exact
+> pool, preamble, linked-shader, and command-staging upload range is published
+> with `D3DKMTInvalidateCache` before its GPU VA is consumed."
+>
+> Patch 0064: "Existing `D3DKMTInvalidateCache` calls remain an eager
+> optimization, **not the correctness boundary**."
+
+And `AppleAgxWddmCaps.c` sets `NoCacheCoherentApertureMemory = 1` *specifically*
+so VidMm does not omit that transition. So the precise per-range mechanism is
+live today; contract v3 layered a conservative whole-BO-every-submit clean on
+top of it because per-upload publication was "timing-sensitive".
+
+Two complementary fixes, WC first if the pools are write-only:
+
+1. **Write-combine the write-only pools.** The pages the code comments name
+   (Honeykrisp's generated BG/EOT shaders, written through a persistent mapping
+   right before submit) are likely write-only from the CPU. Mapped WC, their
+   writes never sit in dirty cache lines — they drain through the WC buffer,
+   which the submit path already flushes once per submit
+   (`AgxwSubmitDrainCpuWriteBuffersIpi`). No per-page clean, no protocol change.
+   **Gate:** does Honeykrisp ever read back from those mappings? WC reads are
+   punishing. Note `NTAGX_BG_EOT_LOG=1` (patch 0063) does read back, but that is
+   a debug path.
+2. **Per-range CPU-dirty bit.** `struct agxw_submit_read_range` is exactly 16
+   bytes (`{gpu_va, length}`, statically asserted, no spare field), so this is a
+   versioned bump to V5 — the path is already V3/V4-versioned with precedent.
+   Honeykrisp sets the bit only on ranges it dirtied since their last submit;
+   the KMD cleans only flagged ranges.
+   **Safety invariant: default-dirty, clear only on a proven clean.** A missed
+   dirty bit is silent "AGX observed zero bytes" corruption — a black screen
+   with no error.
+
+**Measure before building:** add a counter for how many named ranges repeat
+unchanged across consecutive submits. That sizes the win with no UMD change and
+validates the ~99% estimate.
+
+### 3.4 `AgxwDirectFlushPolicy` — REFUTED, leave at 0
+
+Registry DWORD on the driver key; `1` skips the read-set clean entirely.
+
+**Result: LogonUI never draws a single frame.** Freezes at the spinner. Two
+boots, both dead, `SUBMIT_PERF_READ_FLUSH ticks=0 runs=0 pages=0` confirming the
+knob was active. Root cause is the documented one: UMD writes through persistent
+CPU mappings never reach AGX, the "AGX observed zero bytes" case.
+
+The clean is load-bearing **for some pages**. The fix is §3.3 (clean fewer
+pages), not skipping it. Do not re-run this experiment.
+
+Note the knob boots also showed the §3.2 wedge signature, which initially made
+me attribute the wedge to the knob. It is not — flush-on reproduces it.
+
+---
+
+## 4. Diagnostics you will need
+
+`tools/gputriage/agx-probe.sh` dumps the paging-diagnostics record. **Print more
+lines than you think you need** — `ISR_GATE mask=0x94` named the vector-46 storm
+exactly and sat unread in every capture for four builds because I never printed
+that line.
+
+Lines that actually earned their keep:
+
+| line | why |
+| --- | --- |
+| `ISR_SOURCE unclaimed=/msg0=` | unclaimed ≫ claims means a level line nobody deasserts |
+| `ISR_GATE mask=` | 4=!fw_booted 16=!asc_cpu 128=quiescing — names *which* gate |
+| `VSYNC_NOTIFY reported_address=` | the retirement cookie; zero here stalls DWM |
+| `FLIP_PRESENT entry=/ready=` | frozen = dxgkrnl stopped handing us flips |
+| `DISPLAY_FIRST_FRAME held=/forced=` | `forced` counts published never-written primaries |
+| `SET_ADDRESS flags=` | 0x01 ModeChange (no content), 0x04 FlipOnNextVSync |
+| `SUBMIT_PERF` / `SUBMIT_PERF_READ_FLUSH` | submit cost and the flush share |
+| `CDD_COPY_SOURCE byte_or=` | 0x00 means the blt copied nothing |
+
+Contract is at **v116, 10360 bytes**. Adding a field means bumping
+`AGXW_PAGING_DIAGNOSTICS_VERSION`, the `_Static_assert` size, `AgxwContractTests.c`,
+and the `.py` pins under `drivers/AppleAgxWddm/tests/`.
+
+**`AGXW_ADAPTER` growth:** append at the TAIL only, and update the size assert
+(`0x582d0` now). Do **not** grow embedded structs like
+`AGXW_DISPLAY_PENDING_PRESENT` — that shifts every crash-decoder offset after it
+and breaks `CreateAllocationFailureCount`, `TdrInPlaceRecoveryStage` and
+`Identity` at once. Use adapter-tail or file-scope state instead.
+
+---
+
+## 5. Build / deploy / boot
+
+```bash
+export AURORA_ASAHI_WORKSPACE=/Users/dj/Developer/Asahi/windows-on-apple-silicon
+
+zsh drivers/AppleAgxWddm/build-macos.sh          # zsh, not bash (${0:A:h})
+bash drivers/AppleAgxWddm/tests/run-host-tests.sh
+bash drivers/AppleDisplay/tests/run-host-tests.sh
+AGX_GPU_DIAG=1 zsh tools/internal/driver/build-apple-agx-wddm-package.sh
+```
+
+Packaging needs the **guest up** — the `.cat` is built on the guest
+(`makecat.exe`), WinPE QEMU is absent. `AGX_GPU_DIAG=1` must match the UMD
+manifest or packaging refuses.
+
+Deploy: the operator confirmed **this node does not hot-restart**, so you can
+stage onto a live GPU:
+
+```bash
+AURORA_ALLOW_LIVE_DEPLOY=1 bash tools/gputriage/deploy-agx.sh build/apple-agx-wddm-stage
+```
+
+That skips the no-GPU boot round trip entirely. A **cold boot is still required**
+to bind. Without the override the script refuses on `CM_PROB_NONE` and wants
+`internal-storage-gpu-noacpi` first.
+
+Boot cycle:
+
+```bash
+ssh j414s 'shutdown /s /t 3 /f'      # poll until SSH dies
+# the launcher parks at system_reset and must be killed by PID:
+abg --json status   # -> m1n1.external_owners
+kill <pid>
+abg boot run --profile internal-storage --gpu-initdata
+```
+
+`abg boot run` is a **warm m1n1 chainload**, not an SoC power cycle. For a real
+reset use `abg vdm reboot` (run it alone, after releasing the launcher).
+
+If a deploy reports `CM_PROB_PHANTOM` and `pnputil /remove-device` will not
+clear it, the Enum key needs SYSTEM rights:
+
+```powershell
+schtasks /create /tn T /tr "reg delete `"HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\NTAS0024\0`" /f" `
+  /sc once /st 00:00 /ru SYSTEM /rl HIGHEST /f
+schtasks /run /tn T
+```
+
+Serial is intentionally silent — use `ssh j414s`, never `abg windows *`.
+
+---
+
+## 6. Things that look like leads and are not
+
+- **The five-vector DCP block in `DISP.asl`** is superseded. The live generator
+  (`AcpiPlatform.c:1895`) grants only `{935}`, and the guest confirms the devnode
+  holds exactly `{46, 935}`. Mu is correct; do not change it.
+- **`published-GSIV set mismatch`** on every boot is a stale expectation in
+  `targets/j414s/launch-windows.sh` (it only adds the DCP set for the
+  `internal-storage-dcpirq` name, but 935 is in the default shape as of profile
+  ABI v7). Cosmetic.
+- **`SET_ADDRESS primary=0x0`** appears on healthy boots too. Last-value artifact.
+- **`vkcompute`** cannot run over SSH as an oracle — the ICD needs
+  `AuroraD3D11Triton.dll` loaded in-process (`VK_ERROR_INITIALIZATION_FAILED`,
+  "AuroraD3D11Triton.dll not loaded in this process").
+- **`d3d11-triangle-flip.exe`** requested the D3D11 debug layer, which the guest
+  lacks, so it returned `DXGI_ERROR_SDK_COMPONENT_MISSING` and reported a large
+  fps for a loop that never created a device. Fixed in
+  `gpu/dxvk-port/samples/d3d11-triangle.cpp` (falls back without the flag), but
+  the binary on the guest may be stale — rebuild before trusting it.
+- **`CDD_PRESENT`** only runs for the **boot spinner**, and not on every boot
+  (depends on driver start timing). It is not the flyout path. Do not infer
+  flyout behaviour from CDD counters.

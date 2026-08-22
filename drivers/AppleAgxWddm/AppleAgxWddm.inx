@@ -1966,6 +1966,93 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
+; 0.1.778 fixes 0.1.777, which HUNG AT LOGONUI.
+;
+; 0.1.777 refused to latch DisplayFlipDisplayedAddress when PrimaryAddress was
+; zero. That keyed on the VALUE, and the value cannot answer the question --
+; AgxwDisplayResyncAddress has said so in a comment the whole time: the first
+; primary sits at aperture offset 0, so "== 0" means "displayed at offset 0"
+; just as often as it means "nothing displayed". Measured on 0.1.777:
+; SET_ADDRESS primary=0x0 flags=0x04 -- a real content-promising flip at offset
+; zero -- was refused, Valid was never set, nothing ever retired, and LogonUI
+; never advanced. 0.1.777 also suppressed the vsync notification outright when
+; Valid was clear, which can stall the very handshake that would set it; that
+; suppression is removed.
+;
+; The discriminator is the CONTENT PROMISE, which the trace separates cleanly:
+; the flyout transition arrives as flags=0x01 (ModeChange, promises nothing) and
+; a real flip as flags=0x04 (FlipOnNextVSync). AGXW_DISPLAY_FLIP_FLAG_CONTENT_
+; PROMISED already existed for exactly this and was never consulted. The pending
+; present's flags are now carried and the completion latches the displayed
+; address only for a present that promised content.
+;
+; The flags live at the adapter TAIL, not inside AGXW_DISPLAY_PENDING_PRESENT:
+; that struct is embedded, so growing it shifts every crash-decoder offset after
+; it and broke CreateAllocationFailureCount, TdrInPlaceRecoveryStage and
+; Identity together.
+;
+; 0.1.777 stops a zero PrimaryAddress from becoming the retirement cookie.
+; This is the Start-menu freeze.
+;
+; Captured on 0.1.776 by bracketing the operator opening and closing the flyout:
+;
+;                        before        flyout open       after close
+;   SET_ADDRESS          flags=0x04    flags=0x01        flags=0x04
+;                        pa=0x2d60000  pa=0x0            pa=0x2d60000
+;   FLIP_PRESENT         206           255 (FROZEN)      257
+;   VSYNC_NOTIFY report  0x2d60000     0x0               0x2d60000
+;   vsync notify count   3021          5740 -> 14280     14280
+;   DISPLAY_FIRST_FRAME  forced=32     forced=78         forced=78
+;
+; DisplayFlipDisplayedAddress is what DxgkDdiNotifyInterrupt hands dxgkrnl as
+; DXGK_INTERRUPT_CRTC_VSYNC PhysicalAddress, and a legacy flip is retired ONLY
+; by matching that cookie. Opening the flyout makes dxgkrnl transfer scanout
+; ownership with a ModeChange naming PrimaryAddress 0. The hold budget expired
+; 46 times and each expiry FORCED that zero primary to publish, which completed
+; and latched DisplayFlipDisplayedAddress = 0. From then on every vblank told
+; dxgkrnl a flip had retired at address zero, which matches nothing, so no flip
+; ever retired, DWM's present queue never drained, and DWM stopped submitting --
+; FLIP_PRESENT sat at 255 for the entire time the menu was open.
+;
+; The panel was NOT black. It kept scanning out the last real frame, which is
+; why this reads as a freeze rather than a blank, and why it clears the instant
+; DWM issues a real flags=0x04 flip on close.
+;
+; Two guards, both on the same fact that a zero PrimaryAddress is not a surface:
+; the completion path no longer latches a zero as the displayed address (the
+; panel still holds the previous real one, so that is the honest cookie), and
+; the vsync path refuses to report a cookie at all unless
+; DisplayFlipDisplayedAddressValid is set. Gating on the flag and not the value
+; matters because the first primary legitimately sits at aperture offset 0.
+; DisplayFlipZeroCookieRefusals counts both refusals.
+;
+; Deliberately NOT included: making a content-free address-set hold
+; indefinitely. That is also right and is what the code has long documented,
+; but it is a second variable and this build changes one.
+;
+; 0.1.776 makes the CDD blt actually read what the GPU wrote.
+;
+; Measured on 0.1.775, boot spinner: CDD_PRESENT entry=47 blt=47 accepted=47
+; executed=47 failures=0 with CDD_COPY_SOURCE byte_or=0x00 nonzero_chunks=0.
+; Forty-seven successful copies of nothing. Every byte of every sampled chunk
+; was zero, so the blt propagated black and reported success.
+;
+; KeFlushIoBuffers' second argument is ReadOperation: FALSE cleans CPU writes
+; out before a device READ, TRUE invalidates CPU state so the CPU can see what
+; the device WROTE. A CDD blt copies a surface the GPU just rendered -- the CPU
+; is the reader -- yet every source flush passed FALSE. Cleaning does not
+; discard stale lines, so the CPU kept reading its own cached zeros. The
+; destination flushes were already correct.
+;
+; The clean is KEPT and ordered before a new invalidate rather than replaced:
+; invalidate alone would discard a genuinely pending CPU write to the source,
+; and clean-then-invalidate is correct whichever side wrote last. Applied to all
+; three CDD copy sources -- the batched alias, the span copy, and the
+; record-to-record copy.
+;
+; This is the spinner path, not the flyout path; the Start-menu blank goes
+; through flip, where FLIP_PRESENT reject=0 and the primary is the suspect.
+;
 ; 0.1.775 ends the vector-46 interrupt storm that follows a failed TDR.
 ;
 ; ISR_GATE mask=0x94 named it: !fw_booted | !asc_cpu | quiescing, with
@@ -3079,7 +3166,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/22/2026,0.1.775.0
+DriverVer   = 08/22/2026,0.1.778.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
