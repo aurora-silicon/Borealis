@@ -1,4 +1,4 @@
-# GPU handoff - AppleAgxWddm, as of 0.1.796.1 (2026-08-22)
+# GPU handoff - AppleAgxWddm, as of 0.1.798.0 (2026-08-22)
 
 Target: J414s (M2 Pro MacBook Pro), profile `internal-storage`, driver
 `AppleAgxWddm` on `ACPI\NTAS0024`. Unified GPU + display miniport, WDDM 2.1.
@@ -7,9 +7,91 @@ Everything below is measured on hardware unless it says otherwise. Tick values
 are the ARM generic timer at **24 MHz**, so 1 tick = 41.67 ns. Every number in
 this file has been converted for you.
 
-### Current operator state: keep the 0.1.796 VM gain; close preemption admission
+### Current operator state: keep scheduler fixes; remove runtime contiguous allocation
 
-0.1.796.1 is installed as the sole ranked `oem306.inf` package with
+0.1.798.0 is installed as the sole ranked `oem306.inf` package. A retry boot
+reached the desktop with `CM_PROB_NONE`, the visible name `Apple M2 Pro GPU`,
+and KMD SHA-256
+`7FC88248C6E96A89E5DCA1FA408E6FD1A2051D9AA591DF0AD00D533E55827477`.
+Keep the cached/coherent VM policy from 0.1.796.1 and the admission-closed
+preemption transaction from 0.1.797. The latter completed all 14 hardware
+preempts, left both terminal FIFOs empty, completed all 378 presents, and
+recorded no TDR, poison, firmware-down state, submit failure, or display-token
+mismatch.
+
+0.1.797 still exposed two large CPU costs. Its 433 submissions averaged 16.875
+ms total, including 6.260 ms in backing and retention and 9.594 ms in final
+synchronization. Only 990 initial worker enqueues produced 20,888 entries:
+19,898 were tail self-requeues, with 19,933 preempt retry passes for 122
+successful publications and a concurrency peak of three. Empty dependency
+pumps acquired and released admission while the gate was closed, producing two
+redundant wakes per worker. Diagnostics v124 also mapped and scanned about
+24.8 MB of live scanout content under `DeviceLock` per query.
+
+0.1.798 removes those measured defects without weakening preemption. Empty or
+admission-closed dependency pumps return before acquiring a reference;
+NEEDS_DPC and WAIT_DPC rely on their exact scheduler callback; retained work is
+runnable only during replay; no-wake releases are used for internal references;
+and active worker ownership is dropped before a tail requeue. QueryAdapterInfo
+now returns scanout metadata without mapping or reading live primary content.
+The complete normal and sanitizer suites, 689 completion checks, ARM64
+`/O2 /W4 /WX`, code generation and stack audits, package gates, and signing
+passed before deployment.
+
+The retry boot gives a clean measurement of those changes. Twelve Start,
+Search, and Control Center cycles completed in 22.606 seconds. All 33 new
+preempts and 227 presents completed, with no TDR, fault report, poison,
+firmware-down state, submit failure, or display mismatch. The worker storm is
+closed: 763 requests produced 361 enqueues, 361 entries, and 361 exits, while
+peak concurrency stayed at one. Deferred preemption required 134 attempts for
+33 successful notifications, down from 163.39 attempts per notification in
+0.1.797 to 4.06.
+
+This did not close the frame-rate gap. The panel received only 9.61 presents/s.
+The 452 SubmitCommand calls averaged 21.118 ms. Among 446 successful submits,
+backing and retention cost 12.373 ms, final synchronization cost 7.336 ms,
+materialization cost 0.348 ms, and publication cost 0.165 ms. Final
+synchronization declared 201.20 MiB per submit. The fixed backing pool failed
+652 additional searches, while the elastic pool grew by 18,608 native pages,
+290.75 MiB, in only 23.611 seconds. Backing growth is now both the largest CPU
+cost and the proven first-boot crash trigger.
+
+The first 0.1.798 cold boot is a hard stability rejection. LogonUI froze during
+the desktop transition and Windows stopped with `DPC_WATCHDOG_VIOLATION`
+`0x133`, subtype `SINGLE_DPC_TIMEOUT_EXCEEDED`, at 48.485 seconds. WinDbg shows
+CPU4's active DPC was `nt!KiSwapDirectoryTableBaseTarget`, with the DPC time
+count equal to the `0x500` limit; CPU8 had another instance queued. CPU0 had
+entered `MmAllocateContiguousMemorySpecifyCacheNode` from
+`AgxwBackingPoolElasticAllocateLocked` for a 272 KiB chunk: sixteen native 16
+KiB pages plus one alignment page.
+
+The causal chain is exact: eager private shadow provisioning exhausts the 128
+MiB cached AGBP zone during startup; the elastic fallback requests runtime
+contiguous physical memory inside a dxgkrnl DDI and the driver's `DeviceLock`;
+Windows MM trades pages and broadcasts a cross-CPU address-space swap; one
+target DPC exceeds the watchdog limit. This is a driver memory-architecture
+failure, not a display DPC or mailbox failure. The immediate fix-forward target
+is sparse private shadow provisioning, so ordinary private allocations consume
+cached shadow pages only when a fragmented UAT leaf actually needs one. Runtime
+contiguous allocation must leave startup and submit-sensitive paths. Evidence
+is under `build/gputriage/worker-storm-798/boot1/`; the crash framebuffer is in
+`build/debug-snapshots/20260822-215453-0.1.798-logon-transition-freeze-framebuffer/`
+in the primary checkout.
+
+After that stability gate, land the indexed heap allocator already validated
+on commit `e96be11aaffaeb8851c3c7ec26b3787f8be98958`. Its randomized parity and
+full-capacity tests reduce worst-case reserve search from 327,680 slot
+inspections to 512 nodes plus 128 block gaps, free lookup to a bitmap, rollback
+validation from quadratic to linear, and 512-object garbage collection from
+262,144 scans to 512 dequeues. Measure it as a separate hardware iteration.
+Then deduplicate final synchronization by physical page and direction and
+replace Honeykrisp's unconditional raw image-plane mapping with exact tracked
+host-copy ranges. Shared and imported precision requires KMD-owned allocation
+epochs; do not infer global ownership from one UMD process.
+
+### 0.1.796.1 retained VM gain; preemption admission was still open
+
+0.1.796.1 was installed as the sole ranked `oem306.inf` package with
 `CM_PROB_NONE` and the visible name `Apple M2 Pro GPU`. Its KMD SHA-256 is
 `AFCECBABCA4AA6BC3A90C9AE6101441A86CB586B4B3E265FDB7AE77E01871CC7`.
 The cached/coherent VM policy achieved its target before the boot failed: 47
@@ -19,24 +101,15 @@ publication covered 176,324,608 bytes with a release barrier and no cache
 clean. AttrIdx0 private publication cleaned exactly 95 native pages with zero
 fallback. Keep this implementation.
 
-The boot is not a stability acceptance. Windows created the interactive
-desktop session, but the panel retained a LogonUI frame after the render
-adapter was poisoned. Three preempts arrived while one submission was
-admitted. None completed immediately; all notifications and all AGX pipe work
-eventually drained, but TDR had already started. Reset failed at ASC restart
-stage 21 with `0xc0000483`, `FIRMWARE_DOWN` reached five, DWM faulted in
-`udwm.dll`, and Explorer faulted in `dxvk_d3d11.dll`. The display path completed
-88 of 88 flips exactly with no pending or mismatched token, excluding scanout
-as the first failure.
-
-The integration gap is exact. 0.1.792 merged the scheduler-terminal tail fix,
-but the full admission-closed preemption implementation remained only on
-commit `8c65f23f` in `codex/gpu-preempt-admission`. The next build must combine
-that transaction with diagnostics v124 and the cached VM policy. Preemption
-must atomically close submission admission, drain only pre-boundary owners,
-hold post-boundary callbacks, bind PREEMPTED to an exact post-notification DPC
-generation, and reopen only after dxgkrnl consumes the terminal. Evidence is
-under `build/gputriage/cached-vm-796/boot1/` and
+Windows created the interactive desktop session, but the panel retained a
+LogonUI frame after the render adapter was poisoned. Three preempts arrived
+while one submission was admitted. None completed immediately; all
+notifications and all AGX pipe work eventually drained, but TDR had already
+started. Reset failed at ASC restart stage 21 with `0xc0000483`,
+`FIRMWARE_DOWN` reached five, DWM faulted in `udwm.dll`, and Explorer faulted
+in `dxvk_d3d11.dll`. The display path completed 88 of 88 flips exactly with no
+pending or mismatched token, excluding scanout as the first failure. Evidence
+is under `build/gputriage/cached-vm-796/boot1/` and
 `build/gputriage/logs-20260822-210129-796-logon-stale/`.
 
 ### 0.1.795 proved uncached VM clear dominated

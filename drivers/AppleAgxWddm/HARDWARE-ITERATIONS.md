@@ -5,6 +5,102 @@ on hardware. Each entry identifies the tested artifact, the bounded test, and
 the observed result. A failed experiment remains here when the next version
 supersedes its implementation.
 
+## 0.1.798.0 - worker churn fixed in source; boot rejected on runtime contiguous allocation
+
+- Date: 2026-08-22
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole ranked package `oem306.inf`; driver `0.1.798.0` loaded
+  with `CM_PROB_NONE` and the visible name `Apple M2 Pro GPU` on the retry boot
+- KMD SHA-256:
+  `7FC88248C6E96A89E5DCA1FA408E6FD1A2051D9AA591DF0AD00D533E55827477`
+- Honeykrisp UMD SHA-256:
+  `736B12939BB9083709FA83649C03D0ADB34583022AE55157A9B3CC6D1B366F2F`
+- Change: empty or admission-closed dependency pumps no longer manufacture a
+  zero-reference wake. NEEDS_DPC and WAIT_DPC now rely on their exact scheduler
+  callback instead of a 500 microsecond PASSIVE poll. Retained entries are
+  serviced only during replay, and worker ownership is dropped before a tail
+  requeue. QueryAdapterInfo no longer maps and scans about 24.8 MB of live
+  scanout memory while holding `DeviceLock`.
+- Verification before deployment: the complete normal and ASan/UBSan host
+  suites, 689 completion checks, ARM64 `/O2 /W4 /WX`, code generation and stack
+  audits, package completeness, catalog coverage, and signing passed. The boot
+  artifact retained m1n1 commit `9060bb34e89a46542fc0814734c5b890eb8191ae`,
+  including the accepted Steam/TLBI fix.
+- Hardware result: the first cold boot entered LogonUI but froze during the
+  transition to the desktop. The panel later displayed a Windows stop screen.
+  A cold-boot retry reached the desktop with the exact package and
+  `CM_PROB_NONE`, so package binding and basic initialization are not the
+  rejection cause.
+- Retry bracket: 12 Start, Search, and Control Center cycles completed in
+  22.606 seconds. All 33 new preempts and all 227 presents completed, with no
+  TDR, fault report, poison, firmware-down state, submit failure, or display
+  mismatch. Only 9.61 presents/s reached the panel, so throughput remains far
+  below the 60 Hz target.
+- Worker result: 763 requests produced 361 enqueues, 361 entries, and 361 exits;
+  peak concurrency stayed at one. The 0.1.797 20.9x enqueue-to-entry
+  amplification is gone. Deferred preemption required 134 attempts for 33
+  successful notifications, 4.06 attempts per notification instead of
+  163.39. Keep this fix.
+- Remaining costs: 452 SubmitCommand calls averaged 21.118 ms total. The 446
+  successful submissions averaged 12.373 ms in backing and retention, 7.336
+  ms in final synchronization, 0.348 ms in materialization, and 0.165 ms in
+  publication. Final synchronization declared 201.20 MiB per successful
+  submit. Fixed-pool failures added 652, and the elastic pool grew by 18,608
+  native pages, 290.75 MiB, in only 23.611 seconds. The retry therefore
+  confirms both dominant performance targets and the first boot's exhaustion
+  mechanism.
+- Exact crash: WinDbg reports `DPC_WATCHDOG_VIOLATION` `0x133`, subtype
+  `SINGLE_DPC_TIMEOUT_EXCEEDED`, at 48.485 seconds of uptime. CPU4's active DPC
+  was `nt!KiSwapDirectoryTableBaseTarget`; its DPC time count and limit were
+  both `0x500`. CPU8 had another instance queued.
+- Root cause: CPU0 called `MmAllocateContiguousMemorySpecifyCacheNode` from
+  `AgxwBackingPoolElasticAllocateLocked` for a 272 KiB raw chunk: sixteen native
+  16 KiB pages plus one alignment page. Cached AGBP exhaustion during eager
+  shadow provisioning therefore forced Windows MM to trade pages and issue a
+  cross-CPU address-space swap while the allocation path was inside a dxgkrnl
+  DDI and the driver's `DeviceLock`. The target MM DPC exceeded the watchdog
+  limit. This is a driver memory-architecture failure, not a display DPC.
+- Verdict: keep the 0.1.798 scheduler and diagnostics changes, but reject the
+  version for stability. Remove runtime contiguous allocation from startup and
+  submit-sensitive paths. Provision ordinary private shadow pages only when a
+  fragmented UAT leaf needs them, then measure fixed-pool pressure and worker
+  counters on the next version.
+- Preserved evidence: `build/gputriage/worker-storm-798/boot1/082226-18531-01.dmp`,
+  `build/gputriage/worker-storm-798/boot2/{before,after}.txt`, and
+  `build/debug-snapshots/20260822-215453-0.1.798-logon-transition-freeze-framebuffer/`
+  in the primary checkout.
+
+## 0.1.797.0 - preemption transaction accepted; worker storm and throughput rejected
+
+- Date: 2026-08-22
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole ranked package `oem306.inf`; driver `0.1.797.0` reached
+  the desktop with `CM_PROB_NONE` and the visible name `Apple M2 Pro GPU`
+- Change: every preemption transaction atomically closes submit admission,
+  drains only pre-boundary owners, stages post-boundary submissions, binds the
+  PREEMPTED terminal to its exact scheduler-DPC generation, and reopens
+  admission only after dxgkrnl consumes that terminal.
+- Stability result: all 14 preemption requests completed. There was no terminal
+  FIFO residue, TDR recovery, completion poison, firmware-down state, submit
+  failure, or display-token mismatch. All 378 presents completed exactly.
+- Performance result: 433 submissions averaged 16.875 ms total: 6.260 ms in
+  backing and retention, 9.594 ms in final synchronization, 0.112 ms in
+  materialization, and 0.202 ms in publication. The cached VM gain remained,
+  but the desktop was still visibly below the 60 Hz target.
+- Exact worker defect: only 990 initial work-item enqueues produced 20,888
+  worker entries. Tail self-requeue accounted for 19,898 entries. The driver
+  coalesced 41,408 additional requests and performed 19,933 preemption retry
+  passes for 122 successful publications. Worker concurrency peaked at three.
+  Empty dependency pumps acquired and released admission references while the
+  gate was closed, creating two redundant wakes per worker.
+- Additional diagnostic defect: diagnostics v124 queried live primary content
+  by mapping and scanning about 24.8 MB under `DeviceLock`. The query could
+  wedge behind dxgkrnl stop/reset serialization and created an unsafe cached
+  alias to scanout backing.
+- Verdict: accept and keep the full preemption transaction. Reject throughput.
+  Eliminate zero-work worker requeues and remove live scanout content reads from
+  QueryAdapterInfo before changing backing or synchronization policy.
+
 ## 0.1.796.1 - performance accepted; boot rejected on open preemption admission
 
 - Date: 2026-08-22

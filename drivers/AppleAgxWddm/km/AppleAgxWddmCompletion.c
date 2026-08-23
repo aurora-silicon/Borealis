@@ -751,16 +751,20 @@ BOOLEAN AgxwCompletionArmMailboxRetry(PAGXW_ADAPTER Adapter)
 static BOOLEAN AgxwCompletionPollWorkOutstanding(PAGXW_ADAPTER Adapter)
 {
     KIRQL old_irql;
+    LONG transaction_state;
     BOOLEAN scheduler_pending;
 
     if (Adapter == NULL || Adapter->Stopping || Adapter->PnpRetainedStop ||
         !Adapter->Started)
         return FALSE;
 
+    transaction_state = InterlockedCompareExchange(
+        &Adapter->PreemptTransactionState, 0, 0);
     KeAcquireSpinLock(&Adapter->LegacySchedulerLock, &old_irql);
     scheduler_pending =
         Adapter->LegacySchedulerCount != 0u ||
-        Adapter->PreemptNotificationCount != 0u;
+        (Adapter->PreemptNotificationCount != 0u &&
+         transaction_state == AGXW_PREEMPT_TRANSACTION_DRAINING);
     KeReleaseSpinLock(&Adapter->LegacySchedulerLock, old_irql);
     if (scheduler_pending)
         return TRUE;
@@ -770,8 +774,7 @@ static BOOLEAN AgxwCompletionPollWorkOutstanding(PAGXW_ADAPTER Adapter)
      * state-machine edge as work in its own right or the queue admission gate
      * can remain closed forever when no post-boundary submit raced it. */
     if (agxw_preempt_transaction_requires_service(
-            (uint32_t)InterlockedCompareExchange(
-                &Adapter->PreemptTransactionState, 0, 0),
+            (uint32_t)transaction_state,
             AgxwSubmitPreemptAdmissionIsClosed(Adapter) ? true : false,
             (uint32_t)InterlockedCompareExchange(
                 &Adapter->PreemptHeldSubmitCount, 0, 0)))
@@ -1058,10 +1061,14 @@ static VOID AgxwCompletionHardwarePollWorker(PVOID Context)
             &adapter->HardwareCompletionPollWorkFollowup, 0);
         (void)InterlockedIncrement(
             &adapter->HardwareCompletionPollWorkEnqueueCount);
-        ExQueueWorkItem(
-            &adapter->HardwareCompletionPollWorkItem, CriticalWorkQueue);
+        /* State 1 retains the adapter across the handoff. Drop the active
+         * callback before publishing the same WORK_QUEUE_ITEM so another CPU
+         * cannot enter it concurrently; ExQueueWorkItem is then this
+         * callback's final adapter access. */
         (void)InterlockedDecrement(
             &adapter->HardwareCompletionPollWorkActive);
+        ExQueueWorkItem(
+            &adapter->HardwareCompletionPollWorkItem, CriticalWorkQueue);
         return;
     }
 
@@ -3148,8 +3155,12 @@ static BOOLEAN AgxwCompletionRetryPreemptNotificationInternal(
         *PublishedCount = published;
     if (published != 0u && QueueSchedulerDpc)
         (void)AgxwCompletionQueuePreemptDpc(Adapter);
-    if (pending)
+    if (agxw_preempt_transaction_needs_timer(
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->PreemptTransactionState, 0, 0),
+            pending ? true : false)) {
         (void)AgxwCompletionArmDeferred(Adapter);
+    }
     AgxwPreemptDrainRelease(Adapter);
     return pending;
 }

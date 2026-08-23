@@ -5127,8 +5127,8 @@ BOOLEAN AgxwSubmitPreemptAdmissionAcquire(
     }
 }
 
-_Use_decl_annotations_
-VOID AgxwSubmitPreemptAdmissionRelease(PAGXW_ADAPTER Adapter)
+static VOID AgxwSubmitPreemptAdmissionReleaseInternal(
+    PAGXW_ADAPTER Adapter, BOOLEAN WakeOnZero)
 {
     LONG64 observed;
 
@@ -5149,7 +5149,8 @@ VOID AgxwSubmitPreemptAdmissionRelease(PAGXW_ADAPTER Adapter)
                 &Adapter->PreemptAdmissionRundown, (LONG64)desired,
                 observed) != observed)
             continue;
-        if (agxw_preempt_admission_references(desired) == 0u &&
+        if (WakeOnZero &&
+            agxw_preempt_admission_references(desired) == 0u &&
             agxw_preempt_admission_is_closed(desired)) {
             (void)InterlockedIncrement(
                 &Adapter->PreemptAdmissionReleaseWakeCount);
@@ -5157,6 +5158,18 @@ VOID AgxwSubmitPreemptAdmissionRelease(PAGXW_ADAPTER Adapter)
         }
         return;
     }
+}
+
+_Use_decl_annotations_
+VOID AgxwSubmitPreemptAdmissionRelease(PAGXW_ADAPTER Adapter)
+{
+    AgxwSubmitPreemptAdmissionReleaseInternal(Adapter, TRUE);
+}
+
+static VOID AgxwSubmitPreemptAdmissionReleaseNoWake(
+    PAGXW_ADAPTER Adapter)
+{
+    AgxwSubmitPreemptAdmissionReleaseInternal(Adapter, FALSE);
 }
 
 _Use_decl_annotations_
@@ -5662,7 +5675,7 @@ ULONG AgxwSubmitPreemptHeldPump(PAGXW_ADAPTER Adapter)
             /* A newer close won after the prior FIFO became empty.  Its DDI
              * enqueue owns the next boundary; do not replay its held work
              * under the completed epoch. */
-            AgxwSubmitPreemptAdmissionRelease(Adapter);
+            AgxwSubmitPreemptAdmissionReleaseNoWake(Adapter);
             (void)InterlockedExchange(
                 &Adapter->PreemptTransactionState,
                 AGXW_PREEMPT_TRANSACTION_DRAINING);
@@ -5672,7 +5685,7 @@ ULONG AgxwSubmitPreemptHeldPump(PAGXW_ADAPTER Adapter)
     } else {
         /* REPLAYING is an admission-closed phase.  Observing open means the
          * state machine reopened before its held FIFO was staged. */
-        AgxwSubmitPreemptAdmissionRelease(Adapter);
+        AgxwSubmitPreemptAdmissionReleaseNoWake(Adapter);
         (void)InterlockedIncrement(
             &Adapter->PreemptTransactionInvariantFailures);
         (void)InterlockedExchange(&Adapter->CompletionPoisoned, 1);
@@ -5688,7 +5701,7 @@ ULONG AgxwSubmitPreemptHeldPump(PAGXW_ADAPTER Adapter)
     }
     KeReleaseSpinLock(&Adapter->FenceDependencyLock, old_irql);
     if (record == NULL) {
-        AgxwSubmitPreemptAdmissionRelease(Adapter);
+        AgxwSubmitPreemptAdmissionReleaseNoWake(Adapter);
         if (AgxwSubmitPreemptAdmissionReopen(
                 Adapter, transaction_epoch)) {
             (void)InterlockedExchange(
@@ -5724,7 +5737,7 @@ ULONG AgxwSubmitPreemptHeldPump(PAGXW_ADAPTER Adapter)
     }
     if (record != NULL)
         AgxwSubmitPreemptHeldFree(record);
-    AgxwSubmitPreemptAdmissionRelease(Adapter);
+    AgxwSubmitPreemptAdmissionReleaseNoWake(Adapter);
     if (record != NULL && InterlockedCompareExchange(
             &Adapter->PreemptHeldSubmitCount, 0, 0) == 0 &&
         AgxwSubmitPreemptAdmissionReopen(
@@ -5844,6 +5857,9 @@ ULONG AgxwSubmitFenceDependencyPump(PAGXW_ADAPTER Adapter)
     ULONG processed = 0u;
 
     if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        InterlockedCompareExchange(
+            &Adapter->FenceDependencyPendingCount, 0, 0) <= 0 ||
+        AgxwSubmitPreemptAdmissionIsClosed(Adapter) ||
         !AgxwSubmitDrainGateAcquire(Adapter))
         return 0u;
     (void)InterlockedIncrement(&Adapter->FenceDependencyPumpCount);
@@ -5863,7 +5879,7 @@ ULONG AgxwSubmitFenceDependencyPump(PAGXW_ADAPTER Adapter)
 
         if (!AgxwSubmitPreemptAdmissionAcquire(
                 Adapter, &admission_epoch)) {
-            AgxwSubmitPreemptAdmissionRelease(Adapter);
+            AgxwSubmitPreemptAdmissionReleaseNoWake(Adapter);
             break;
         }
         KeAcquireSpinLock(&Adapter->FenceDependencyLock, &old_irql);
@@ -7395,7 +7411,7 @@ NTSTATUS AgxwSubmitCommandVirtual(
                 &adapter->PreemptTransactionInvariantFailures);
             status = STATUS_INVALID_PARAMETER;
         }
-        AgxwSubmitPreemptAdmissionRelease(adapter);
+        AgxwSubmitPreemptAdmissionReleaseNoWake(adapter);
         AgxwSubmitDrainGateRelease(adapter);
         return status;
     }

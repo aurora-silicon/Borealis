@@ -1240,10 +1240,25 @@ static void test_preempt_terminal_waits_for_exact_dpc_generation(void)
     check(agxw_preempt_transaction_requires_service(
               AGXW_PREEMPT_TRANSACTION_REPLAYING, true, 0u) &&
               agxw_preempt_transaction_requires_service(
-                  AGXW_PREEMPT_TRANSACTION_DRAINING, false, 1u) &&
+                  AGXW_PREEMPT_TRANSACTION_REPLAYING, false, 1u) &&
+              !agxw_preempt_transaction_requires_service(
+                  AGXW_PREEMPT_TRANSACTION_WAIT_DPC, true, 1u) &&
+              !agxw_preempt_transaction_requires_service(
+                  AGXW_PREEMPT_TRANSACTION_NEEDS_DPC, true, 1u) &&
               !agxw_preempt_transaction_requires_service(
                   AGXW_PREEMPT_TRANSACTION_DRAINING, false, 0u),
           "empty replay phase still schedules the PASSIVE reopen owner");
+    check(agxw_preempt_transaction_needs_timer(
+              AGXW_PREEMPT_TRANSACTION_DRAINING, true) &&
+              agxw_preempt_transaction_needs_timer(
+                  AGXW_PREEMPT_TRANSACTION_REPLAYING, true) &&
+              !agxw_preempt_transaction_needs_timer(
+                  AGXW_PREEMPT_TRANSACTION_NEEDS_DPC, true) &&
+              !agxw_preempt_transaction_needs_timer(
+                  AGXW_PREEMPT_TRANSACTION_WAIT_DPC, true) &&
+              !agxw_preempt_transaction_needs_timer(
+                  AGXW_PREEMPT_TRANSACTION_DRAINING, false),
+          "exact DPC wake suppresses preempt timer polling");
     check(agxw_submit_resubmission_requires_execution(
               false, false, true) &&
               !agxw_submit_resubmission_requires_execution(

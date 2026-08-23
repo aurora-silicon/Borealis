@@ -12231,7 +12231,7 @@ typedef struct _AGXW_DIAG_SAMPLE_MDL {
 
 /* Full-surface content scan.  Walks every retained scanout page in windows,
  * full byte-OR, no stride and no sampling.  PASSIVE only. */
-static VOID AgxwDiagScanoutFullScan(
+VOID AgxwDiagScanoutFullScan(
     PAGXW_ADAPTER Adapter, struct agxw_paging_diagnostics *Diagnostics,
     LONG Cached, AGXW_DIAG_SAMPLE_MDL *Scratch)
 {
@@ -12373,17 +12373,8 @@ _Use_decl_annotations_
 VOID AgxwFillAdoptionDiagnostics(
     PAGXW_ADAPTER Adapter, struct agxw_paging_diagnostics *Diagnostics)
 {
-    uint64_t sample[AGXW_DIAG_SCANOUT_SAMPLE_MAX];
-    AGXW_DIAG_SAMPLE_MDL mdl_storage;
-    PPFN_NUMBER pfns;
-    PVOID mapping;
-    LONG count;
-    LONG cached;
     LONG adopted;
     LONG generation;
-    LONG index;
-    uint32_t byte_or = 0u;
-    uint32_t nonzero_pages = 0u;
 
     if (Adapter == NULL || Diagnostics == NULL)
         return;
@@ -12417,100 +12408,32 @@ VOID AgxwFillAdoptionDiagnostics(
     Diagnostics->adopt_cdd_touch_count =
         (uint32_t)InterlockedCompareExchange(
             &Adapter->AdoptCddTouchCount, 0, 0);
-    Diagnostics->scanout_sample_status = (int32_t)STATUS_NOT_FOUND;
+    /* QueryAdapterInfo is a metadata path. It must not map or byte-scan the
+     * live primary: that used to read about 24.8 MB per query while holding
+     * DeviceLock and remapped noncached scanout PFNs as write-combined. Apart
+     * from stalling submit/completion, that conflicting ARM64 alias was not a
+     * safe observation. Preserve the cheap latched identity and make the
+     * removed content capture explicit in its status. */
+    Diagnostics->scanout_sample_status = (int32_t)STATUS_NOT_SUPPORTED;
     Diagnostics->scanout_sample_pages = 0u;
     Diagnostics->scanout_sample_nonzero_pages = 0u;
     Diagnostics->scanout_sample_byte_or = 0u;
-    Diagnostics->scanout_sample_adopted = 0u;
-    Diagnostics->scanout_sample_generation = 0u;
-
-    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
-        Diagnostics->scanout_sample_status =
-            (int32_t)STATUS_INVALID_DEVICE_STATE;
-        return;
-    }
-    AgxwMemoryLock(Adapter);
-    count = InterlockedCompareExchange(
-        &Adapter->DiagScanoutSampleCount, 0, 0);
-    cached = InterlockedCompareExchange(
-        &Adapter->DiagScanoutSampleCached, 0, 0);
     adopted = InterlockedCompareExchange(
         &Adapter->DiagScanoutSampleAdopted, 0, 0);
     generation = InterlockedCompareExchange(
         &Adapter->DiagScanoutSampleGeneration, 0, 0);
-    if (count > 0 && count <= (LONG)AGXW_DIAG_SCANOUT_SAMPLE_MAX) {
-        RtlCopyMemory(sample, (const VOID *)Adapter->DiagScanoutSamplePhysical,
-                      (SIZE_T)count * sizeof(sample[0]));
-    }
-    AgxwMemoryUnlock(Adapter);
-
     Diagnostics->scanout_sample_adopted = adopted != 0 ? 1u : 0u;
     Diagnostics->scanout_sample_generation = (uint32_t)generation;
-    if (count <= 0 || count > (LONG)AGXW_DIAG_SCANOUT_SAMPLE_MAX) {
-        return; /* nothing referenced for display yet: NOT_FOUND stands */
-    }
-    for (index = 0; index < count; index++) {
-        if (sample[index] == 0u ||
-            sample[index] >= AGXW_PHYSICAL_ADDRESS_LIMIT ||
-            (sample[index] & (NTASI_AGX_BO_UAT_PAGE_SIZE - 1u)) != 0u) {
-            Diagnostics->scanout_sample_status =
-                (int32_t)STATUS_INVALID_ADDRESS;
-            return;
-        }
-    }
-    RtlZeroMemory(&mdl_storage, sizeof(mdl_storage));
-    MmInitializeMdl(&mdl_storage.Mdl, NULL,
-                    (SIZE_T)count * NTASI_AGX_BO_UAT_PAGE_SIZE);
-    mdl_storage.Mdl.MdlFlags |= MDL_PAGES_LOCKED;
-    pfns = MmGetMdlPfnArray(&mdl_storage.Mdl);
-    /* Each latched reference is a 16 KiB UAT page; describe all four of its
-     * native 4 KiB frames so the OR below sees the whole page.  Reading only
-     * the first frame samples a quarter of every page it claims to cover. */
-    for (index = 0; index < count; index++) {
-        SIZE_T sub;
-
-        for (sub = 0u; sub < AGXW_DIAG_SCANOUT_SUBPAGES; sub++) {
-            pfns[(SIZE_T)index * AGXW_DIAG_SCANOUT_SUBPAGES + sub] =
-                (PFN_NUMBER)((sample[index] >> PAGE_SHIFT) + sub);
-        }
-    }
-    mapping = MmMapLockedPagesSpecifyCache(
-        &mdl_storage.Mdl, KernelMode,
-        cached != 0 ? MmCached : MmWriteCombined, NULL, FALSE,
-        NormalPagePriority | MdlMappingNoExecute | MdlMappingNoWrite);
-    if (mapping == NULL) {
-        Diagnostics->scanout_sample_status =
-            (int32_t)STATUS_INSUFFICIENT_RESOURCES;
-        return;
-    }
-    for (index = 0; index < count; index++) {
-        const UCHAR *page = (const UCHAR *)mapping +
-                            (SIZE_T)index * NTASI_AGX_BO_UAT_PAGE_SIZE;
-        uint32_t page_or = 0u;
-        SIZE_T offset;
-
-        /* Full byte-OR, never a stride.  A 256-byte stride over a buffer a
-         * full OR reported as 0xff / 2150-of-4096 non-zero read back a flat
-         * 0x00, because compositor content is sparse WITHIN a page.  Any
-         * sampling shortcut here manufactures a false "black". */
-        for (offset = 0u; offset < NTASI_AGX_BO_UAT_PAGE_SIZE; offset++) {
-            page_or |= page[offset];
-        }
-        byte_or |= page_or;
-        if (page_or != 0u)
-            nonzero_pages++;
-    }
-    MmUnmapLockedPages(mapping, &mdl_storage.Mdl);
-    Diagnostics->scanout_sample_status = (int32_t)STATUS_SUCCESS;
-    Diagnostics->scanout_sample_pages = (uint32_t)count;
-    Diagnostics->scanout_sample_nonzero_pages = nonzero_pages;
-    Diagnostics->scanout_sample_byte_or = byte_or;
-
-    /* Now the measurement that actually settles the question: OR the ENTIRE
-     * primary, in AGXW_DIAG_SCANOUT_SAMPLE_MAX-page windows, from the full
-     * retained page list.  Sampling cannot answer this -- content is sparse,
-     * so any subset that reads zero is consistent with both a black primary
-     * and a live desktop. */
-    AgxwDiagScanoutFullScan(Adapter, Diagnostics, cached, &mdl_storage);
+    Diagnostics->scanout_first_nonzero_page = 0u;
+    Diagnostics->scanout_last_nonzero_page = 0u;
+    Diagnostics->scanout_longest_run_pages = 0u;
+    Diagnostics->scanout_accum_byte_or = 0u;
+    Diagnostics->scanout_accum_nonzero_pages = 0u;
+    Diagnostics->scanout_accum_pages = 0u;
+    Diagnostics->scanout_accum_generations = 0u;
+    Diagnostics->scanout_base_low = 0u;
+    Diagnostics->scanout_base_high = 0u;
+    Diagnostics->scanout_base_pages = 0u;
+    Diagnostics->scanout_base_contiguous = 0u;
 }
 #endif /* AGXW_ENABLE_SCANOUT_ADOPTION */

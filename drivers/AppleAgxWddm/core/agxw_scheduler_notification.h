@@ -116,9 +116,8 @@ static inline bool agxw_preempt_dpc_bind_allowed(
 static inline bool agxw_preempt_transaction_requires_service(
     uint32_t state, bool admission_closed, uint32_t held_count)
 {
-    return held_count != 0u ||
-           (state == AGXW_PREEMPT_TRANSACTION_REPLAYING &&
-            admission_closed);
+    return state == AGXW_PREEMPT_TRANSACTION_REPLAYING &&
+           (admission_closed || held_count != 0u);
 }
 
 static inline bool agxw_preempt_transaction_can_retire(
@@ -128,6 +127,17 @@ static inline bool agxw_preempt_transaction_can_retire(
     return state == AGXW_PREEMPT_TRANSACTION_WAIT_DPC &&
            agxw_scheduler_dpc_generation_reached(
                acknowledged_generation, target_generation);
+}
+
+/* NEEDS_DPC is synchronously followed by the exact queue request and
+ * WAIT_DPC is woken by that callback's acknowledgement. Polling either state
+ * creates redundant PASSIVE workers without adding a recovery path:
+ * DxgkCbQueueDpc(FALSE) already arms the scheduler retry timer. */
+static inline bool agxw_preempt_transaction_needs_timer(
+    uint32_t state, bool pending)
+{
+    return pending && state != AGXW_PREEMPT_TRANSACTION_NEEDS_DPC &&
+           state != AGXW_PREEMPT_TRANSACTION_WAIT_DPC;
 }
 
 static inline uint32_t agxw_preempt_diagnostic_state(
