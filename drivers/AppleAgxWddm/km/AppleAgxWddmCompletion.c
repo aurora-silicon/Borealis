@@ -856,6 +856,10 @@ BOOLEAN AgxwCompletionKickSchedulerWorker(PAGXW_ADAPTER Adapter)
 _Use_decl_annotations_
 VOID AgxwCompletionWakePreemptDpcAck(PAGXW_ADAPTER Adapter)
 {
+    LONG fence_id;
+    LONG boundary_epoch;
+    LONG64 now;
+
     if (Adapter == NULL || !agxw_preempt_transaction_can_retire(
             (uint32_t)InterlockedCompareExchange(
                 &Adapter->PreemptTransactionState, 0, 0),
@@ -864,6 +868,19 @@ VOID AgxwCompletionWakePreemptDpcAck(PAGXW_ADAPTER Adapter)
             (uint32_t)InterlockedCompareExchange(
                 &Adapter->PreemptTransactionDpcTarget, 0, 0)))
         return;
+    fence_id = InterlockedCompareExchange(
+        &Adapter->PreemptTransactionFence, 0, 0);
+    boundary_epoch = InterlockedCompareExchange(
+        &Adapter->PreemptTransactionEpoch, 0, 0);
+    if (AgxwDiagnosticsCountersEnabled(Adapter) &&
+        InterlockedCompareExchange(
+            &Adapter->PreemptTimingLastFence, 0, 0) == fence_id &&
+        InterlockedCompareExchange(
+            &Adapter->PreemptTimingLastEpoch, 0, 0) == boundary_epoch) {
+        now = KeQueryPerformanceCounter(NULL).QuadPart;
+        (void)InterlockedExchange64(
+            &Adapter->PreemptTimingDpcAckQpc, now);
+    }
     (void)AgxwCompletionKickSchedulerWorker(Adapter);
 }
 
@@ -1913,6 +1930,11 @@ static NTSTATUS AgxwCompletionDispatchOutcomesOwned(PAGXW_ADAPTER Adapter)
                 /* Keep both outcome and token-owned backing for a later
                  * DPC/work-item retry. */
                 return STATUS_RETRY;
+            }
+            if (AgxwDiagnosticsCountersEnabled(Adapter)) {
+                (void)InterlockedExchange64(
+                    &Adapter->LastGpuCompletionQpc,
+                    KeQueryPerformanceCounter(NULL).QuadPart);
             }
 
             /* The scheduler accepted this exact terminal.  Persist that
@@ -3011,7 +3033,7 @@ BOOLEAN AgxwCompletionRetryLegacyNotification(PAGXW_ADAPTER Adapter)
 
 static BOOLEAN AgxwPreemptNotificationEnqueue(
     PAGXW_ADAPTER Adapter, UINT PreemptionFenceId, ULONG BoundaryEpoch,
-    BOOLEAN *DrainOwned)
+    LONG64 CommandQpc, BOOLEAN *DrainOwned)
 {
     KIRQL old_irql;
     BOOLEAN queued = FALSE;
@@ -3025,12 +3047,13 @@ static BOOLEAN AgxwPreemptNotificationEnqueue(
             &Adapter->MailboxQuiescing, 0, 0) == 0 &&
         Adapter->PreemptNotificationCount <
         AGXW_LEGACY_NOTIFICATION_CAPACITY) {
-        Adapter->PreemptNotifications[
-            Adapter->PreemptNotificationTail] = PreemptionFenceId;
-        Adapter->PreemptNotificationEpochs[
-            Adapter->PreemptNotificationTail] = BoundaryEpoch;
+        ULONG tail = Adapter->PreemptNotificationTail;
+
+        Adapter->PreemptNotifications[tail] = PreemptionFenceId;
+        Adapter->PreemptNotificationEpochs[tail] = BoundaryEpoch;
+        Adapter->PreemptNotificationCommandQpc[tail] = CommandQpc;
         Adapter->PreemptNotificationTail =
-            (Adapter->PreemptNotificationTail + 1u) %
+            (tail + 1u) %
             AGXW_LEGACY_NOTIFICATION_CAPACITY;
         Adapter->PreemptNotificationCount++;
         (void)InterlockedExchange(
@@ -3046,7 +3069,8 @@ static BOOLEAN AgxwPreemptNotificationEnqueue(
 }
 
 static BOOLEAN AgxwPreemptNotificationPeek(
-    PAGXW_ADAPTER Adapter, UINT *PreemptionFenceId, ULONG *BoundaryEpoch)
+    PAGXW_ADAPTER Adapter, UINT *PreemptionFenceId, ULONG *BoundaryEpoch,
+    LONG64 *CommandQpc)
 {
     KIRQL old_irql;
     BOOLEAN present = FALSE;
@@ -3060,6 +3084,10 @@ static BOOLEAN AgxwPreemptNotificationPeek(
             Adapter->PreemptNotificationHead];
         *BoundaryEpoch = Adapter->PreemptNotificationEpochs[
             Adapter->PreemptNotificationHead];
+        if (CommandQpc != NULL) {
+            *CommandQpc = Adapter->PreemptNotificationCommandQpc[
+                Adapter->PreemptNotificationHead];
+        }
         present = TRUE;
     }
     KeReleaseSpinLock(&Adapter->LegacySchedulerLock, old_irql);
@@ -3067,7 +3095,8 @@ static BOOLEAN AgxwPreemptNotificationPeek(
 }
 
 static BOOLEAN AgxwPreemptNotificationPopExact(
-    PAGXW_ADAPTER Adapter, UINT PreemptionFenceId, ULONG BoundaryEpoch)
+    PAGXW_ADAPTER Adapter, UINT PreemptionFenceId, ULONG BoundaryEpoch,
+    LONG64 *CommandQpc)
 {
     KIRQL old_irql;
     BOOLEAN popped = FALSE;
@@ -3084,6 +3113,12 @@ static BOOLEAN AgxwPreemptNotificationPopExact(
             Adapter->PreemptNotificationHead] = 0u;
         Adapter->PreemptNotificationEpochs[
             Adapter->PreemptNotificationHead] = 0u;
+        if (CommandQpc != NULL) {
+            *CommandQpc = Adapter->PreemptNotificationCommandQpc[
+                Adapter->PreemptNotificationHead];
+        }
+        Adapter->PreemptNotificationCommandQpc[
+            Adapter->PreemptNotificationHead] = 0;
         Adapter->PreemptNotificationHead =
             (Adapter->PreemptNotificationHead + 1u) %
             AGXW_LEGACY_NOTIFICATION_CAPACITY;
@@ -3110,6 +3145,71 @@ static NTSTATUS AgxwPreemptNotificationTry(
     data.DmaPreempted.NodeOrdinal = 0u;
     data.DmaPreempted.EngineOrdinal = 0u;
     return AgxwCompletionSynchronize(Adapter, &data);
+}
+
+static VOID AgxwPreemptTimingUpdateMax(
+    volatile LONG64 *Maximum, LONG64 Start, LONG64 End)
+{
+    LONG64 elapsed;
+    LONG64 observed;
+
+    if (Maximum == NULL || Start <= 0 || End < Start)
+        return;
+    elapsed = End - Start;
+    observed = InterlockedCompareExchange64(Maximum, 0, 0);
+    while (elapsed > observed) {
+        LONG64 prior = InterlockedCompareExchange64(
+            Maximum, elapsed, observed);
+
+        if (prior == observed)
+            return;
+        observed = prior;
+    }
+}
+
+static VOID AgxwPreemptTimingRecordNotify(
+    PAGXW_ADAPTER Adapter, UINT PreemptionFenceId, ULONG BoundaryEpoch,
+    LONG64 CommandQpc)
+{
+    LONG64 now;
+
+    if (!AgxwDiagnosticsCountersEnabled(Adapter) || CommandQpc <= 0)
+        return;
+    now = KeQueryPerformanceCounter(NULL).QuadPart;
+    if (InterlockedCompareExchange(
+            &Adapter->PreemptTimingLastFence, 0, 0) ==
+                (LONG)PreemptionFenceId &&
+        InterlockedCompareExchange(
+            &Adapter->PreemptTimingLastEpoch, 0, 0) ==
+                (LONG)BoundaryEpoch &&
+        InterlockedCompareExchange64(
+            &Adapter->PreemptTimingCommandQpc, 0, 0) == CommandQpc) {
+        (void)InterlockedExchange64(
+            &Adapter->PreemptTimingNotifyQpc, now);
+    }
+    AgxwPreemptTimingUpdateMax(
+        &Adapter->PreemptTimingMaxNotifyTicks, CommandQpc, now);
+}
+
+static VOID AgxwPreemptTimingRecordCommand(
+    PAGXW_ADAPTER Adapter, UINT PreemptionFenceId, ULONG BoundaryEpoch,
+    LONG64 CommandQpc)
+{
+    if (!AgxwDiagnosticsCountersEnabled(Adapter) || CommandQpc <= 0)
+        return;
+    (void)InterlockedExchange64(
+        &Adapter->PreemptTimingNotifyQpc, 0);
+    (void)InterlockedExchange64(
+        &Adapter->PreemptTimingDpcAckQpc, 0);
+    (void)InterlockedExchange64(
+        &Adapter->PreemptTimingRetireQpc, 0);
+    (void)InterlockedExchange64(
+        &Adapter->PreemptTimingCommandQpc, CommandQpc);
+    (void)InterlockedExchange(
+        &Adapter->PreemptTimingLastEpoch, (LONG)BoundaryEpoch);
+    KeMemoryBarrier();
+    (void)InterlockedExchange(
+        &Adapter->PreemptTimingLastFence, (LONG)PreemptionFenceId);
 }
 
 static BOOLEAN AgxwImmediateFenceQueueEmpty(PAGXW_ADAPTER Adapter)
@@ -3214,6 +3314,7 @@ static BOOLEAN AgxwCompletionRetryPreemptNotificationInternal(
 {
     UINT fence_id = 0u;
     ULONG boundary_epoch = 0u;
+    LONG64 command_qpc = 0;
     BOOLEAN pending = FALSE;
     ULONG published = 0u;
 
@@ -3235,7 +3336,7 @@ static BOOLEAN AgxwCompletionRetryPreemptNotificationInternal(
 
         if (transaction_state == AGXW_PREEMPT_TRANSACTION_REPLAYING) {
             if (AgxwPreemptNotificationPeek(
-                    Adapter, &fence_id, &boundary_epoch)) {
+                    Adapter, &fence_id, &boundary_epoch, NULL)) {
                 (void)InterlockedExchange(
                     &Adapter->PreemptTransactionState,
                     AGXW_PREEMPT_TRANSACTION_DRAINING);
@@ -3259,13 +3360,30 @@ static BOOLEAN AgxwCompletionRetryPreemptNotificationInternal(
                 break;
             }
             if (!AgxwPreemptNotificationPopExact(
-                    Adapter, fence_id, boundary_epoch)) {
+                    Adapter, fence_id, boundary_epoch, &command_qpc)) {
                 (void)InterlockedIncrement(
                     &Adapter->PreemptTransactionInvariantFailures);
                 (void)InterlockedExchange(
                     &Adapter->CompletionPoisoned, 1);
                 pending = TRUE;
                 break;
+            }
+            if (AgxwDiagnosticsCountersEnabled(Adapter) &&
+                command_qpc > 0) {
+                LONG64 now = KeQueryPerformanceCounter(NULL).QuadPart;
+
+                if (InterlockedCompareExchange(
+                        &Adapter->PreemptTimingLastFence, 0, 0) ==
+                            (LONG)fence_id &&
+                    InterlockedCompareExchange(
+                        &Adapter->PreemptTimingLastEpoch, 0, 0) ==
+                            (LONG)boundary_epoch) {
+                    (void)InterlockedExchange64(
+                        &Adapter->PreemptTimingRetireQpc, now);
+                }
+                AgxwPreemptTimingUpdateMax(
+                    &Adapter->PreemptTimingMaxRetireTicks,
+                    command_qpc, now);
             }
             (void)InterlockedIncrement(
                 &Adapter->PreemptDeferredSuccesses);
@@ -3276,7 +3394,7 @@ static BOOLEAN AgxwCompletionRetryPreemptNotificationInternal(
             (void)InterlockedExchange(
                 &Adapter->PreemptTransactionBoundaryReady, 0);
             if (AgxwPreemptNotificationPeek(
-                    Adapter, &fence_id, &boundary_epoch)) {
+                    Adapter, &fence_id, &boundary_epoch, NULL)) {
                 (void)InterlockedExchange(
                     &Adapter->PreemptTransactionState,
                     AGXW_PREEMPT_TRANSACTION_DRAINING);
@@ -3298,7 +3416,7 @@ static BOOLEAN AgxwCompletionRetryPreemptNotificationInternal(
             break;
         }
         if (!AgxwPreemptNotificationPeek(
-                Adapter, &fence_id, &boundary_epoch))
+                Adapter, &fence_id, &boundary_epoch, &command_qpc))
             break;
         if ((UINT)InterlockedCompareExchange(
                 &Adapter->PreemptTransactionFence, 0, 0) != fence_id ||
@@ -3344,6 +3462,8 @@ static BOOLEAN AgxwCompletionRetryPreemptNotificationInternal(
                 break;
             }
         }
+        AgxwPreemptTimingRecordNotify(
+            Adapter, fence_id, boundary_epoch, command_qpc);
         (void)InterlockedExchange(
             &Adapter->PreemptTransactionState,
             AGXW_PREEMPT_TRANSACTION_NEEDS_DPC);
@@ -3561,6 +3681,7 @@ NTSTATUS AgxwPreemptCommand(
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
     UINT fence_id;
     ULONG boundary_epoch;
+    LONG64 command_qpc;
     BOOLEAN drain_owned = FALSE;
 
     /* Any error return is VIDEO_SCHEDULER_INTERNAL_ERROR. AGX does not expose
@@ -3596,9 +3717,14 @@ NTSTATUS AgxwPreemptCommand(
      * the dependency pump acquire references in the same rundown word, so the
      * PASSIVE owner can distinguish work admitted before this request from
      * callbacks that must wait behind its PREEMPTED DPC. */
+    command_qpc = AgxwDiagnosticsCountersEnabled(adapter) ?
+        KeQueryPerformanceCounter(NULL).QuadPart : 0;
     boundary_epoch = AgxwSubmitPreemptAdmissionClose(adapter);
+    AgxwPreemptTimingRecordCommand(
+        adapter, fence_id, boundary_epoch, command_qpc);
     if (!AgxwPreemptNotificationEnqueue(
-            adapter, fence_id, boundary_epoch, &drain_owned)) {
+            adapter, fence_id, boundary_epoch, command_qpc,
+            &drain_owned)) {
         /* Returning an error here is VIDEO_SCHEDULER_INTERNAL_ERROR, so this
          * must answer SUCCESS -- but the preemption is then never reported and
          * dxgkrnl waits the full TDR timeout for a DMA_PREEMPTED that cannot

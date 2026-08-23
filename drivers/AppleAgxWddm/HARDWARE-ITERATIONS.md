@@ -2721,3 +2721,62 @@ inside the A407 completion and no longer passes the phase counter.
   `0F9787658A65C01539F6396B7985D980C1D3E4F9BEF1F8276C1DB432A565B772`;
   DXVK DXGI
   `5C7E275C96C2EC23EC2178FAB14FA5D6B6230C01824259E649922B25E61858D5`.
+
+## 0.1.813 -- preemption timing disproves a late terminal
+
+- Date: 2026-08-23.
+- Target: J414s, native 120 Hz, diagnostics level 2, ABI v129/12608. The
+  signed package was installed as the sole ranked `oem348.inf`, version
+  `0.1.813.0`, by disabling the live node for deployment and enabling it for
+  the next boot. Windows completed a one-shot shutdown, followed by a physical
+  VDM reset and cold `internal-storage --gpu-initdata` boot. The hardware gate
+  ended at the reproduced freeze within two minutes.
+- The driver now timestamps the latest exact preemption fence and epoch at
+  `DxgkDdiPreemptCommand`, synchronized `DMA_PREEMPTED` notification, bound
+  scheduler-DPC acknowledgement, and FIFO retirement. It also timestamps the
+  latest accepted GPU completion and `ResetFromTimeout` entry. Each FIFO entry
+  retains its own command QPC, preventing an older terminal from being
+  attributed to a newer command. Normal and ASan/UBSan host suites, strict
+  ARM64 `/O2 /W4 /WX`, packed-store code generation, queue/TDR/linked-stack,
+  catalog, signature, and package gates passed.
+- Hardware result: negative stability, positive root-cause exclusion. The
+  desktop first stopped updating hover feedback while the independent DCP
+  hardware cursor remained smooth; less than one second later the cursor also
+  froze when timeout recovery stopped and poisoned the complete adapter. All
+  194 accepted GPU submissions completed, scheduler fence 241 was reported,
+  all seven preemption transactions retired, the timeout fence census was
+  empty, and scheduler-DPC generations matched `18917/18917`.
+- Late preemption is disproven. The last preemption command/notify/DPC/retire
+  QPCs were `665082529/665108052/665108301/665108775` at 24 MHz: 1.063 ms to
+  notify, 1.074 ms to the acknowledged DPC, and 1.094 ms to exact retirement.
+  The maximum observed command-to-notify and command-to-retire latencies were
+  1.396 ms and 1.432 ms. `ResetFromTimeout` entered 100.051 seconds after that
+  transaction, not at its deadline.
+- The reset instead entered only 2,107,539 ticks, or 87.814 ms, after the last
+  valid GPU completion notification. No `PreemptCommand`, `QueryEngineStatus`,
+  GPU fault, completion owner, accepted submission, publication owner, legacy
+  terminal, or scheduler-DPC generation remained at the reset boundary. The
+  extra 12 `DxgkCbNotifyDpc` calls exactly equal the generation-loop reruns and
+  local dxgkrnl contract analysis found no one-call restriction.
+- DWM again logged `D3DERR_DEVICELOST` from Honeykrisp allocation/mapping after
+  the reset, then terminated in `udwm.dll` with
+  `STATUS_FATAL_MEMORY_EXHAUSTION`; KMD allocation failure remained zero and
+  the backing pools had headroom. This remains a downstream device-loss
+  symptom rather than physical or KMD memory exhaustion.
+- Verdict: keep the v129 evidence and reject late AGX preemption as this hang's
+  root cause. The next capture must record dxgkrnl GPU/desktop-composition ETW
+  plus the exact scheduler submission and notification identities to identify
+  which OS-owned packet or progress object caused a reset despite the empty
+  KMD ledger.
+- Preserved evidence: `build/gputriage/registry-813-hang/` and
+  `build/gputriage/logs-20260823-042211/`.
+- Package SHA-256: KMD
+  `83A76746A9842989682949070548B21AD0921BFC6419CFD030F9B2D995199F74`;
+  Honeykrisp
+  `FFEC7C598D0E283DCBAC8DDD01A0AAE77A9B491A61952BAB03FCF35070DE3056`;
+  Triton
+  `4C4B04ABE8394011314F701FCDD14442051E15A6924C965A7277E2AE4EC4A33F`;
+  DXVK D3D11
+  `D47C160D38A7FA531221DFC3815CBCD6562571B5CFA8DBDA115ABC70973BC5E3`;
+  DXVK DXGI
+  `6A0366D59DC3AE9937930367B6DDB9F6598C30B2B93DFF2ECA8DB871295E439A`.

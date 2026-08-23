@@ -3402,6 +3402,36 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
         diagnostics.auxiliary_rx_last_failure_wptr =
             (uint32_t)InterlockedCompareExchange(
                 &Adapter->AuxiliaryRxLastFailureWptr, 0, 0);
+        diagnostics.preempt_timing_last_fence =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->PreemptTimingLastFence, 0, 0);
+        diagnostics.preempt_timing_last_epoch =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->PreemptTimingLastEpoch, 0, 0);
+        diagnostics.preempt_timing_command_qpc =
+            (uint64_t)InterlockedCompareExchange64(
+                &Adapter->PreemptTimingCommandQpc, 0, 0);
+        diagnostics.preempt_timing_notify_qpc =
+            (uint64_t)InterlockedCompareExchange64(
+                &Adapter->PreemptTimingNotifyQpc, 0, 0);
+        diagnostics.preempt_timing_dpc_ack_qpc =
+            (uint64_t)InterlockedCompareExchange64(
+                &Adapter->PreemptTimingDpcAckQpc, 0, 0);
+        diagnostics.preempt_timing_retire_qpc =
+            (uint64_t)InterlockedCompareExchange64(
+                &Adapter->PreemptTimingRetireQpc, 0, 0);
+        diagnostics.preempt_timing_max_notify_ticks =
+            (uint64_t)InterlockedCompareExchange64(
+                &Adapter->PreemptTimingMaxNotifyTicks, 0, 0);
+        diagnostics.preempt_timing_max_retire_ticks =
+            (uint64_t)InterlockedCompareExchange64(
+                &Adapter->PreemptTimingMaxRetireTicks, 0, 0);
+        diagnostics.tdr_reset_entry_qpc =
+            (uint64_t)InterlockedCompareExchange64(
+                &Adapter->TdrResetEntryQpc, 0, 0);
+        diagnostics.last_gpu_completion_qpc =
+            (uint64_t)InterlockedCompareExchange64(
+                &Adapter->LastGpuCompletionQpc, 0, 0);
         /* v52: exact AGBP bitmap census and last CreateAllocation failure. */
         AgxwFillMemoryDiagnostics(Adapter, diagnosticsOutput);
         /* v51: adoption counters + the on-demand read of the latched

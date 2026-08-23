@@ -2521,6 +2521,76 @@ paging_diagnostics:
                    diagnostics.auxiliary_rx_last_failure_rptr,
                    diagnostics.auxiliary_rx_last_failure_wptr);
         }
+        if (diagnostics.version >= 129u) {
+            uint64_t notify_ticks = 0u;
+            uint64_t dpc_ticks = 0u;
+            uint64_t retire_ticks = 0u;
+            uint64_t reset_after_command_ticks = 0u;
+            uint64_t reset_after_retire_ticks = 0u;
+            uint64_t reset_after_gpu_ticks = 0u;
+
+            if (diagnostics.preempt_timing_command_qpc != 0u &&
+                diagnostics.preempt_timing_notify_qpc >=
+                diagnostics.preempt_timing_command_qpc) {
+                notify_ticks = diagnostics.preempt_timing_notify_qpc -
+                               diagnostics.preempt_timing_command_qpc;
+            }
+            if (diagnostics.preempt_timing_command_qpc != 0u &&
+                diagnostics.preempt_timing_dpc_ack_qpc >=
+                diagnostics.preempt_timing_command_qpc) {
+                dpc_ticks = diagnostics.preempt_timing_dpc_ack_qpc -
+                            diagnostics.preempt_timing_command_qpc;
+            }
+            if (diagnostics.preempt_timing_command_qpc != 0u &&
+                diagnostics.preempt_timing_retire_qpc >=
+                diagnostics.preempt_timing_command_qpc) {
+                retire_ticks = diagnostics.preempt_timing_retire_qpc -
+                               diagnostics.preempt_timing_command_qpc;
+            }
+            if (diagnostics.preempt_timing_command_qpc != 0u &&
+                diagnostics.tdr_reset_entry_qpc >=
+                diagnostics.preempt_timing_command_qpc) {
+                reset_after_command_ticks = diagnostics.tdr_reset_entry_qpc -
+                    diagnostics.preempt_timing_command_qpc;
+            }
+            if (diagnostics.preempt_timing_retire_qpc != 0u &&
+                diagnostics.tdr_reset_entry_qpc >=
+                diagnostics.preempt_timing_retire_qpc) {
+                reset_after_retire_ticks = diagnostics.tdr_reset_entry_qpc -
+                    diagnostics.preempt_timing_retire_qpc;
+            }
+            if (diagnostics.last_gpu_completion_qpc != 0u &&
+                diagnostics.tdr_reset_entry_qpc >=
+                diagnostics.last_gpu_completion_qpc) {
+                reset_after_gpu_ticks = diagnostics.tdr_reset_entry_qpc -
+                    diagnostics.last_gpu_completion_qpc;
+            }
+            printf("PREEMPT_TIMING fence=%" PRIu32
+                   " epoch=%" PRIu32
+                   " qpc=%" PRIu64 "/%" PRIu64 "/%" PRIu64
+                   "/%" PRIu64
+                   " latency=%" PRIu64 "/%" PRIu64 "/%" PRIu64
+                   " max=%" PRIu64 "/%" PRIu64 " ticks\n",
+                   diagnostics.preempt_timing_last_fence,
+                   diagnostics.preempt_timing_last_epoch,
+                   diagnostics.preempt_timing_command_qpc,
+                   diagnostics.preempt_timing_notify_qpc,
+                   diagnostics.preempt_timing_dpc_ack_qpc,
+                   diagnostics.preempt_timing_retire_qpc,
+                   notify_ticks, dpc_ticks, retire_ticks,
+                   diagnostics.preempt_timing_max_notify_ticks,
+                   diagnostics.preempt_timing_max_retire_ticks);
+            printf("TDR_TIMING reset_qpc=%" PRIu64
+                   " last_gpu_qpc=%" PRIu64
+                   " after_command=%" PRIu64
+                   " after_retire=%" PRIu64
+                   " after_gpu=%" PRIu64 " ticks\n",
+                   diagnostics.tdr_reset_entry_qpc,
+                   diagnostics.last_gpu_completion_qpc,
+                   reset_after_command_ticks,
+                   reset_after_retire_ticks,
+                   reset_after_gpu_ticks);
+        }
         printf("CREATE_ALLOC_ENTRY_REASON 0x%02" PRIx32
                " (1=null_args 2=stopping 4=not_started 8=no_hardware"
                " 16=no_firmware 32=no_uat 64=no_pool 128=bad_flags)\n",

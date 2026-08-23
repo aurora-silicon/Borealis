@@ -3404,6 +3404,22 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG AuxiliaryRxLastFailureRptr;
     volatile LONG AuxiliaryRxLastFailureWptr;
 
+    /* v129: each preempt FIFO entry owns its command timestamp until the exact
+     * fence/epoch head is retired. The scalar latches expose the last complete
+     * transaction and the reset boundary without affecting scheduling. */
+    volatile LONG64 PreemptNotificationCommandQpc[
+        AGXW_LEGACY_NOTIFICATION_CAPACITY];
+    volatile LONG PreemptTimingLastFence;
+    volatile LONG PreemptTimingLastEpoch;
+    volatile LONG64 PreemptTimingCommandQpc;
+    volatile LONG64 PreemptTimingNotifyQpc;
+    volatile LONG64 PreemptTimingDpcAckQpc;
+    volatile LONG64 PreemptTimingRetireQpc;
+    volatile LONG64 PreemptTimingMaxNotifyTicks;
+    volatile LONG64 PreemptTimingMaxRetireTicks;
+    volatile LONG64 TdrResetEntryQpc;
+    volatile LONG64 LastGpuCompletionQpc;
+
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Take the firmware down and record where. Use INSTEAD OF assigning
@@ -3611,8 +3627,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x59590 for the v125 submit substage counters and direct-page table;
  * -> 0x595f8 for the v126 VM read-snapshot reuse counters;
  * -> 0x59618 for the v127 allocation CPU-cache-class census;
- * -> 0x596f0 for the v128 auxiliary RX geometry and census. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x596f0u,
+ * -> 0x596f0 for the v128 auxiliary RX geometry and census;
+ * -> 0x59f38 for the v129 preemption timeline. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x59f38u,
                "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     (FIELD_OFFSET(AGXW_ADAPTER, PreemptAdmissionRundown) & 7u) == 0u,

@@ -153,7 +153,7 @@ _Static_assert(sizeof(struct agxw_adapter_identity) == 48, "sizeof adapter_ident
  * public paging failure actionable without logging or registry I/O from the
  * paging callback. */
 #define AGXW_PAGING_DIAGNOSTICS_MAGIC   0x44504741u /* 'AGPD' */
-#define AGXW_PAGING_DIAGNOSTICS_VERSION 128u
+#define AGXW_PAGING_DIAGNOSTICS_VERSION 129u
 
 /* v96: small crash-resilient event rings for the first desktop frames.  A
  * compositor can fill several full-screen buffers before its first flip is
@@ -2703,6 +2703,21 @@ struct agxw_paging_diagnostics {
     uint32_t auxiliary_rx_last_failure_rptr;
     uint32_t auxiliary_rx_last_failure_wptr;
     uint32_t reserved_v128;
+
+    /* v129: end-to-end timing for the most recently requested preemption.
+     * The command timestamp is retained beside its FIFO entry, and later
+     * stages update the scalar timeline only when its fence/epoch still match.
+     * submit_perf_qpc_frequency converts every interval. */
+    uint32_t preempt_timing_last_fence;
+    uint32_t preempt_timing_last_epoch;
+    uint64_t preempt_timing_command_qpc;
+    uint64_t preempt_timing_notify_qpc;
+    uint64_t preempt_timing_dpc_ack_qpc;
+    uint64_t preempt_timing_retire_qpc;
+    uint64_t preempt_timing_max_notify_ticks;
+    uint64_t preempt_timing_max_retire_ticks;
+    uint64_t tdr_reset_entry_qpc;
+    uint64_t last_gpu_completion_qpc;
 };
 
 /* Why AgxwCreateAllocation refused at stage AGXW_CREATE_ALLOCATION_FAILURE_ENTRY
@@ -2724,7 +2739,7 @@ struct agxw_paging_diagnostics {
 #define AGXW_SUBMIT_WALK_SITE_RETAIN_WRITE   2u
 #define AGXW_SUBMIT_WALK_SITE_RETAIN_READ    3u
 
-_Static_assert(sizeof(struct agxw_paging_diagnostics) == 12536,
+_Static_assert(sizeof(struct agxw_paging_diagnostics) == 12608,
                "sizeof paging_diagnostics");
 
 /* Why an AGXW_ALLOC_ADOPT_EXISTING CreateAllocation was refused (v51

@@ -4150,6 +4150,11 @@ static NTSTATUS AgxwResetFromTimeout(const HANDLE hAdapter)
          * distinct stage plus PENDING status makes a crash inside recovery
          * distinguishable from both the previous boot's record and a helper
          * that returned normally to the final persistence point below. */
+        if (AgxwDiagnosticsCountersEnabled(adapter)) {
+            (void)InterlockedExchange64(
+                &adapter->TdrResetEntryQpc,
+                KeQueryPerformanceCounter(NULL).QuadPart);
+        }
         (void)InterlockedExchange(
             &adapter->TdrInPlaceRecoveryStage,
             AGXW_TDR_RECOVERY_STAGE_RESET_ENTRY);
