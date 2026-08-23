@@ -15,69 +15,7 @@
 #define AGXW_USER_UAT_STATE_TAG 'SUWA'
 #define AGXW_USER_UAT_JOURNAL_TAG 'JUWA'
 #define AGXW_USER_UAT_WC_CERTIFICATE_TAG 'CUWA'
-#define AGXW_USER_UAT_WC_CERTIFICATE_WAYS 8u
-
-typedef struct _AGXW_WC_BINDING_CERTIFICATE {
-    /* This authenticates mapping/cache topology, never buffer contents.
-     * Raw-map CPU stores deliberately do not invalidate it; every consuming
-     * submit still joins those stores and executes the local WC publication
-     * barrier before firmware can observe the certified pages. */
-    PAGXW_ADAPTER Adapter;
-    struct agxw_wc_binding_certificate_key Key;
-    uint64_t BackingSignatureA;
-    uint64_t BackingSignatureB;
-    SIZE_T AllocationBytes;
-    SIZE_T CensusOffset;
-    uint64_t LastUsedSerial;
-    uint32_t RangeCount;
-    uint32_t CertifiedRangeCount;
-    struct agxw_submit_read_range Ranges[1];
-} AGXW_WC_BINDING_CERTIFICATE, *PAGXW_WC_BINDING_CERTIFICATE;
-
-static struct agxw_wc_binding_certificate_census *
-AgxwUserUatWcCertificateCensus(PAGXW_WC_BINDING_CERTIFICATE Certificate)
-{
-    if (Certificate == NULL || Certificate->CensusOffset == 0u ||
-        Certificate->CensusOffset >= Certificate->AllocationBytes)
-        return NULL;
-    return (struct agxw_wc_binding_certificate_census *)(
-        (UCHAR *)Certificate + Certificate->CensusOffset);
-}
-
-static BOOLEAN AgxwUserUatWcCertificateLayoutValid(
-    PAGXW_WC_BINDING_CERTIFICATE Certificate,
-    PAGXW_ADAPTER Adapter)
-{
-    const SIZE_T base =
-        FIELD_OFFSET(AGXW_WC_BINDING_CERTIFICATE, Ranges);
-    SIZE_T census_offset;
-    SIZE_T allocation_bytes;
-
-    if (Certificate == NULL || Certificate->Adapter != Adapter ||
-        Certificate->RangeCount == 0u ||
-        Certificate->RangeCount > AGXW_MAX_READ_RANGES_PER_SUBMIT ||
-        Certificate->CertifiedRangeCount > Certificate->RangeCount)
-        return FALSE;
-    census_offset = base +
-        (SIZE_T)Certificate->RangeCount * sizeof(Certificate->Ranges[0]);
-    allocation_bytes = census_offset +
-        (SIZE_T)Certificate->RangeCount *
-            sizeof(struct agxw_wc_binding_certificate_census);
-    return Certificate->CensusOffset == census_offset &&
-           Certificate->AllocationBytes == allocation_bytes &&
-           AgxwUserUatWcCertificateCensus(Certificate) != NULL;
-}
-
-static VOID AgxwUserUatFreeWcCertificate(
-    PAGXW_WC_BINDING_CERTIFICATE Certificate)
-{
-    if (Certificate == NULL)
-        return;
-    /* AllocationBytes is certificate metadata, not pool authority. Never use
-     * a corrupted self-reported length for a pre-free zero that could cross
-     * the real allocation boundary. The record contains no secret material. */
-    ExFreePoolWithTag(Certificate, AGXW_USER_UAT_WC_CERTIFICATE_TAG);
-}
+#define AGXW_USER_UAT_WC_PAGE_CERTIFICATE_CAPACITY 32768u
 
 struct _AGXW_USER_UAT_STATE {
     PAGXW_ADAPTER Adapter;
@@ -88,9 +26,13 @@ struct _AGXW_USER_UAT_STATE {
     uint64_t PageTableMutationGeneration;
     uint64_t QueueReconciledGeneration;
     PAGXW_READ_RETENTION_SNAPSHOT ReadRetentionCache;
-    PAGXW_WC_BINDING_CERTIFICATE
-        WcBindingCertificates[AGXW_USER_UAT_WC_CERTIFICATE_WAYS];
-    uint64_t WcBindingCertificateUseSerial;
+    /* Exact native-page topology cache. CPU writes do not stale it. Every
+     * consuming submit still orders host writers and executes the WC
+     * publication barrier before firmware can observe a replayed page. */
+    struct agxw_wc_binding_certificate_key WcPageCertificateKey;
+    struct agxw_wc_page_certificate_table WcPageCertificateTable;
+    SIZE_T WcPageCertificateBytes;
+    BOOLEAN WcPageCertificateKeyValid;
     ULONG Pasid;
     ULONG ReferenceCount;
     BOOLEAN Configured;
@@ -135,27 +77,22 @@ static VOID AgxwUserUatInvalidateReadRetentionLocked(
 static VOID AgxwUserUatInvalidateWcCertificateLocked(
     PAGXW_USER_UAT_STATE State)
 {
-    uint32_t invalidated = 0u;
-    uint32_t way;
+    BOOLEAN invalidated;
 
     if (State == NULL || State->Adapter == NULL)
         return;
-    for (way = 0u; way < AGXW_USER_UAT_WC_CERTIFICATE_WAYS; way++) {
-        PAGXW_WC_BINDING_CERTIFICATE certificate =
-            State->WcBindingCertificates[way];
-
-        State->WcBindingCertificates[way] = NULL;
-        if (certificate == NULL)
-            continue;
-        invalidated++;
-        AgxwUserUatFreeWcCertificate(certificate);
-    }
-    State->WcBindingCertificateUseSerial = 0u;
-    if (invalidated != 0u &&
+    invalidated = State->WcPageCertificateKeyValid ||
+                  State->WcPageCertificateTable.live != 0u;
+    agxw_wc_page_certificate_table_reset(
+        &State->WcPageCertificateTable);
+    RtlZeroMemory(
+        &State->WcPageCertificateKey,
+        sizeof(State->WcPageCertificateKey));
+    State->WcPageCertificateKeyValid = FALSE;
+    if (invalidated &&
         AgxwDiagnosticsCountersEnabled(State->Adapter)) {
-        (VOID)InterlockedExchangeAdd64(
-            &State->Adapter->WcBindingCertificateInvalidations,
-            (LONG64)invalidated);
+        (VOID)InterlockedIncrement64(
+            &State->Adapter->WcBindingCertificateInvalidations);
     }
 }
 
@@ -1145,6 +1082,16 @@ static VOID AgxwFreeUserUatState(_Inout_ PAGXW_USER_UAT_STATE State)
         return;
     AgxwUserUatInvalidateReadRetentionLocked(State);
     AgxwUserUatInvalidateWcCertificateLocked(State);
+    if (State->WcPageCertificateTable.entries != NULL) {
+        RtlZeroMemory(
+            State->WcPageCertificateTable.entries,
+            State->WcPageCertificateBytes);
+        ExFreePoolWithTag(
+            State->WcPageCertificateTable.entries,
+            AGXW_USER_UAT_WC_CERTIFICATE_TAG);
+        State->WcPageCertificateTable.entries = NULL;
+        State->WcPageCertificateBytes = 0u;
+    }
     RtlZeroMemory(State, sizeof(*State));
     ExFreePoolWithTag(State, AGXW_USER_UAT_STATE_TAG);
 }
@@ -1567,102 +1514,23 @@ static NTSTATUS AgxwUserUatWcCertificateKeyLocked(
                : STATUS_NOT_FOUND;
 }
 
-static int AgxwUserUatWcCertificateWayLocked(
-    PAGXW_USER_UAT_STATE State,
-    PAGXW_WC_BINDING_CERTIFICATE Certificate)
-{
-    uint32_t way;
-
-    if (State == NULL || Certificate == NULL)
-        return -1;
-    for (way = 0u; way < AGXW_USER_UAT_WC_CERTIFICATE_WAYS; way++) {
-        if (State->WcBindingCertificates[way] == Certificate)
-            return (int)way;
-    }
-    return -1;
-}
-
-static VOID AgxwUserUatTouchWcCertificateLocked(
-    PAGXW_USER_UAT_STATE State,
-    PAGXW_WC_BINDING_CERTIFICATE Certificate)
-{
-    uint32_t way;
-
-    if (State == NULL || Certificate == NULL)
-        return;
-    if (State->WcBindingCertificateUseSerial == UINT64_MAX) {
-        State->WcBindingCertificateUseSerial = 0u;
-        for (way = 0u; way < AGXW_USER_UAT_WC_CERTIFICATE_WAYS; way++) {
-            PAGXW_WC_BINDING_CERTIFICATE resident =
-                State->WcBindingCertificates[way];
-
-            if (resident != NULL) {
-                State->WcBindingCertificateUseSerial++;
-                resident->LastUsedSerial =
-                    State->WcBindingCertificateUseSerial;
-            }
-        }
-    }
-    State->WcBindingCertificateUseSerial++;
-    Certificate->LastUsedSerial = State->WcBindingCertificateUseSerial;
-}
-
-static VOID AgxwUserUatInvalidateWcCertificateWayLocked(
-    PAGXW_USER_UAT_STATE State,
-    uint32_t Way)
-{
-    PAGXW_WC_BINDING_CERTIFICATE certificate;
-
-    if (State == NULL || State->Adapter == NULL ||
-        Way >= AGXW_USER_UAT_WC_CERTIFICATE_WAYS)
-        return;
-    certificate = State->WcBindingCertificates[Way];
-    State->WcBindingCertificates[Way] = NULL;
-    if (certificate == NULL)
-        return;
-    if (AgxwDiagnosticsCountersEnabled(State->Adapter))
-        (VOID)InterlockedIncrement64(
-            &State->Adapter->WcBindingCertificateInvalidations);
-    AgxwUserUatFreeWcCertificate(certificate);
-}
-
 _Use_decl_annotations_
-NTSTATUS AgxwUserUatWcCertificateLookupLocked(
+NTSTATUS AgxwUserUatWcCertificatePrepareLocked(
     PAGXW_DEVICE Device,
-    const struct agxw_submit_read_range *Ranges,
-    uint32_t RangeCount,
-    PVOID *Certificate,
-    uint64_t *BackingSignatureA,
-    uint64_t *BackingSignatureB,
     enum agxw_wc_binding_certificate_match *MatchReason)
 {
     PAGXW_USER_UAT_STATE state;
-    PAGXW_WC_BINDING_CERTIFICATE certificate;
     struct agxw_wc_binding_certificate_key requested_key;
-    struct agxw_wc_binding_certificate_census *census;
-    struct agxw_wc_binding_certificate_view
-        views[AGXW_USER_UAT_WC_CERTIFICATE_WAYS];
-    uint32_t certified_count = 0u;
-    uint32_t index;
-    uint32_t matched_way = UINT32_MAX;
-    uint32_t way;
+    struct agxw_wc_page_certificate_entry *entries;
+    SIZE_T bytes;
     NTSTATUS status;
+    int match = AGXW_WC_CERTIFICATE_COLD;
 
-    if (Certificate != NULL)
-        *Certificate = NULL;
-    if (BackingSignatureA != NULL)
-        *BackingSignatureA = 0u;
-    if (BackingSignatureB != NULL)
-        *BackingSignatureB = 0u;
     if (MatchReason != NULL)
         *MatchReason = AGXW_WC_CERTIFICATE_INVALID;
     if (Device == NULL || Device->Magic != AGXW_DEVICE_MAGIC ||
         Device->SystemDevice || Device->UserUatState == NULL ||
-        Certificate == NULL || BackingSignatureA == NULL ||
-        BackingSignatureB == NULL || MatchReason == NULL ||
-        RangeCount == 0u ||
-        RangeCount > AGXW_MAX_READ_RANGES_PER_SUBMIT || Ranges == NULL ||
-        KeGetCurrentIrql() != PASSIVE_LEVEL)
+        MatchReason == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_INVALID_PARAMETER;
     state = Device->UserUatState;
     status = AgxwUserUatWcCertificateKeyLocked(Device, &requested_key);
@@ -1673,249 +1541,162 @@ NTSTATUS AgxwUserUatWcCertificateLookupLocked(
         AgxwUserUatInvalidateWcCertificateLocked(state);
         return status;
     }
-    RtlZeroMemory(views, sizeof(views));
-    for (way = 0u; way < AGXW_USER_UAT_WC_CERTIFICATE_WAYS; way++) {
-        certificate = state->WcBindingCertificates[way];
-        if (certificate == NULL)
-            continue;
-        if (!AgxwUserUatWcCertificateLayoutValid(
-                certificate, Device->Adapter)) {
-            *MatchReason = AGXW_WC_CERTIFICATE_INVALID;
-            AgxwUserUatInvalidateWcCertificateWayLocked(state, way);
-            continue;
-        }
-        views[way].key = &certificate->Key;
-        views[way].ranges = certificate->Ranges;
-        views[way].range_count = certificate->RangeCount;
-    }
-    if (agxw_wc_binding_certificate_find(
-            views, AGXW_USER_UAT_WC_CERTIFICATE_WAYS,
-            &requested_key, Ranges, RangeCount, sizeof(*Ranges),
-            &matched_way, MatchReason) != AGXW_WC_CERTIFICATE_MATCH ||
-        matched_way >= AGXW_USER_UAT_WC_CERTIFICATE_WAYS) {
-        if (*MatchReason == AGXW_WC_CERTIFICATE_UAT_CHANGED ||
-            *MatchReason == AGXW_WC_CERTIFICATE_PROCESS_CHANGED ||
-            *MatchReason == AGXW_WC_CERTIFICATE_BINDING_CHANGED ||
-            *MatchReason == AGXW_WC_CERTIFICATE_INVALID) {
+    if (state->WcPageCertificateKeyValid) {
+        match = agxw_wc_binding_certificate_key_match(
+            &state->WcPageCertificateKey, &requested_key,
+            MatchReason);
+        if (match != AGXW_WC_CERTIFICATE_MATCH)
             AgxwUserUatInvalidateWcCertificateLocked(state);
+    }
+    if (state->WcPageCertificateTable.entries == NULL) {
+        bytes = (SIZE_T)AGXW_USER_UAT_WC_PAGE_CERTIFICATE_CAPACITY *
+                sizeof(*entries);
+        entries = (struct agxw_wc_page_certificate_entry *)ExAllocatePool2(
+            POOL_FLAG_NON_PAGED, bytes,
+            AGXW_USER_UAT_WC_CERTIFICATE_TAG);
+        if (entries == NULL)
+            return STATUS_INSUFFICIENT_RESOURCES;
+        if (agxw_wc_page_certificate_table_init(
+                &state->WcPageCertificateTable, entries,
+                AGXW_USER_UAT_WC_PAGE_CERTIFICATE_CAPACITY) !=
+            AGXW_DIRECT_BINDING_OK) {
+            ExFreePoolWithTag(entries, AGXW_USER_UAT_WC_CERTIFICATE_TAG);
+            return STATUS_INVALID_DEVICE_STATE;
         }
-        return STATUS_NOT_FOUND;
+        state->WcPageCertificateBytes = bytes;
     }
-    certificate = state->WcBindingCertificates[matched_way];
-    census = AgxwUserUatWcCertificateCensus(certificate);
-    for (index = 0u; index < certificate->RangeCount; index++) {
-        if (census[index].candidate_pages == 0u)
-            continue;
-        if (!agxw_wc_binding_certificate_census_valid(&census[index])) {
-            certified_count = 0u;
-            break;
-        }
-        certified_count++;
-    }
-    if (certified_count == 0u ||
-        certified_count != certificate->CertifiedRangeCount) {
-        *MatchReason = AGXW_WC_CERTIFICATE_INVALID;
-        AgxwUserUatInvalidateWcCertificateWayLocked(
-            state, matched_way);
-        return STATUS_NOT_FOUND;
-    }
-    AgxwUserUatTouchWcCertificateLocked(state, certificate);
-    *Certificate = certificate;
-    *BackingSignatureA = certificate->BackingSignatureA;
-    *BackingSignatureB = certificate->BackingSignatureB;
+    state->WcPageCertificateKey = requested_key;
+    state->WcPageCertificateKeyValid = TRUE;
+    *MatchReason = (enum agxw_wc_binding_certificate_match)match;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS AgxwUserUatWcCertificateRangeBounds(
+    const struct agxw_submit_read_range *Range,
+    uint64_t *First, uint64_t *End, uint64_t *PageCount)
+{
+    const uint64_t page_mask = AGXW_DIRECT_BINDING_PAGE_SIZE - 1u;
+    uint64_t byte_end;
+    uint64_t first;
+    uint64_t end;
+
+    if (First != NULL)
+        *First = 0u;
+    if (End != NULL)
+        *End = 0u;
+    if (PageCount != NULL)
+        *PageCount = 0u;
+    if (Range == NULL || First == NULL || End == NULL ||
+        PageCount == NULL || Range->length == 0u ||
+        Range->gpu_va > UINT64_MAX - Range->length)
+        return STATUS_INVALID_PARAMETER;
+    byte_end = Range->gpu_va + Range->length;
+    first = Range->gpu_va & ~page_mask;
+    if (byte_end > UINT64_MAX - page_mask)
+        return STATUS_INTEGER_OVERFLOW;
+    end = (byte_end + page_mask) & ~page_mask;
+    if (first == 0u || end <= first ||
+        (end - first) / AGXW_DIRECT_BINDING_PAGE_SIZE > UINT32_MAX)
+        return STATUS_INVALID_PARAMETER;
+    *First = first;
+    *End = end;
+    *PageCount = (end - first) / AGXW_DIRECT_BINDING_PAGE_SIZE;
     return STATUS_SUCCESS;
 }
 
 _Use_decl_annotations_
-NTSTATUS AgxwUserUatWcCertificateRangeLocked(
+NTSTATUS AgxwUserUatWcCertificateReplayRangeLocked(
     PAGXW_DEVICE Device,
-    PVOID Certificate,
-    uint32_t RangeIndex,
-    struct agxw_wc_binding_certificate_census *Census)
+    const struct agxw_submit_read_range *Range,
+    PAGXW_DIRECT_FLUSH_RUN FlushRun,
+    uint64_t *PageCount)
 {
     PAGXW_USER_UAT_STATE state;
-    PAGXW_WC_BINDING_CERTIFICATE certificate =
-        (PAGXW_WC_BINDING_CERTIFICATE)Certificate;
-    struct agxw_wc_binding_certificate_census *census;
+    uint64_t first;
+    uint64_t end;
+    uint64_t pages;
+    uint64_t va;
+    NTSTATUS status;
 
-    if (Census != NULL)
-        RtlZeroMemory(Census, sizeof(*Census));
+    if (PageCount != NULL)
+        *PageCount = 0u;
     if (Device == NULL || Device->Magic != AGXW_DEVICE_MAGIC ||
         Device->SystemDevice || Device->UserUatState == NULL ||
-        certificate == NULL || Census == NULL ||
+        FlushRun == NULL || PageCount == NULL ||
         KeGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_INVALID_PARAMETER;
     state = Device->UserUatState;
-    if (AgxwUserUatWcCertificateWayLocked(state, certificate) < 0 ||
-        !AgxwUserUatWcCertificateLayoutValid(
-            certificate, Device->Adapter) ||
-        RangeIndex >= certificate->RangeCount)
-        return STATUS_INVALID_HANDLE;
-    census = AgxwUserUatWcCertificateCensus(certificate);
-    if (census[RangeIndex].candidate_pages == 0u)
+    if (!state->WcPageCertificateKeyValid ||
+        state->WcPageCertificateTable.entries == NULL)
         return STATUS_NOT_FOUND;
-    if (!agxw_wc_binding_certificate_census_valid(&census[RangeIndex])) {
+    status = AgxwUserUatWcCertificateRangeBounds(
+        Range, &first, &end, &pages);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    /* Prove the complete range before mutating the submit-wide census. A
+     * partial hit falls back to the exact UAT/direct-binding walk with no
+     * replayed prefix left behind. */
+    for (va = first; va < end; va += AGXW_DIRECT_BINDING_PAGE_SIZE) {
+        uint64_t physical;
+        int result = agxw_wc_page_certificate_lookup(
+            &state->WcPageCertificateTable, va, &physical);
+
+        if (result == AGXW_DIRECT_BINDING_NOT_FOUND)
+            return STATUS_NOT_FOUND;
+        if (result != AGXW_DIRECT_BINDING_OK) {
+            AgxwUserUatInvalidateWcCertificateLocked(state);
+            return STATUS_DATA_ERROR;
+        }
+    }
+    for (va = first; va < end; va += AGXW_DIRECT_BINDING_PAGE_SIZE) {
+        uint64_t physical;
+        int result = agxw_wc_page_certificate_lookup(
+            &state->WcPageCertificateTable, va, &physical);
+
+        if (result != AGXW_DIRECT_BINDING_OK) {
+            AgxwUserUatInvalidateWcCertificateLocked(state);
+            return STATUS_DATA_ERROR;
+        }
+        status = AgxwDirectFlushRunAddWriteCombined(
+            Device->Adapter, FlushRun, physical);
+        if (!NT_SUCCESS(status))
+            return status;
+    }
+    *PageCount = pages;
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwUserUatWcCertificatePublishPageLocked(
+    PAGXW_DEVICE Device, uint64_t GpuVa, uint64_t PhysicalAddress,
+    BOOLEAN *Inserted)
+{
+    PAGXW_USER_UAT_STATE state;
+    int inserted = 0;
+    int result;
+
+    if (Inserted != NULL)
+        *Inserted = FALSE;
+    if (Device == NULL || Device->Magic != AGXW_DEVICE_MAGIC ||
+        Device->SystemDevice || Device->UserUatState == NULL ||
+        Inserted == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_PARAMETER;
+    state = Device->UserUatState;
+    if (!state->WcPageCertificateKeyValid ||
+        state->WcPageCertificateTable.entries == NULL)
+        return STATUS_INVALID_DEVICE_STATE;
+    result = agxw_wc_page_certificate_publish(
+        &state->WcPageCertificateTable, GpuVa, PhysicalAddress,
+        &inserted);
+    if (result == AGXW_DIRECT_BINDING_STALE) {
         AgxwUserUatInvalidateWcCertificateLocked(state);
         return STATUS_DATA_ERROR;
     }
-    *Census = census[RangeIndex];
-    return STATUS_SUCCESS;
-}
-
-_Use_decl_annotations_
-NTSTATUS AgxwUserUatWcCertificateCreateLocked(
-    PAGXW_DEVICE Device,
-    const struct agxw_submit_read_range *Ranges,
-    uint32_t RangeCount,
-    PVOID *Builder)
-{
-    PAGXW_WC_BINDING_CERTIFICATE certificate;
-    struct agxw_wc_binding_certificate_key key;
-    SIZE_T census_offset;
-    SIZE_T allocation_bytes;
-    NTSTATUS status;
-
-    if (Builder != NULL)
-        *Builder = NULL;
-    if (Device == NULL || Device->Magic != AGXW_DEVICE_MAGIC ||
-        Device->SystemDevice || Device->UserUatState == NULL ||
-        RangeCount == 0u || RangeCount > AGXW_MAX_READ_RANGES_PER_SUBMIT ||
-        Ranges == NULL || Builder == NULL ||
-        KeGetCurrentIrql() != PASSIVE_LEVEL)
-        return STATUS_INVALID_PARAMETER;
-    status = AgxwUserUatWcCertificateKeyLocked(Device, &key);
-    if (!NT_SUCCESS(status))
-        return status;
-    census_offset = FIELD_OFFSET(AGXW_WC_BINDING_CERTIFICATE, Ranges) +
-                    (SIZE_T)RangeCount * sizeof(*Ranges);
-    allocation_bytes = census_offset +
-        (SIZE_T)RangeCount *
-            sizeof(struct agxw_wc_binding_certificate_census);
-    certificate = (PAGXW_WC_BINDING_CERTIFICATE)ExAllocatePool2(
-        POOL_FLAG_NON_PAGED, allocation_bytes,
-        AGXW_USER_UAT_WC_CERTIFICATE_TAG);
-    if (certificate == NULL)
-        return STATUS_INSUFFICIENT_RESOURCES;
-    RtlZeroMemory(certificate, allocation_bytes);
-    certificate->Adapter = Device->Adapter;
-    certificate->Key = key;
-    certificate->AllocationBytes = allocation_bytes;
-    certificate->CensusOffset = census_offset;
-    certificate->RangeCount = RangeCount;
-    RtlCopyMemory(
-        certificate->Ranges, Ranges,
-        (SIZE_T)RangeCount * sizeof(*Ranges));
-    *Builder = certificate;
-    return STATUS_SUCCESS;
-}
-
-_Use_decl_annotations_
-NTSTATUS AgxwUserUatWcCertificateRecordRangeLocked(
-    PAGXW_DEVICE Device,
-    PVOID Builder,
-    uint32_t RangeIndex,
-    const struct agxw_wc_binding_certificate_census *Census)
-{
-    PAGXW_WC_BINDING_CERTIFICATE certificate =
-        (PAGXW_WC_BINDING_CERTIFICATE)Builder;
-    struct agxw_wc_binding_certificate_census *census;
-
-    if (Device == NULL || Device->Magic != AGXW_DEVICE_MAGIC ||
-        Device->SystemDevice || Device->UserUatState == NULL ||
-        certificate == NULL || Census == NULL ||
-        !agxw_wc_binding_certificate_census_valid(Census) ||
-        KeGetCurrentIrql() != PASSIVE_LEVEL)
-        return STATUS_INVALID_PARAMETER;
-    if (!AgxwUserUatWcCertificateLayoutValid(
-            certificate, Device->Adapter) ||
-        AgxwUserUatWcCertificateWayLocked(
-            Device->UserUatState, certificate) >= 0 ||
-        RangeIndex >= certificate->RangeCount)
-        return STATUS_INVALID_HANDLE;
-    census = AgxwUserUatWcCertificateCensus(certificate);
-    if (census[RangeIndex].candidate_pages != 0u)
+    if (result != AGXW_DIRECT_BINDING_OK)
         return STATUS_INVALID_DEVICE_STATE;
-    census[RangeIndex] = *Census;
-    certificate->CertifiedRangeCount++;
+    *Inserted = inserted != 0;
     return STATUS_SUCCESS;
-}
-
-_Use_decl_annotations_
-NTSTATUS AgxwUserUatWcCertificatePublishLocked(
-    PAGXW_DEVICE Device,
-    PVOID Builder,
-    uint64_t BackingSignatureA,
-    uint64_t BackingSignatureB)
-{
-    PAGXW_USER_UAT_STATE state;
-    PAGXW_WC_BINDING_CERTIFICATE certificate =
-        (PAGXW_WC_BINDING_CERTIFICATE)Builder;
-    struct agxw_wc_binding_certificate_key current_key;
-    uint64_t oldest_serial = UINT64_MAX;
-    uint32_t victim_way = 0u;
-    uint32_t way;
-    NTSTATUS status;
-    int match;
-
-    if (Device == NULL || Device->Magic != AGXW_DEVICE_MAGIC ||
-        Device->SystemDevice || Device->UserUatState == NULL ||
-        certificate == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
-        return STATUS_INVALID_PARAMETER;
-    if (!AgxwUserUatWcCertificateLayoutValid(
-            certificate, Device->Adapter) ||
-        certificate->CertifiedRangeCount == 0u)
-        return STATUS_INVALID_PARAMETER;
-    state = Device->UserUatState;
-    if (AgxwUserUatWcCertificateWayLocked(state, certificate) >= 0)
-        return STATUS_INVALID_HANDLE;
-    status = AgxwUserUatWcCertificateKeyLocked(Device, &current_key);
-    if (!NT_SUCCESS(status))
-        return status;
-    match = agxw_wc_binding_certificate_match(
-        &certificate->Key, certificate->Ranges, certificate->RangeCount,
-        &current_key, certificate->Ranges, certificate->RangeCount,
-        sizeof(certificate->Ranges[0]));
-    if (match != AGXW_WC_CERTIFICATE_MATCH)
-        return STATUS_NOT_FOUND;
-    certificate->BackingSignatureA = BackingSignatureA;
-    certificate->BackingSignatureB = BackingSignatureB;
-    for (way = 0u; way < AGXW_USER_UAT_WC_CERTIFICATE_WAYS; way++) {
-        PAGXW_WC_BINDING_CERTIFICATE resident =
-            state->WcBindingCertificates[way];
-
-        if (resident == NULL) {
-            victim_way = way;
-            oldest_serial = 0u;
-            break;
-        }
-        if (resident->LastUsedSerial < oldest_serial) {
-            oldest_serial = resident->LastUsedSerial;
-            victim_way = way;
-        }
-    }
-    if (state->WcBindingCertificates[victim_way] != NULL)
-        AgxwUserUatFreeWcCertificate(
-            state->WcBindingCertificates[victim_way]);
-    state->WcBindingCertificates[victim_way] = certificate;
-    AgxwUserUatTouchWcCertificateLocked(state, certificate);
-    return STATUS_SUCCESS;
-}
-
-_Use_decl_annotations_
-VOID AgxwUserUatWcCertificateReleaseBuilderLocked(
-    PAGXW_DEVICE Device,
-    PVOID Builder)
-{
-    PAGXW_WC_BINDING_CERTIFICATE certificate =
-        (PAGXW_WC_BINDING_CERTIFICATE)Builder;
-
-    if (Device == NULL || Device->Magic != AGXW_DEVICE_MAGIC ||
-        Device->UserUatState == NULL || certificate == NULL ||
-        certificate->Adapter != Device->Adapter ||
-        AgxwUserUatWcCertificateWayLocked(
-            Device->UserUatState, certificate) >= 0)
-        return;
-    AgxwUserUatFreeWcCertificate(certificate);
 }
 
 _Use_decl_annotations_

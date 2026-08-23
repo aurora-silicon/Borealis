@@ -2193,6 +2193,27 @@ static NTSTATUS AgxwSubmitApplyShadowRangePolicyLocked(
                        AGXW_DIRECT_CACHE_WRITECOMBINED) {
                 status = AgxwDirectFlushRunAddWriteCombined(
                     Adapter, FlushRun, physical & ~page_mask);
+                if (NT_SUCCESS(status) &&
+                    FlushRun->WcCertificateDevice != NULL) {
+                    BOOLEAN inserted = FALSE;
+                    NTSTATUS certificate_status =
+                        AgxwUserUatWcCertificatePublishPageLocked(
+                            (PAGXW_DEVICE)
+                                FlushRun->WcCertificateDevice,
+                            current, physical & ~page_mask,
+                            &inserted);
+
+                    if (NT_SUCCESS(certificate_status)) {
+                        if (inserted)
+                            FlushRun->WcCertificatePublished = TRUE;
+                    } else {
+                        /* Cache population is optional. This page already
+                         * completed the exact UAT, ownership and cache-class
+                         * checks, so disable capture and keep that result. */
+                        FlushRun->WcCertificatePublishFailed = TRUE;
+                        FlushRun->WcCertificateDevice = NULL;
+                    }
+                }
             } else {
                 if (InterlockedCompareExchange(
                         &Adapter->TunableDirectFlushPolicy, 0, 0) != 0) {
@@ -3294,15 +3315,11 @@ static NTSTATUS AgxwSubmitSyncDeclaredReadSetLocked(
     AGXW_DIRECT_FLUSH_RUN local_flush_run;
     PAGXW_DIRECT_FLUSH_RUN flush_run;
     PAGXW_DEVICE device = NULL;
-    PVOID certificate = NULL;
-    PVOID certificate_builder = NULL;
     enum agxw_wc_binding_certificate_match certificate_match =
         AGXW_WC_CERTIFICATE_INVALID;
     BOOLEAN certificate_enabled;
-    BOOLEAN certificate_key_hit = FALSE;
-    uint32_t certified_range_count = 0u;
-    uint64_t certificate_backing_signature_a = 0u;
-    uint64_t certificate_backing_signature_b = 0u;
+    BOOLEAN certificate_ready = FALSE;
+    BOOLEAN certificate_any_hit = FALSE;
     BOOLEAN owns_flush_run;
     LARGE_INTEGER start;
     BOOLEAN measure;
@@ -3383,24 +3400,15 @@ static NTSTATUS AgxwSubmitSyncDeclaredReadSetLocked(
         flush_run->OverflowPages == 0u &&
         flush_run->WriteCombinedPages == 0u;
     if (certificate_enabled) {
-        NTSTATUS lookup_status;
+        NTSTATUS prepare_status;
 
         if (measure)
             (VOID)InterlockedIncrement64(
                 &Adapter->WcBindingCertificateLookups);
-        lookup_status = AgxwUserUatWcCertificateLookupLocked(
-            device, ranges, read_range_count, &certificate,
-            &certificate_backing_signature_a,
-            &certificate_backing_signature_b,
-            &certificate_match);
-        if (NT_SUCCESS(lookup_status)) {
-            certificate_key_hit = TRUE;
-            if (measure)
-                (VOID)InterlockedIncrement64(
-                    &Adapter->WcBindingCertificateHits);
-        } else if (measure) {
-            (VOID)InterlockedIncrement64(
-                &Adapter->WcBindingCertificateMisses);
+        prepare_status = AgxwUserUatWcCertificatePrepareLocked(
+            device, &certificate_match);
+        certificate_ready = NT_SUCCESS(prepare_status);
+        if (measure && certificate_ready) {
             if (certificate_match == AGXW_WC_CERTIFICATE_UAT_CHANGED ||
                 certificate_match == AGXW_WC_CERTIFICATE_PROCESS_CHANGED) {
                 (VOID)InterlockedIncrement64(
@@ -3409,144 +3417,108 @@ static NTSTATUS AgxwSubmitSyncDeclaredReadSetLocked(
                        AGXW_WC_CERTIFICATE_BINDING_CHANGED) {
                 (VOID)InterlockedIncrement64(
                     &Adapter->WcBindingCertificateBindingEpochMisses);
-            } else if (certificate_match ==
-                       AGXW_WC_CERTIFICATE_RANGES_CHANGED) {
-                (VOID)InterlockedIncrement64(
-                    &Adapter->WcBindingCertificateRangeMisses);
             }
         }
-        if (!certificate_key_hit) {
-            NTSTATUS create_status =
-                AgxwUserUatWcCertificateCreateLocked(
-                    device, ranges, read_range_count,
-                    &certificate_builder);
-
-            if (!NT_SUCCESS(create_status) && measure)
-                (VOID)InterlockedIncrement64(
-                    &Adapter->WcBindingCertificatePublishFailures);
-        }
+        if (!certificate_ready && measure)
+            (VOID)InterlockedIncrement64(
+                &Adapter->WcBindingCertificatePublishFailures);
     }
 
     for (index = 0u; index < read_range_count; index++) {
-        struct agxw_wc_binding_certificate_census range_census;
         uint64_t pages_before = perf.pages;
         uint64_t direct_before = perf.direct_pages;
         uint64_t shadow_before = perf.shadow_pages;
         uint64_t unmapped_before = perf.unmapped_pages;
         uint64_t writeback_before = perf.writeback_pages;
         uint64_t write_combined_before = perf.write_combined_pages;
-        uint64_t candidate_before = flush_run->CandidatePages;
-        uint64_t unique_before = flush_run->UniquePages;
-        uint64_t duplicate_before = flush_run->DuplicatePages;
-        uint64_t overflow_before = flush_run->OverflowPages;
-        uint64_t ordered_before = flush_run->WriteCombinedPages;
         ULONG staged_before = flush_run->PageCount;
 
-        RtlZeroMemory(&range_census, sizeof(range_census));
-        if (certificate_key_hit &&
-            NT_SUCCESS(AgxwUserUatWcCertificateRangeLocked(
-                device, certificate, index, &range_census)) &&
-            NT_SUCCESS(
-                AgxwDirectFlushRunAcceptWriteCombinedCertificateRange(
-                    Adapter, flush_run, &range_census))) {
-            perf.pages += range_census.candidate_pages;
-            perf.direct_pages += range_census.candidate_pages;
-            perf.write_combined_pages += range_census.candidate_pages;
+        if (certificate_ready) {
+            uint64_t replay_pages = 0u;
+            NTSTATUS replay_status =
+                AgxwUserUatWcCertificateReplayRangeLocked(
+                    device, &ranges[index], flush_run,
+                    &replay_pages);
+
+            if (NT_SUCCESS(replay_status)) {
+                perf.pages += replay_pages;
+                perf.direct_pages += replay_pages;
+                perf.write_combined_pages += replay_pages;
+                certificate_any_hit = TRUE;
+                if (measure) {
+                    (VOID)InterlockedIncrement64(
+                        &Adapter->WcBindingCertificateHitRanges);
+                    (VOID)InterlockedExchangeAdd64(
+                        &Adapter->WcBindingCertificateHitPages,
+                        (LONG64)replay_pages);
+                }
+                continue;
+            }
             if (measure) {
                 (VOID)InterlockedIncrement64(
-                    &Adapter->WcBindingCertificateHitRanges);
-                (VOID)InterlockedExchangeAdd64(
-                    &Adapter->WcBindingCertificateHitPages,
-                    (LONG64)range_census.candidate_pages);
+                    &Adapter->WcBindingCertificateRangeMisses);
+                if (replay_status != STATUS_NOT_FOUND)
+                    (VOID)InterlockedIncrement64(
+                        &Adapter->WcBindingCertificatePublishFailures);
             }
-            continue;
+            if (replay_status != STATUS_NOT_FOUND)
+                certificate_ready = FALSE;
         }
 
+        if (certificate_ready)
+            flush_run->WcCertificateDevice = device;
         {
             NTSTATUS status = AgxwSubmitApplyAdvisoryShadowRangeLocked(
                 Adapter, Source, ranges[index].gpu_va,
                 ranges[index].length, AGXW_SUBMIT_SHADOW_SYNC_TO_GPU,
                 &perf, flush_run);
 
+            flush_run->WcCertificateDevice = NULL;
             if (!NT_SUCCESS(status)) {
                 result = status;
                 break;
             }
         }
 
-        if (certificate_builder != NULL) {
+        if (certificate_ready) {
             BOOLEAN counters_monotonic =
                 perf.pages >= pages_before &&
                 perf.direct_pages >= direct_before &&
                 perf.shadow_pages >= shadow_before &&
                 perf.unmapped_pages >= unmapped_before &&
                 perf.writeback_pages >= writeback_before &&
-                perf.write_combined_pages >= write_combined_before &&
-                flush_run->CandidatePages >= candidate_before &&
-                flush_run->UniquePages >= unique_before &&
-                flush_run->DuplicatePages >= duplicate_before &&
-                flush_run->OverflowPages >= overflow_before &&
-                flush_run->WriteCombinedPages >= ordered_before;
+                perf.write_combined_pages >= write_combined_before;
 
-            if (counters_monotonic) {
-                range_census.candidate_pages =
-                    flush_run->CandidatePages - candidate_before;
-                range_census.unique_pages =
-                    flush_run->UniquePages - unique_before;
-                range_census.duplicate_pages =
-                    flush_run->DuplicatePages - duplicate_before;
-                range_census.overflow_pages =
-                    flush_run->OverflowPages - overflow_before;
-                range_census.ordered_pages =
-                    flush_run->WriteCombinedPages - ordered_before;
-            }
-            if (counters_monotonic && flush_run->PageCount == staged_before &&
+            BOOLEAN eligible = counters_monotonic &&
+                flush_run->PageCount == staged_before &&
                 agxw_wc_binding_certificate_pages_eligible(
                     perf.pages - pages_before,
                     perf.direct_pages - direct_before,
                     perf.shadow_pages - shadow_before,
                     perf.unmapped_pages - unmapped_before,
                     perf.writeback_pages - writeback_before,
-                    perf.write_combined_pages - write_combined_before) &&
-                agxw_wc_binding_certificate_census_valid(
-                    &range_census) &&
-                NT_SUCCESS(AgxwUserUatWcCertificateRecordRangeLocked(
-                    device, certificate_builder, index,
-                    &range_census))) {
-                certified_range_count++;
-            } else if (measure) {
+                    perf.write_combined_pages - write_combined_before);
+
+            if (!eligible && measure) {
                 (VOID)InterlockedIncrement64(
                     &Adapter->WcBindingCertificateEligibilityRejects);
             }
         }
     }
-    if (certificate_key_hit) {
-        /* Exact WB or mixed ranges above contributed only a partial backing
-         * signature. Restore the topology-authenticated full signature from
-         * the matched certificate for observation-only diagnostics. */
-        perf.backing_signature_a = certificate_backing_signature_a;
-        perf.backing_signature_b = certificate_backing_signature_b;
-    }
-    if (certificate_builder != NULL) {
-        if (NT_SUCCESS(result) && certified_range_count != 0u) {
-            NTSTATUS publish_status =
-                AgxwUserUatWcCertificatePublishLocked(
-                    device, certificate_builder,
-                    perf.backing_signature_a, perf.backing_signature_b);
-
-            if (NT_SUCCESS(publish_status)) {
-                certificate_builder = NULL;
-                if (measure)
-                    (VOID)InterlockedIncrement64(
-                        &Adapter->WcBindingCertificatePublishes);
-            } else if (measure) {
-                (VOID)InterlockedIncrement64(
-                    &Adapter->WcBindingCertificatePublishFailures);
-            }
-        }
-        if (certificate_builder != NULL)
-            AgxwUserUatWcCertificateReleaseBuilderLocked(
-                device, certificate_builder);
+    flush_run->WcCertificateDevice = NULL;
+    if (measure && certificate_enabled) {
+        if (certificate_any_hit)
+            (VOID)InterlockedIncrement64(
+                &Adapter->WcBindingCertificateHits);
+        else
+            (VOID)InterlockedIncrement64(
+                &Adapter->WcBindingCertificateMisses);
+        if (flush_run->WcCertificatePublished)
+            (VOID)InterlockedIncrement64(
+                &Adapter->WcBindingCertificatePublishes);
+        if (flush_run->WcCertificatePublishFailed)
+            (VOID)InterlockedIncrement64(
+                &Adapter->WcBindingCertificatePublishFailures);
     }
     /* Publish the tail even on failure: pages already staged were cleaned for
      * the device by contract, and leaving them unpublished would silently drop

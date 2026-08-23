@@ -19,87 +19,40 @@ static int agxw_wc_binding_certificate_key_valid(
            key->pfn_conflict_generation != 0u && key->reserved == 0u;
 }
 
-int agxw_wc_binding_certificate_match(
+int agxw_wc_binding_certificate_key_match(
     const struct agxw_wc_binding_certificate_key *cached_key,
-    const void *cached_ranges, uint32_t cached_range_count,
     const struct agxw_wc_binding_certificate_key *requested_key,
-    const void *requested_ranges, uint32_t requested_range_count,
-    size_t range_size)
+    enum agxw_wc_binding_certificate_match *miss_reason)
 {
-    if (cached_key == NULL)
+    int reason;
+
+    if (miss_reason != NULL)
+        *miss_reason = AGXW_WC_CERTIFICATE_INVALID;
+    if (requested_key == NULL || miss_reason == NULL)
+        return AGXW_WC_CERTIFICATE_INVALID;
+    if (cached_key == NULL) {
+        *miss_reason = AGXW_WC_CERTIFICATE_COLD;
         return AGXW_WC_CERTIFICATE_COLD;
+    }
     if (!agxw_wc_binding_certificate_key_valid(cached_key) ||
-        !agxw_wc_binding_certificate_key_valid(requested_key) ||
-        range_size == 0u ||
-        (cached_range_count != 0u && cached_ranges == NULL) ||
-        (requested_range_count != 0u && requested_ranges == NULL) ||
-        (size_t)cached_range_count > SIZE_MAX / range_size ||
-        (size_t)requested_range_count > SIZE_MAX / range_size)
+        !agxw_wc_binding_certificate_key_valid(requested_key))
         return AGXW_WC_CERTIFICATE_INVALID;
     if (cached_key->vm_identity != requested_key->vm_identity ||
         cached_key->mapping_generation != requested_key->mapping_generation ||
         cached_key->vm_id != requested_key->vm_id)
-        return AGXW_WC_CERTIFICATE_UAT_CHANGED;
-    if (cached_key->process_cookie != requested_key->process_cookie ||
-        cached_key->process_generation != requested_key->process_generation)
-        return AGXW_WC_CERTIFICATE_PROCESS_CHANGED;
-    if (cached_key->binding_mutation_generation !=
-            requested_key->binding_mutation_generation ||
-        cached_key->pfn_conflict_generation !=
-            requested_key->pfn_conflict_generation)
-        return AGXW_WC_CERTIFICATE_BINDING_CHANGED;
-    if (cached_range_count != requested_range_count ||
-        (cached_range_count != 0u &&
-         memcmp(cached_ranges, requested_ranges,
-                (size_t)cached_range_count * range_size) != 0))
-        return AGXW_WC_CERTIFICATE_RANGES_CHANGED;
-    return AGXW_WC_CERTIFICATE_MATCH;
-}
-
-int agxw_wc_binding_certificate_find(
-    const struct agxw_wc_binding_certificate_view *views,
-    uint32_t view_count,
-    const struct agxw_wc_binding_certificate_key *requested_key,
-    const void *requested_ranges, uint32_t requested_range_count,
-    size_t range_size, uint32_t *matched_view,
-    enum agxw_wc_binding_certificate_match *miss_reason)
-{
-    enum agxw_wc_binding_certificate_match reason =
-        AGXW_WC_CERTIFICATE_COLD;
-    uint32_t index;
-
-    if (matched_view != NULL)
-        *matched_view = UINT32_MAX;
-    if (miss_reason != NULL)
-        *miss_reason = AGXW_WC_CERTIFICATE_INVALID;
-    if (views == NULL || view_count == 0u ||
-        !agxw_wc_binding_certificate_key_valid(requested_key) ||
-        requested_range_count == 0u || requested_ranges == NULL ||
-        range_size == 0u ||
-        (size_t)requested_range_count > SIZE_MAX / range_size ||
-        matched_view == NULL || miss_reason == NULL)
-        return AGXW_WC_CERTIFICATE_INVALID;
-    for (index = 0u; index < view_count; index++) {
-        int match = agxw_wc_binding_certificate_match(
-            views[index].key, views[index].ranges,
-            views[index].range_count, requested_key, requested_ranges,
-            requested_range_count, range_size);
-
-        if (match == AGXW_WC_CERTIFICATE_MATCH) {
-            *matched_view = index;
-            *miss_reason = AGXW_WC_CERTIFICATE_MATCH;
-            return AGXW_WC_CERTIFICATE_MATCH;
-        }
-        /* A resident certificate with the current topology but another exact
-         * vector is the most useful miss diagnosis. Stale topology is next;
-         * empty ways remain a cold miss. */
-        if (match == AGXW_WC_CERTIFICATE_RANGES_CHANGED ||
-            (reason == AGXW_WC_CERTIFICATE_COLD &&
-             match != AGXW_WC_CERTIFICATE_COLD)) {
-            reason = (enum agxw_wc_binding_certificate_match)match;
-        }
-    }
-    *miss_reason = reason;
+        reason = AGXW_WC_CERTIFICATE_UAT_CHANGED;
+    else if (cached_key->process_cookie != requested_key->process_cookie ||
+             cached_key->process_generation !=
+                 requested_key->process_generation)
+        reason = AGXW_WC_CERTIFICATE_PROCESS_CHANGED;
+    else if (cached_key->binding_mutation_generation !=
+                 requested_key->binding_mutation_generation ||
+             cached_key->pfn_conflict_generation !=
+                 requested_key->pfn_conflict_generation)
+        reason = AGXW_WC_CERTIFICATE_BINDING_CHANGED;
+    else
+        reason = AGXW_WC_CERTIFICATE_MATCH;
+    *miss_reason = (enum agxw_wc_binding_certificate_match)reason;
     return reason;
 }
 
@@ -113,22 +66,159 @@ int agxw_wc_binding_certificate_pages_eligible(
            writecombined_pages == pages;
 }
 
-int agxw_wc_binding_certificate_census_valid(
-    const struct agxw_wc_binding_certificate_census *census)
+static int agxw_wc_page_certificate_valid_address(uint64_t address)
 {
-    /* The exact WC path orders each PFN accepted as unique once; the seen
-     * table removes duplicates. A certificate must reproduce that equality
-     * exactly. Seen-table overflow is not a proof of uniqueness, so it stays
-     * on the exact path instead of being persisted. */
-    if (census == NULL || census->candidate_pages == 0u ||
-        census->unique_pages == 0u ||
-        census->candidate_pages < census->duplicate_pages ||
-        census->candidate_pages - census->duplicate_pages !=
-            census->unique_pages ||
-        census->overflow_pages != 0u ||
-        census->ordered_pages != census->unique_pages)
-        return 0;
-    return 1;
+    return address != 0u &&
+           (address & (AGXW_DIRECT_BINDING_PAGE_SIZE - 1u)) == 0u;
+}
+
+static uint32_t agxw_wc_page_certificate_bucket(
+    const struct agxw_wc_page_certificate_table *table, uint64_t gpu_va)
+{
+    uint64_t page = gpu_va >> AGXW_DIRECT_BINDING_PAGE_SHIFT;
+    uint64_t mixed = page;
+    uint32_t buckets = table->capacity / AGXW_WC_PAGE_CERTIFICATE_WAYS;
+
+    mixed ^= mixed >> 30;
+    mixed *= UINT64_C(0xbf58476d1ce4e5b9);
+    mixed ^= mixed >> 27;
+    mixed *= UINT64_C(0x94d049bb133111eb);
+    mixed ^= mixed >> 31;
+    return (uint32_t)mixed & (buckets - 1u);
+}
+
+static void agxw_wc_page_certificate_touch(
+    struct agxw_wc_page_certificate_table *table,
+    struct agxw_wc_page_certificate_entry *entry)
+{
+    uint32_t serial = table->use_serial + 1u;
+
+    if (serial == 0u) {
+        uint32_t index;
+
+        /* Rebase the bounded recency clock without changing authority. */
+        for (index = 0u; index < table->capacity; index++) {
+            if (table->entries[index].gpu_va != 0u)
+                table->entries[index].last_used = 1u;
+        }
+        serial = 2u;
+    }
+    table->use_serial = serial;
+    entry->last_used = serial;
+}
+
+int agxw_wc_page_certificate_table_init(
+    struct agxw_wc_page_certificate_table *table,
+    struct agxw_wc_page_certificate_entry *entries,
+    uint32_t capacity)
+{
+    uint32_t buckets;
+
+    if (table == NULL || entries == NULL ||
+        capacity < AGXW_WC_PAGE_CERTIFICATE_WAYS * 2u ||
+        (capacity % AGXW_WC_PAGE_CERTIFICATE_WAYS) != 0u)
+        return AGXW_DIRECT_BINDING_INVALID;
+    buckets = capacity / AGXW_WC_PAGE_CERTIFICATE_WAYS;
+    if ((buckets & (buckets - 1u)) != 0u)
+        return AGXW_DIRECT_BINDING_INVALID;
+    memset(entries, 0, (size_t)capacity * sizeof(*entries));
+    memset(table, 0, sizeof(*table));
+    table->entries = entries;
+    table->capacity = capacity;
+    return AGXW_DIRECT_BINDING_OK;
+}
+
+void agxw_wc_page_certificate_table_reset(
+    struct agxw_wc_page_certificate_table *table)
+{
+    if (table == NULL || table->entries == NULL || table->capacity == 0u)
+        return;
+    memset(table->entries, 0,
+           (size_t)table->capacity * sizeof(*table->entries));
+    table->live = 0u;
+    table->use_serial = 0u;
+}
+
+int agxw_wc_page_certificate_lookup(
+    struct agxw_wc_page_certificate_table *table,
+    uint64_t gpu_va, uint64_t *physical_address)
+{
+    uint32_t bucket;
+    uint32_t way;
+
+    if (physical_address != NULL)
+        *physical_address = 0u;
+    if (table == NULL || table->entries == NULL ||
+        table->capacity < AGXW_WC_PAGE_CERTIFICATE_WAYS * 2u ||
+        physical_address == NULL ||
+        !agxw_wc_page_certificate_valid_address(gpu_va))
+        return AGXW_DIRECT_BINDING_INVALID;
+    bucket = agxw_wc_page_certificate_bucket(table, gpu_va);
+    for (way = 0u; way < AGXW_WC_PAGE_CERTIFICATE_WAYS; way++) {
+        struct agxw_wc_page_certificate_entry *entry =
+            &table->entries[bucket * AGXW_WC_PAGE_CERTIFICATE_WAYS + way];
+
+        if (entry->gpu_va != gpu_va)
+            continue;
+        if (!agxw_wc_page_certificate_valid_address(
+                entry->physical_address) || entry->reserved != 0u)
+            return AGXW_DIRECT_BINDING_STALE;
+        agxw_wc_page_certificate_touch(table, entry);
+        *physical_address = entry->physical_address;
+        return AGXW_DIRECT_BINDING_OK;
+    }
+    return AGXW_DIRECT_BINDING_NOT_FOUND;
+}
+
+int agxw_wc_page_certificate_publish(
+    struct agxw_wc_page_certificate_table *table,
+    uint64_t gpu_va, uint64_t physical_address, int *inserted)
+{
+    struct agxw_wc_page_certificate_entry *victim = NULL;
+    uint32_t oldest = UINT32_MAX;
+    uint32_t bucket;
+    uint32_t way;
+
+    if (inserted != NULL)
+        *inserted = 0;
+    if (table == NULL || table->entries == NULL ||
+        table->capacity < AGXW_WC_PAGE_CERTIFICATE_WAYS * 2u ||
+        inserted == NULL ||
+        !agxw_wc_page_certificate_valid_address(gpu_va) ||
+        !agxw_wc_page_certificate_valid_address(physical_address))
+        return AGXW_DIRECT_BINDING_INVALID;
+    bucket = agxw_wc_page_certificate_bucket(table, gpu_va);
+    for (way = 0u; way < AGXW_WC_PAGE_CERTIFICATE_WAYS; way++) {
+        struct agxw_wc_page_certificate_entry *entry =
+            &table->entries[bucket * AGXW_WC_PAGE_CERTIFICATE_WAYS + way];
+
+        if (entry->gpu_va == gpu_va) {
+            if (entry->physical_address != physical_address ||
+                entry->reserved != 0u)
+                return AGXW_DIRECT_BINDING_STALE;
+            agxw_wc_page_certificate_touch(table, entry);
+            return AGXW_DIRECT_BINDING_OK;
+        }
+        if (entry->gpu_va == 0u) {
+            victim = entry;
+            oldest = 0u;
+            break;
+        }
+        if (entry->last_used < oldest) {
+            oldest = entry->last_used;
+            victim = entry;
+        }
+    }
+    if (victim == NULL)
+        return AGXW_DIRECT_BINDING_FULL;
+    if (victim->gpu_va == 0u)
+        table->live++;
+    memset(victim, 0, sizeof(*victim));
+    victim->gpu_va = gpu_va;
+    victim->physical_address = physical_address;
+    agxw_wc_page_certificate_touch(table, victim);
+    *inserted = 1;
+    return AGXW_DIRECT_BINDING_OK;
 }
 
 static uint64_t agxw_direct_mix64(uint64_t value)

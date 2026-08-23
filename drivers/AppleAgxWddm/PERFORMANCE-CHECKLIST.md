@@ -24,6 +24,17 @@ census/classification of already-known WC bindings now dominates. Scheduler
 admission also remained excessive at 20.24 DPC generations and 2.95 empty
 completion drains per submit.
 
+0.1.827 replaced whole-vector reuse with an epoch-qualified per-16-KiB-page
+WC topology certificate. Its last valid cumulative record replayed 195,415 of
+307,983 direct candidates (63.45%) and hit 171 of 235 lookups (72.77%) despite
+60 startup topology invalidations. Total submit CPU averaged 1.875 ms and final
+sync 0.849 ms, versus 2.556 ms and 1.749 ms in the preceding loaded 0.1.826
+interval. Declared sync fell to 0.268 ms. Publication failures and broadcast
+WC flushes remained zero, and all 235 kicks plus 228/228 presents completed.
+The after-capture was lost to an independent exact `0xC8 IRQL_UNEXPECTED_VALUE`
+bugcheck from a clock interrupt with the GPU and display already drained, so a
+stable steady-state delta is still required before checking the item below.
+
 0.1.825 tested an eight-way persistent certificate keyed by the entire v5
 clean-range vector. It was correct but produced zero hits in a 343-submit
 Steam interval: every sample changed the logical range vector, every lookup
@@ -157,12 +168,12 @@ completion drain passes, 4,618 of them empty, for only 1,571 real submissions.
 
 ## Remaining bottlenecks, in order
 
-- [ ] Persist DeviceLock-qualified WC certificates per range, then validate
-  each stable range's binding/UAT/map/PFN/cache/lifetime epochs instead of
-  re-walking 4,270 direct pages per cursor-loaded submit. Preserve exact
-  conservative handling for imported/shared/raw memory and invalidate on every
-  ownership change. The 0.1.825 whole-vector design was safe but had zero hits
-  because every one of 343 live read vectors changed.
+- [ ] Re-gate the implemented DeviceLock-qualified per-page WC certificate
+  after the independent `0xC8` interrupt/IRQL failure is fixed. 0.1.827
+  already replayed 195,415 pages with zero publish failures and cut cumulative
+  final sync to 0.849 ms, but the platform stop prevented a steady after-delta.
+  Preserve exact conservative handling for imported/shared/raw memory and
+  invalidation on every mapping, ownership, or cache-class change.
 - [x] Share one mapping-generation-qualified ownership/UAT resolution table
   among declared, plan, executable, read-retention, and write-retention
   consumers. 0.1.822 preserves each consumer's policy, but low hit rates and

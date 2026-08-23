@@ -82,14 +82,6 @@ struct agxw_wc_binding_certificate_key {
     uint32_t reserved;
 };
 
-struct agxw_wc_binding_certificate_census {
-    uint64_t candidate_pages;
-    uint64_t unique_pages;
-    uint64_t duplicate_pages;
-    uint64_t overflow_pages;
-    uint64_t ordered_pages;
-};
-
 enum agxw_wc_binding_certificate_match {
     AGXW_WC_CERTIFICATE_MATCH = 0,
     AGXW_WC_CERTIFICATE_COLD = 1,
@@ -100,26 +92,26 @@ enum agxw_wc_binding_certificate_match {
     AGXW_WC_CERTIFICATE_INVALID = -1,
 };
 
-struct agxw_wc_binding_certificate_view {
-    const struct agxw_wc_binding_certificate_key *key;
-    const void *ranges;
-    uint32_t range_count;
+#define AGXW_WC_PAGE_CERTIFICATE_WAYS 4u
+
+struct agxw_wc_page_certificate_entry {
+    uint64_t gpu_va;
+    uint64_t physical_address;
+    uint32_t last_used;
     uint32_t reserved;
 };
 
-int agxw_wc_binding_certificate_match(
-    const struct agxw_wc_binding_certificate_key *cached_key,
-    const void *cached_ranges, uint32_t cached_range_count,
-    const struct agxw_wc_binding_certificate_key *requested_key,
-    const void *requested_ranges, uint32_t requested_range_count,
-    size_t range_size);
+struct agxw_wc_page_certificate_table {
+    struct agxw_wc_page_certificate_entry *entries;
+    uint32_t capacity;
+    uint32_t live;
+    uint32_t use_serial;
+    uint32_t reserved;
+};
 
-int agxw_wc_binding_certificate_find(
-    const struct agxw_wc_binding_certificate_view *views,
-    uint32_t view_count,
+int agxw_wc_binding_certificate_key_match(
+    const struct agxw_wc_binding_certificate_key *cached_key,
     const struct agxw_wc_binding_certificate_key *requested_key,
-    const void *requested_ranges, uint32_t requested_range_count,
-    size_t range_size, uint32_t *matched_view,
     enum agxw_wc_binding_certificate_match *miss_reason);
 
 int agxw_wc_binding_certificate_pages_eligible(
@@ -127,8 +119,21 @@ int agxw_wc_binding_certificate_pages_eligible(
     uint64_t unmapped_pages, uint64_t writeback_pages,
     uint64_t writecombined_pages);
 
-int agxw_wc_binding_certificate_census_valid(
-    const struct agxw_wc_binding_certificate_census *census);
+int agxw_wc_page_certificate_table_init(
+    struct agxw_wc_page_certificate_table *table,
+    struct agxw_wc_page_certificate_entry *entries,
+    uint32_t capacity);
+
+void agxw_wc_page_certificate_table_reset(
+    struct agxw_wc_page_certificate_table *table);
+
+int agxw_wc_page_certificate_lookup(
+    struct agxw_wc_page_certificate_table *table,
+    uint64_t gpu_va, uint64_t *physical_address);
+
+int agxw_wc_page_certificate_publish(
+    struct agxw_wc_page_certificate_table *table,
+    uint64_t gpu_va, uint64_t physical_address, int *inserted);
 
 int agxw_direct_binding_registry_init(
     struct agxw_direct_binding_registry *registry,

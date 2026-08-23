@@ -1,4 +1,4 @@
-# GPU handoff - AppleAgxWddm, as of 0.1.826.0 (2026-08-23)
+# GPU handoff - AppleAgxWddm, as of 0.1.827.0 (2026-08-23)
 
 Target: J414s (M2 Pro MacBook Pro), profile `internal-storage`, driver
 `AppleAgxWddm` on `ACPI\NTAS0024`. Unified GPU + display miniport, WDDM 2.1.
@@ -7,7 +7,42 @@ Everything below is measured on hardware unless it says otherwise. Tick values
 are the ARM generic timer at **24 MHz**, so 1 tick = 41.67 ns. Every number in
 this file has been converted for you.
 
-### Current operator state: 0.1.826 fixes Fast-IPI wake serialization
+### Current operator state: 0.1.827 makes WC topology reusable
+
+0.1.827.0 is the sole-ranked GPU `oem352.inf` and booted at `CM_PROB_NONE` on
+native fixed 120 Hz. It replaces the useless exact-vector certificate with an
+epoch-authenticated 32,768-entry per-16-KiB-page WC topology cache. Full-range
+replay is fail-closed and retains submit-wide physical dedup plus the required
+local publication barrier. Normal and sanitizer behavioral tests passed
+103/103, strict packaging passed, and an independent review approved it for
+hardware.
+
+The last valid live record proves the mechanism works: 195,415 page hits out
+of 307,983 direct candidates, 171 hits out of 235 lookups, zero publish
+failures, and zero broadcast WC publication. Across 235 real submits, total
+SubmitCommand CPU averaged 1.875 ms, final synchronization 0.849 ms, declared
+synchronization 0.268 ms, and direct publication 0.125 ms. The preceding
+0.1.826 loaded interval measured 2.556 ms total and 1.749 ms final sync. This
+is a material win, although it is a cumulative startup/Steam record rather
+than the intended steady after-delta.
+
+The bounded cursor/load gate ended before that after-delta. Exact held-state
+`KiBugCheckData` is `0xC8, 0, 0, 0, 0` (`IRQL_UNEXPECTED_VALUE`). CPU 2
+bugchecked from `KeClockInterruptNotify` while running the memory combiner and
+every peer parked in `KiCheckStall`; the last valid GPU record had 235/235
+completed kicks, 228/228 exact presents, an empty fence census, and zero TDR,
+fault, poison, kick failure, or display mismatch. This is the independent
+interrupt-return/IRQL class previously seen in 0.1.816--0.1.818, not evidence
+of unfinished GPU work. Preserve 0.1.827 and re-gate it after that platform
+failure is fixed. Evidence is under `build/gputriage/827/`.
+
+The next independent submit optimization is ready but not yet integrated: an
+exact, caller-owned UAT table-alias cache replaces repeated linear scans of up
+to 256 tracked tables. Host benchmarking improves one million 128-table
+resolutions from about 78.7 ms to about 1.95 ms. Keep it as a separate hardware
+iteration after 0.1.827 is recorded.
+
+### 0.1.826: Fast-IPI wake serialization fixed
 
 0.1.826.0 is the sole ranked GPU `oem80.inf`; AIC HAL `oem354.inf`, version
 `1.0.0.7` dated 2026-08-23, is the sole ranked interrupt-controller package.

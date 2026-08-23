@@ -4264,6 +4264,9 @@ typedef struct _AGXW_DIRECT_FLUSH_RUN {
     BOOLEAN CensusEnabled;
     BOOLEAN CensusPublished;
     BOOLEAN HostWritesReleased;
+    PVOID WcCertificateDevice;
+    BOOLEAN WcCertificatePublished;
+    BOOLEAN WcCertificatePublishFailed;
     UCHAR Accounting;
 } AGXW_DIRECT_FLUSH_RUN, *PAGXW_DIRECT_FLUSH_RUN;
 
@@ -4288,10 +4291,6 @@ _Must_inspect_result_
 NTSTATUS AgxwDirectFlushRunAddWriteCombined(
     _Inout_ PAGXW_ADAPTER Adapter, _Inout_ PAGXW_DIRECT_FLUSH_RUN Run,
     _In_ uint64_t PhysicalAddress);
-_Must_inspect_result_
-NTSTATUS AgxwDirectFlushRunAcceptWriteCombinedCertificateRange(
-    _Inout_ PAGXW_ADAPTER Adapter, _Inout_ PAGXW_DIRECT_FLUSH_RUN Run,
-    _In_ const struct agxw_wc_binding_certificate_census *Census);
 _Must_inspect_result_
 NTSTATUS AgxwDirectFlushRunFinish(
     _Inout_ PAGXW_ADAPTER Adapter, _Inout_ PAGXW_DIRECT_FLUSH_RUN Run);
@@ -5255,33 +5254,17 @@ BOOLEAN AgxwUserUatSubmitEpochCurrentLocked(
     _In_ PAGXW_DEVICE Device,
     _In_ uintptr_t VmIdentity,
     _In_ uint64_t MappingGeneration);
-NTSTATUS AgxwUserUatWcCertificateLookupLocked(
+NTSTATUS AgxwUserUatWcCertificatePrepareLocked(
     _Inout_ PAGXW_DEVICE Device,
-    _In_reads_(RangeCount) const struct agxw_submit_read_range *Ranges,
-    _In_ uint32_t RangeCount,
-    _Out_ PVOID *Certificate,
-    _Out_ uint64_t *BackingSignatureA,
-    _Out_ uint64_t *BackingSignatureB,
     _Out_ enum agxw_wc_binding_certificate_match *MatchReason);
-NTSTATUS AgxwUserUatWcCertificateRangeLocked(
-    _Inout_ PAGXW_DEVICE Device, _In_ PVOID Certificate,
-    _In_ uint32_t RangeIndex,
-    _Out_ struct agxw_wc_binding_certificate_census *Census);
-NTSTATUS AgxwUserUatWcCertificateCreateLocked(
+NTSTATUS AgxwUserUatWcCertificateReplayRangeLocked(
     _Inout_ PAGXW_DEVICE Device,
-    _In_reads_(RangeCount) const struct agxw_submit_read_range *Ranges,
-    _In_ uint32_t RangeCount,
-    _Out_ PVOID *Builder);
-NTSTATUS AgxwUserUatWcCertificateRecordRangeLocked(
-    _Inout_ PAGXW_DEVICE Device, _Inout_ PVOID Builder,
-    _In_ uint32_t RangeIndex,
-    _In_ const struct agxw_wc_binding_certificate_census *Census);
-NTSTATUS AgxwUserUatWcCertificatePublishLocked(
-    _Inout_ PAGXW_DEVICE Device, _Inout_ PVOID Builder,
-    _In_ uint64_t BackingSignatureA,
-    _In_ uint64_t BackingSignatureB);
-VOID AgxwUserUatWcCertificateReleaseBuilderLocked(
-    _Inout_ PAGXW_DEVICE Device, _Inout_ PVOID Builder);
+    _In_ const struct agxw_submit_read_range *Range,
+    _Inout_ PAGXW_DIRECT_FLUSH_RUN FlushRun,
+    _Out_ uint64_t *PageCount);
+NTSTATUS AgxwUserUatWcCertificatePublishPageLocked(
+    _Inout_ PAGXW_DEVICE Device, _In_ uint64_t GpuVa,
+    _In_ uint64_t PhysicalAddress, _Out_ BOOLEAN *Inserted);
 /* PASSIVE_LEVEL; caller holds Adapter->DeviceLock. Caller retains physical
  * page ownership. Only missing intermediate tables are KMD-owned, and any
  * failed map rolls back all PTEs/tables before an exact-ASID TLBI. */

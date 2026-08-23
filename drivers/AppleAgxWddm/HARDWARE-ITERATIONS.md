@@ -3600,3 +3600,62 @@ inside the A407 completion and no longer passes the phase counter.
   `1BA0917D4CA258C01F2DA115708F64B2B3D4BCE280B74B821595CB11B7791845`;
   GPU CAT
   `3C8BFBB6EDB2ECBA7A18F9A32280104652D41296C15BFB6E1D5564349BC996CC`.
+
+## 0.1.827 -- per-page WC topology certificate works; C8 blocks the gate
+
+- Date: 2026-08-23.
+- Target: J414s, native fixed 120 Hz, diagnostics level 2, ABI v135/13112.
+  The signed package was installed live, followed by one bounded shutdown,
+  physical reset, and a cold GPU-enabled `internal-storage --gpu-initdata`
+  boot. No no-GPU boot or hot devnode restart occurred. The boot selected the
+  sole-ranked `oem352.inf`, version `0.1.827.0`; the GPU reached
+  `CM_PROB_NONE`, DWM and Explorer started, and Windows reported 120 Hz.
+- Change: replace the exact-vector WC certificate with a 32,768-entry,
+  four-way cache keyed by native 16-KiB GPU VA. Its authority key covers the
+  exact UAT identity and page-table generation, VM ID, process identity and
+  lifetime, per-process binding generation, and global opposite-cache-class
+  conflict generation. A replay proves every page in a range before changing
+  submit accounting, then feeds every physical page through the existing
+  submit-wide dedup table. Any miss, collision, stale VA-to-PA identity,
+  remap, ownership change, or mixed/WB/shadow page retains the exact walk.
+  Hits retain the v5 host-release requirement and local WC publication
+  barrier; legacy or foreign work remains conservative.
+- Verification before deployment: strict ARM64 compile/link, packed-store,
+  queue/TDR/linked-stack, package completeness, catalog coverage, signature,
+  and shipped-artifact gates passed. The normal and ASan/UBSan direct-binding
+  suites passed 103/103 checks. Independent peer review found no corruption
+  or hang blocker and approved the fail-closed authority and replay ordering.
+- Performance result before the platform stop: positive and material, but
+  cumulative rather than a completed interval. Across 235 real submits, the
+  cache replayed 195,415 pages, produced 171 submit hits, and recorded zero
+  publish failures or broadcast WC publication. This is 63.45% of all 307,983
+  direct candidates and 72.77% of lookups despite 60 topology invalidations
+  during boot and Steam startup. Total SubmitCommand CPU averaged 1.875 ms,
+  final synchronization 0.849 ms, declared synchronization 0.268 ms, and
+  direct publication 0.125 ms. The preceding 0.1.826 loaded interval averaged
+  2.556 ms total and 1.749 ms final synchronization, so the direction and
+  magnitude are decisive; a stable bracket is still required before claiming
+  a matched percentage.
+- GPU/display correctness before the stop: all 235 kicks completed, 228 of
+  228 presents received exact scanout completions, and the final fence census
+  was empty. Submit failures, TDR attempts, GPU faults, poison, kick failures,
+  display mismatches, and broadcast WC publication were zero.
+- Stability result: negative. During the bounded Steam plus hardware-cursor
+  gate, SSH disappeared before the post-capture. Exact held-state
+  `KiBugCheckData` was `0xC8, 0, 0, 0, 0` (`IRQL_UNEXPECTED_VALUE`), not a GPU
+  TDR. CPU 2 entered `KeBugCheck2 -> xHalHaltSystem` from
+  `KeClockInterruptNotify` while running the memory combiner; every peer
+  accepted the freeze IPI and parked in `KiCheckStall`. The last valid GPU
+  record was already fully drained. This reproduces the independent
+  interrupt-return/IRQL class seen in 0.1.816--0.1.818 and does not identify a
+  WC-certificate corruption path. Keep the optimization, fix the platform
+  interrupt/IRQL failure, and rerun the stable delta.
+- Preserved evidence: `build/gputriage/827/before.txt` and
+  `build/gputriage/827/hang/`, including exact bugcheck data, all-CPU stacks,
+  and decoded EL2 timer-reflector state.
+- Package SHA-256: KMD
+  `0C448A54E2CC758C75C6FDCF483D33AC550998942C89A6A291E0E8C8A7AFAFC6`;
+  INF
+  `51338CCCA863F812F7288684474389DC739E48BB25A621A246867A2518053F13`;
+  CAT
+  `1BD758F147DBB57658B02576EED8B7D8C9868D69BFDE2E55D476924DAFE0D023`.
