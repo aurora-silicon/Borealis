@@ -5,6 +5,46 @@ on hardware. Each entry identifies the tested artifact, the bounded test, and
 the observed result. A failed experiment remains here when the next version
 supersedes its implementation.
 
+## 0.1.802.0 - native WDDM timeline accepted; whole-BO sync unchanged
+
+- Date: 2026-08-22
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole ranked package `oem306.inf`; driver `0.1.802.0` reached
+  the desktop with `CM_PROB_NONE`, DWM and Explorer responsive
+- KMD SHA-256:
+  `08FE4650785C995F2D964D63163901D34D38180A98EDE60491A4A6E5103DCA27`
+- Honeykrisp SHA-256:
+  `11876CC8E27125397B04CB5D072AB51DC5B834741215AD79BA718265204C226B`
+- Honeykrisp source: commit
+  `4A05883604A7E65F1DC6D9E1704B52E5E903BE95` on
+  `codex/honeykrisp-d3dkmt-native-timeline`
+- Change: propagate WDDM monitored-fence wait-before-signal capability from
+  the D3DKMT sync provider into Vulkan. Mesa selects native timeline mode and
+  immediate queue submission, eliminating the assisted timeline submit worker
+  implicated in the 0.1.799 DWM stale-`hk_cs` access.
+- Verification before deployment: behavioral provider tests passed normally
+  and under ASan/UBSan; 9,692 D3DKMT checks, scanout normal/sanitized, ARM64 and
+  x64 SDK ABIs, ARM64 cross-build, PE audit, catalog, signatures, and package
+  verification passed.
+- Clean hardware result: after an independent cold boot, a 45-second Steam
+  bracket completed 196 SubmitCommand calls, 194 final-sync passes, and 171
+  exact scanouts. No TDR, fault, submit failure, firmware-down state, mailbox
+  poison, allocation failure, elastic spill, DWM restart, or WER entry
+  occurred. The adapter, DWM, and Explorer remained healthy after Steam exit.
+- Performance result: total submit cost was 15.274 ms, final sync 12.750 ms,
+  and the UMD-declared source 12.402 ms per successful submit. The clean vector
+  still considered 207.15 MiB per submit. This iteration removes a queue hop
+  and lifetime race; it does not address whole-BO publication.
+- Contaminated run: a prior full DWM process dump suspended the compositor
+  during load and coincided with a TDR after six submissions. Recovery failed
+  at stage 21 with `0xc0000483`; DWM restarted after a secondary `udwm.dll`
+  `0xc00001ad` exception. Preserve this negative result, but do not treat the
+  invasive dump run as a clean native-timeline rejection.
+- Verdict: accept native timeline/immediate submit as the default and keep the
+  contaminated result visible. Next hardware-test lazy image-plane mapping,
+  then implement private DXVK suballocation producer epochs and exact ranges.
+- Preserved evidence: `build/gputriage/native-timeline-802/`.
+
 ## 0.1.801.0 - indexed firmware heap accepted; final sync is now dominant
 
 - Date: 2026-08-22

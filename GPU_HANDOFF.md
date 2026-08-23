@@ -1,4 +1,4 @@
-# GPU handoff - AppleAgxWddm, as of 0.1.801.0 (2026-08-22)
+# GPU handoff - AppleAgxWddm, as of 0.1.802.0 (2026-08-22)
 
 Target: J414s (M2 Pro MacBook Pro), profile `internal-storage`, driver
 `AppleAgxWddm` on `ACPI\NTAS0024`. Unified GPU + display miniport, WDDM 2.1.
@@ -7,9 +7,52 @@ Everything below is measured on hardware unless it says otherwise. Tick values
 are the ARM generic timer at **24 MHz**, so 1 tick = 41.67 ns. Every number in
 this file has been converted for you.
 
-### Current operator state: final synchronization is 86% of submit cost
+### Current operator state: remove false whole-BO clean declarations
 
-0.1.801.0 is installed as the sole ranked `oem348.inf`. It cold-booted to the
+0.1.802.0 is installed as the sole ranked `oem306.inf`. It retains the accepted
+0.1.801 KMD allocator and adds Honeykrisp commit
+`4a05883604a7e65f1dc6d9e1704b52e5e903be95`, which advertises D3DKMT
+wait-before-signal semantics through the generic sync provider. Mesa therefore
+selects native Vulkan timelines and immediate queue submission instead of its
+assisted `THREADED_ON_DEMAND` worker. This removes the redundant worker hop and
+the stale-`hk_cs` command-buffer race proven by the 0.1.799 DWM dump. Linux/DRM
+provider behavior is unchanged.
+
+The clean retry cold-booted with `CM_PROB_NONE`, DWM and Explorer responsive,
+and completed a 45-second Steam bracket with 196 SubmitCommand calls, 194
+successful final-sync passes, and 171 exact scanouts. There was no TDR, GPU
+fault, submit failure, firmware-down state, mailbox poison, allocation failure,
+elastic backing, cached spill, DWM restart, or application WER entry. After
+Steam exited, the adapter and both shell processes remained healthy.
+
+One earlier run is deliberately preserved as contaminated evidence. Suspending
+DWM to take a full process dump coincided with a TDR after six submissions;
+recovery failed at stage 21 with `0xc0000483`, and DWM restarted after a
+secondary `udwm.dll` `0xc00001ad` exception. The clean cold-boot retry omitted
+the invasive dump and did not reproduce the failure. Do not attach a full
+debugger/dump writer to DWM during a bounded GPU stability test.
+
+0.1.802 is performance-neutral at the KMD boundary, as expected. The clean
+bracket spent 15.274 ms per SubmitCommand, including 12.750 ms in final sync.
+The UMD-declared source alone cost 12.402 ms and still considered 207.15 MiB
+per successful submit. Workload timing differs from 0.1.801, so do not infer a
+regression from the small absolute change; the same false whole-BO source still
+dominates. Evidence is under `build/gputriage/native-timeline-802/`.
+
+The next measured target is Honeykrisp commit `9318963eb9401483eb106032630e5ce487103e32`:
+stop raw-mapping every image plane at bind and publish exact host-copy spans.
+After its independent hardware result, add cooperative DXVK producer tracking.
+DXVK currently persistently maps 4--64 MiB host-visible allocator chunks;
+Honeykrisp treats each raw mapping lifetime as a fresh whole-BO CPU write on
+every submit. Only opted-in private DXVK allocations may become tracked.
+Arbitrary Vulkan, shared, imported, and exported mappings stay conservative.
+Publish changed suballocation spans and producer epochs immediately before
+`vkQueueSubmit2`, retain dirty state on failure, and replace the eight-range
+whole-BO collapse with smallest-gap superset compaction.
+
+### 0.1.801: indexed heap accepted; final synchronization exposed
+
+0.1.801.0 was installed as the sole ranked `oem348.inf`. It cold-booted to the
 desktop with `CM_PROB_NONE`, DWM and Explorer responsive, and diagnostics v125
 at exactly 12,336 bytes. The KMD SHA-256 is
 `A3D21878FA2EC5AD274C04C5E517F9AFE51F86B1F134F2213562348B02E38FF2`.
