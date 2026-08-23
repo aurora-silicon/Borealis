@@ -27,6 +27,26 @@ static struct agxw_submit_va_resolution mapped(
     return value;
 }
 
+static int reserve_and_publish(
+    struct agxw_submit_resolution_cache *cache,
+    const struct agxw_submit_va_resolution *value,
+    struct agxw_submit_resolution_token *token)
+{
+    struct agxw_submit_va_resolution found;
+    int result = agxw_submit_resolution_lookup(
+        cache, cache->vm_identity, cache->mapping_generation,
+        cache->ttbat_physical, cache->vm_id, value->gpu_va,
+        &found, token);
+
+    if (result != AGXW_SUBMIT_RESOLUTION_MISS)
+        return result == AGXW_SUBMIT_RESOLUTION_HIT
+                   ? AGXW_SUBMIT_RESOLUTION_ERR_STALE
+                   : result;
+    if (token->valid == 0u || token->insertion_reserved == 0u)
+        return AGXW_SUBMIT_RESOLUTION_ERR_FULL;
+    return agxw_submit_resolution_publish(cache, value, token);
+}
+
 static void test_exact_epoch_key_and_lifetime(void)
 {
     static struct agxw_submit_resolution_storage storage;
@@ -43,7 +63,7 @@ static void test_exact_epoch_key_and_lifetime(void)
               AGXW_SUBMIT_RESOLUTION_HIT,
           "begin exact locked epoch");
     value = mapped(UINT64_C(0x10000), UINT64_C(0x800000), UINT64_C(0x403));
-    check(agxw_submit_resolution_publish(&cache, &value, &token) ==
+    check(reserve_and_publish(&cache, &value, &token) ==
               AGXW_SUBMIT_RESOLUTION_HIT,
           "publish exact live walk");
     old_token = token;
@@ -109,7 +129,7 @@ static void test_translation_and_raw_unmapped(void)
           "begin translation epoch");
     published = mapped(
         UINT64_C(0x24000), UINT64_C(0x810000), UINT64_C(0x7c3));
-    check(agxw_submit_resolution_publish(&cache, &published, &token) ==
+    check(reserve_and_publish(&cache, &published, &token) ==
               AGXW_SUBMIT_RESOLUTION_HIT &&
               agxw_submit_resolution_lookup(
                   &cache, vm, 21u, ttbat, 7u,
@@ -122,7 +142,7 @@ static void test_translation_and_raw_unmapped(void)
     memset(&published, 0, sizeof(published));
     published.gpu_va = UINT64_C(0x28000);
     published.walk_status = NTASI_AGX_UAT_ERR_UNMAPPED;
-    check(agxw_submit_resolution_publish(&cache, &published, &token) ==
+    check(reserve_and_publish(&cache, &published, &token) ==
               AGXW_SUBMIT_RESOLUTION_HIT &&
               agxw_submit_resolution_lookup(
                   &cache, vm, 21u, ttbat, 7u,
@@ -134,11 +154,78 @@ static void test_translation_and_raw_unmapped(void)
           "unmapped status remains raw for advisory and strict callers");
     published.gpu_va = UINT64_C(0x2c000);
     published.walk_status = NTASI_AGX_UAT_ERR_READ;
-    check(agxw_submit_resolution_publish(&cache, &published, &token) ==
+    check(reserve_and_publish(&cache, &published, &token) ==
               AGXW_SUBMIT_RESOLUTION_ERR_ARGUMENT,
           "transient physical-read failure is never cached");
-    check(cache.translation_hits == 2u && cache.translation_misses == 0u,
+    check(cache.translation_hits == 2u && cache.translation_misses == 3u,
           "translation statistics are local to the epoch");
+}
+
+static void test_insertion_reservation(void)
+{
+    static struct agxw_submit_resolution_storage storage;
+    struct agxw_submit_resolution_cache cache = {0};
+    struct agxw_submit_va_resolution value;
+    struct agxw_submit_va_resolution found;
+    struct agxw_submit_resolution_token reservation;
+    struct agxw_submit_resolution_token second_reservation;
+    const uintptr_t vm = (uintptr_t)UINT64_C(0x56780000);
+    const uint64_t ttbat = UINT64_C(0xa4000000);
+
+    agxw_submit_resolution_storage_reset(&storage);
+    check(agxw_submit_resolution_cache_begin(
+              &cache, &storage, 31u, vm, 17u, ttbat, 5u) ==
+              AGXW_SUBMIT_RESOLUTION_HIT,
+          "begin insertion-reservation epoch");
+    value = mapped(
+        UINT64_C(0x34000), UINT64_C(0x940000), UINT64_C(0x4c3));
+    check(agxw_submit_resolution_lookup(
+              &cache, vm, 17u, ttbat, 5u, value.gpu_va,
+              &found, &reservation) == AGXW_SUBMIT_RESOLUTION_MISS &&
+              reservation.valid != 0u &&
+              reservation.insertion_reserved != 0u &&
+              reservation.stamp == cache.stamp &&
+              reservation.gpu_va == value.gpu_va,
+          "first empty lookup returns an exact stamped reservation");
+    second_reservation = reservation;
+    check(agxw_submit_resolution_publish(
+              &cache, &value, &reservation) ==
+              AGXW_SUBMIT_RESOLUTION_HIT &&
+              reservation.valid != 0u &&
+              reservation.insertion_reserved == 0u &&
+              cache.translation_publishes == 1u &&
+              cache.translation_publish_probes == 0u,
+          "reserved publication writes the exact slot without probing");
+    check(agxw_submit_resolution_publish(
+              &cache, &value, &second_reservation) ==
+              AGXW_SUBMIT_RESOLUTION_ERR_STALE && cache.count == 1u,
+          "consumed reservation cannot overwrite a current entry");
+
+    value = mapped(
+        UINT64_C(0x38000), UINT64_C(0x980000), UINT64_C(0x4c3));
+    check(agxw_submit_resolution_lookup(
+              &cache, vm, 17u, ttbat, 5u, value.gpu_va,
+              &found, &reservation) == AGXW_SUBMIT_RESOLUTION_MISS &&
+              reservation.insertion_reserved != 0u,
+          "second empty lookup returns another reservation");
+    reservation.gpu_va += AGXW_SUBMIT_RESOLUTION_PAGE_SIZE;
+    check(agxw_submit_resolution_publish(
+              &cache, &value, &reservation) ==
+              AGXW_SUBMIT_RESOLUTION_ERR_STALE && cache.count == 1u,
+          "reservation validates the intended GPU VA");
+
+    check(agxw_submit_resolution_lookup(
+              &cache, vm, 17u, ttbat, 5u, value.gpu_va,
+              &found, &reservation) == AGXW_SUBMIT_RESOLUTION_MISS,
+          "failed publication leaves the slot reservable");
+    agxw_submit_resolution_cache_end(&cache);
+    check(agxw_submit_resolution_cache_begin(
+              &cache, &storage, 32u, vm, 17u, ttbat, 5u) ==
+              AGXW_SUBMIT_RESOLUTION_HIT &&
+              agxw_submit_resolution_publish(
+                  &cache, &value, &reservation) ==
+                  AGXW_SUBMIT_RESOLUTION_ERR_STALE,
+          "reservation from a prior DeviceLock epoch is stale");
 }
 
 static void test_lazy_direct_class(void)
@@ -158,7 +245,7 @@ static void test_lazy_direct_class(void)
           "begin class epoch");
     value = mapped(
         UINT64_C(0x30000), UINT64_C(0x900000), UINT64_C(0x4c3));
-    check(agxw_submit_resolution_publish(&cache, &value, &token) ==
+    check(reserve_and_publish(&cache, &value, &token) ==
               AGXW_SUBMIT_RESOLUTION_HIT &&
               agxw_submit_resolution_lookup(
                   &cache, vm, 22u, ttbat, 2u,
@@ -243,7 +330,7 @@ static void test_probe_and_load_bounds(void)
             UINT64_C(0x40000000) +
                 candidate,
             UINT64_C(0x403));
-        result = agxw_submit_resolution_publish(&cache, &value, &token);
+        result = reserve_and_publish(&cache, &value, &token);
         check(result == AGXW_SUBMIT_RESOLUTION_HIT ||
                   result == AGXW_SUBMIT_RESOLUTION_ERR_FULL,
               "bounded insertion is a hit or optimization bypass");
@@ -255,12 +342,15 @@ static void test_probe_and_load_bounds(void)
     }
     value = mapped(
         candidate, UINT64_C(0x60000000), UINT64_C(0x403));
-    check(agxw_submit_resolution_publish(&cache, &value, &token) ==
+    check(reserve_and_publish(&cache, &value, &token) ==
               AGXW_SUBMIT_RESOLUTION_ERR_FULL &&
               cache.load_cap_rejects == 1u &&
+              token.valid == 0u &&
+              cache.translation_publish_probes == 0u &&
+              cache.publish_probe_exhaustions == 0u &&
               cache.occupancy_high_water ==
                   AGXW_SUBMIT_RESOLUTION_LOAD_LIMIT,
-          "seventy-percent cap rejects only new cache insertion");
+          "load cap takes exact fallback without a publish reprobe");
     check(agxw_submit_resolution_lookup(
               &cache, (uintptr_t)1u, 1u, UINT64_C(0xc0000000), 1u,
               first_inserted.gpu_va, &found, &token) ==
@@ -275,6 +365,7 @@ int main(void)
 {
     test_exact_epoch_key_and_lifetime();
     test_translation_and_raw_unmapped();
+    test_insertion_reservation();
     test_lazy_direct_class();
     test_probe_and_load_bounds();
     printf("agxw-submit-resolution: %d checks passed\n", checks);

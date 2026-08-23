@@ -2770,7 +2770,9 @@ struct agxw_paging_diagnostics {
     uint64_t direct_binding_wc_broadcast_publications;
 
     /* v134: DeviceLock-scoped GPU-VA translation and direct-class reuse.
-     * All counters aggregate once when a locked epoch ends. */
+     * All counters aggregate once when a locked epoch ends. From 0.1.823,
+     * publishes consume lookup reservations in O(1); publish_probes and
+     * publish_probe_exhaustions are retained ABI evidence and stay zero. */
     uint64_t submit_va_cache_hits;
     uint64_t submit_va_cache_misses;
     uint64_t submit_va_cache_bypasses;

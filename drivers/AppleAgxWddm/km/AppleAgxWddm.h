@@ -3480,7 +3480,9 @@ typedef struct _AGXW_ADAPTER {
 
     /* Append-only v134 locked submit GPU-VA resolution cache. These two
      * stack pointers are valid only while DeviceLock remains held. Every
-     * release clears both before dropping the lock. */
+     * release clears both before dropping the lock. From 0.1.823 every KMD
+     * publish consumes the empty slot reserved by lookup, so the preserved
+     * publish-probe counters are expected to remain zero. */
     struct agxw_submit_resolution_cache *SubmitActiveResolutionCache;
     struct ntasi_agx_uat_walk_cache *SubmitActiveUatWalkCache;
     volatile LONG64 SubmitVaCacheHits;

@@ -2983,7 +2983,8 @@ static NTSTATUS AgxwSubmitResolvePageLocked(
     Resolution->leaf = *Leaf;
     Resolution->walk_status = *WalkStatus;
     Resolution->direct_cache_class = AGXW_DIRECT_CACHE_UNKNOWN;
-    if (cache != NULL && cache->storage != NULL &&
+    if (cache != NULL && cache->storage != NULL && Token->valid != 0u &&
+        Token->insertion_reserved != 0u &&
         (*WalkStatus == NTASI_AGX_UAT_OK ||
          *WalkStatus == NTASI_AGX_UAT_ERR_UNMAPPED)) {
         cache_result = agxw_submit_resolution_publish(

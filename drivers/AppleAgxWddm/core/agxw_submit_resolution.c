@@ -88,15 +88,33 @@ static void agxw_submit_resolution_token_reset(
         memset(token, 0, sizeof(*token));
 }
 
-static void agxw_submit_resolution_token_set(
+static void agxw_submit_resolution_token_set_hit(
     struct agxw_submit_resolution_token *token,
-    const struct agxw_submit_resolution_cache *cache, uint32_t slot)
+    const struct agxw_submit_resolution_cache *cache,
+    uint64_t gpu_va, uint32_t slot)
 {
     if (token == NULL)
         return;
+    memset(token, 0, sizeof(*token));
     token->stamp = cache->stamp;
+    token->gpu_va = gpu_va;
     token->slot = slot;
     token->valid = 1u;
+}
+
+static void agxw_submit_resolution_token_set_reservation(
+    struct agxw_submit_resolution_token *token,
+    const struct agxw_submit_resolution_cache *cache,
+    uint64_t gpu_va, uint32_t slot)
+{
+    if (token == NULL)
+        return;
+    memset(token, 0, sizeof(*token));
+    token->stamp = cache->stamp;
+    token->gpu_va = gpu_va;
+    token->slot = slot;
+    token->valid = 1u;
+    token->insertion_reserved = 1u;
 }
 
 static struct agxw_submit_va_entry *agxw_submit_resolution_token_entry(
@@ -108,7 +126,8 @@ static struct agxw_submit_va_entry *agxw_submit_resolution_token_entry(
 
     if (cache == NULL || cache->storage == NULL || cache->stamp == 0u ||
         resolution == NULL || token == NULL || token->valid == 0u ||
-        token->stamp != cache->stamp ||
+        token->insertion_reserved != 0u || token->stamp != cache->stamp ||
+        token->gpu_va != resolution->gpu_va ||
         token->slot >= AGXW_SUBMIT_RESOLUTION_CACHE_CAPACITY)
         return NULL;
     entry = &cache->storage->va[token->slot];
@@ -121,14 +140,10 @@ static struct agxw_submit_va_entry *agxw_submit_resolution_token_entry(
     return entry;
 }
 
-static void agxw_submit_resolution_note_probe(
-    struct agxw_submit_resolution_cache *cache, uint32_t probes,
-    uint8_t publish)
+static void agxw_submit_resolution_note_lookup_probe(
+    struct agxw_submit_resolution_cache *cache, uint32_t probes)
 {
-    if (publish != 0u)
-        cache->translation_publish_probes += probes;
-    else
-        cache->translation_lookup_probes += probes;
+    cache->translation_lookup_probes += probes;
     if (cache->translation_max_probe < probes)
         cache->translation_max_probe = probes;
 }
@@ -195,14 +210,21 @@ int agxw_submit_resolution_lookup(
             &cache->storage->va[slot];
 
         if (entry->stamp != cache->stamp) {
-            agxw_submit_resolution_note_probe(cache, probe + 1u, 0u);
+            agxw_submit_resolution_note_lookup_probe(cache, probe + 1u);
             cache->translation_misses++;
+            if (cache->count < AGXW_SUBMIT_RESOLUTION_LOAD_LIMIT) {
+                agxw_submit_resolution_token_set_reservation(
+                    token, cache, gpu_va, slot);
+            } else {
+                cache->load_cap_rejects++;
+            }
             return AGXW_SUBMIT_RESOLUTION_MISS;
         }
         if (entry->value.gpu_va == gpu_va) {
-            agxw_submit_resolution_note_probe(cache, probe + 1u, 0u);
+            agxw_submit_resolution_note_lookup_probe(cache, probe + 1u);
             *resolution = entry->value;
-            agxw_submit_resolution_token_set(token, cache, slot);
+            agxw_submit_resolution_token_set_hit(
+                token, cache, gpu_va, slot);
             cache->translation_hits++;
             if (entry->value.walk_status == NTASI_AGX_UAT_ERR_UNMAPPED)
                 cache->cached_unmapped_hits++;
@@ -211,8 +233,8 @@ int agxw_submit_resolution_lookup(
         slot = (slot + step) &
                (AGXW_SUBMIT_RESOLUTION_CACHE_CAPACITY - 1u);
     }
-    agxw_submit_resolution_note_probe(
-        cache, AGXW_SUBMIT_RESOLUTION_PROBE_LIMIT, 0u);
+    agxw_submit_resolution_note_lookup_probe(
+        cache, AGXW_SUBMIT_RESOLUTION_PROBE_LIMIT);
     cache->lookup_probe_exhaustions++;
     cache->translation_misses++;
     return AGXW_SUBMIT_RESOLUTION_MISS;
@@ -223,59 +245,35 @@ int agxw_submit_resolution_publish(
     const struct agxw_submit_va_resolution *resolution,
     struct agxw_submit_resolution_token *token)
 {
-    struct agxw_submit_va_entry *empty = NULL;
-    uint64_t hash;
-    uint32_t slot;
-    uint32_t step;
-    uint32_t probe;
+    struct agxw_submit_va_entry *entry;
 
-    agxw_submit_resolution_token_reset(token);
     if (cache == NULL || cache->storage == NULL || cache->stamp == 0u ||
         token == NULL ||
         agxw_submit_resolution_value_validate(resolution) < 0)
         return AGXW_SUBMIT_RESOLUTION_ERR_ARGUMENT;
-    hash = agxw_submit_resolution_hash(resolution->gpu_va);
-    slot = agxw_submit_resolution_slot(hash);
-    step = agxw_submit_resolution_step(resolution->gpu_va);
-    for (probe = 0u; probe < AGXW_SUBMIT_RESOLUTION_PROBE_LIMIT; probe++) {
-        struct agxw_submit_va_entry *entry = &cache->storage->va[slot];
-
-        if (entry->stamp != cache->stamp) {
-            empty = entry;
-            break;
-        }
-        if (entry->value.gpu_va == resolution->gpu_va) {
-            agxw_submit_resolution_note_probe(cache, probe + 1u, 1u);
-            if (entry->value.physical != resolution->physical ||
-                entry->value.leaf != resolution->leaf ||
-                entry->value.walk_status != resolution->walk_status)
-                return AGXW_SUBMIT_RESOLUTION_ERR_STALE;
-            agxw_submit_resolution_token_set(token, cache, slot);
-            return AGXW_SUBMIT_RESOLUTION_HIT;
-        }
-        slot = (slot + step) &
-               (AGXW_SUBMIT_RESOLUTION_CACHE_CAPACITY - 1u);
-    }
-    agxw_submit_resolution_note_probe(
-        cache,
-        empty != NULL ? probe + 1u : AGXW_SUBMIT_RESOLUTION_PROBE_LIMIT,
-        1u);
-    if (empty == NULL) {
-        cache->publish_probe_exhaustions++;
-        return AGXW_SUBMIT_RESOLUTION_ERR_FULL;
-    }
+    if (token->valid == 0u)
+        return AGXW_SUBMIT_RESOLUTION_MISS;
+    if (token->insertion_reserved == 0u ||
+        token->stamp != cache->stamp ||
+        token->gpu_va != resolution->gpu_va ||
+        token->slot >= AGXW_SUBMIT_RESOLUTION_CACHE_CAPACITY)
+        return AGXW_SUBMIT_RESOLUTION_ERR_STALE;
     if (cache->count >= AGXW_SUBMIT_RESOLUTION_LOAD_LIMIT) {
         cache->load_cap_rejects++;
+        agxw_submit_resolution_token_reset(token);
         return AGXW_SUBMIT_RESOLUTION_ERR_FULL;
     }
-    empty->value = *resolution;
-    empty->stamp = cache->stamp;
-    agxw_submit_resolution_token_set(
-        token, cache, (uint32_t)(empty - cache->storage->va));
+    entry = &cache->storage->va[token->slot];
+    if (entry->stamp == cache->stamp)
+        return AGXW_SUBMIT_RESOLUTION_ERR_STALE;
+    entry->value = *resolution;
+    entry->stamp = cache->stamp;
     cache->count++;
     cache->translation_publishes++;
     if (cache->occupancy_high_water < cache->count)
         cache->occupancy_high_water = cache->count;
+    agxw_submit_resolution_token_set_hit(
+        token, cache, resolution->gpu_va, token->slot);
     return AGXW_SUBMIT_RESOLUTION_HIT;
 }
 

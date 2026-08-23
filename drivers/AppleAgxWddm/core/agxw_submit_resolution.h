@@ -40,9 +40,11 @@ struct agxw_submit_va_entry {
 
 struct agxw_submit_resolution_token {
     uint64_t stamp;
+    uint64_t gpu_va;
     uint32_t slot;
     uint8_t valid;
-    uint8_t reserved[3];
+    uint8_t insertion_reserved;
+    uint8_t reserved[2];
 };
 
 struct agxw_submit_resolution_storage {
