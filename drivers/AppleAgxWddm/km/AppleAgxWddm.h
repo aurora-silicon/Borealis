@@ -218,6 +218,9 @@ typedef struct _AGXW_QUEUE_BACKEND_STATE AGXW_QUEUE_BACKEND_STATE,
     *PAGXW_QUEUE_BACKEND_STATE;
 typedef struct _AGXW_SUBMIT_BACKING AGXW_SUBMIT_BACKING,
     *PAGXW_SUBMIT_BACKING;
+typedef struct _AGXW_READ_RETENTION_SNAPSHOT
+    AGXW_READ_RETENTION_SNAPSHOT,
+    *PAGXW_READ_RETENTION_SNAPSHOT;
 typedef struct _AGXW_ALLOCATION AGXW_ALLOCATION, *PAGXW_ALLOCATION;
 typedef struct _AGXW_ALLOCATION_LEAF_TRANSACTION
     AGXW_ALLOCATION_LEAF_TRANSACTION,
@@ -3363,6 +3366,22 @@ typedef struct _AGXW_ADAPTER {
     ULONG SubmitDirectFlushSeenCapacity;
     ULONG SubmitDirectFlushSeenEpoch;
 
+    /* Append-only v126 VM read-snapshot reuse. Hit pages are page-table walks
+     * avoided by an exact vector and process-root generation match. */
+    volatile LONG64 ReadRetentionCacheLookups;
+    volatile LONG64 ReadRetentionCacheHits;
+    volatile LONG64 ReadRetentionCacheMisses;
+    volatile LONG64 ReadRetentionCacheBuilds;
+    volatile LONG64 ReadRetentionCachePublishes;
+    volatile LONG64 ReadRetentionCacheBuildFailures;
+    volatile LONG64 ReadRetentionCacheLegacyFallbacks;
+    volatile LONG64 ReadRetentionCacheAcquireFailures;
+    volatile LONG64 ReadRetentionCacheHitRanges;
+    volatile LONG64 ReadRetentionCacheHitPages;
+    volatile LONG64 ReadRetentionCacheHitAllocations;
+    volatile LONG64 ReadRetentionCacheInvalidations;
+    volatile LONG64 ReadRetentionCacheValidationRetries;
+
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Take the firmware down and record where. Use INSTEAD OF assigning
@@ -3567,8 +3586,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x58fb0 for the v124 VM coherency attribution;
  * -> 0x59410 for the append-only preemption admission epoch FIFO,
  *    held-submit list, transaction state and counters;
- * -> 0x59590 for the v125 submit substage counters and direct-page table. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x59590u,
+ * -> 0x59590 for the v125 submit substage counters and direct-page table;
+ * -> 0x595f8 for the v126 VM read-snapshot reuse counters. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x595f8u,
                "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     (FIELD_OFFSET(AGXW_ADAPTER, PreemptAdmissionRundown) & 7u) == 0u,
@@ -4113,6 +4133,51 @@ NTSTATUS AgxwReferenceAllocationShadowPhysicalForSubmissionLocked(
 VOID AgxwDereferenceAllocationShadowForSubmissionLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _Inout_ PAGXW_SUBMISSION_SHADOW_REFERENCE Reference);
+NTSTATUS AgxwReadRetentionSnapshotCreateLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ uintptr_t VmIdentity,
+    _In_ uint64_t MappingGeneration,
+    _In_reads_(RangeCount) const struct agxw_submit_read_range *Ranges,
+    _In_ uint32_t RangeCount,
+    _Outptr_ PAGXW_READ_RETENTION_SNAPSHOT *Snapshot);
+NTSTATUS AgxwReadRetentionSnapshotVisitPhysicalLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _Inout_ PAGXW_READ_RETENTION_SNAPSHOT Snapshot,
+    _In_ uint64_t PhysicalAddress,
+    _Out_opt_ BOOLEAN *RetainedNewAllocation);
+BOOLEAN AgxwReadRetentionSnapshotMatchesLocked(
+    _In_ const AGXW_READ_RETENTION_SNAPSHOT *Snapshot,
+    _In_ uintptr_t VmIdentity,
+    _In_ uint64_t MappingGeneration,
+    _In_reads_(RangeCount) const struct agxw_submit_read_range *Ranges,
+    _In_ uint32_t RangeCount);
+BOOLEAN AgxwReadRetentionSnapshotEpochMatchesLocked(
+    _In_ const AGXW_READ_RETENTION_SNAPSHOT *Snapshot,
+    _In_ uintptr_t VmIdentity,
+    _In_ uint64_t MappingGeneration);
+NTSTATUS AgxwReadRetentionSnapshotAcquireSubmissionLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _Inout_ PAGXW_READ_RETENTION_SNAPSHOT Snapshot);
+NTSTATUS AgxwReadRetentionSnapshotReleaseSubmissionLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _Inout_ PAGXW_READ_RETENTION_SNAPSHOT Snapshot);
+NTSTATUS AgxwReadRetentionSnapshotValidateLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ const AGXW_READ_RETENTION_SNAPSHOT *Snapshot);
+VOID AgxwReadRetentionSnapshotReferenceLocked(
+    _Inout_ PAGXW_READ_RETENTION_SNAPSHOT Snapshot);
+VOID AgxwReadRetentionSnapshotReleaseLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _Inout_ PAGXW_READ_RETENTION_SNAPSHOT Snapshot);
+uint64_t AgxwReadRetentionSnapshotVisitedPagesLocked(
+    _In_ const AGXW_READ_RETENTION_SNAPSHOT *Snapshot);
+VOID AgxwReadRetentionSnapshotNoteVisitedPageLocked(
+    _Inout_ PAGXW_READ_RETENTION_SNAPSHOT Snapshot);
+uint32_t AgxwReadRetentionSnapshotAllocationCountLocked(
+    _In_ const AGXW_READ_RETENTION_SNAPSHOT *Snapshot);
+BOOLEAN AgxwReadRetentionSnapshotContainsAllocationLocked(
+    _In_ const AGXW_READ_RETENTION_SNAPSHOT *Snapshot,
+    _In_ PAGXW_ALLOCATION Allocation);
 NTSTATUS AgxwMarkAllocationShadowReferenceGpuDirtyLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _Inout_ PAGXW_SUBMISSION_SHADOW_REFERENCE Reference);
@@ -4665,6 +4730,9 @@ NTSTATUS AgxwQueueSubmitBackingRetainReadPhysicalLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _Inout_ PAGXW_SUBMIT_BACKING Backing,
     _In_ uint64_t PhysicalAddress);
+NTSTATUS AgxwQueueSubmitBackingAdoptReadSnapshotLocked(
+    _Inout_ PAGXW_SUBMIT_BACKING Backing,
+    _Inout_ PAGXW_READ_RETENTION_SNAPSHOT Snapshot);
 NTSTATUS AgxwQueueSubmitBackingValidateReadsLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ const AGXW_SUBMIT_BACKING *Backing);
@@ -4987,6 +5055,24 @@ VOID AgxwUserUatStateMarkQueueReconciledLocked(
     _Inout_ PAGXW_USER_UAT_STATE State);
 VOID AgxwNoteUserUatProcessPageTableMutationLocked(
     _Inout_ PAGXW_ADAPTER Adapter, _In_ HANDLE KmdProcess);
+NTSTATUS AgxwUserUatReadRetentionLookupLocked(
+    _Inout_ PAGXW_DEVICE Device,
+    _In_reads_(RangeCount) const struct agxw_submit_read_range *Ranges,
+    _In_ uint32_t RangeCount,
+    _Out_ uintptr_t *VmIdentity,
+    _Out_ uint64_t *MappingGeneration,
+    _Outptr_result_maybenull_ PAGXW_READ_RETENTION_SNAPSHOT *Snapshot);
+NTSTATUS AgxwUserUatReadRetentionPublishLocked(
+    _Inout_ PAGXW_DEVICE Device,
+    _Inout_ PAGXW_READ_RETENTION_SNAPSHOT Snapshot,
+    _In_reads_(RangeCount) const struct agxw_submit_read_range *Ranges,
+    _In_ uint32_t RangeCount);
+BOOLEAN AgxwUserUatReadRetentionSnapshotCurrentLocked(
+    _In_ PAGXW_DEVICE Device,
+    _In_ const AGXW_READ_RETENTION_SNAPSHOT *Snapshot);
+VOID AgxwInvalidateUserUatReadRetentionAllocationLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ PAGXW_ALLOCATION Allocation);
 NTSTATUS AgxwUserUatStateUnmapPagesLocked(
     _Inout_ PAGXW_USER_UAT_STATE State, uint64_t DeviceAddress,
     SIZE_T PageCount);

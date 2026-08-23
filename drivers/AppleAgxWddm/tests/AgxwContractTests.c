@@ -42,10 +42,10 @@ static void test_layout(void)
     check(sizeof(struct agxw_sync) == 16, "agxw_sync is 16 bytes");
     check(sizeof(struct agxw_submit_private) == 24, "submit_private is 24 bytes");
     check(sizeof(struct agxw_escape_header) == 24, "escape_header is 24 bytes");
-    check(sizeof(struct agxw_paging_diagnostics) == 12336,
-          "paging diagnostics v125 is 12336 bytes");
-    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 125,
-          "paging diagnostics version 125");
+    check(sizeof(struct agxw_paging_diagnostics) == 12440,
+          "paging diagnostics v126 is 12440 bytes");
+    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 126,
+          "paging diagnostics version 126");
     check(sizeof(struct agxw_visibility_event) == 24,
           "visibility event is 24 bytes");
     check(offsetof(struct agxw_paging_diagnostics,
@@ -162,7 +162,13 @@ static void test_layout(void)
           "final-sync source calls begin at +12256");
     check(offsetof(struct agxw_paging_diagnostics,
                    final_sync_source_ticks) == 12296,
-          "final-sync source ticks end v125 at +12336");
+                   "final-sync source ticks end v125 at +12336");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   read_retention_cache_lookups) == 12336,
+          "read-retention cache appends v126 at +12336");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   read_retention_cache_validation_retries) == 12432,
+          "read-retention cache ends v126 at +12440");
     check(AGXW_DISPLAY_DIRECT_V3_DIAGNOSTICS_BYTES == 488u,
           "AppleDisplay DV3D snapshot is 488 bytes");
     /* v108 appended the first-frame publication gate census. */

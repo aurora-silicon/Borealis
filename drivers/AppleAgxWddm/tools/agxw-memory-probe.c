@@ -2476,6 +2476,34 @@ paging_diagnostics:
                        AGXW_FINAL_SYNC_PERF_DIRECT_PUBLISH));
 #undef AGXW_FINAL_SOURCE
         }
+        if (diagnostics.version >= 126u) {
+            printf("READ_RETENTION_CACHE lookup=%" PRIu64
+                   " hit=%" PRIu64
+                   " miss=%" PRIu64
+                   " build=%" PRIu64
+                   " publish=%" PRIu64
+                   " build_fail=%" PRIu64
+                   " fallback=%" PRIu64
+                   " acquire_fail=%" PRIu64
+                   " saved_ranges=%" PRIu64
+                   " saved_pages=%" PRIu64
+                   " saved_allocations=%" PRIu64
+                   " invalidations=%" PRIu64
+                   " validation_retry=%" PRIu64 "\n",
+                   diagnostics.read_retention_cache_lookups,
+                   diagnostics.read_retention_cache_hits,
+                   diagnostics.read_retention_cache_misses,
+                   diagnostics.read_retention_cache_builds,
+                   diagnostics.read_retention_cache_publishes,
+                   diagnostics.read_retention_cache_build_failures,
+                   diagnostics.read_retention_cache_legacy_fallbacks,
+                   diagnostics.read_retention_cache_acquire_failures,
+                   diagnostics.read_retention_cache_hit_ranges,
+                   diagnostics.read_retention_cache_hit_pages,
+                   diagnostics.read_retention_cache_hit_allocations,
+                   diagnostics.read_retention_cache_invalidations,
+                   diagnostics.read_retention_cache_validation_retries);
+        }
         printf("CREATE_ALLOC_ENTRY_REASON 0x%02" PRIx32
                " (1=null_args 2=stopping 4=not_started 8=no_hardware"
                " 16=no_firmware 32=no_uat 64=no_pool 128=bad_flags)\n",

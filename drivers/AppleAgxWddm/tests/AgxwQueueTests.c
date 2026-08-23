@@ -19,6 +19,416 @@ static void check(int condition, const char *message)
     }
 }
 
+#define READ_TEST_ALLOCATION_COUNT 12u
+#define READ_TEST_PAGE_COUNT 16u
+#define READ_TEST_ERR_NOT_FOUND ((intptr_t)-100)
+#define READ_TEST_ERR_RETAIN ((intptr_t)-101)
+#define READ_TEST_ERR_ACTIVATE ((intptr_t)-102)
+#define READ_TEST_ERR_VALIDATE ((intptr_t)-103)
+
+struct read_test_allocation {
+    uint32_t mapping_references;
+    uint32_t submission_references;
+    uint32_t mapping_retain_calls;
+    uint32_t mapping_release_calls;
+    uint32_t submission_acquire_calls;
+    uint32_t submission_release_calls;
+    uint8_t alive;
+};
+
+struct read_test_page {
+    uint64_t physical;
+    uint32_t allocation_index;
+    uint8_t direct;
+};
+
+struct read_test_context {
+    struct read_test_allocation allocation[READ_TEST_ALLOCATION_COUNT];
+    struct read_test_page page[READ_TEST_PAGE_COUNT];
+    uint32_t page_count;
+    uint32_t fail_mapping_index;
+    uint32_t fail_submission_index;
+    uint32_t allocation_calls;
+    uint32_t free_calls;
+    uint8_t fail_allocation;
+};
+
+static intptr_t read_test_resolve(void *opaque, uint64_t physical,
+                                  uintptr_t *allocation_identity)
+{
+    struct read_test_context *context =
+        (struct read_test_context *)opaque;
+    uint32_t index;
+
+    *allocation_identity = 0u;
+    for (index = 0u; index < context->page_count; index++) {
+        if (context->page[index].physical != physical)
+            continue;
+        if (context->page[index].direct != 0u)
+            return AGXW_READ_RETENTION_DIRECT;
+        if (context->page[index].allocation_index >=
+            READ_TEST_ALLOCATION_COUNT)
+            return READ_TEST_ERR_NOT_FOUND;
+        *allocation_identity = (uintptr_t)&context->allocation[
+            context->page[index].allocation_index];
+        return AGXW_READ_RETENTION_SHADOW;
+    }
+    return READ_TEST_ERR_NOT_FOUND;
+}
+
+static intptr_t read_test_retain_mapping(
+    void *opaque, uintptr_t allocation_identity)
+{
+    struct read_test_context *context =
+        (struct read_test_context *)opaque;
+    struct read_test_allocation *allocation =
+        (struct read_test_allocation *)allocation_identity;
+    uint32_t index = (uint32_t)(allocation - context->allocation);
+
+    if (index >= READ_TEST_ALLOCATION_COUNT || allocation->alive == 0u ||
+        context->fail_mapping_index == index)
+        return READ_TEST_ERR_RETAIN;
+    allocation->mapping_references++;
+    allocation->mapping_retain_calls++;
+    return AGXW_READ_RETENTION_OK;
+}
+
+static intptr_t read_test_validate(
+    void *opaque, uintptr_t allocation_identity, uint8_t active)
+{
+    struct read_test_context *context =
+        (struct read_test_context *)opaque;
+    struct read_test_allocation *allocation =
+        (struct read_test_allocation *)allocation_identity;
+    uint32_t index = (uint32_t)(allocation - context->allocation);
+
+    if (index >= READ_TEST_ALLOCATION_COUNT || allocation->alive == 0u ||
+        allocation->mapping_references == 0u ||
+        (active != 0u && allocation->submission_references == 0u))
+        return READ_TEST_ERR_VALIDATE;
+    return AGXW_READ_RETENTION_OK;
+}
+
+static void read_test_release_mapping(
+    void *opaque, uintptr_t allocation_identity)
+{
+    struct read_test_context *context =
+        (struct read_test_context *)opaque;
+    struct read_test_allocation *allocation =
+        (struct read_test_allocation *)allocation_identity;
+
+    if (allocation < context->allocation ||
+        allocation >= context->allocation + READ_TEST_ALLOCATION_COUNT ||
+        allocation->mapping_references == 0u)
+        return;
+    allocation->mapping_references--;
+    allocation->mapping_release_calls++;
+}
+
+static intptr_t read_test_acquire_submission(
+    void *opaque, uintptr_t allocation_identity)
+{
+    struct read_test_context *context =
+        (struct read_test_context *)opaque;
+    struct read_test_allocation *allocation =
+        (struct read_test_allocation *)allocation_identity;
+    uint32_t index = (uint32_t)(allocation - context->allocation);
+
+    if (index >= READ_TEST_ALLOCATION_COUNT || allocation->alive == 0u ||
+        allocation->mapping_references == 0u ||
+        context->fail_submission_index == index)
+        return READ_TEST_ERR_ACTIVATE;
+    allocation->submission_references++;
+    allocation->submission_acquire_calls++;
+    return AGXW_READ_RETENTION_OK;
+}
+
+static void read_test_release_submission(
+    void *opaque, uintptr_t allocation_identity)
+{
+    struct read_test_context *context =
+        (struct read_test_context *)opaque;
+    struct read_test_allocation *allocation =
+        (struct read_test_allocation *)allocation_identity;
+
+    if (allocation < context->allocation ||
+        allocation >= context->allocation + READ_TEST_ALLOCATION_COUNT ||
+        allocation->submission_references == 0u)
+        return;
+    allocation->submission_references--;
+    allocation->submission_release_calls++;
+}
+
+static void *read_test_allocate(void *opaque, size_t bytes)
+{
+    struct read_test_context *context =
+        (struct read_test_context *)opaque;
+
+    context->allocation_calls++;
+    if (context->fail_allocation != 0u) {
+        context->fail_allocation = 0u;
+        return NULL;
+    }
+    return malloc(bytes);
+}
+
+static void read_test_free(void *opaque, void *allocation)
+{
+    struct read_test_context *context =
+        (struct read_test_context *)opaque;
+
+    context->free_calls++;
+    free(allocation);
+}
+
+static const struct agxw_read_retention_ops read_test_ops = {
+    read_test_resolve,
+    read_test_retain_mapping,
+    read_test_validate,
+    read_test_release_mapping,
+    read_test_acquire_submission,
+    read_test_release_submission,
+    read_test_allocate,
+    read_test_free,
+};
+
+static void read_test_context_init(struct read_test_context *context)
+{
+    uint32_t index;
+
+    memset(context, 0, sizeof(*context));
+    context->fail_mapping_index = UINT32_MAX;
+    context->fail_submission_index = UINT32_MAX;
+    for (index = 0u; index < READ_TEST_ALLOCATION_COUNT; index++)
+        context->allocation[index].alive = 1u;
+}
+
+static void read_test_add_page(struct read_test_context *context,
+                               uint64_t physical,
+                               uint32_t allocation_index,
+                               uint8_t direct)
+{
+    struct read_test_page *page = &context->page[context->page_count++];
+
+    page->physical = physical;
+    page->allocation_index = allocation_index;
+    page->direct = direct;
+}
+
+static void test_read_retention_epoch_lifetime(void)
+{
+    struct read_test_context context;
+    struct agxw_read_retention retention;
+    uint8_t retained_new = 0u;
+    uint32_t index;
+
+    read_test_context_init(&context);
+    agxw_read_retention_init(&retention);
+    check(agxw_read_retention_visit_resolved(
+              &retention, &read_test_ops, &context,
+              (uintptr_t)&context.allocation[2], NULL) ==
+              AGXW_READ_RETENTION_OK &&
+              context.allocation[2].mapping_references == 1u &&
+              context.allocation[2].submission_references == 0u,
+          "inactive cache owns only one mapping reference");
+    check(agxw_read_retention_release(
+              &retention, &read_test_ops, &context) ==
+              AGXW_READ_RETENTION_OK &&
+              context.allocation[2].mapping_references == 0u,
+          "inactive destroy invalidation or VM teardown reaches quiescence");
+
+    agxw_read_retention_init(&retention);
+    read_test_add_page(&context, UINT64_C(0x10000), 0u, 0u);
+    read_test_add_page(&context, UINT64_C(0x14000), 0u, 0u);
+    read_test_add_page(&context, UINT64_C(0x20000), 1u, 0u);
+    read_test_add_page(&context, UINT64_C(0x24000), 0u, 1u);
+
+    check(agxw_read_retention_visit(
+              &retention, &read_test_ops, &context, UINT64_C(0x10000),
+              &retained_new) == AGXW_READ_RETENTION_OK &&
+              retained_new == 1u && retention.count == 1u &&
+              context.allocation[0].mapping_references == 1u,
+          "first shadow page retains one mapping lifetime");
+    check(agxw_read_retention_visit(
+              &retention, &read_test_ops, &context, UINT64_C(0x14000),
+              &retained_new) == AGXW_READ_RETENTION_OK &&
+              retained_new == 0u && retention.count == 1u &&
+              context.allocation[0].mapping_retain_calls == 1u,
+          "another page of one BO reuses its mapping lifetime");
+    check(agxw_read_retention_visit(
+              &retention, &read_test_ops, &context, UINT64_C(0x24000),
+              &retained_new) == AGXW_READ_RETENTION_OK &&
+              retained_new == 0u && retention.count == 1u,
+          "direct backing does not enter the shadow allocation set");
+    check(agxw_read_retention_visit(
+              &retention, &read_test_ops, &context, UINT64_C(0x20000),
+              &retained_new) == AGXW_READ_RETENTION_OK &&
+              retained_new == 1u && retention.count == 2u,
+          "a second shadow BO adds one mapping lifetime");
+    check(context.allocation[0].submission_references == 0u &&
+              context.allocation[0].mapping_references == 1u &&
+              agxw_read_retention_contains(
+                  &retention,
+                  (uintptr_t)&context.allocation[0]) != 0,
+          "inactive cache keeps identity alive without blocking paging");
+    check(agxw_read_retention_contains(
+              &retention,
+              (uintptr_t)&context.allocation[2]) == 0,
+          "destroy invalidation ignores unrelated allocation identities");
+
+    check(agxw_read_retention_acquire_submission(
+              &retention, &read_test_ops, &context) ==
+              AGXW_READ_RETENTION_OK &&
+              retention.active_submissions == 1u &&
+              context.allocation[0].submission_references == 1u &&
+              context.allocation[1].submission_references == 1u,
+          "first borrower blocks replacement for each distinct BO");
+    check(agxw_read_retention_acquire_submission(
+              &retention, &read_test_ops, &context) ==
+              AGXW_READ_RETENTION_OK &&
+              retention.active_submissions == 2u &&
+              context.allocation[0].submission_acquire_calls == 1u,
+          "overlapping borrower shares the snapshot fence ownership");
+    check(agxw_read_retention_release(
+              &retention, &read_test_ops, &context) ==
+              AGXW_READ_RETENTION_ERR_ARGUMENT,
+          "epoch invalidation cannot free an actively borrowed snapshot");
+    check(agxw_read_retention_release_submission(
+              &retention, &read_test_ops, &context) ==
+              AGXW_READ_RETENTION_OK &&
+              retention.active_submissions == 1u &&
+              context.allocation[0].submission_references == 1u,
+          "one completion preserves the other borrower's lifetime");
+    check(agxw_read_retention_release_submission(
+              &retention, &read_test_ops, &context) ==
+              AGXW_READ_RETENTION_OK &&
+              retention.active_submissions == 0u &&
+              context.allocation[0].submission_references == 0u &&
+              context.allocation[1].submission_references == 0u,
+          "last completion unblocks paging but keeps mapping identity");
+    check(agxw_read_retention_release(
+              &retention, &read_test_ops, &context) ==
+              AGXW_READ_RETENTION_OK &&
+              context.allocation[0].mapping_references == 0u &&
+              context.allocation[1].mapping_references == 0u &&
+              context.allocation[0].submission_references == 0u &&
+              context.allocation[1].submission_references == 0u,
+          "detached active cache reaches destroy-quiescent after terminal");
+
+    read_test_context_init(&context);
+    agxw_read_retention_init(&retention);
+    for (index = 0u; index < 10u; index++) {
+        read_test_add_page(
+            &context,
+            UINT64_C(0x100000) +
+                (uint64_t)index * UINT64_C(0x4000),
+            index, 0u);
+        check(agxw_read_retention_visit(
+                  &retention, &read_test_ops, &context,
+                  context.page[index].physical, NULL) ==
+                  AGXW_READ_RETENTION_OK,
+              "distinct BO enters bounded read snapshot");
+    }
+    check(retention.count == 10u && retention.capacity == 16u &&
+              retention.overflow_allocations != NULL &&
+              context.allocation_calls == 1u,
+          "ninth BO grows the snapshot transactionally");
+    context.fail_submission_index = 6u;
+    check(agxw_read_retention_acquire_submission(
+              &retention, &read_test_ops, &context) ==
+              READ_TEST_ERR_ACTIVATE &&
+              retention.active_submissions == 0u,
+          "failed activation leaves the snapshot inactive");
+    for (index = 0u; index < 10u; index++) {
+        check(context.allocation[index].submission_references == 0u,
+              "failed activation rolls back earlier submission owners");
+    }
+    for (index = 0u; index < 10u; index++) {
+        check(context.allocation[index].mapping_references == 1u,
+              "failed activation preserves the inactive cache owner");
+    }
+    retention.active_submissions = UINT32_MAX;
+    check(agxw_read_retention_acquire_submission(
+              &retention, &read_test_ops, &context) ==
+              AGXW_READ_RETENTION_ERR_CAPACITY &&
+              retention.active_submissions == UINT32_MAX,
+          "borrower-count overflow leaves snapshot ownership unchanged");
+    retention.active_submissions = 0u;
+    check(agxw_read_retention_release(
+              &retention, &read_test_ops, &context) ==
+              AGXW_READ_RETENTION_OK && context.free_calls == 1u,
+          "acquire failure needs no later submit or mutation to reclaim");
+    for (index = 0u; index < 10u; index++) {
+        check(context.allocation[index].mapping_references == 0u,
+              "teardown releases every inactive mapping owner");
+    }
+
+    read_test_context_init(&context);
+    agxw_read_retention_init(&retention);
+    for (index = 0u; index < AGXW_READ_RETENTION_INLINE_CAPACITY; index++) {
+        check(agxw_read_retention_visit_resolved(
+                  &retention, &read_test_ops, &context,
+                  (uintptr_t)&context.allocation[index], NULL) ==
+                  AGXW_READ_RETENTION_OK,
+              "inline snapshot entry requires no allocation");
+    }
+    context.fail_allocation = 1u;
+    check(agxw_read_retention_visit_resolved(
+              &retention, &read_test_ops, &context,
+              (uintptr_t)&context.allocation[
+                  AGXW_READ_RETENTION_INLINE_CAPACITY], NULL) ==
+              AGXW_READ_RETENTION_ERR_NOMEM &&
+              retention.count == AGXW_READ_RETENTION_INLINE_CAPACITY &&
+              context.allocation[
+                  AGXW_READ_RETENTION_INLINE_CAPACITY]
+                      .mapping_references == 0u,
+          "growth allocation failure preserves the old snapshot exactly");
+    check(agxw_read_retention_release(
+              &retention, &read_test_ops, &context) ==
+              AGXW_READ_RETENTION_OK,
+          "metadata fallback leaves no mapping lifetime behind");
+}
+
+static void test_read_retention_cache_key(void)
+{
+    struct read_range {
+        uint64_t start;
+        uint64_t length;
+    } cached[2] = {
+        {UINT64_C(0x100000), UINT64_C(0x4000)},
+        {UINT64_C(0x200000), UINT64_C(0x8000)},
+    };
+    struct read_range requested[2];
+
+    memcpy(requested, cached, sizeof(requested));
+    check(agxw_read_retention_key_matches(
+              7u, 19u, cached, 2u, 7u, 19u, requested, 2u,
+              sizeof(cached[0])) != 0,
+          "identical range vector and mapping epoch hit the cache");
+    requested[1].length += UINT64_C(0x4000);
+    check(agxw_read_retention_key_matches(
+              7u, 19u, cached, 2u, 7u, 19u, requested, 2u,
+              sizeof(cached[0])) == 0,
+          "range content change misses within one mapping epoch");
+    memcpy(requested, cached, sizeof(requested));
+    check(agxw_read_retention_key_matches(
+              7u, 19u, cached, 2u, 7u, 20u, requested, 2u,
+              sizeof(cached[0])) == 0,
+          "page-table mutation generation invalidates an exact vector");
+    check(agxw_read_retention_key_matches(
+              7u, 19u, cached, 2u, 8u, 19u, requested, 2u,
+              sizeof(cached[0])) == 0,
+          "another VM cannot borrow an identical range vector");
+    check(agxw_read_retention_key_matches(
+              7u, 19u, NULL, 0u, 7u, 19u, NULL, 0u,
+              sizeof(cached[0])) != 0,
+          "empty complete vectors reuse within the same VM epoch");
+    check(agxw_read_retention_key_matches(
+              7u, 19u, cached, SIZE_MAX, 7u, 19u, requested,
+              SIZE_MAX, sizeof(cached[0])) == 0,
+          "range byte overflow fails the cache key closed");
+}
+
 static uint32_t get_u32le(const uint8_t *p)
 {
     return (uint32_t)p[0] | (uint32_t)p[1] << 8 |
@@ -399,6 +809,8 @@ out:
 
 int main(void)
 {
+    test_read_retention_epoch_lifetime();
+    test_read_retention_cache_key();
     test_firmware_queue_identity();
     test_plan_and_materialize();
     test_events();

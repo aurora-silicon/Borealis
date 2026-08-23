@@ -3047,22 +3047,94 @@ static NTSTATUS AgxwSubmitRetainReadRangeLocked(
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS AgxwSubmitBuildReadSnapshotRangeLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ const struct agxw_dma_copy_source *Source,
+    _Inout_ PAGXW_READ_RETENTION_SNAPSHOT Snapshot,
+    uint64_t GpuVa, uint64_t Length)
+{
+    const uint64_t page_mask = NTASI_AGX_UAT_PAGE_SIZE - 1u;
+    uint64_t end;
+    struct ntasi_agx_uat_walk_cache walk_cache;
+    uint64_t current;
+
+    if (Adapter == NULL || Source == NULL || Snapshot == NULL ||
+        Length == 0u || GpuVa > UINT64_MAX - Length)
+        return STATUS_INVALID_PARAMETER;
+    end = GpuVa + Length;
+    if (GpuVa < AGXW_VM_USER_START || end > AGXW_VM_USER_END ||
+        (GpuVa < AGXW_VM_KERNEL_CARVEOUT_BASE +
+                     AGXW_VM_KERNEL_CARVEOUT_SIZE &&
+         AGXW_VM_KERNEL_CARVEOUT_BASE < end))
+        return STATUS_ACCESS_VIOLATION;
+    RtlZeroMemory(&walk_cache, sizeof(walk_cache));
+    current = GpuVa & ~page_mask;
+    while (current < end) {
+        uint64_t physical = 0u;
+        uint64_t leaf = 0u;
+        int walk_status = ntasi_agx_uat_walk_cached(
+            &ntasi_agx_uat_params_g13g14, Source->read64,
+            Source->context, Source->ttbat_physical, Source->vm_id,
+            current, &walk_cache, &physical, &leaf);
+
+        AgxwReadRetentionSnapshotNoteVisitedPageLocked(Snapshot);
+        if (walk_status == NTASI_AGX_UAT_ERR_UNMAPPED) {
+            if (AgxwDiagnosticsCountersEnabled(Adapter)) {
+                (VOID)InterlockedIncrement(
+                    &Adapter->SubmitDiagAdvisoryUnmappedCount);
+            }
+        } else if (walk_status != NTASI_AGX_UAT_OK) {
+            AgxwSubmitDiagNoteWalkFailure(
+                Adapter, AGXW_SUBMIT_WALK_SITE_RETAIN_READ,
+                Source->vm_id, current);
+            return STATUS_CONFLICTING_ADDRESSES;
+        } else {
+            NTSTATUS status;
+            BOOLEAN retained_new = FALSE;
+
+            if ((ntasi_agx_uat_perm_gpu(leaf) &
+                 NTASI_AGX_UAT_PERM_R) == 0u)
+                return STATUS_ACCESS_DENIED;
+            status = AgxwReadRetentionSnapshotVisitPhysicalLocked(
+                Adapter, Snapshot, physical, &retained_new);
+            if (!NT_SUCCESS(status))
+                return status;
+            if (retained_new && AgxwDiagnosticsCountersEnabled(Adapter)) {
+                (VOID)InterlockedIncrement64(
+                    &Adapter->SubmitPerfReadRetainRefs);
+            }
+        }
+        if (current > UINT64_MAX - NTASI_AGX_UAT_PAGE_SIZE)
+            return STATUS_INTEGER_OVERFLOW;
+        current += NTASI_AGX_UAT_PAGE_SIZE;
+    }
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS AgxwSubmitRetainDeclaredReadSetLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
+    _Inout_ PAGXW_DEVICE Device,
     _In_ const struct agxw_dma_copy_source *Source,
     _In_ const struct agxw_submit_private *Private,
     _Inout_ PAGXW_SUBMIT_BACKING Backing)
 {
     const struct agxw_submit_read_range *ranges;
+    PAGXW_READ_RETENTION_SNAPSHOT snapshot = NULL;
     LARGE_INTEGER start;
     BOOLEAN measure;
     uint64_t visited_pages = 0u;
+    uintptr_t vm_identity = 0u;
+    uint64_t mapping_generation = 0u;
     uint32_t read_range_count;
     uint32_t index;
     NTSTATUS result = STATUS_SUCCESS;
+    NTSTATUS lookup_status;
+    BOOLEAN legacy_fallback = FALSE;
+    BOOLEAN snapshot_active = FALSE;
 
-    if (Adapter == NULL || Source == NULL || Private == NULL ||
-        Backing == NULL)
+    if (Adapter == NULL || Device == NULL || Source == NULL ||
+        Device->Adapter != Adapter || Device->VmId != Source->vm_id ||
+        Private == NULL || Backing == NULL)
         return STATUS_INVALID_PARAMETER;
     if (Private->version != AGXW_SUBMIT_PRIVATE_VERSION_V3 &&
         Private->version != AGXW_SUBMIT_PRIVATE_VERSION_V4 &&
@@ -3072,6 +3144,125 @@ static NTSTATUS AgxwSubmitRetainDeclaredReadSetLocked(
     ranges = agxw_submit_private_read_ranges(Private);
     measure = AgxwDiagnosticsCountersEnabled(Adapter);
     start.QuadPart = measure ? KeQueryPerformanceCounter(NULL).QuadPart : 0;
+    if (measure)
+        (VOID)InterlockedIncrement64(
+            &Adapter->ReadRetentionCacheLookups);
+    lookup_status = AgxwUserUatReadRetentionLookupLocked(
+        Device, ranges, read_range_count, &vm_identity,
+        &mapping_generation, &snapshot);
+    if (NT_SUCCESS(lookup_status)) {
+        result = AgxwReadRetentionSnapshotAcquireSubmissionLocked(
+            Adapter, snapshot);
+        snapshot_active = NT_SUCCESS(result) ? TRUE : FALSE;
+        if (NT_SUCCESS(result)) {
+            result = AgxwQueueSubmitBackingAdoptReadSnapshotLocked(
+                Backing, snapshot);
+        }
+        if (!NT_SUCCESS(result)) {
+            if (snapshot != NULL) {
+                if (snapshot_active) {
+                    (VOID)AgxwReadRetentionSnapshotReleaseSubmissionLocked(
+                        Adapter, snapshot);
+                }
+                AgxwReadRetentionSnapshotReleaseLocked(Adapter, snapshot);
+            }
+            if (measure) {
+                (VOID)InterlockedIncrement64(
+                    &Adapter->ReadRetentionCacheAcquireFailures);
+            }
+            goto finish;
+        }
+        snapshot_active = FALSE;
+        if (measure) {
+            (VOID)InterlockedIncrement64(
+                &Adapter->ReadRetentionCacheHits);
+            (VOID)InterlockedExchangeAdd64(
+                &Adapter->ReadRetentionCacheHitRanges,
+                (LONG64)read_range_count);
+            (VOID)InterlockedExchangeAdd64(
+                &Adapter->ReadRetentionCacheHitPages,
+                (LONG64)AgxwReadRetentionSnapshotVisitedPagesLocked(
+                    snapshot));
+            (VOID)InterlockedExchangeAdd64(
+                &Adapter->ReadRetentionCacheHitAllocations,
+                (LONG64)AgxwReadRetentionSnapshotAllocationCountLocked(
+                    snapshot));
+        }
+        snapshot = NULL;
+        goto finish;
+    }
+    if (lookup_status != STATUS_NOT_FOUND) {
+        result = lookup_status;
+        goto finish;
+    }
+    if (measure)
+        (VOID)InterlockedIncrement64(
+            &Adapter->ReadRetentionCacheMisses);
+    result = AgxwReadRetentionSnapshotCreateLocked(
+        Adapter, vm_identity, mapping_generation,
+        ranges, read_range_count, &snapshot);
+    if (result == STATUS_INSUFFICIENT_RESOURCES) {
+        legacy_fallback = TRUE;
+    } else if (NT_SUCCESS(result)) {
+        if (measure)
+            (VOID)InterlockedIncrement64(
+                &Adapter->ReadRetentionCacheBuilds);
+        for (index = 0u; index < read_range_count; index++) {
+            result = AgxwSubmitBuildReadSnapshotRangeLocked(
+                Adapter, Source, snapshot, ranges[index].gpu_va,
+                ranges[index].length);
+            if (!NT_SUCCESS(result))
+                break;
+        }
+        if (result == STATUS_INSUFFICIENT_RESOURCES) {
+            legacy_fallback = TRUE;
+        } else if (NT_SUCCESS(result)) {
+            result = AgxwReadRetentionSnapshotAcquireSubmissionLocked(
+                Adapter, snapshot);
+            snapshot_active = NT_SUCCESS(result) ? TRUE : FALSE;
+            if (NT_SUCCESS(result)) {
+                result = AgxwUserUatReadRetentionPublishLocked(
+                    Device, snapshot, ranges, read_range_count);
+            }
+            if (NT_SUCCESS(result)) {
+                result = AgxwQueueSubmitBackingAdoptReadSnapshotLocked(
+                    Backing, snapshot);
+            }
+            if (NT_SUCCESS(result)) {
+                visited_pages =
+                    AgxwReadRetentionSnapshotVisitedPagesLocked(snapshot);
+                if (measure) {
+                    (VOID)InterlockedIncrement64(
+                        &Adapter->ReadRetentionCachePublishes);
+                }
+                snapshot = NULL;
+                snapshot_active = FALSE;
+                goto finish;
+            }
+        }
+    }
+    if (snapshot != NULL) {
+        if (snapshot_active) {
+            if (AgxwReadRetentionSnapshotReleaseSubmissionLocked(
+                    Adapter, snapshot) != STATUS_SUCCESS) {
+                result = STATUS_INVALID_DEVICE_STATE;
+                goto finish;
+            }
+            snapshot_active = FALSE;
+        }
+        AgxwReadRetentionSnapshotReleaseLocked(Adapter, snapshot);
+        snapshot = NULL;
+    }
+    if (!legacy_fallback) {
+        if (measure)
+            (VOID)InterlockedIncrement64(
+                &Adapter->ReadRetentionCacheBuildFailures);
+        goto finish;
+    }
+    result = STATUS_SUCCESS;
+    if (measure)
+        (VOID)InterlockedIncrement64(
+            &Adapter->ReadRetentionCacheLegacyFallbacks);
     for (index = 0u; index < read_range_count; index++) {
         NTSTATUS status = AgxwSubmitRetainReadRangeLocked(
             Adapter, Source, Backing, ranges[index].gpu_va,
@@ -3082,6 +3273,7 @@ static NTSTATUS AgxwSubmitRetainDeclaredReadSetLocked(
             break;
         }
     }
+finish:
     if (measure) {
         LARGE_INTEGER end = KeQueryPerformanceCounter(NULL);
 
@@ -6692,7 +6884,7 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
     rebind_mask = 0u;
     diag_stage = 16;
     status = AgxwSubmitRetainDeclaredReadSetLocked(
-        adapter, &source, submit_private, backing);
+        adapter, device, &source, submit_private, backing);
     if (!NT_SUCCESS(status))
         goto unlock;
     diag_stage = 17;
@@ -6771,9 +6963,10 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
             if (NT_SUCCESS(status)) {
                 read_context.VmId = view.VmId;
                 source.vm_id = view.VmId;
+                device = adapter->UserDevices[view.VmId];
                 diag_stage = 20;
                 status = AgxwSubmitRetainDeclaredReadSetLocked(
-                    adapter, &source, submit_private, backing);
+                    adapter, device, &source, submit_private, backing);
                 if (NT_SUCCESS(status))
                     status = AgxwSubmitRetainAttachmentsWritebackLocked(
                         adapter, &source, &preflight->plan, backing);

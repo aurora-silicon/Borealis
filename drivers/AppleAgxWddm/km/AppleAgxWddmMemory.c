@@ -21,6 +21,8 @@
 #define AGXW_ALLOCATION_SHADOW_POOL_TAG 'BWGA'
 #define AGXW_ALLOCATION_SHADOW_META_TAG 'MWGA'
 #define AGXW_ALLOCATION_SOURCE_ALIAS_TAG 'SWGA'
+#define AGXW_ALLOCATION_READ_RETENTION_TAG 'DQGA'
+#define AGXW_READ_RETENTION_SNAPSHOT_TAG 'NQGA'
 /* BuildPagingBuffer cannot legally report ordinary memory exhaustion for a
  * CPU UPDATE_PAGE_TABLE.  Each accepted allocation therefore provisions one
  * fallback backing for every possible native leaf during CreateAllocation,
@@ -107,6 +109,10 @@ struct _AGXW_ALLOCATION {
     ULONG OpenCount;
     volatile LONG DisplayReferenceCount;
     volatile LONG SubmissionReferenceCount;
+    /* Cached VM read snapshots keep allocation identity alive between
+     * submissions without blocking VidMm leaf replacement. Active borrowers
+     * separately hold SubmissionReferenceCount. */
+    volatile LONG ReadMappingReferenceCount;
     /* dxgkrnl never retries a failed DxgkDdiDestroyAllocation, so refusing a
      * destroy leaks the allocation's backing-pool lease for the life of the
      * adapter.  When a reference is genuinely still outstanding the allocation
@@ -5824,6 +5830,401 @@ static NTSTATUS AgxwValidateSubmissionShadowReferenceLocked(
         return STATUS_INVALID_DEVICE_STATE;
     *PageOut = page;
     return STATUS_SUCCESS;
+}
+
+struct _AGXW_READ_RETENTION_SNAPSHOT {
+    volatile LONG ReferenceCount;
+    PAGXW_ADAPTER Adapter;
+    uintptr_t VmIdentity;
+    uint64_t MappingGeneration;
+    uint64_t VisitedPages;
+    uint32_t RangeCount;
+    struct agxw_read_retention Retention;
+    struct agxw_submit_read_range Ranges[1];
+};
+
+static intptr_t AgxwReadRetentionRetainMapping(
+    void *Context, uintptr_t AllocationIdentity)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
+    PAGXW_ALLOCATION allocation =
+        (PAGXW_ALLOCATION)AllocationIdentity;
+    LONG references;
+
+    if (!AgxwAllocationValid(allocation, adapter) ||
+        InterlockedCompareExchange(
+            &allocation->DestroyPending, 0, 0) != 0)
+        return (intptr_t)(LONG)STATUS_DELETE_PENDING;
+    references = InterlockedIncrement(
+        &allocation->ReadMappingReferenceCount);
+    if (references <= 0) {
+        (VOID)InterlockedDecrement(
+            &allocation->ReadMappingReferenceCount);
+        return (intptr_t)(LONG)STATUS_INTEGER_OVERFLOW;
+    }
+    return AGXW_READ_RETENTION_OK;
+}
+
+static intptr_t AgxwReadRetentionValidateMapping(
+    void *Context, uintptr_t AllocationIdentity, uint8_t Active)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
+    PAGXW_ALLOCATION allocation =
+        (PAGXW_ALLOCATION)AllocationIdentity;
+
+    if (!AgxwAllocationValid(allocation, adapter) ||
+        InterlockedCompareExchange(
+            &allocation->ReadMappingReferenceCount, 0, 0) <= 0 ||
+        (Active != 0u && InterlockedCompareExchange(
+            &allocation->SubmissionReferenceCount, 0, 0) <= 0))
+        return (intptr_t)(LONG)STATUS_INVALID_DEVICE_STATE;
+    return AGXW_READ_RETENTION_OK;
+}
+
+static VOID AgxwReadRetentionReleaseMapping(
+    void *Context, uintptr_t AllocationIdentity)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
+    PAGXW_ALLOCATION allocation =
+        (PAGXW_ALLOCATION)AllocationIdentity;
+
+    if (!AgxwAllocationValid(allocation, adapter) ||
+        InterlockedCompareExchange(
+            &allocation->ReadMappingReferenceCount, 0, 0) <= 0 ||
+        InterlockedDecrement(
+            &allocation->ReadMappingReferenceCount) < 0) {
+        KeBugCheckEx(
+            DRIVER_VERIFIER_DETECTED_VIOLATION,
+            0x4157583au, (ULONG_PTR)adapter,
+            (ULONG_PTR)allocation, 1u);
+    }
+}
+
+static intptr_t AgxwReadRetentionAcquireSubmission(
+    void *Context, uintptr_t AllocationIdentity)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
+    PAGXW_ALLOCATION allocation =
+        (PAGXW_ALLOCATION)AllocationIdentity;
+    LONG references;
+
+    if (!AgxwAllocationValid(allocation, adapter) ||
+        InterlockedCompareExchange(
+            &allocation->ReadMappingReferenceCount, 0, 0) <= 0 ||
+        InterlockedCompareExchange(
+            &allocation->DestroyPending, 0, 0) != 0)
+        return (intptr_t)(LONG)STATUS_DELETE_PENDING;
+    references = InterlockedIncrement(
+        &allocation->SubmissionReferenceCount);
+    if (references <= 0) {
+        (VOID)InterlockedDecrement(
+            &allocation->SubmissionReferenceCount);
+        return (intptr_t)(LONG)STATUS_INTEGER_OVERFLOW;
+    }
+    return AGXW_READ_RETENTION_OK;
+}
+
+static VOID AgxwReadRetentionReleaseSubmission(
+    void *Context, uintptr_t AllocationIdentity)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
+    PAGXW_ALLOCATION allocation =
+        (PAGXW_ALLOCATION)AllocationIdentity;
+
+    if (!AgxwAllocationValid(allocation, adapter) ||
+        InterlockedCompareExchange(
+            &allocation->SubmissionReferenceCount, 0, 0) <= 0 ||
+        InterlockedDecrement(
+            &allocation->SubmissionReferenceCount) < 0) {
+        KeBugCheckEx(
+            DRIVER_VERIFIER_DETECTED_VIOLATION,
+            0x4157583bu, (ULONG_PTR)adapter,
+            (ULONG_PTR)allocation, 1u);
+    }
+}
+
+static PVOID AgxwReadRetentionAllocate(void *Context, size_t Bytes)
+{
+    AGXW_UNUSED(Context);
+    return ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, Bytes,
+        AGXW_ALLOCATION_READ_RETENTION_TAG);
+}
+
+static VOID AgxwReadRetentionFree(void *Context, void *Allocation)
+{
+    AGXW_UNUSED(Context);
+    ExFreePoolWithTag(
+        Allocation, AGXW_ALLOCATION_READ_RETENTION_TAG);
+}
+
+static const struct agxw_read_retention_ops gAgxwReadRetentionOps = {
+    NULL,
+    AgxwReadRetentionRetainMapping,
+    AgxwReadRetentionValidateMapping,
+    AgxwReadRetentionReleaseMapping,
+    AgxwReadRetentionAcquireSubmission,
+    AgxwReadRetentionReleaseSubmission,
+    AgxwReadRetentionAllocate,
+    AgxwReadRetentionFree,
+};
+
+static NTSTATUS AgxwReadRetentionResultToStatus(intptr_t Result)
+{
+    switch (Result) {
+    case AGXW_READ_RETENTION_OK:
+        return STATUS_SUCCESS;
+    case AGXW_READ_RETENTION_ERR_ARGUMENT:
+        return STATUS_INVALID_PARAMETER;
+    case AGXW_READ_RETENTION_ERR_STATE:
+        return STATUS_INVALID_DEVICE_STATE;
+    case AGXW_READ_RETENTION_ERR_CAPACITY:
+    case AGXW_READ_RETENTION_ERR_NOMEM:
+        return STATUS_INSUFFICIENT_RESOURCES;
+    default:
+        return Result < 0 ? (NTSTATUS)(LONG)Result
+                          : STATUS_INVALID_DEVICE_STATE;
+    }
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwReadRetentionSnapshotCreateLocked(
+    PAGXW_ADAPTER Adapter, uintptr_t VmIdentity,
+    uint64_t MappingGeneration,
+    const struct agxw_submit_read_range *Ranges,
+    uint32_t RangeCount,
+    PAGXW_READ_RETENTION_SNAPSHOT *Snapshot)
+{
+    PAGXW_READ_RETENTION_SNAPSHOT snapshot;
+    SIZE_T snapshot_bytes;
+
+    if (Snapshot != NULL)
+        *Snapshot = NULL;
+    if (Adapter == NULL || VmIdentity == 0u || MappingGeneration == 0u ||
+        Snapshot == NULL || RangeCount > AGXW_MAX_READ_RANGES_PER_SUBMIT ||
+        (RangeCount != 0u && Ranges == NULL) ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_PARAMETER;
+    snapshot_bytes = FIELD_OFFSET(
+        AGXW_READ_RETENTION_SNAPSHOT, Ranges) +
+        (SIZE_T)RangeCount * sizeof(*Ranges);
+    snapshot = (PAGXW_READ_RETENTION_SNAPSHOT)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, snapshot_bytes,
+        AGXW_READ_RETENTION_SNAPSHOT_TAG);
+    if (snapshot == NULL)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    RtlZeroMemory(snapshot, snapshot_bytes);
+    snapshot->ReferenceCount = 1;
+    snapshot->Adapter = Adapter;
+    snapshot->VmIdentity = VmIdentity;
+    snapshot->MappingGeneration = MappingGeneration;
+    snapshot->RangeCount = RangeCount;
+    agxw_read_retention_init(&snapshot->Retention);
+    if (RangeCount != 0u) {
+        RtlCopyMemory(
+            snapshot->Ranges, Ranges,
+            (SIZE_T)RangeCount * sizeof(*Ranges));
+    }
+    *Snapshot = snapshot;
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwReadRetentionSnapshotVisitPhysicalLocked(
+    PAGXW_ADAPTER Adapter,
+    PAGXW_READ_RETENTION_SNAPSHOT Snapshot,
+    uint64_t PhysicalAddress,
+    BOOLEAN *RetainedNewAllocation)
+{
+    PAGXW_ALLOCATION allocation;
+    PAGXW_ALLOCATION_FALLBACK_RECORD record;
+    SIZE_T page_index;
+    uint64_t physical;
+    uint8_t retained_new = 0u;
+    intptr_t result;
+    NTSTATUS status;
+
+    if (RetainedNewAllocation != NULL)
+        *RetainedNewAllocation = FALSE;
+    if (Adapter == NULL || Snapshot == NULL ||
+        Snapshot->Adapter != Adapter || PhysicalAddress == 0u ||
+        Snapshot->Retention.active_submissions != 0u ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_PARAMETER;
+    physical = PhysicalAddress &
+               ~(uint64_t)(NTASI_AGX_BO_UAT_PAGE_SIZE - 1u);
+    status = AgxwFindAllocationShadowPhysicalLocked(
+        Adapter, physical, &allocation, &page_index);
+    if (status == STATUS_NOT_FOUND)
+        return STATUS_SUCCESS;
+    if (!NT_SUCCESS(status))
+        return status;
+    record = AgxwMemoryFallbackAtLocked(allocation, page_index);
+    if (record == NULL || record->State != 2u ||
+        record->Allocation != allocation ||
+        record->PageIndex != page_index ||
+        record->Lookup.Allocation != allocation ||
+        record->Lookup.PageIndex != page_index ||
+        record->Lookup.PhysicalAddress != physical ||
+        record->Lookup.Generation == 0u ||
+        record->Backing.PhysicalPages == NULL ||
+        record->Backing.PhysicalPages[0] != physical ||
+        record->Page.bound == 0u ||
+        record->Page.source_count != NTASI_AGX_BO_SHADOW_MAX_SUBPAGES)
+        return STATUS_INVALID_DEVICE_STATE;
+    result = agxw_read_retention_visit_resolved(
+        &Snapshot->Retention, &gAgxwReadRetentionOps, Adapter,
+        (uintptr_t)allocation, &retained_new);
+    if (RetainedNewAllocation != NULL)
+        *RetainedNewAllocation = retained_new != 0u ? TRUE : FALSE;
+    return AgxwReadRetentionResultToStatus(result);
+}
+
+_Use_decl_annotations_
+BOOLEAN AgxwReadRetentionSnapshotMatchesLocked(
+    const AGXW_READ_RETENTION_SNAPSHOT *Snapshot,
+    uintptr_t VmIdentity, uint64_t MappingGeneration,
+    const struct agxw_submit_read_range *Ranges,
+    uint32_t RangeCount)
+{
+    if (Snapshot == NULL || VmIdentity == 0u || MappingGeneration == 0u ||
+        RangeCount > AGXW_MAX_READ_RANGES_PER_SUBMIT ||
+        (RangeCount != 0u && Ranges == NULL))
+        return FALSE;
+    return agxw_read_retention_key_matches(
+               Snapshot->VmIdentity, Snapshot->MappingGeneration,
+               Snapshot->Ranges, Snapshot->RangeCount,
+               VmIdentity, MappingGeneration, Ranges, RangeCount,
+               sizeof(*Ranges)) != 0;
+}
+
+_Use_decl_annotations_
+BOOLEAN AgxwReadRetentionSnapshotEpochMatchesLocked(
+    const AGXW_READ_RETENTION_SNAPSHOT *Snapshot,
+    uintptr_t VmIdentity, uint64_t MappingGeneration)
+{
+    return Snapshot != NULL && VmIdentity != 0u &&
+           MappingGeneration != 0u &&
+           Snapshot->VmIdentity == VmIdentity &&
+           Snapshot->MappingGeneration == MappingGeneration;
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwReadRetentionSnapshotAcquireSubmissionLocked(
+    PAGXW_ADAPTER Adapter, PAGXW_READ_RETENTION_SNAPSHOT Snapshot)
+{
+    if (Adapter == NULL || Snapshot == NULL ||
+        Snapshot->Adapter != Adapter ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_PARAMETER;
+    return AgxwReadRetentionResultToStatus(
+        agxw_read_retention_acquire_submission(
+            &Snapshot->Retention, &gAgxwReadRetentionOps, Adapter));
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwReadRetentionSnapshotReleaseSubmissionLocked(
+    PAGXW_ADAPTER Adapter, PAGXW_READ_RETENTION_SNAPSHOT Snapshot)
+{
+    if (Adapter == NULL || Snapshot == NULL ||
+        Snapshot->Adapter != Adapter ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_PARAMETER;
+    return AgxwReadRetentionResultToStatus(
+        agxw_read_retention_release_submission(
+            &Snapshot->Retention, &gAgxwReadRetentionOps, Adapter));
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwReadRetentionSnapshotValidateLocked(
+    PAGXW_ADAPTER Adapter,
+    const AGXW_READ_RETENTION_SNAPSHOT *Snapshot)
+{
+    if (Adapter == NULL || Snapshot == NULL ||
+        Snapshot->Adapter != Adapter ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_PARAMETER;
+    return AgxwReadRetentionResultToStatus(
+        agxw_read_retention_validate(
+            &Snapshot->Retention, &gAgxwReadRetentionOps, Adapter));
+}
+
+_Use_decl_annotations_
+VOID AgxwReadRetentionSnapshotReferenceLocked(
+    PAGXW_READ_RETENTION_SNAPSHOT Snapshot)
+{
+    LONG references;
+
+    if (Snapshot == NULL)
+        return;
+    references = InterlockedIncrement(&Snapshot->ReferenceCount);
+    if (references <= 1) {
+        KeBugCheckEx(
+            DRIVER_VERIFIER_DETECTED_VIOLATION,
+            0x4157583cu, (ULONG_PTR)Snapshot,
+            (ULONG_PTR)references, 1u);
+    }
+}
+
+_Use_decl_annotations_
+VOID AgxwReadRetentionSnapshotReleaseLocked(
+    PAGXW_ADAPTER Adapter, PAGXW_READ_RETENTION_SNAPSHOT Snapshot)
+{
+    LONG references;
+    SIZE_T snapshot_bytes;
+
+    if (Adapter == NULL || Snapshot == NULL ||
+        Snapshot->Adapter != Adapter)
+        return;
+    references = InterlockedDecrement(&Snapshot->ReferenceCount);
+    if (references > 0)
+        return;
+    if (references < 0 ||
+        agxw_read_retention_release(
+            &Snapshot->Retention, &gAgxwReadRetentionOps, Adapter) !=
+            AGXW_READ_RETENTION_OK) {
+        KeBugCheckEx(
+            DRIVER_VERIFIER_DETECTED_VIOLATION,
+            0x4157583du, (ULONG_PTR)Snapshot,
+            (ULONG_PTR)references, 1u);
+    }
+    snapshot_bytes = FIELD_OFFSET(
+        AGXW_READ_RETENTION_SNAPSHOT, Ranges) +
+        (SIZE_T)Snapshot->RangeCount * sizeof(Snapshot->Ranges[0]);
+    RtlZeroMemory(Snapshot, snapshot_bytes);
+    ExFreePoolWithTag(Snapshot, AGXW_READ_RETENTION_SNAPSHOT_TAG);
+}
+
+_Use_decl_annotations_
+uint64_t AgxwReadRetentionSnapshotVisitedPagesLocked(
+    const AGXW_READ_RETENTION_SNAPSHOT *Snapshot)
+{
+    return Snapshot != NULL ? Snapshot->VisitedPages : 0u;
+}
+
+_Use_decl_annotations_
+VOID AgxwReadRetentionSnapshotNoteVisitedPageLocked(
+    PAGXW_READ_RETENTION_SNAPSHOT Snapshot)
+{
+    if (Snapshot != NULL && Snapshot->VisitedPages != UINT64_MAX)
+        Snapshot->VisitedPages++;
+}
+
+_Use_decl_annotations_
+uint32_t AgxwReadRetentionSnapshotAllocationCountLocked(
+    const AGXW_READ_RETENTION_SNAPSHOT *Snapshot)
+{
+    return Snapshot != NULL ? Snapshot->Retention.count : 0u;
+}
+
+_Use_decl_annotations_
+BOOLEAN AgxwReadRetentionSnapshotContainsAllocationLocked(
+    const AGXW_READ_RETENTION_SNAPSHOT *Snapshot,
+    PAGXW_ALLOCATION Allocation)
+{
+    return Snapshot != NULL && Allocation != NULL &&
+           agxw_read_retention_contains(
+               &Snapshot->Retention, (uintptr_t)Allocation) != 0;
 }
 
 _Use_decl_annotations_
@@ -12145,7 +12546,10 @@ static BOOLEAN AgxwAllocationQuiescentLocked(const AGXW_ALLOCATION *allocation)
            InterlockedCompareExchange(
                (volatile LONG *)&allocation->DisplayReferenceCount, 0, 0) == 0 &&
            InterlockedCompareExchange(
-               (volatile LONG *)&allocation->SubmissionReferenceCount, 0, 0) == 0;
+               (volatile LONG *)&allocation->SubmissionReferenceCount, 0, 0) == 0 &&
+           InterlockedCompareExchange(
+               (volatile LONG *)&allocation->ReadMappingReferenceCount,
+               0, 0) == 0;
 }
 
 /* Reclaim allocations whose destroy was deferred and whose last reference has
@@ -12249,6 +12653,14 @@ static NTSTATUS AgxwDestroyAllocationSingle(
     if (allocation != NULL) {
         AgxwMemoryLock(adapter);
 
+        /* A cached VM snapshot owns only allocation identity while inactive,
+         * so destroy must detach every current cache that names this object.
+         * An active borrower keeps its detached snapshot and submission
+         * lifetime until completion; an inactive snapshot releases here and
+         * can never pin deferred destroy waiting for a future mutation. */
+        AgxwInvalidateUserUatReadRetentionAllocationLocked(
+            adapter, allocation);
+
         /* Only per-allocation references may block retirement.  This used to
          * additionally refuse whenever the ADAPTER had any submission accepted,
          * any publication in flight, or any GPU-write-owned shadow page --
@@ -12260,7 +12672,9 @@ static NTSTATUS AgxwDestroyAllocationSingle(
          * per-allocation counters below are the real safety property: a
          * submission holds SubmissionReferenceCount for exactly as long as it
          * can reach this allocation's shadow pages (including while it owns
-         * them for GPU write), and display references are counted the same way. */
+         * them for GPU write), a cached VM mapping holds
+         * ReadMappingReferenceCount until invalidation, and display references
+         * are counted the same way. */
         if (!AgxwAllocationQuiescentLocked(allocation)) {
             /* Kill the runtime handle now, retire the backing later. */
             if (InterlockedCompareExchange(

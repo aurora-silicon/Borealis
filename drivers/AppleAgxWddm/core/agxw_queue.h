@@ -35,6 +35,12 @@ extern "C" {
     NTASI_AGX_QUEUE_MEMORY_VM_COUNT
 #define AGXW_QUEUE_NO_PIPE UINT8_MAX
 
+/* A read snapshot records allocation identity, not one entry per native PTE.
+ * Eight entries covers the measured common case. Growth remains bounded by
+ * the adapter allocation admission limit. */
+#define AGXW_READ_RETENTION_INLINE_CAPACITY 8u
+#define AGXW_READ_RETENTION_MAX_CAPACITY 4096u
+
 enum agxw_queue_status {
     AGXW_QUEUE_OK = 0,
     AGXW_QUEUE_ERR_ARGUMENT = -1,
@@ -115,6 +121,92 @@ struct agxw_queue_buffer_materialized {
     uint32_t tvb_block_count;
     uint32_t reserved;
 };
+
+enum agxw_read_retention_resolve {
+    AGXW_READ_RETENTION_SHADOW = 0,
+    AGXW_READ_RETENTION_DIRECT = 1,
+};
+
+enum agxw_read_retention_status {
+    AGXW_READ_RETENTION_OK = 0,
+    AGXW_READ_RETENTION_ERR_ARGUMENT = -1,
+    AGXW_READ_RETENTION_ERR_STATE = -2,
+    AGXW_READ_RETENTION_ERR_CAPACITY = -3,
+    AGXW_READ_RETENTION_ERR_NOMEM = -4,
+};
+
+/* The mapping reference keeps an allocation identity valid while a VM epoch
+ * is cached. It must not block paging. The submission reference is acquired
+ * only while at least one firmware submission borrows the snapshot, and is
+ * released when the last borrower completes. */
+struct agxw_read_retention_ops {
+    intptr_t (*resolve)(void *context, uint64_t physical_address,
+                        uintptr_t *allocation_identity);
+    intptr_t (*retain_mapping)(void *context,
+                               uintptr_t allocation_identity);
+    intptr_t (*validate)(void *context, uintptr_t allocation_identity,
+                         uint8_t active);
+    void (*release_mapping)(void *context,
+                            uintptr_t allocation_identity);
+    intptr_t (*acquire_submission)(void *context,
+                                   uintptr_t allocation_identity);
+    void (*release_submission)(void *context,
+                               uintptr_t allocation_identity);
+    void *(*allocate)(void *context, size_t bytes);
+    void (*free)(void *context, void *allocation);
+};
+
+struct agxw_read_retention {
+    uintptr_t inline_allocations[AGXW_READ_RETENTION_INLINE_CAPACITY];
+    uintptr_t *overflow_allocations;
+    uint32_t count;
+    uint32_t capacity;
+    uint32_t last_index;
+    uint32_t active_submissions;
+};
+
+void agxw_read_retention_init(struct agxw_read_retention *retention);
+intptr_t agxw_read_retention_visit(
+    struct agxw_read_retention *retention,
+    const struct agxw_read_retention_ops *ops,
+    void *context,
+    uint64_t physical_address,
+    uint8_t *retained_new_allocation);
+intptr_t agxw_read_retention_visit_resolved(
+    struct agxw_read_retention *retention,
+    const struct agxw_read_retention_ops *ops,
+    void *context,
+    uintptr_t allocation_identity,
+    uint8_t *retained_new_allocation);
+intptr_t agxw_read_retention_validate(
+    const struct agxw_read_retention *retention,
+    const struct agxw_read_retention_ops *ops,
+    void *context);
+intptr_t agxw_read_retention_acquire_submission(
+    struct agxw_read_retention *retention,
+    const struct agxw_read_retention_ops *ops,
+    void *context);
+intptr_t agxw_read_retention_release_submission(
+    struct agxw_read_retention *retention,
+    const struct agxw_read_retention_ops *ops,
+    void *context);
+intptr_t agxw_read_retention_release(
+    struct agxw_read_retention *retention,
+    const struct agxw_read_retention_ops *ops,
+    void *context);
+int agxw_read_retention_contains(
+    const struct agxw_read_retention *retention,
+    uintptr_t allocation_identity);
+int agxw_read_retention_key_matches(
+    uintptr_t cached_vm_identity,
+    uint64_t cached_mapping_generation,
+    const void *cached_ranges,
+    size_t cached_range_count,
+    uintptr_t requested_vm_identity,
+    uint64_t requested_mapping_generation,
+    const void *requested_ranges,
+    size_t requested_range_count,
+    size_t range_size);
 
 void agxw_queue_plan_build(
     struct agxw_queue_object_spec out[AGXW_QUEUE_OBJECT_COUNT]);

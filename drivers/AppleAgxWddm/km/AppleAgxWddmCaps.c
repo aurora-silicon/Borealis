@@ -3324,6 +3324,49 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
             final_sync_direct_overflow_pages,
             FinalSyncDirectOverflowPages);
 #undef AGXW_COPY_V125_U64
+#define AGXW_COPY_V126_U64(Field, Member)                                \
+        diagnostics.Field = (uint64_t)InterlockedCompareExchange64(      \
+            &Adapter->Member, 0, 0)
+        AGXW_COPY_V126_U64(
+            read_retention_cache_lookups,
+            ReadRetentionCacheLookups);
+        AGXW_COPY_V126_U64(
+            read_retention_cache_hits,
+            ReadRetentionCacheHits);
+        AGXW_COPY_V126_U64(
+            read_retention_cache_misses,
+            ReadRetentionCacheMisses);
+        AGXW_COPY_V126_U64(
+            read_retention_cache_builds,
+            ReadRetentionCacheBuilds);
+        AGXW_COPY_V126_U64(
+            read_retention_cache_publishes,
+            ReadRetentionCachePublishes);
+        AGXW_COPY_V126_U64(
+            read_retention_cache_build_failures,
+            ReadRetentionCacheBuildFailures);
+        AGXW_COPY_V126_U64(
+            read_retention_cache_legacy_fallbacks,
+            ReadRetentionCacheLegacyFallbacks);
+        AGXW_COPY_V126_U64(
+            read_retention_cache_acquire_failures,
+            ReadRetentionCacheAcquireFailures);
+        AGXW_COPY_V126_U64(
+            read_retention_cache_hit_ranges,
+            ReadRetentionCacheHitRanges);
+        AGXW_COPY_V126_U64(
+            read_retention_cache_hit_pages,
+            ReadRetentionCacheHitPages);
+        AGXW_COPY_V126_U64(
+            read_retention_cache_hit_allocations,
+            ReadRetentionCacheHitAllocations);
+        AGXW_COPY_V126_U64(
+            read_retention_cache_invalidations,
+            ReadRetentionCacheInvalidations);
+        AGXW_COPY_V126_U64(
+            read_retention_cache_validation_retries,
+            ReadRetentionCacheValidationRetries);
+#undef AGXW_COPY_V126_U64
         /* v52: exact AGBP bitmap census and last CreateAllocation failure. */
         AgxwFillMemoryDiagnostics(Adapter, diagnosticsOutput);
         /* v51: adoption counters + the on-demand read of the latched

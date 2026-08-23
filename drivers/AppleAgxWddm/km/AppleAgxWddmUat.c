@@ -23,6 +23,7 @@ struct _AGXW_USER_UAT_STATE {
     uint64_t RootPhysicalAddress;
     uint64_t PageTableMutationGeneration;
     uint64_t QueueReconciledGeneration;
+    PAGXW_READ_RETENTION_SNAPSHOT ReadRetentionCache;
     ULONG Pasid;
     ULONG ReferenceCount;
     BOOLEAN Configured;
@@ -30,6 +31,24 @@ struct _AGXW_USER_UAT_STATE {
 
 static NTSTATUS AgxwUserUatStatus(
     PAGXW_USER_UAT_STATE State, int Result);
+
+static VOID AgxwUserUatInvalidateReadRetentionLocked(
+    PAGXW_USER_UAT_STATE State)
+{
+    PAGXW_READ_RETENTION_SNAPSHOT snapshot;
+
+    if (State == NULL || State->Adapter == NULL)
+        return;
+    snapshot = State->ReadRetentionCache;
+    State->ReadRetentionCache = NULL;
+    if (snapshot == NULL)
+        return;
+    if (AgxwDiagnosticsCountersEnabled(State->Adapter)) {
+        (VOID)InterlockedIncrement64(
+            &State->Adapter->ReadRetentionCacheInvalidations);
+    }
+    AgxwReadRetentionSnapshotReleaseLocked(State->Adapter, snapshot);
+}
 
 #pragma intrinsic(__sys)
 
@@ -1015,6 +1034,7 @@ static VOID AgxwFreeUserUatState(_Inout_ PAGXW_USER_UAT_STATE State)
 {
     if (State == NULL)
         return;
+    AgxwUserUatInvalidateReadRetentionLocked(State);
     RtlZeroMemory(State, sizeof(*State));
     ExFreePoolWithTag(State, AGXW_USER_UAT_STATE_TAG);
 }
@@ -1358,6 +1378,132 @@ BOOLEAN AgxwUserUatStateMatchesProcessLocked(
 }
 
 _Use_decl_annotations_
+NTSTATUS AgxwUserUatReadRetentionLookupLocked(
+    PAGXW_DEVICE Device,
+    const struct agxw_submit_read_range *Ranges,
+    uint32_t RangeCount,
+    uintptr_t *VmIdentity,
+    uint64_t *MappingGeneration,
+    PAGXW_READ_RETENTION_SNAPSHOT *Snapshot)
+{
+    PAGXW_USER_UAT_STATE state;
+
+    if (VmIdentity != NULL)
+        *VmIdentity = 0u;
+    if (MappingGeneration != NULL)
+        *MappingGeneration = 0u;
+    if (Snapshot != NULL)
+        *Snapshot = NULL;
+    if (Device == NULL || Device->Magic != AGXW_DEVICE_MAGIC ||
+        Device->SystemDevice || Device->UserUatState == NULL ||
+        VmIdentity == NULL || MappingGeneration == NULL ||
+        Snapshot == NULL || RangeCount > AGXW_MAX_READ_RANGES_PER_SUBMIT ||
+        (RangeCount != 0u && Ranges == NULL) ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_PARAMETER;
+    state = Device->UserUatState;
+    if (!AgxwUserUatStateMatchesProcessLocked(
+            state, Device->Adapter, Device->KmdProcess, Device->Pasid))
+        return STATUS_DEVICE_NOT_READY;
+    *VmIdentity = (uintptr_t)state;
+    *MappingGeneration = state->PageTableMutationGeneration;
+    if (state->ReadRetentionCache == NULL)
+        return STATUS_NOT_FOUND;
+    if (!AgxwReadRetentionSnapshotMatchesLocked(
+            state->ReadRetentionCache, (uintptr_t)state,
+            state->PageTableMutationGeneration, Ranges, RangeCount))
+        return STATUS_NOT_FOUND;
+    AgxwReadRetentionSnapshotReferenceLocked(
+        state->ReadRetentionCache);
+    *Snapshot = state->ReadRetentionCache;
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwUserUatReadRetentionPublishLocked(
+    PAGXW_DEVICE Device,
+    PAGXW_READ_RETENTION_SNAPSHOT Snapshot,
+    const struct agxw_submit_read_range *Ranges,
+    uint32_t RangeCount)
+{
+    PAGXW_USER_UAT_STATE state;
+    PAGXW_READ_RETENTION_SNAPSHOT old;
+
+    if (Device == NULL || Device->Magic != AGXW_DEVICE_MAGIC ||
+        Device->SystemDevice || Device->UserUatState == NULL ||
+        Snapshot == NULL || RangeCount > AGXW_MAX_READ_RANGES_PER_SUBMIT ||
+        (RangeCount != 0u && Ranges == NULL) ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_PARAMETER;
+    state = Device->UserUatState;
+    if (!AgxwUserUatStateMatchesProcessLocked(
+            state, Device->Adapter, Device->KmdProcess, Device->Pasid) ||
+        !AgxwReadRetentionSnapshotMatchesLocked(
+            Snapshot, (uintptr_t)state,
+            state->PageTableMutationGeneration, Ranges, RangeCount))
+        return STATUS_RETRY;
+    AgxwReadRetentionSnapshotReferenceLocked(Snapshot);
+    old = state->ReadRetentionCache;
+    state->ReadRetentionCache = Snapshot;
+    if (old != NULL)
+        AgxwReadRetentionSnapshotReleaseLocked(Device->Adapter, old);
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+BOOLEAN AgxwUserUatReadRetentionSnapshotCurrentLocked(
+    PAGXW_DEVICE Device,
+    const AGXW_READ_RETENTION_SNAPSHOT *Snapshot)
+{
+    PAGXW_USER_UAT_STATE state;
+
+    if (Device == NULL || Device->Magic != AGXW_DEVICE_MAGIC ||
+        Device->SystemDevice || Device->UserUatState == NULL ||
+        Snapshot == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return FALSE;
+    state = Device->UserUatState;
+    return AgxwUserUatStateMatchesProcessLocked(
+               state, Device->Adapter, Device->KmdProcess, Device->Pasid) &&
+           AgxwReadRetentionSnapshotEpochMatchesLocked(
+               Snapshot, (uintptr_t)state,
+               state->PageTableMutationGeneration);
+}
+
+_Use_decl_annotations_
+VOID AgxwInvalidateUserUatReadRetentionAllocationLocked(
+    PAGXW_ADAPTER Adapter, PAGXW_ALLOCATION Allocation)
+{
+    uint32_t vm_id;
+
+    if (Adapter == NULL || Allocation == NULL)
+        return;
+    for (vm_id = 1u; vm_id < AGXW_VM_CONTEXT_COUNT; vm_id++) {
+        PAGXW_DEVICE device = Adapter->UserDevices[vm_id];
+        PAGXW_USER_UAT_STATE state;
+        uint32_t previous;
+
+        if (device == NULL || device->Magic != AGXW_DEVICE_MAGIC ||
+            device->Adapter != Adapter || device->SystemDevice ||
+            device->UserUatState == NULL)
+            continue;
+        state = device->UserUatState;
+        for (previous = 1u; previous < vm_id; previous++) {
+            PAGXW_DEVICE prior = Adapter->UserDevices[previous];
+
+            if (prior != NULL && prior->Magic == AGXW_DEVICE_MAGIC &&
+                prior->Adapter == Adapter &&
+                prior->UserUatState == state)
+                break;
+        }
+        if (previous < vm_id || state->ReadRetentionCache == NULL ||
+            !AgxwReadRetentionSnapshotContainsAllocationLocked(
+                state->ReadRetentionCache, Allocation))
+            continue;
+        AgxwUserUatInvalidateReadRetentionLocked(state);
+    }
+}
+
+_Use_decl_annotations_
 NTSTATUS AgxwUserUatStateMapPagesLocked(
     PAGXW_USER_UAT_STATE State, uint64_t DeviceAddress,
     const uint64_t *PhysicalPages, SIZE_T PageCount,
@@ -1470,6 +1616,7 @@ VOID AgxwNoteUserUatProcessPageTableMutationLocked(
         }
         if (previous < vm_id)
             continue;
+        AgxwUserUatInvalidateReadRetentionLocked(state);
         state->PageTableMutationGeneration++;
         if (state->PageTableMutationGeneration == 0u)
             state->PageTableMutationGeneration = 1u;

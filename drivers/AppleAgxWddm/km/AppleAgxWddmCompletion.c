@@ -1976,6 +1976,16 @@ static NTSTATUS AgxwCompletionDispatchOutcomesOwned(PAGXW_ADAPTER Adapter)
              * A post-notify ledger/backing failure is therefore terminal. */
             return STATUS_DEVICE_HARDWARE_ERROR;
         }
+        /* DestroyAllocation can detach an actively borrowed VM read snapshot
+         * and defer its allocation until this terminal drops the last
+         * submission reference. No later submit or page-table mutation is
+         * guaranteed, so completion must provide the corresponding PASSIVE
+         * reaper wake. The pending-count test keeps the ordinary terminal path
+         * to one uncontended atomic read. */
+        if (InterlockedCompareExchange(
+                &Adapter->DestroyAllocationPendingCount, 0, 0) != 0) {
+            AgxwReapPendingDestroyAllocations(Adapter);
+        }
         /* The final terminal makes a queued preempt immediately reportable.
          * Publishing only a timer wake here leaves a 500-us handoff window:
          * the timer can observe a residual DPC generation, retry that DPC and

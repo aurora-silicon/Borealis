@@ -5,6 +5,53 @@ on hardware. Each entry identifies the tested artifact, the bounded test, and
 the observed result. A failed experiment remains here when the next version
 supersedes its implementation.
 
+## 0.1.805.0 - allocation-granular read retention accepted; publication preempt wedges
+
+- Date: 2026-08-23
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole ranked package `oem348.inf`; driver `0.1.805.0` reached
+  the desktop with `CM_PROB_NONE`, DWM and Explorer responsive
+- KMD SHA-256:
+  `48DA85FD282611F3FE60887656C9F36A075C73A2BD463EA975DE5CC8A6898D58`
+- Honeykrisp SHA-256:
+  `184D374916B0D942F1DFEDC6D0A3B0CFC69C1326024D63C701B6963B61AC4C38`
+- Change: cache an exact complete read vector by VM page-table generation and
+  retain one mapping reference per distinct shadow allocation, rather than
+  one submission reference per native page. Cache hits skip the UAT read walk.
+  Mutation, destroy, and teardown invalidate the snapshot; allocation failure
+  falls back to the former exact per-page path.
+- Verification before deployment: focused behavioral tests and their
+  ASan/UBSan variants, all normal and sanitized host gates, strict ARM64 WDK
+  build, packed-store code generation, queue/TDR and linked-kernel stack gates,
+  catalog coverage, signature, package, and shipped-artifact checks passed.
+- Performance result: 143 boot/logon/desktop submissions produced 97 exact
+  hits, 46 misses, zero build/fallback/acquire failures, and 44 invalidations.
+  The cache avoided 1,285,977 native-page visits and 237 allocation acquires;
+  the whole boot acquired only 69 distinct read-allocation references.
+  Read-retention cost was 270,938 ticks, 0.079 ms per submit versus 1.309 ms in
+  the accepted 0.1.804 bracket. Total measured SubmitCommand cost was 1.549 ms
+  versus 2.741 ms. The total comparison is directional because the desktop
+  froze before the intended Steam bracket; the exact cache counters directly
+  prove the retained-work reduction.
+- Stability result: negative. The desktop initially rendered better, then
+  froze before Steam. The persisted SSH-readable TDR record shows one
+  submission-publication owner alive, `accepted=0`, `publication_in_flight=1`,
+  preempt FIFO depth one, and scheduler DPC generations `4257/4257`. The last
+  transport snapshot is committed and irreversible; independently, the first
+  SubmitCommand failure is publication-prepare stage 31 with
+  `STATUS_DEVICE_HARDWARE_ERROR`, followed by failed publication rollback at
+  poison site 17. Recovery poisoned completion/mailbox state and the last-resort
+  restart failed at stage 15 (`ASC_REBUILD_GRAPH`) with
+  `0x80000011` (`STATUS_DEVICE_BUSY`). The timeout fence census was empty and
+  there was no GPU fault. The normal live diagnostic escape blocked after the
+  intentional adapter wedge; the registry snapshot remained available.
+- Verdict: accept allocation-granular read retention and keep it enabled, but
+  reject 0.1.805 as a stability milestone. Fix the publication-rollback /
+  preempt handoff forward on top of this version; do not restore per-page
+  retention.
+- Preserved evidence: current-epoch logs under
+  `build/gputriage/logs-20260823-004630-805-hung-desktop/`.
+
 ## 0.1.804.0 - acknowledged preempt retirement accepted
 
 - Date: 2026-08-23

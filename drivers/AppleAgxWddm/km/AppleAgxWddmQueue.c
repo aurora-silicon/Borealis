@@ -179,6 +179,7 @@ struct _AGXW_SUBMIT_BACKING {
     uint32_t DiagFullscreenRenderSerial;
     uint64_t DiagFullscreenTargetPhysical;
     PAGXW_SUBMISSION_SHADOW_REFERENCE ReadReferences;
+    PAGXW_READ_RETENTION_SNAPSHOT ReadSnapshot;
     uint32_t ReadCount;
     uint32_t ReadCapacity;
     uint32_t GlobalCount;
@@ -6328,14 +6329,32 @@ static VOID AgxwQueueSubmitReadReleaseLocked(
     if (Adapter == NULL || Backing == NULL)
         return;
     if (Backing->ReadCapacity == 0u && Backing->ReadCount == 0u &&
-        Backing->ReadReferences == NULL) {
+        Backing->ReadReferences == NULL && Backing->ReadSnapshot == NULL) {
         return;
     }
     perf_measure = AgxwDiagnosticsCountersEnabled(Adapter);
     perf_start.QuadPart = perf_measure ?
         KeQueryPerformanceCounter(NULL).QuadPart : 0;
-    released_refs = Backing->ReadCount;
+    released_refs = Backing->ReadSnapshot != NULL
+                        ? AgxwReadRetentionSnapshotAllocationCountLocked(
+                              Backing->ReadSnapshot)
+                        : Backing->ReadCount;
     scanned_slots = Backing->ReadCapacity;
+    if (Backing->ReadSnapshot != NULL) {
+        PAGXW_READ_RETENTION_SNAPSHOT snapshot = Backing->ReadSnapshot;
+        NTSTATUS status;
+
+        Backing->ReadSnapshot = NULL;
+        status = AgxwReadRetentionSnapshotReleaseSubmissionLocked(
+            Adapter, snapshot);
+        if (!NT_SUCCESS(status)) {
+            KeBugCheckEx(
+                DRIVER_VERIFIER_DETECTED_VIOLATION,
+                0x4157583eu, (ULONG_PTR)Adapter,
+                (ULONG_PTR)snapshot, (ULONG_PTR)status);
+        }
+        AgxwReadRetentionSnapshotReleaseLocked(Adapter, snapshot);
+    }
     for (index = 0u; index < Backing->ReadCapacity; index++) {
         if (Backing->ReadReferences[index].Allocation == NULL)
             continue;
@@ -6379,7 +6398,7 @@ NTSTATUS AgxwQueueSubmitBackingRetainReadPhysicalLocked(
     if (Adapter == NULL || Backing == NULL ||
         !Backing->GlobalOpen || !Backing->VmOpen ||
         Backing->GlobalPublished || Backing->VmPublished ||
-        Backing->Token != 0u)
+        Backing->Token != 0u || Backing->ReadSnapshot != NULL)
         return STATUS_INVALID_PARAMETER;
     physical = PhysicalAddress &
                ~(uint64_t)(NTASI_AGX_BO_UAT_PAGE_SIZE - 1u);
@@ -6421,6 +6440,22 @@ NTSTATUS AgxwQueueSubmitBackingRetainReadPhysicalLocked(
 }
 
 _Use_decl_annotations_
+NTSTATUS AgxwQueueSubmitBackingAdoptReadSnapshotLocked(
+    PAGXW_SUBMIT_BACKING Backing,
+    PAGXW_READ_RETENTION_SNAPSHOT Snapshot)
+{
+    if (Backing == NULL || Snapshot == NULL ||
+        !Backing->GlobalOpen || !Backing->VmOpen ||
+        Backing->GlobalPublished || Backing->VmPublished ||
+        Backing->Token != 0u || Backing->ReadSnapshot != NULL ||
+        Backing->ReadReferences != NULL || Backing->ReadCount != 0u ||
+        Backing->ReadCapacity != 0u)
+        return STATUS_INVALID_PARAMETER;
+    Backing->ReadSnapshot = Snapshot;
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
 NTSTATUS AgxwQueueSubmitBackingValidateReadsLocked(
     PAGXW_ADAPTER Adapter, const AGXW_SUBMIT_BACKING *Backing)
 {
@@ -6429,6 +6464,19 @@ NTSTATUS AgxwQueueSubmitBackingValidateReadsLocked(
     if (Adapter == NULL || Backing == NULL ||
         Backing->GlobalPublished || Backing->VmPublished)
         return STATUS_INVALID_PARAMETER;
+    if (Backing->ReadSnapshot != NULL) {
+        if (Backing->Device == NULL ||
+            !AgxwUserUatReadRetentionSnapshotCurrentLocked(
+                Backing->Device, Backing->ReadSnapshot)) {
+            if (AgxwDiagnosticsCountersEnabled(Adapter)) {
+                (VOID)InterlockedIncrement64(
+                    &Adapter->ReadRetentionCacheValidationRetries);
+            }
+            return STATUS_RETRY;
+        }
+        return AgxwReadRetentionSnapshotValidateLocked(
+            Adapter, Backing->ReadSnapshot);
+    }
     for (index = 0u; index < Backing->ReadCapacity; index++) {
         NTSTATUS status;
 

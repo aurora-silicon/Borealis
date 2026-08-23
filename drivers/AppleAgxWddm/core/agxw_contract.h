@@ -153,7 +153,7 @@ _Static_assert(sizeof(struct agxw_adapter_identity) == 48, "sizeof adapter_ident
  * public paging failure actionable without logging or registry I/O from the
  * paging callback. */
 #define AGXW_PAGING_DIAGNOSTICS_MAGIC   0x44504741u /* 'AGPD' */
-#define AGXW_PAGING_DIAGNOSTICS_VERSION 125u
+#define AGXW_PAGING_DIAGNOSTICS_VERSION 126u
 
 /* v96: small crash-resilient event rings for the first desktop frames.  A
  * compositor can fill several full-screen buffers before its first flip is
@@ -2664,6 +2664,24 @@ struct agxw_paging_diagnostics {
     uint64_t final_sync_direct_overflow_pages;
     uint64_t final_sync_source_calls[AGXW_FINAL_SYNC_PERF_SOURCE_COUNT];
     uint64_t final_sync_source_ticks[AGXW_FINAL_SYNC_PERF_SOURCE_COUNT];
+
+    /* v126: exact VM-epoch read-retention snapshot reuse. A hit proves both
+     * the complete v5 range vector and process-root mutation generation match.
+     * Hit pages are UAT page visits avoided. Legacy fallback is permitted only
+     * for snapshot metadata exhaustion and retains the old exact walk. */
+    uint64_t read_retention_cache_lookups;
+    uint64_t read_retention_cache_hits;
+    uint64_t read_retention_cache_misses;
+    uint64_t read_retention_cache_builds;
+    uint64_t read_retention_cache_publishes;
+    uint64_t read_retention_cache_build_failures;
+    uint64_t read_retention_cache_legacy_fallbacks;
+    uint64_t read_retention_cache_acquire_failures;
+    uint64_t read_retention_cache_hit_ranges;
+    uint64_t read_retention_cache_hit_pages;
+    uint64_t read_retention_cache_hit_allocations;
+    uint64_t read_retention_cache_invalidations;
+    uint64_t read_retention_cache_validation_retries;
 };
 
 /* Why AgxwCreateAllocation refused at stage AGXW_CREATE_ALLOCATION_FAILURE_ENTRY
@@ -2685,7 +2703,7 @@ struct agxw_paging_diagnostics {
 #define AGXW_SUBMIT_WALK_SITE_RETAIN_WRITE   2u
 #define AGXW_SUBMIT_WALK_SITE_RETAIN_READ    3u
 
-_Static_assert(sizeof(struct agxw_paging_diagnostics) == 12336,
+_Static_assert(sizeof(struct agxw_paging_diagnostics) == 12440,
                "sizeof paging_diagnostics");
 
 /* Why an AGXW_ALLOC_ADOPT_EXISTING CreateAllocation was refused (v51

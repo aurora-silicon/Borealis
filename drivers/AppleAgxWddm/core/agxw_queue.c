@@ -13,6 +13,15 @@ _Static_assert(AGXW_QUEUE_BUFFER_OBJECT_COUNT == 5u,
                "persistent Buffer global plan count drift");
 _Static_assert(AGXW_QUEUE_BUFFER_VM_OBJECT_COUNT == 10u,
                "persistent Buffer per-VM plan count drift");
+_Static_assert(AGXW_READ_RETENTION_INLINE_CAPACITY != 0u &&
+                   (AGXW_READ_RETENTION_INLINE_CAPACITY &
+                    (AGXW_READ_RETENTION_INLINE_CAPACITY - 1u)) == 0u,
+               "read-retention inline capacity must be a power of two");
+_Static_assert(AGXW_READ_RETENTION_MAX_CAPACITY >=
+                   AGXW_READ_RETENTION_INLINE_CAPACITY &&
+                   (AGXW_READ_RETENTION_MAX_CAPACITY &
+                    (AGXW_READ_RETENTION_MAX_CAPACITY - 1u)) == 0u,
+               "read-retention maximum must be a power of two");
 _Static_assert((uint16_t)AGXW_QUEUE_ROLE_GPU_CONTEXT !=
                    (uint16_t)AGXW_QUEUE_BUFFER_ROLE_BLOCK_CONTROL &&
                (uint16_t)AGXW_QUEUE_ROLE_GPU_CONTEXT !=
@@ -38,6 +47,296 @@ static void agxw_queue_add(struct agxw_queue_object_spec *out,
     spec->role = role;
     spec->heap_class = (uint8_t)heap_class;
     spec->pipe = pipe;
+}
+
+static uintptr_t *agxw_read_retention_entries(
+    struct agxw_read_retention *retention)
+{
+    return retention->overflow_allocations != NULL
+               ? retention->overflow_allocations
+               : retention->inline_allocations;
+}
+
+static const uintptr_t *agxw_read_retention_const_entries(
+    const struct agxw_read_retention *retention)
+{
+    return retention->overflow_allocations != NULL
+               ? retention->overflow_allocations
+               : retention->inline_allocations;
+}
+
+static int agxw_read_retention_state_valid(
+    const struct agxw_read_retention *retention)
+{
+    if (retention == NULL ||
+        retention->capacity < AGXW_READ_RETENTION_INLINE_CAPACITY ||
+        retention->capacity > AGXW_READ_RETENTION_MAX_CAPACITY ||
+        (retention->capacity & (retention->capacity - 1u)) != 0u ||
+        retention->count > retention->capacity)
+        return 0;
+    if ((retention->count == 0u && retention->last_index != UINT32_MAX) ||
+        (retention->count != 0u &&
+         retention->last_index >= retention->count))
+        return 0;
+    if ((retention->capacity == AGXW_READ_RETENTION_INLINE_CAPACITY) !=
+        (retention->overflow_allocations == NULL))
+        return 0;
+    return 1;
+}
+
+void agxw_read_retention_init(struct agxw_read_retention *retention)
+{
+    if (retention == NULL)
+        return;
+    memset(retention, 0, sizeof(*retention));
+    retention->capacity = AGXW_READ_RETENTION_INLINE_CAPACITY;
+    retention->last_index = UINT32_MAX;
+}
+
+intptr_t agxw_read_retention_visit(
+    struct agxw_read_retention *retention,
+    const struct agxw_read_retention_ops *ops,
+    void *context,
+    uint64_t physical_address,
+    uint8_t *retained_new_allocation)
+{
+    uintptr_t allocation_identity = 0u;
+    intptr_t result;
+
+    if (retained_new_allocation != NULL)
+        *retained_new_allocation = 0u;
+    if (!agxw_read_retention_state_valid(retention) || ops == NULL ||
+        ops->resolve == NULL || physical_address == 0u)
+        return AGXW_READ_RETENTION_ERR_ARGUMENT;
+    result = ops->resolve(context, physical_address, &allocation_identity);
+    if (result == AGXW_READ_RETENTION_DIRECT)
+        return allocation_identity == 0u ? AGXW_READ_RETENTION_OK
+                                         : AGXW_READ_RETENTION_ERR_STATE;
+    if (result != AGXW_READ_RETENTION_SHADOW)
+        return result;
+    if (allocation_identity == 0u)
+        return AGXW_READ_RETENTION_ERR_STATE;
+    return agxw_read_retention_visit_resolved(
+        retention, ops, context, allocation_identity,
+        retained_new_allocation);
+}
+
+intptr_t agxw_read_retention_visit_resolved(
+    struct agxw_read_retention *retention,
+    const struct agxw_read_retention_ops *ops,
+    void *context,
+    uintptr_t allocation_identity,
+    uint8_t *retained_new_allocation)
+{
+    uintptr_t *entries;
+    uintptr_t *prepared = NULL;
+    uint32_t new_capacity = 0u;
+    uint32_t index;
+    intptr_t result;
+
+    if (retained_new_allocation != NULL)
+        *retained_new_allocation = 0u;
+    if (!agxw_read_retention_state_valid(retention) || ops == NULL ||
+        ops->retain_mapping == NULL || ops->release_mapping == NULL ||
+        ops->allocate == NULL || ops->free == NULL ||
+        allocation_identity == 0u || retention->active_submissions != 0u)
+        return AGXW_READ_RETENTION_ERR_ARGUMENT;
+    entries = agxw_read_retention_entries(retention);
+    if (retention->last_index < retention->count &&
+        entries[retention->last_index] == allocation_identity)
+        return AGXW_READ_RETENTION_OK;
+    for (index = 0u; index < retention->count; index++) {
+        if (entries[index] == allocation_identity) {
+            retention->last_index = index;
+            return AGXW_READ_RETENTION_OK;
+        }
+    }
+    if (retention->count == retention->capacity) {
+        if (retention->capacity == AGXW_READ_RETENTION_MAX_CAPACITY)
+            return AGXW_READ_RETENTION_ERR_CAPACITY;
+        new_capacity = retention->capacity * 2u;
+        if (new_capacity > AGXW_READ_RETENTION_MAX_CAPACITY)
+            new_capacity = AGXW_READ_RETENTION_MAX_CAPACITY;
+        if ((size_t)new_capacity > SIZE_MAX / sizeof(*prepared))
+            return AGXW_READ_RETENTION_ERR_CAPACITY;
+        prepared = (uintptr_t *)ops->allocate(
+            context, (size_t)new_capacity * sizeof(*prepared));
+        if (prepared == NULL)
+            return AGXW_READ_RETENTION_ERR_NOMEM;
+        memcpy(prepared, entries,
+               (size_t)retention->count * sizeof(*prepared));
+    }
+    result = ops->retain_mapping(context, allocation_identity);
+    if (result != AGXW_READ_RETENTION_OK) {
+        if (prepared != NULL)
+            ops->free(context, prepared);
+        return result;
+    }
+    if (prepared != NULL) {
+        uintptr_t *old_overflow = retention->overflow_allocations;
+
+        retention->overflow_allocations = prepared;
+        retention->capacity = new_capacity;
+        entries = prepared;
+        if (old_overflow != NULL)
+            ops->free(context, old_overflow);
+    }
+    entries[retention->count] = allocation_identity;
+    retention->last_index = retention->count;
+    retention->count++;
+    if (retained_new_allocation != NULL)
+        *retained_new_allocation = 1u;
+    return AGXW_READ_RETENTION_OK;
+}
+
+intptr_t agxw_read_retention_validate(
+    const struct agxw_read_retention *retention,
+    const struct agxw_read_retention_ops *ops,
+    void *context)
+{
+    const uintptr_t *entries;
+    uint32_t index;
+
+    if (!agxw_read_retention_state_valid(retention) || ops == NULL ||
+        ops->validate == NULL)
+        return AGXW_READ_RETENTION_ERR_ARGUMENT;
+    entries = agxw_read_retention_const_entries(retention);
+    for (index = 0u; index < retention->count; index++) {
+        intptr_t result = ops->validate(
+            context, entries[index],
+            retention->active_submissions != 0u ? 1u : 0u);
+
+        if (result != AGXW_READ_RETENTION_OK)
+            return result;
+    }
+    return AGXW_READ_RETENTION_OK;
+}
+
+intptr_t agxw_read_retention_acquire_submission(
+    struct agxw_read_retention *retention,
+    const struct agxw_read_retention_ops *ops,
+    void *context)
+{
+    const uintptr_t *entries;
+    uint32_t index;
+
+    if (!agxw_read_retention_state_valid(retention) || ops == NULL ||
+        ops->acquire_submission == NULL ||
+        ops->release_submission == NULL)
+        return AGXW_READ_RETENTION_ERR_ARGUMENT;
+    if (retention->active_submissions == UINT32_MAX)
+        return AGXW_READ_RETENTION_ERR_CAPACITY;
+    if (retention->active_submissions != 0u) {
+        retention->active_submissions++;
+        return AGXW_READ_RETENTION_OK;
+    }
+    entries = agxw_read_retention_const_entries(retention);
+    for (index = 0u; index < retention->count; index++) {
+        intptr_t result =
+            ops->acquire_submission(context, entries[index]);
+
+        if (result == AGXW_READ_RETENTION_OK)
+            continue;
+        while (index != 0u) {
+            index--;
+            ops->release_submission(context, entries[index]);
+        }
+        return result;
+    }
+    retention->active_submissions = 1u;
+    return AGXW_READ_RETENTION_OK;
+}
+
+intptr_t agxw_read_retention_release_submission(
+    struct agxw_read_retention *retention,
+    const struct agxw_read_retention_ops *ops,
+    void *context)
+{
+    const uintptr_t *entries;
+    uint32_t index;
+
+    if (!agxw_read_retention_state_valid(retention) || ops == NULL ||
+        ops->release_submission == NULL ||
+        retention->active_submissions == 0u)
+        return AGXW_READ_RETENTION_ERR_ARGUMENT;
+    retention->active_submissions--;
+    if (retention->active_submissions != 0u)
+        return AGXW_READ_RETENTION_OK;
+    entries = agxw_read_retention_const_entries(retention);
+    for (index = retention->count; index != 0u; index--)
+        ops->release_submission(context, entries[index - 1u]);
+    return AGXW_READ_RETENTION_OK;
+}
+
+intptr_t agxw_read_retention_release(
+    struct agxw_read_retention *retention,
+    const struct agxw_read_retention_ops *ops,
+    void *context)
+{
+    uintptr_t *entries;
+    uint32_t index;
+
+    if (!agxw_read_retention_state_valid(retention) || ops == NULL ||
+        ops->release_mapping == NULL || ops->free == NULL ||
+        retention->active_submissions != 0u)
+        return AGXW_READ_RETENTION_ERR_ARGUMENT;
+    entries = agxw_read_retention_entries(retention);
+    for (index = retention->count; index != 0u; index--)
+        ops->release_mapping(context, entries[index - 1u]);
+    if (retention->overflow_allocations != NULL)
+        ops->free(context, retention->overflow_allocations);
+    agxw_read_retention_init(retention);
+    return AGXW_READ_RETENTION_OK;
+}
+
+int agxw_read_retention_contains(
+    const struct agxw_read_retention *retention,
+    uintptr_t allocation_identity)
+{
+    const uintptr_t *entries;
+    uint32_t index;
+
+    if (!agxw_read_retention_state_valid(retention) ||
+        allocation_identity == 0u)
+        return 0;
+    entries = agxw_read_retention_const_entries(retention);
+    if (retention->last_index < retention->count &&
+        entries[retention->last_index] == allocation_identity)
+        return 1;
+    for (index = 0u; index < retention->count; index++) {
+        if (entries[index] == allocation_identity)
+            return 1;
+    }
+    return 0;
+}
+
+int agxw_read_retention_key_matches(
+    uintptr_t cached_vm_identity,
+    uint64_t cached_mapping_generation,
+    const void *cached_ranges,
+    size_t cached_range_count,
+    uintptr_t requested_vm_identity,
+    uint64_t requested_mapping_generation,
+    const void *requested_ranges,
+    size_t requested_range_count,
+    size_t range_size)
+{
+    size_t bytes;
+
+    if (cached_vm_identity == 0u || requested_vm_identity == 0u ||
+        cached_mapping_generation == 0u ||
+        requested_mapping_generation == 0u || range_size == 0u ||
+        cached_range_count != requested_range_count ||
+        cached_range_count > SIZE_MAX / range_size ||
+        (cached_range_count != 0u &&
+         (cached_ranges == NULL || requested_ranges == NULL)))
+        return 0;
+    if (cached_vm_identity != requested_vm_identity ||
+        cached_mapping_generation != requested_mapping_generation)
+        return 0;
+    bytes = cached_range_count * range_size;
+    return bytes == 0u ||
+           memcmp(cached_ranges, requested_ranges, bytes) == 0;
 }
 
 void agxw_queue_plan_build(

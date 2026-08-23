@@ -1,4 +1,4 @@
-# GPU handoff - AppleAgxWddm, as of 0.1.804.0 (2026-08-23)
+# GPU handoff - AppleAgxWddm, as of 0.1.805.0 (2026-08-23)
 
 Target: J414s (M2 Pro MacBook Pro), profile `internal-storage`, driver
 `AppleAgxWddm` on `ACPI\NTAS0024`. Unified GPU + display miniport, WDDM 2.1.
@@ -7,10 +7,51 @@ Everything below is measured on hardware unless it says otherwise. Tick values
 are the ARM generic timer at **24 MHz**, so 1 tick = 41.67 ns. Every number in
 this file has been converted for you.
 
-### Current operator state: fast image path retained; acknowledged preempts retire
+### Current operator state: read-retention fast path accepted; preempt/publication race remains
 
-0.1.804.0 is installed as the sole ranked `oem306.inf` and is the current
-hardware version. The recurring 0.1.803 Steam failure was an idle-tail lost
+0.1.805.0 is installed as the sole ranked `oem348.inf`. It keeps one mapping
+lifetime reference per distinct shadow allocation for an exact complete
+submit-read vector. The cache key is the VM identity, page-table mutation
+generation, and byte-exact ordered vector. Page-table mutation, allocation
+destroy, and VM teardown invalidate the cached snapshot. Overlapping firmware
+submissions share one active allocation reference until the last borrower
+retires; allocation-failure paths retain the old exact per-page implementation.
+
+The first cold boot reached the desktop with `CM_PROB_NONE`, DWM and Explorer
+responsive, and diagnostics v126 at exactly 12,440 bytes. Before the existing
+preemption failure stopped the GPU, 143 submissions produced 97 exact cache
+hits and 46 misses. Those hits avoided 1,285,977 native-page visits and 237
+allocation acquisitions. Across the whole boot, only 69 distinct allocation
+references were acquired. Read-retention cost was 270,938 ticks total, or
+0.079 ms per submit, down from 1.309 ms in the accepted 0.1.804 bracket.
+Measured whole SubmitCommand cost was 1.549 ms per call, down from 2.741 ms;
+workload mix differs, so the exact total is directional rather than a formal
+same-scene A/B. The KMD SHA-256 is
+`48DA85FD282611F3FE60887656C9F36A075C73A2BD463EA975DE5CC8A6898D58`;
+the packaged Honeykrisp SHA-256 is
+`184D374916B0D942F1DFEDC6D0A3B0CFC69C1326024D63C701B6963B61AC4C38`.
+
+Stability is negative and the optimization remains enabled. The desktop
+initially rendered better, then froze before the Steam bracket. The normal
+diagnostic escape blocked after the adapter wedge, while the persisted
+registry snapshot remained readable over SSH. It proves this is the existing
+preempt/publication race: a TDR arrived while the submission-publication owner
+remained live, preempt acknowledgement remained at FIFO depth one, all
+scheduler-DPC generations were acknowledged, and recovery poisoned the
+firmware before the last-resort restart stopped at
+`ASC_REBUILD_GRAPH`/`STATUS_DEVICE_BUSY`. The record has
+`accepted=0`, `publication_in_flight=1`, preempt `depth=1`, zero outstanding
+fence census, no GPU fault, and owner mask `SUBMISSION_PUBLICATION`. The last
+transport snapshot is committed and irreversible; independently, the first
+SubmitCommand failure is publication-prepare stage 31 with
+`STATUS_DEVICE_HARDWARE_ERROR`, followed by failed publication rollback at
+poison site 17. Fix that rollback/preempt boundary forward on top of 0.1.805;
+do not restore the per-page retention architecture.
+
+### 0.1.804: acknowledged preempts retire in the idle-tail case
+
+0.1.804.0 was installed as the sole ranked `oem306.inf` and remains the
+accepted stability baseline. The recurring 0.1.803 Steam failure was an idle-tail lost
 wake, not failed AGX cancellation: `DMA_PREEMPTED` had been published and its
 scheduler DPC generation acknowledged, but the completion-work predicate
 rejected `WAIT_DPC` after all ordinary GPU and fence work drained. No PASSIVE
