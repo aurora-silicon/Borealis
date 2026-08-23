@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
+
 """Wrap a flat FAT ramdisk image in a GPT disk so Mu can boot it.
 
 `BootRamdiskHelperDxe` registers the appended image with `RamDiskDxe` and then

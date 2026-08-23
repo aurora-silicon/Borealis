@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /*
  * AppleMcaAudio amplifier layer: the six TAS2764/SN012776 amps on i2c1/i2c3.

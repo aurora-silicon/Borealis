@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Aurora Silicon
+
 class AuroraDbgError(RuntimeError):
     """Base error with a stable CLI-facing message."""
 

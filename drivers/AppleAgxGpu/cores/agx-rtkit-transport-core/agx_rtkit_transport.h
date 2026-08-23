@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 #ifndef NTASI_AGX_RTKIT_TRANSPORT_H
 #define NTASI_AGX_RTKIT_TRANSPORT_H

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
 # SPDX-License-Identifier: MIT
 """Give d3d10umddi.h's namespace-scope constants C internal linkage.
 

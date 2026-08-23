@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /*
  * WDDM adapter for Asahi's firmware Fault/Timeout halt-resume handshake.

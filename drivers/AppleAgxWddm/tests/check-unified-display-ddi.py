@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
+
 """Pin the single-FDO AGX+DCP display/flip ownership contract."""
 
 from pathlib import Path

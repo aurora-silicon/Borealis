@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Aurora Silicon
  *
  * AppleSdHostCore -- the GL9755 SDHCI register model for J414s.
  *

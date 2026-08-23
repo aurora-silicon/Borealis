@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /* Apple ACIO bring-up state machine. See AppleUsb4AcioCore.h for the sequence
  * and its provenance. */

@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Aurora Silicon
+
 """The ladder's expected-phase table, verified against m1n1's actual source.
 
 `firmware_start` returning 0 answers "did this call fail?".  It does not

@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /*
  * AppleMesaBioPlat.h — the Windows implementation of touchid/include/touchid_plat.h.

@@ -1,4 +1,6 @@
 #!/bin/sh
+# Copyright (c) 2026 Aurora Silicon
+
 # gpu/dxil-corpus/run.sh -- compile all 8 corpus shaders through dxil2agx and
 # print a reproducible PASS/FAIL score with instruction counts.
 #

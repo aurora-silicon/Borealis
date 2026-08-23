@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /*
  * AppleMesaBio.c — WBDI surface and WDF plumbing. See AppleMesaBio.h for the

@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Aurora Silicon
+
 """ABG-side AGX preboot initdata handoff.
 
 The point of every test here is the same: publishing the six /arm-io/sgx

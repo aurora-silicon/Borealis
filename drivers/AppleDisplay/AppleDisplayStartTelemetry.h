@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 #ifndef ASI_APPLE_DISPLAY_START_TELEMETRY_H
 #define ASI_APPLE_DISPLAY_START_TELEMETRY_H

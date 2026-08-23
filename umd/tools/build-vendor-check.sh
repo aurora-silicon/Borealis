@@ -1,4 +1,5 @@
 #!/bin/sh
+# Copyright (c) 2026 Aurora Silicon
 # SPDX-License-Identifier: MIT
 #
 # Compile the vendored Triton translation units against Aurora's seam and

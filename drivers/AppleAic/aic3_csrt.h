@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 #ifndef NTASI_AIC3_CSRT_H
 #define NTASI_AIC3_CSRT_H

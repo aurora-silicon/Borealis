@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
 # SPDX-License-Identifier: MIT
 #
 # Host-testable evidence verifier for the J414s (M2 Pro, T6020) SD card

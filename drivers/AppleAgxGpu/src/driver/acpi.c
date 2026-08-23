@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /* Strict Windows adapter for the generated J414s GPU _DSD contract. */
 

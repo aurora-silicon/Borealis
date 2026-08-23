@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Copyright © 2019 osy86. All rights reserved.
+// Copyright (c) 2026 Aurora Silicon
 //
 // Imported from AsahiLinux/macvdmtool AppleHPMLib.h at
 // b22ae518be4a8024fa82fd4309ce1510c2025aec. The include guard and one

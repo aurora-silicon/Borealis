@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /*
  * The Apple ISP firmware handshake.  See AppleIspBootCore.h for the protocol.

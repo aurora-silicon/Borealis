@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /*
  * agxkmd.sys -- CommandQueueInfo/ring lifecycle (QUEUE_CREATE/QUEUE_DESTROY

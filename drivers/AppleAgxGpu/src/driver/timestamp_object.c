@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /*
  * Context-0 timestamp BO lifetime. The portable core owns namespace/DVA

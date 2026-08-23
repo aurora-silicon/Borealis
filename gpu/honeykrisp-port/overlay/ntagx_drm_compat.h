@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 #ifndef NTAGX_DRM_COMPAT_H
 #define NTAGX_DRM_COMPAT_H

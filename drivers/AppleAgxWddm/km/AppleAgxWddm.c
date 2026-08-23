@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /*
  * AppleAgxWddm -- DriverEntry, the DXGK DDI table, and adapter lifecycle.

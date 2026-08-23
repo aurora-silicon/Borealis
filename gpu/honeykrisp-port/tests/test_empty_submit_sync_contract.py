@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
+
 """Contract checks for authoritative D3DKMT empty-submit synchronization."""
 
 from pathlib import Path

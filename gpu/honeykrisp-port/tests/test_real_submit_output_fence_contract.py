@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
+
 """Static contract for validating outputs carried by real D3DKMT submits."""
 
 from pathlib import Path

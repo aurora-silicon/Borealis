@@ -31,6 +31,7 @@
  * only correct unwinder on ARM64 is the one that reads .pdata, which is
  * exactly what these do.
  *
+ * Copyright (c) 2026 Aurora Silicon
  * SPDX-License-Identifier: MIT
  */
 #ifndef VKFAULT_H

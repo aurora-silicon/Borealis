@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /*
  * GPU firmware boot over the shared AppleRtkit runtime and the AGX-specific

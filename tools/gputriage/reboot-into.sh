@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Copyright (c) 2026 Aurora Silicon
+
 # Shut the guest down and cold boot a named profile, then wait for ssh.
 #
 # Two things bite every time and are handled here:

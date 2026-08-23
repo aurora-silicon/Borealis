@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /* KMDF shell for Apple's PCIe root complex. Address arithmetic lives in
  * ApplePcieCore; bring-up awaits an ACPI/ADT topology contract. */

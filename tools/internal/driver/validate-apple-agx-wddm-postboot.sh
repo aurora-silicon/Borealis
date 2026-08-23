@@ -1,4 +1,5 @@
 #!/bin/zsh
+# Copyright (c) 2026 Aurora Silicon
 # SPDX-License-Identifier: MIT
 # Read-only, bounded post-boot acceptance for the current AppleAgxWddm candidate.
 set -euo pipefail

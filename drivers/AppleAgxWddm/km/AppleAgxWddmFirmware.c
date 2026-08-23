@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /*
  * Owned G14X/13.5 firmware handoff for AppleAgxWddm.

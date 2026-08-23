@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /*
  * AOP coprocessor boot contract.  See AppleAopBootCore.h for provenance, for

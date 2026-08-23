@@ -1,4 +1,5 @@
 #!/bin/zsh
+# Copyright (c) 2026 Aurora Silicon
 # SPDX-License-Identifier: MIT
 # Cross-build the standalone D3DKMT Stage-2 memory probe for Windows ARM64.
 

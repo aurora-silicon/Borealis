@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Copyright (c) 2026 Aurora Silicon
+
 # Run a PowerShell script on the Windows guest, quoting-safe.
 #
 # Windows OpenSSH hands the remote command to cmd.exe, which mangles quotes,

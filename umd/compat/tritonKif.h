@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Aurora Silicon
  *
  * KIF probe: measures whether the D3D runtime's kernel callback table
  * (D3DDDI_DEVICECALLBACKS) can serve as Honeykrisp's kernel interface on the

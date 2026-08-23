@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Aurora Silicon
  *
  * One-shot SYSTEM helper for the headless J414s bring-up console.  It starts
  * the fixed display-topology probe on WinSta0\\Winlogon by duplicating the

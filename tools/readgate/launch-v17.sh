@@ -1,4 +1,5 @@
 #!/bin/zsh
+# Copyright (c) 2026 Aurora Silicon
 # SPDX-License-Identifier: MIT
 #
 # Launch the v17 READ-ONLY re-measurement + read-verification image.

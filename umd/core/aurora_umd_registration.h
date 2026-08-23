@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Aurora Silicon
  *
  * UMD registration: building the REG_MULTI_SZ that dxgkrnl reads to find us.
  *

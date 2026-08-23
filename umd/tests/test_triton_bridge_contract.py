@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
+
 """Static contract gate for the Aurora GPU in-process bridge.
 
 The bridge (compat/tritonBridge.c, exported ABI compat/aurora_gpu_bridge.h) is

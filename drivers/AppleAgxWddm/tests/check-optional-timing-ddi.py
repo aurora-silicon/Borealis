@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
+
 """Keep the WDDM timing/history callback suite coherent and truthful."""
 
 from pathlib import Path

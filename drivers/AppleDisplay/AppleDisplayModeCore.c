@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /* See AppleDisplayModeCore.h for provenance and scope. */
 

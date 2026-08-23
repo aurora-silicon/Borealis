@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Aurora Silicon
  *
  * REG_MULTI_SZ construction and validation for UMD registration.
  * See aurora_umd_registration.h for why this is not as trivial as it looks.

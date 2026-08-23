@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /*
  * AppleMcaAudio DMA layer: the SIO DART stream the ADMAC lives behind, the

@@ -1,4 +1,5 @@
 #!/bin/zsh
+# Copyright (c) 2026 Aurora Silicon
 # SPDX-License-Identifier: MIT
 #
 # ARM64 cross-build of AppleSmcBattery.sys on macOS, in the same shape as

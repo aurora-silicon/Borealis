@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
+
 """Build a bootable WinPE RAM disk from a recipe, for any device.
 
 WHY

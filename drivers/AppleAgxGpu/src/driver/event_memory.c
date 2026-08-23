@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /* Passive device-global ownership for Linux Asahi's EventManager arrays. */
 

@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Aurora Silicon
  *
  * Aurora present-seam implementation.  See compat/tritonPresent.h.
  */

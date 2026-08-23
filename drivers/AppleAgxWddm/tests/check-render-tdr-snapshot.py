@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
+
 """Freeze the rolling render record and pre-rebuild TDR snapshot contract."""
 
 from pathlib import Path

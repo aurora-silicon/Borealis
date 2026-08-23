@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /*
  * Apple ADMAC register/field arithmetic.  See AppleAdmacCore.h for provenance

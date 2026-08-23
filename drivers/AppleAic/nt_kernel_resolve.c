@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /*
  * Dynamic ntoskrnl symbol resolution. See nt_kernel_resolve.h for the API and

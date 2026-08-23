@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /* Bounded display-topology activation probe for ARM64 WDDM bring-up. */
 #define WIN32_LEAN_AND_MEAN

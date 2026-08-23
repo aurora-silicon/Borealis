@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Aurora Silicon
 # SPDX-License-Identifier: MIT
 """MuBuilder: turning boot flags into a feature configuration, and building it.
 

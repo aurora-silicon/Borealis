@@ -1,4 +1,5 @@
 #!/bin/sh
+# Copyright (c) 2026 Aurora Silicon
 # SPDX-License-Identifier: MIT
 #
 # Everything about AppleMesaBio that can be checked without a Windows machine:

@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /*
  * AppleAgxWddm -- the WDDM 2.2 hardware-scheduling and periodic-notification

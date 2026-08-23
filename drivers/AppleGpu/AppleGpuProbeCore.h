@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /*
  * AppleGpuProbeCore — fail-closed T6020 (J414s) AGX probe gate.

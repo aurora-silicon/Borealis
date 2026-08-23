@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Aurora Silicon
  *
  * aurora-kifprobe.exe: minimal D3D11 device-creation harness for the KIF
  * probe (compat/tritonKif.c).

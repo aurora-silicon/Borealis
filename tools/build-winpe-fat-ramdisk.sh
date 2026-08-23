@@ -1,4 +1,5 @@
 #!/bin/zsh
+# Copyright (c) 2026 Aurora Silicon
 # SPDX-License-Identifier: MIT
 # Build a raw FAT WinPE image accepted by Mu's appended-RAMdisk helper.
 set -euo pipefail

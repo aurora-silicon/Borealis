@@ -1,4 +1,5 @@
 #!/bin/sh
+# Copyright (c) 2026 Aurora Silicon
 # SPDX-License-Identifier: MIT
 #
 # Host tests for the Honeykrisp Windows port's D3DKMT winsys.

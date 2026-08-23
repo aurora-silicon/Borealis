@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * The Apple report offsets and finger layout come from Asahi Linux's public

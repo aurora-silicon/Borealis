@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
+
 """Compile-time contract for zero-cost production GPU diagnostics."""
 
 import re

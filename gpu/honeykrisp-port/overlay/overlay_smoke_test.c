@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /*
  * honeykrisp-h1-execution.md Step 2 VERIFY: cross-syntax-check the overlay.

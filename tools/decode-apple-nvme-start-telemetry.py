@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
+
 """Decode AppleNvme's `apple_nvme_start_telemetry_v1` REG_BINARY record.
 
 The record is a fixed-width blob the driver writes to

@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /* Ported from the MIT m1n1 model of Asahi's public fast-IPI contract. */
 #include "aic2_ipi.h"

@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
+
 """Freeze the atomic Triton/DXVK/Honeykrisp DriverStore package contract."""
 
 from __future__ import annotations

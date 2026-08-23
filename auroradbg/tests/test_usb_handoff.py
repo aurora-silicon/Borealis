@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Aurora Silicon
+
 import unittest
 
 from auroradbg.usb_handoff import (

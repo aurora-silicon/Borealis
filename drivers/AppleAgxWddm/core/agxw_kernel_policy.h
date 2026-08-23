@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 #ifndef AGXW_KERNEL_POLICY_H
 #define AGXW_KERNEL_POLICY_H

@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /*
  * agxkmd.sys -- GEM_CREATE, GEM_MMAP_OFFSET, GEM_BIND_OBJECT (PART 1) and

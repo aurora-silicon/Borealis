@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Aurora Silicon
  *
  * Fixed-purpose session-launch smoke test.  This deliberately imports only
  * KERNEL32 so a successful marker distinguishes basic process initialization

@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /*
  * agxkmd.sys -- VM_CREATE / VM_DESTROY / VM_BIND. See ../../README.md SS4

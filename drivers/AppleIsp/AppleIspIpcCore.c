@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /*
  * Apple ISP IPC layer.  See AppleIspIpcCore.h for the wire layout and for why

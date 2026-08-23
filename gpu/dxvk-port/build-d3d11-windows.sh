@@ -1,4 +1,5 @@
 #!/bin/zsh
+# Copyright (c) 2026 Aurora Silicon
 # SPDX-License-Identifier: MIT
 #
 # Cross-build DXVK's d3d11.dll + dxgi.dll for Windows-on-ARM64.

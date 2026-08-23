@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
+
 """Resolve a VKFAULT trace from the guest into file:line on the build host.
 
 The target prints `<module>+<RVA>` frames (see vkfault.h) precisely because it

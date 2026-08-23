@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /*
  * agxkmd.sys -- QUEUE_CREATE / QUEUE_DESTROY / SUBMIT. See ../../README.md

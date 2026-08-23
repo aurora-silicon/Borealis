@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /* See agxw_startmode.h for why caps-probe mode exists and why it is off by
  * default. */

@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: GPL-2.0-only OR MIT */
 #ifndef NTASI_APPLE_SMC_BUTTONS_CORE_H
 #define NTASI_APPLE_SMC_BUTTONS_CORE_H

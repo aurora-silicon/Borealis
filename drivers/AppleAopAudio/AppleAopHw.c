@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /*
  * AppleAopAudio hardware layer: AOP boot decision, ASC/RTKit transport, AFK

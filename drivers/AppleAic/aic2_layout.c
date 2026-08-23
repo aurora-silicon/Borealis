@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /*
  * Derived from DJDeveloper's MIT AIC3 portable layout model, adapted to the

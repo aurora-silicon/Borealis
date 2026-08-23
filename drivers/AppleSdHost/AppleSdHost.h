@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Aurora Silicon
  *
  * AppleSdHost -- WDK-facing half of the J414s SD host controller driver.
  * AppleSdHostCore.h holds the reasoning; this file holds the types that need

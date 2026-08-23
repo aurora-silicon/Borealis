@@ -1,4 +1,5 @@
 /*
+ * Copyright (c) 2026 Aurora Silicon
  * icdprobe -- minimal headless Vulkan ICD-entry-point probe.
  *
  * Purpose: on this specific SSH-reachable Windows box, the account's SSH

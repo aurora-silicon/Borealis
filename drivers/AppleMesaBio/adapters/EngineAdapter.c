@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /*
  * EngineAdapter.c — WINBIO_ENGINE_INTERFACE for Apple Touch ID.

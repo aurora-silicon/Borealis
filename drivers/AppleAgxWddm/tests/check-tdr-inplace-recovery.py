@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
+
 """Pin the Asahi-style in-place TDR halt boundary and fail-closed fallback."""
 
 import re

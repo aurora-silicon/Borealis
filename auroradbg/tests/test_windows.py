@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Aurora Silicon
+
 import hashlib
 import tempfile
 import unittest

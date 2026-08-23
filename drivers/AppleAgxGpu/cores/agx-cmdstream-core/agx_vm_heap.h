@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 #ifndef NTASI_AGX_VM_HEAP_H
 #define NTASI_AGX_VM_HEAP_H

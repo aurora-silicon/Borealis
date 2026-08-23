@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /* Passive, unpublished composition of a queue's persistent global/VM heaps. */
 

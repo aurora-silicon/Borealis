@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 #include "../aic2_layout.h"
 #include "../aic2_ipi.h"

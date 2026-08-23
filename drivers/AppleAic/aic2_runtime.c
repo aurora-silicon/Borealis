@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /* Adapted from DJDeveloper's MIT AIC3 portable runtime state machine. */
 #include "aic2_runtime.h"

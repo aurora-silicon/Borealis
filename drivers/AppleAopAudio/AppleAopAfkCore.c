@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /*
  * AOP-flavour AFK ring transport.  See AppleAopAfkCore.h for provenance and

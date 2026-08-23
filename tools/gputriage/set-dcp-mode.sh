@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Copyright (c) 2026 Aurora Silicon
+
 # Select which DCP client path the display driver uses on the NEXT boot.
 #
 #   iboot  (0, default) endpoint 0x23 SET_SURFACE, IBOOT_SYNC completion.

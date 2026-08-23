@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
+
 """Pin exact token-owned fragmented-shadow completion coherency."""
 
 from pathlib import Path

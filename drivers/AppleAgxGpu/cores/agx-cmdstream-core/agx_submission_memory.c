@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /*
  * Per-command allocation roles from Linux Asahi 030248d39b401c94695c9f7df2fed630d35120cd

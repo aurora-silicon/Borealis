@@ -1,4 +1,5 @@
 #!/bin/sh
+# Copyright (c) 2026 Aurora Silicon
 # SPDX-License-Identifier: MIT
 set -eu
 

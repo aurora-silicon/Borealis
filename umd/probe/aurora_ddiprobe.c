@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Aurora Silicon
  *
  * Milestone 0 harness: does a D3D10-DDI-only UMD hold up its end, and will the
  * system D3D11 runtime accept one?

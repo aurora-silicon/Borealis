@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Aurora Silicon
+
 import json
 import inspect
 import tempfile

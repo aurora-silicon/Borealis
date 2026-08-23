@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
+
 """Pin the WDDM 2.0 primary-allocation and queued-flip capability pair."""
 
 from pathlib import Path

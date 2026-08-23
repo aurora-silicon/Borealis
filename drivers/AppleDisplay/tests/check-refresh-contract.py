@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
+
 """Pin the selected-rate contract from DCP timing through WDDM scanout."""
 
 from pathlib import Path

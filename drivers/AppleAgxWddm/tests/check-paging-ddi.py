@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
 # SPDX-License-Identifier: MIT
 """Structural gates for the WDDM CPU-virtual paging path.
 

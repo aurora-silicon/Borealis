@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
+
 """Pin direct 64K leaves and the measured fragmented-4K shadow fallback."""
 
 from pathlib import Path

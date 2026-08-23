@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
+
 """Assert that a .cat actually covers the files shipped beside it.
 
 WHY THIS EXISTS

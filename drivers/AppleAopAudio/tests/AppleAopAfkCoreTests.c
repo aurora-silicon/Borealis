@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /* Host tests for AppleAopAfkCore: the AOP AFK ring transport. */
 

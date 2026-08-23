@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Aurora Silicon
+
 """In-process control adapter installed into m1n1's run_guest HV object.
 
 The socket thread never touches proxy APIs. It queues work and requests a

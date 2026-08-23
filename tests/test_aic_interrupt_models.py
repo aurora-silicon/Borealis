@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Aurora Silicon
 # SPDX-License-Identifier: MIT
 """Executable models of the native-AIC interrupt policy.
 

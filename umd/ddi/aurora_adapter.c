@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Aurora Silicon
  *
  * Adapter-level DDI: OpenAdapter10 / OpenAdapter10_2 and the adapter function
  * table.  These are the two exported symbols the system d3d11.dll resolves

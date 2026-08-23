@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Aurora Silicon
+
 """Load legacy Windows kernel readers without their boot-time mutations.
 
 The historical debugger mixed read-only kernel inspection with stage-2 maps,

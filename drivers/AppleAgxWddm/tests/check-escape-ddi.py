@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
+
 """Structural gate for the two Vulkan property escapes."""
 
 from pathlib import Path

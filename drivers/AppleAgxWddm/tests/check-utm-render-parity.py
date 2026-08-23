@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
+
 """Freeze the useful UTM/Neptune full-WDDM precedent.
 
 UTM is a WDDM 1.3 full display adapter; Aurora is WDDM 2.0. The common

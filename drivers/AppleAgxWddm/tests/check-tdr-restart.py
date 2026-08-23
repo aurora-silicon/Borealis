@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
 # SPDX-License-Identifier: MIT
 """Pin the only two legal TDR outcomes: halted/resume or physical fail-stop."""
 

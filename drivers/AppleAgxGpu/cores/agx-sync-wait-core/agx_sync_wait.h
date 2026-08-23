@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 #ifndef NTASI_AGX_SYNC_WAIT_H
 #define NTASI_AGX_SYNC_WAIT_H

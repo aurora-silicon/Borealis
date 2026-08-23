@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
+
 """Pin the ordered CPU completion path for DXVK signal-only submits."""
 
 from pathlib import Path

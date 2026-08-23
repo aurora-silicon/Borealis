@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 #ifndef APPLE_SMC_BATTERY_TELEMETRY_H
 #define APPLE_SMC_BATTERY_TELEMETRY_H

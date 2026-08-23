@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /*
  * loadprobe -- find out WHICH STAGE of loading a DLL fails, not just that it

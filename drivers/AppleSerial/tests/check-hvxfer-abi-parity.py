@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
 # SPDX-License-Identifier: MIT
 """Assert the guest's copy of the hv_xfer ABI matches m1n1's original.
 

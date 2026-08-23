@@ -1,4 +1,5 @@
 #!/bin/sh
+# Copyright (c) 2026 Aurora Silicon
 # SPDX-License-Identifier: MIT
 #
 # Host tests for the AppleMcaAudio hardware seams.  The TAS2764 suite includes

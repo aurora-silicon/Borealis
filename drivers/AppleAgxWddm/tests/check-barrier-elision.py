@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
+
 """Pin the fail-closed WDDM-only redundant-barrier integration seam."""
 
 from pathlib import Path

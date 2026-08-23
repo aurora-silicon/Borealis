@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Aurora Silicon
  *
  * Read-only composed-desktop capture used during Apple AGX/DCP bring-up.
  * The executable is launched on WinSta0\\Winlogon by the fixed secure-console

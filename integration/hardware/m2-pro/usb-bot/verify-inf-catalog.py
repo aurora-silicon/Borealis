@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
 # SPDX-License-Identifier: MIT
 """Verify a MakeCat CTL contains the SHA-256 digest of one INF member."""
 

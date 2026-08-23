@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Aurora Silicon
+
 """Validated external Apple ACIO Type5 firmware bundle construction."""
 from __future__ import annotations
 

@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Copyright (c) 2026 Aurora Silicon
+
 # Swap in a new AppleAgxWddm build WITHOUT a reboot: disable the devnode,
 # install + purge, re-enable so PnP rebinds to the new Best Ranked package.
 #

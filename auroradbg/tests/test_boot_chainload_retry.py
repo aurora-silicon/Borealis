@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Aurora Silicon
+
 import threading
 import unittest
 from dataclasses import FrozenInstanceError, replace

@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /*
  * Bounded synchronous dcpep runtime, exercised against a fake ASC mailbox.

@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
+
 """Pin polling-only D589 service after A408 has already returned."""
 
 from pathlib import Path

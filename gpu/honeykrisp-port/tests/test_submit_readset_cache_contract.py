@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
+
 """Contract checks for the D3DKMT submit read-set membership cache."""
 
 import argparse

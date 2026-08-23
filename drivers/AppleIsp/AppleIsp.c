@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /*
  * AppleIsp -- the AVStream (KS) capture minidriver for the J414s FaceTime

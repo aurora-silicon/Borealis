@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
 # SPDX-License-Identifier: MIT
 """Emit the DEVICE-facing J414s BCM4388 firmware manifest and its staging tree.
 

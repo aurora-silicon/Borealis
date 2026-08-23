@@ -1,5 +1,6 @@
 /*
  * Copyright 2026 the Asahi Linux contributors
+ * Copyright (c) 2026 Aurora Silicon
  * SPDX-License-Identifier: MIT
  *
  * Host tests for the bootstrap-alias ownership core (claimant model v2).

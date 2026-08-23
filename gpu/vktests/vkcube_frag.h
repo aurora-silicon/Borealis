@@ -1,3 +1,7 @@
+/*
+ * Copyright (c) 2026 Aurora Silicon
+ */
+
 	// 1116.4.0
 	 #pragma once
 static const uint32_t vkcube_frag_spv[] = {

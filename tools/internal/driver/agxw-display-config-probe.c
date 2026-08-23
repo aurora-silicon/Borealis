@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /* Read-only QueryDisplayConfig probe for ARM64 bring-up targets. */
 #define WIN32_LEAN_AND_MEAN

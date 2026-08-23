@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /*
  * TAS2764 / SN012776 register contract, safety clamps and init-script builder.

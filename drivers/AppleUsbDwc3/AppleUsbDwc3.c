@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /*
  * KMDF integration skeleton for the Apple/Synopsys DWC3 dual-role USB

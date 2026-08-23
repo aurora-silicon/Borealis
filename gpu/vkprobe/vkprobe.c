@@ -1,4 +1,5 @@
 /*
+ * Copyright (c) 2026 Aurora Silicon
  * vkprobe -- minimal headless Vulkan enumeration probe.
  *
  * Purpose: bringup diagnostic for Windows-on-Apple-Silicon. `vulkaninfo` is a

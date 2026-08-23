@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /* See agxw_memory.h. Every operation here is total and side-effect-free. */
 

@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Aurora Silicon
+
 from __future__ import annotations
 
 import re

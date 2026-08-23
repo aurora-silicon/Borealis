@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
+
 """Fail-closed verifier for an AppleNvme read-only validation build."""
 
 from __future__ import annotations

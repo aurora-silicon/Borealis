@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * Host tests for the ported USB4 router config-channel codec and USB3 tunnel

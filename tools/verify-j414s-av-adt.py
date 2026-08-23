@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
 # SPDX-License-Identifier: MIT
 #
 # Machine-checked J414s (M2 Pro / T6020) audio + microphone + camera topology,

@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /* See agxw_scanout.h for the two safety properties this file exists to hold. */
 

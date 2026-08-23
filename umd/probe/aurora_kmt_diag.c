@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Aurora Silicon
  *
  * D3DKMT call-sequence recorder for the Milestone 0 SOFTWARE-path probe.
  *

@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Aurora Silicon
+
 """Install the pre-Mu BCM wireless PCIe and DART handoff."""
 
 from __future__ import annotations

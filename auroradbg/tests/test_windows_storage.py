@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Aurora Silicon
+
 import struct
 import unittest
 from unittest.mock import patch

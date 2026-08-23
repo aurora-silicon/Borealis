@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 #ifndef AGXKMD_T6020_PARAMS_H
 #define AGXKMD_T6020_PARAMS_H

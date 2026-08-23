@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /*
  * Apple ISP buffer-exchange layer.  See AppleIspStreamCore.h for the wire

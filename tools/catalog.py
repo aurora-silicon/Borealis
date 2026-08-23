@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
+
 """Generate and Authenticode-sign driver catalogs, all of them in one VM boot.
 
 MakeCat only runs on Windows, so a throwaway WinPE VM hashes each staged

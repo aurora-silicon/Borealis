@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Aurora Silicon
  *
  * aurora-allocpair-probe.exe: disposable real-D3D11-runtime harness for the
  * Triton AllocateCb-pair diagnostic.

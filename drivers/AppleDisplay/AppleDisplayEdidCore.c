@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /* See AppleDisplayEdidCore.h for provenance and the byte-exactness contract. */
 

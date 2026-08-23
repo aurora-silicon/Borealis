@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /*
  * The polled ADMAC cyclic capture ring and the SIO-DART SID-2 register

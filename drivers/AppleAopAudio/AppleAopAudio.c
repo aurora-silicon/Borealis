@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /*
  * AppleAopAudio -- J414s (M2 Pro / T6020) internal PDM microphone array.

@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /*
  * AppleMcaAudio jack layer: the CS42L84 on i2c2, its reset line on pinctrl_nub

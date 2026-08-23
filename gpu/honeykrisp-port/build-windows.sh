@@ -1,4 +1,5 @@
 #!/bin/zsh
+# Copyright (c) 2026 Aurora Silicon
 # SPDX-License-Identifier: MIT
 #
 # usage: build-windows.sh [arm64|x64] [agxkmd|d3dkmt]

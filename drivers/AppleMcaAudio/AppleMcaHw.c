@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /*
  * AppleMcaAudio hardware layer: MMIO accessors, pmgr_east power sequencing,

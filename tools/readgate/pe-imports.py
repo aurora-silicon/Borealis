@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
+
 """List the DLLs a PE imports, one per line.
 
 WinPE ships no CRT redistributables. A gate binary that pulls in an absent DLL

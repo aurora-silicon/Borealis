@@ -1,4 +1,5 @@
 /*
+ * Copyright (c) 2026 Aurora Silicon
  * vkcompute -- run a real SPIR-V compute shader on the GPU, headlessly, and
  * verify the result numerically.
  *

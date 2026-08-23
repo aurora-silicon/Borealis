@@ -1,4 +1,5 @@
 #!/bin/zsh
+# Copyright (c) 2026 Aurora Silicon
 # SPDX-License-Identifier: MIT
 #
 # Cross-build AppleAgxWddm.sys (WDDM render miniport, ARM64) from macOS.

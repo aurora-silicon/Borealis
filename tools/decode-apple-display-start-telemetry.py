@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
 # SPDX-License-Identifier: MIT
 """Decode AppleDisplay's start-telemetry REG_BINARY record ("ADST").
 

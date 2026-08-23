@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Copyright (c) 2026 Aurora Silicon
+
 # Run the disposable real-runtime AllocateCb donor/adopter probe in the
 # interactive Windows session and correlate its UMD verdict with KMD counters.
 # No rendering, submission, presentation, or scanout is performed.

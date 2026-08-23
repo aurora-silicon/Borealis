@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /*
  * DXGK_PTE -> AGX UAT PTE translation. See agxw_paging.h for the model

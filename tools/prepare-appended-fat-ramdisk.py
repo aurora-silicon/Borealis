@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
+
 """Validate a FAT image and emit the NTASI Mu appended-ramdisk header."""
 
 from __future__ import annotations

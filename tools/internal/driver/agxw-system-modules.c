@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /* Minimal read-only kernel-module base probe for ARM64 bring-up. */
 #define WIN32_LEAN_AND_MEAN

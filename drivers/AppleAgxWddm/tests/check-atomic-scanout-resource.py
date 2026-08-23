@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
+
 """Pin safe teardown of the legacy, non-production donor/adopter ABI."""
 
 from pathlib import Path

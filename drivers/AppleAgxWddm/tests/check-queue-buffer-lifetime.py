@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
+
 """Pin the WDDM queue-persistent Buffer/TVB ownership boundary."""
 
 from pathlib import Path

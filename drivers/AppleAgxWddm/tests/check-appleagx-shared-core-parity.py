@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
+
 """Freeze the one-owner/shared-core boundary for the WDDM AGX front end."""
 
 from pathlib import Path

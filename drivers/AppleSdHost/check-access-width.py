@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
+
 """Prove, against the built image, that AppleSdHost.sys reads its aperture
 32 bits at a time.
 

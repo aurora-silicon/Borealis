@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT — Windows overlay */
 /*
  * Shadow of MESA/include/drm-uapi/asahi_drm.h (honeykrisp-h1-execution.md

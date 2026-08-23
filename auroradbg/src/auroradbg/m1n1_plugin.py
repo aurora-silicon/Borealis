@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Aurora Silicon
+
 """run_guest preload: install ABG hardware handoff and managed debugging."""
 
 AURORADBG_NOT_IMPORTABLE = (

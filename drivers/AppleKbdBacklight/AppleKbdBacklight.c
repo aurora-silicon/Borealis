@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: GPL-2.0-only OR MIT */
 /* J414s keyboard backlight over fpwm0 and the PMGR ps_sio/ps_fpwm0 chain. */
 

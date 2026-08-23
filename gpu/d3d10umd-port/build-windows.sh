@@ -1,4 +1,5 @@
 #!/bin/zsh
+# Copyright (c) 2026 Aurora Silicon
 # SPDX-License-Identifier: MIT
 #
 # Cross-build the D3D10 user-mode display driver -- Mesa's `d3d10umd` Gallium

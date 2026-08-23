@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /*
  * WDDM 2 CPU-virtual page-table updates for the AGX UAT.

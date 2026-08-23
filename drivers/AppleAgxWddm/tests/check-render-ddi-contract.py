@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
+
 """Static gate for the pinned WDDM 2.0 full display+render contract."""
 
 from pathlib import Path

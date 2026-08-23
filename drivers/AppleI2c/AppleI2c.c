@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /* KMDF shell for the Apple/PASemi I2C controller. The host-tested FIFO codec
  * lives in AppleI2cCore; hardware transport awaits a PMGR and ACPI contract. */

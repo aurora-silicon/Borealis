@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
+
 """Static contract for the first-gap-only D3DKMT synchronization trace."""
 
 from pathlib import Path

@@ -1,4 +1,5 @@
 #!/bin/zsh
+# Copyright (c) 2026 Aurora Silicon
 # SPDX-License-Identifier: MIT
 #
 # Cross-build AppleAopAudio.sys for ARM64 on macOS with clang-cl + lld-link

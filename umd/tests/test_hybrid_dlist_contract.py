@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
+
 """Static contract for the retired hybrid dList experiment.
 
 The unified NTAS0024 adapter owns both render and the internal panel.  Keep the

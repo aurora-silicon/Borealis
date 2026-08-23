@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /*
  * NT platform for core/agxw_uat_backend: contiguous 16 KiB TTBR0 roots,

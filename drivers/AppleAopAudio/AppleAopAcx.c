@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /*
  * AppleAopAudio ACX layer: one CAPTURE circuit, one host pin, one bridge pin,

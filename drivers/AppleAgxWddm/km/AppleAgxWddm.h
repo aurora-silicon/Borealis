@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 #ifndef APPLE_AGX_WDDM_H
 #define APPLE_AGX_WDDM_H

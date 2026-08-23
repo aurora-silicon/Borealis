@@ -1,4 +1,5 @@
 /*
+ * Copyright (c) 2026 Aurora Silicon
  * d3dprobe -- headless Direct3D probe for DXVK / vkd3d-proton validation.
  *
  * Companion to vkprobe.c. Same philosophy: create NO window and NO swapchain,

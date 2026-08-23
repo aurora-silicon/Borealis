@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 #include "agx_initdata.h"
 #include "../agx-cmdstream-core/agx_cmdstream.h"

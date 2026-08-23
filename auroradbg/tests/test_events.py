@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Aurora Silicon
+
 import tempfile
 import threading
 import time

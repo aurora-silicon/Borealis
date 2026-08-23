@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Copyright (c) 2026 Aurora Silicon
+
 # One-shot "the screen is black again" triage for the AppleAgxWddm display path.
 #
 # Walks the display bring-up chain in causal order and names the FIRST broken

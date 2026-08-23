@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Aurora Silicon
  *
  * Internal publisher side of the Aurora GPU in-process bridge.  The exported
  * consumer ABI is in aurora_gpu_bridge.h; this header is UMD-internal.

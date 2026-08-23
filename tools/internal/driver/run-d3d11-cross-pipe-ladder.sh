@@ -1,4 +1,6 @@
 #!/bin/zsh
+# Copyright (c) 2026 Aurora Silicon
+
 set -euo pipefail
 
 host=j414s

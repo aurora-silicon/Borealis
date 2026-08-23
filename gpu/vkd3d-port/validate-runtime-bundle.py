@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
+
 """Validate a sealed J414s Vulkan/vkd3d runtime bundle without executing PE files."""
 
 from __future__ import annotations

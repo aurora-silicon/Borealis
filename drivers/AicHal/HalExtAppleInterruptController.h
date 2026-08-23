@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: BSD-2-Clause-Patent OR MIT */
 #ifndef NTASI_HAL_EXT_APPLE_INTERRUPT_CONTROLLER_H
 #define NTASI_HAL_EXT_APPLE_INTERRUPT_CONTROLLER_H

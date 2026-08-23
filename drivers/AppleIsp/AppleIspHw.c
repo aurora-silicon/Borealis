@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /*
  * The ISP coprocessor, driven: power domains, reset, the three-stage firmware

@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /*
  * Raw-interrupt-descriptor rewrite policy.  See AppleSdhcCore.h for the

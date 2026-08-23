@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
+
 """Pin the dxgkrnl-facing WDDM revision contract.
 
 The WDK defaults an undefined DXGKDDI_INTERFACE_VERSION to its newest revision.

@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
+
 """Static gates for the complete FULL-mode hardware backend."""
 
 from pathlib import Path

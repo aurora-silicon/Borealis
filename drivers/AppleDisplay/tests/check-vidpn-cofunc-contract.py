@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
+
 """Lock AppleDisplay's closed DMM cofunctional mode-set contract."""
 
 import re

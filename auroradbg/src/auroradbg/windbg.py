@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Aurora Silicon
+
 """Headless WinDbg/DbgEng sessions backed by one or two QEMU VMs.
 
 The Windows debugger itself stays inside a Windows ARM64 VM.  The host only

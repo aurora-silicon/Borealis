@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Aurora Silicon
  *
  * Aurora GPU in-process bridge: publisher + exported acquire ABI.
  * See aurora_gpu_bridge.h for the model and tritonBridge.h for the lifetime.

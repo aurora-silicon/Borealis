@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Aurora Silicon
  *
  * Portable DXGI_FORMAT description.  See aurora_umd_format.h.
  */

@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Aurora Silicon
+
 import unittest
 
 from auroradbg.device_wait import DeviceCycle

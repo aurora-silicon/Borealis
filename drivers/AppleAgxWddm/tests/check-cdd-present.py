@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
+
 """Pin the bounded CDD shared-primary Present contract."""
 
 from pathlib import Path

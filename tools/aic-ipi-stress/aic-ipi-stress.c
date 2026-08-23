@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /*
  * Cross-CPU page-table shootdown stress for Windows ARM64 native-AIC bring-up.

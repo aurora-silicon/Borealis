@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Aurora Silicon
+
 """Target-selected Windows MMIO aliases and deferred USB3 handoff."""
 from __future__ import annotations
 

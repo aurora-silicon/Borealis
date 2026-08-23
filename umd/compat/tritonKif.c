@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Aurora Silicon
  *
  * KIF probe implementation.  See tritonKif.h for when each entry point runs.
  *

@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /*
  * Parse a manifest file with the SAME AppleBcmWifiManifestParse() the driver

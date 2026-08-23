@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Aurora Silicon
  *
  * Internal definitions for the Aurora D3D11 user-mode display driver.
  *

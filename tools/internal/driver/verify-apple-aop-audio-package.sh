@@ -1,4 +1,5 @@
 #!/bin/zsh
+# Copyright (c) 2026 Aurora Silicon
 # SPDX-License-Identifier: MIT
 # Fail-closed verification for a signed AppleAopAudio package.
 set -euo pipefail

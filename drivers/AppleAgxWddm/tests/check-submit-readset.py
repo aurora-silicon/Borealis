@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
+
 """Static ordering/lifetime gate for v3/v4 CPU read sets and D3D12 fences."""
 
 from pathlib import Path

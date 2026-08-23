@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Aurora Silicon
 # SPDX-License-Identifier: MIT
 """The telemetry layout description must agree with the driver's C sources.
 

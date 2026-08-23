@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: GPL-2.0-only OR MIT */
 #ifndef APPLE_LID_ANGLE_TELEMETRY_H
 #define APPLE_LID_ANGLE_TELEMETRY_H

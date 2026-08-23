@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Copyright (c) 2026 Aurora Silicon
+
 # Build (if needed), deploy and run the AppleAgxWddm diagnostics probe.
 #
 # THE TRAP THIS EXISTS TO PREVENT: the miniport only returns the big

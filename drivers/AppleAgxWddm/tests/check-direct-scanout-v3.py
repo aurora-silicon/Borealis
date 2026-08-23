@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
+
 """Pin the zero-copy AppleDisplay v3 presentation and lifetime contract."""
 
 from pathlib import Path

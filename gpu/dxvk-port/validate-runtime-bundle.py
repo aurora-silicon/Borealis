@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
+
 """Validate a sealed J414s app-local D3D11 (DXVK) bundle without executing PE files.
 
 Sibling of gpu/vkd3d-port/validate-runtime-bundle.py, with one extra check that

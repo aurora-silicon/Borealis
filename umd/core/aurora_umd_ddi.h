@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Aurora Silicon
  *
  * Portable DDI interface-version negotiation for the Aurora D3D11 UMD.
  *

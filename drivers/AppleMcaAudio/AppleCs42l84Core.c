@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /*
  * CS42L84 jack-codec register contract.  See AppleCs42l84Core.h for the

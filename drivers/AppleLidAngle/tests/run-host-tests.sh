@@ -1,4 +1,5 @@
 #!/bin/sh
+# Copyright (c) 2026 Aurora Silicon
 # SPDX-License-Identifier: GPL-2.0-only OR MIT
 #
 # Host tests for the AppleLidAngle portable cores.  No hardware is touched:

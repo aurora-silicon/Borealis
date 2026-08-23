@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
+
 """Static safety gate for the KIF probe (compat/tritonKif.c).
 
 The probe measures whether the D3D runtime's kernel callback table can serve

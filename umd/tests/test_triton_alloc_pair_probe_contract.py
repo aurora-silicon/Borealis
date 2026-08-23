@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
+
 """Static safety/ABI gate for the disposable direct-scanout probe."""
 
 import unittest

@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /*
  * StorageAdapter.c — WINBIO_STORAGE_INTERFACE for Apple Touch ID.

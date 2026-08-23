@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /*
  * Freestanding ARM64 Windows probe for the real \\.\AGXKMD render node.

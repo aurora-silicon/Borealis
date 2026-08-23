@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Aurora Silicon
  *
  * Diagnostic output for the Aurora UMD and the vendored Triton code.
  *

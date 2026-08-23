@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Aurora Silicon
  *
  * AppleSdHostCore -- see AppleSdHostCore.h for why this exists and why the
  * bus vtable has no sub-word read member.

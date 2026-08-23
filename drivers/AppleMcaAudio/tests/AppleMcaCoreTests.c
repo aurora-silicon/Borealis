@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /* Host tests for AppleMcaCore: MCA register offsets and computed field values. */
 

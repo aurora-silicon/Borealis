@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
+
 """Static fail-closed gate for the resource-15 AGBP backing-pool lifetime."""
 
 from pathlib import Path

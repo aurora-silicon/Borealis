@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Aurora Silicon
+
 import socket
 import struct
 import tempfile

@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Aurora Silicon
  *
  * Typed traps for D3D11 device-function entries that are not implemented yet.
  *

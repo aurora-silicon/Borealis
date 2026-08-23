@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
+
 """Pin the pre-root UpdateGpuVA context to a VM-only WDDM lifetime."""
 
 from pathlib import Path

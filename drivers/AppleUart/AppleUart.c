@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /*
  * ARM64 KMDF bring-up skeleton for the Apple serial UART (ACPI\NTAS0022).

@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
+
 """Source invariants behind the linked ARM64 kernel-stack gate."""
 
 from pathlib import Path

@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
+
 """Keep the 0.1.665 DXVK worker A/B scoped to the live-proven contract."""
 
 from pathlib import Path

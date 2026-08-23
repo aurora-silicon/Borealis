@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
+
 """Reject unsafe ARM64 frames and direct call chains in the linked KMD."""
 
 import argparse

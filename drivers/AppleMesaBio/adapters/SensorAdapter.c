@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /*
  * SensorAdapter.c — WINBIO_SENSOR_INTERFACE for Apple Touch ID.

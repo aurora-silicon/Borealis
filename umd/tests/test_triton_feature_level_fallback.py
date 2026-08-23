@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
+
 """Pin Triton's D3D11.1 negotiation and DXVK 11.0 fallback contracts."""
 
 from pathlib import Path

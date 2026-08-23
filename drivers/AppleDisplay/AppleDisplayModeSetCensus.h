@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 #ifndef ASI_APPLE_DISPLAY_MODE_SET_CENSUS_H
 #define ASI_APPLE_DISPLAY_MODE_SET_CENSUS_H

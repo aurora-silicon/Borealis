@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
 # SPDX-License-Identifier: MIT
 """Decode xHCI PORTSC and classify a USB3 hot-plug replug outcome.
 

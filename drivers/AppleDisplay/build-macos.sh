@@ -1,4 +1,5 @@
 #!/bin/zsh
+# Copyright (c) 2026 Aurora Silicon
 # SPDX-License-Identifier: MIT
 # Cross-build AppleDisplay.sys (WDDM display-only miniport) from macOS with
 # clang-cl/lld-link against the pinned WDK, mirroring

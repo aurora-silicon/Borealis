@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Aurora Silicon
  *
  * AppleSdHost -- an sdport.sys miniport for the Genesys Logic GL9755 on the
  * J414s (MacBook Pro 14" M2 Pro, Apple T6020).

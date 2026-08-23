@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Aurora Silicon
  *
  * Device-level DDI: pfnCalcPrivateDeviceSize and pfnCreateDevice.
  *

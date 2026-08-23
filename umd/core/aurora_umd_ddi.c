@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Aurora Silicon
  *
  * Portable DDI interface-version negotiation.  See aurora_umd_ddi.h for the
  * provenance of every constant.

@@ -1,4 +1,5 @@
 /*
+ * Copyright (c) 2026 Aurora Silicon
  * vkmini.h -- the subset of the Vulkan ABI these probes need, declared locally.
  *
  * Same rule as gpu/vkprobe/vkprobe.c: no Vulkan SDK headers. Every handle,

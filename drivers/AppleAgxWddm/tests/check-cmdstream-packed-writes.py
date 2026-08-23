@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
+
 """Pin compiler-proof little-endian stores for packed AGX firmware records."""
 
 from pathlib import Path

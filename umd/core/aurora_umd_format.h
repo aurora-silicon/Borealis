@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Aurora Silicon
  *
  * Portable DXGI_FORMAT description used by pfnCheckFormatSupport,
  * pfnCalcPrivateResourceSize and the resource layout maths.

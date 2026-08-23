@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Aurora Silicon
  *
  * Aurora GPU in-process bridge -- the exported handoff by which Honeykrisp
  * (the Vulkan ICD, loaded beneath DXVK beneath this D3D11 UMD, in the SAME

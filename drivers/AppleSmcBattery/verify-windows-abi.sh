@@ -1,4 +1,5 @@
 #!/bin/zsh
+# Copyright (c) 2026 Aurora Silicon
 # SPDX-License-Identifier: MIT
 #
 # Cross-compile AppleSmcBatteryCore for ARM64 kernel mode and check its

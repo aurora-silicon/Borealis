@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Aurora Silicon
+
 import unittest
 from contextlib import redirect_stderr
 from io import StringIO

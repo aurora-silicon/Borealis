@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 #ifndef ASI_APPLE_DCP_RTKIT_TRANSPORT_CORE_H
 #define ASI_APPLE_DCP_RTKIT_TRANSPORT_CORE_H

@@ -1,4 +1,5 @@
 #!/bin/zsh
+# Copyright (c) 2026 Aurora Silicon
 # SPDX-License-Identifier: MIT
 # Service the official Arm64 ADK WinPE WIM with PowerShell/WMI in a disposable
 # QEMU guest. This is host-only and never talks to the physical target.

@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /* KMDF shell for Apple SIO. The portable firmware-data codec lives in
  * AppleSioCore; hardware bring-up still needs an ACPI/ADT contract and an

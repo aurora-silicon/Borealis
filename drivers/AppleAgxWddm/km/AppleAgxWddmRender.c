@@ -19,6 +19,7 @@
  * the evidence and the machine.  Validation is unchanged; only the swallow is
  * gone.
  */
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /*
  * Classic WDDM Render/Present compatibility boundaries.

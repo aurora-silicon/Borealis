@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * Apple report fields and fallback sensor bounds come from Asahi Linux's

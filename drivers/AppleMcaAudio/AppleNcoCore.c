@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 /*
  * Apple NCO audio-clock arithmetic, including the Galois-LFSR coarse divisor

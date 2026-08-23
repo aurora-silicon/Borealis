@@ -1,4 +1,5 @@
 #!/bin/sh
+# Copyright (c) 2026 Aurora Silicon
 # SPDX-License-Identifier: MIT
 #
 # Host test gate for AppleAgxGpu. This runs every piece of AppleAgxGpu.sys's

@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Aurora Silicon
+
 """Dual-port USB4 profile: left USB4 tunnel + right direct USB3.
 
 The user-facing requirement is that Ethernet on the right port works

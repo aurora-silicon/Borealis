@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
+
 """Static ownership gate for Triton -> DXVK -> Honeykrisp presentation."""
 
 import unittest

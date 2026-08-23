@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: GPL-2.0-only OR MIT */
 /*
  * Portable, bounded bootstrap model for Apple DockChannel HID interfaces.

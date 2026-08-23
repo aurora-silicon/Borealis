@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Aurora Silicon */
 /* SPDX-License-Identifier: MIT */
 #ifndef NTASI_VGIC_GICV3_H
 #define NTASI_VGIC_GICV3_H

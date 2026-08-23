@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
+
 """Run the auroradbg suite and hold the failing set to a pinned list.
 
 Nine tests were already failing when the refactor branch started, verified

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
 # SPDX-License-Identifier: MIT
 """Pin pre-recovery TDR evidence so a failing callback cannot leave stale data."""
 

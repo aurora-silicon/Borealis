@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
+
 """Host contracts for Honeykrisp's fallible geometry-heap allocation."""
 
 from __future__ import annotations

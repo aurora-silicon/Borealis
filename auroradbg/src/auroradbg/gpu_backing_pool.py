@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Aurora Silicon
+
 """Reserve and authenticate the hidden native-16K AGX backing pool."""
 
 from __future__ import annotations

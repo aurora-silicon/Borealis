@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Copyright (c) 2026 Aurora Silicon
+
 # Install a staged AppleAgxWddm package on the guest and prove it will bind on
 # the NEXT boot. Install -> purge older packages -> verify Best Ranked. It never
 # reboots and never restarts the devnode: that is a separate, explicit step.

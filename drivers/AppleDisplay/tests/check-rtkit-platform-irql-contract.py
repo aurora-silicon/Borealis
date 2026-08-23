@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
+
 """Pin the FAST_MUTEX/APC_LEVEL contract for serialized DCP operations."""
 
 from hashlib import sha256

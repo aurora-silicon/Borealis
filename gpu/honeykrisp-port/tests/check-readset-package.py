@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Aurora Silicon
+
 """Fail closed unless the packaged D3DKMT ICD carries coherency ABI v3."""
 
 import argparse
