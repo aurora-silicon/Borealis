@@ -1,4 +1,4 @@
-# GPU handoff - AppleAgxWddm, as of 0.1.807.0 (2026-08-23)
+# GPU handoff - AppleAgxWddm, as of 0.1.808.0 (2026-08-23)
 
 Target: J414s (M2 Pro MacBook Pro), profile `internal-storage`, driver
 `AppleAgxWddm` on `ACPI\NTAS0024`. Unified GPU + display miniport, WDDM 2.1.
@@ -7,35 +7,37 @@ Everything below is measured on hardware unless it says otherwise. Tick values
 are the ARM generic timer at **24 MHz**, so 1 tick = 41.67 ns. Every number in
 this file has been converted for you.
 
-### Current operator state: Asahi endpoint order fixed; DCPEP still exceeds 500 ms
+### Current operator state: one-second DCPEP allowance ruled out latency
 
-0.1.807.0 is installed as the sole ranked `oem348.inf`. It starts and
-handshakes SYSTEM endpoint `0x20` before DCPEP `0x37` in IOMFB mode, matching
-both Asahi Linux and m1n1. Once DCPEP `SetShmem` has been transmitted, any
-initialization failure is terminal for that RTKit epoch; the driver no longer
-stops its endpoint-0x37 parser and then enters iBoot AFK, where a late DCPEP
-word has no legal consumer. The fixed-120 request is also passed into Boot and
-latched only after DCPEP, IOMFB, and iBoot AFK have all completed. The 500 ms
-DCPEP deadline was deliberately unchanged so this iteration isolated ordering.
+0.1.808.0 is installed as the sole ranked `oem350.inf`. It retains 0.1.807's
+Asahi endpoint order and dirty-epoch containment and changes only the DCPEP
+InitComplete deadline from 500 ms to Asahi's one-second AFK
+application-endpoint allowance. The outer whole-DCP deadline remains separate;
+no timing, mode-selection, scanout, or GPU submission code changed.
 
-The physical-reset default-120 boot still ended
-`CM_PROB_FAILED_POST_START`, but the failure moved exactly as designed. SYSTEM
-completed with `STATUS_SUCCESS`. DCPEP sent `SetShmem` for DVA
-`0x10010010000`, received zero endpoint messages, and timed out after 504.873
-ms / 34 polls. Boot returned immediately at RTKit stage one; it did not enter
-the iBoot endpoint or reproduce 0.1.806's secondary AFK-handshake failure.
-IOMFB and timing selection were never reached, so this remains independent of
-the requested refresh policy.
+The physical-reset default-120 boot ended `CM_PROB_FAILED_POST_START`.
+SYSTEM endpoint `0x20` completed successfully. DCPEP transmitted `SetShmem`
+word `0x0100100100000040` for DVA `0x10010010000`, then received exactly zero
+endpoint messages and zero callbacks through 66 polls / 1,011,541 us. Boot
+returned at RTKit stage one without entering iBoot AFK. IOMFB and timing
+selection never ran, so the result is independent of the requested refresh.
 
-0.1.807 is a negative startup iteration but an accepted containment result.
-Keep the endpoint order and dirty-epoch terminal rule. The next isolated test
-should use Asahi's one-second AFK endpoint allowance for DCPEP InitComplete;
-only if that still fails should the whole-DCP readiness window approach
-Asahi's three-second bound. The KMD SHA-256 is
-`C79187505B70F2BCAA28C3A8D01FE6A5C64CAB05F1F2B9498164EAFCCDD63AC8`;
+This rules out a merely slow endpoint and rejects any further blind timeout
+increase. Keep the endpoint ordering and terminal dirty-epoch rule; next diff
+the DCPEP shared-memory mapping, coherency/barriers, SetShmem doorbell, and
+firmware-epoch ownership against Asahi. The later mode-path discrepancy is
+also concrete: Asahi retains DCP `TimingElements`, programs the selected
+timing/color IDs through IOMFB A412, and uses nonzero A408 timestamps for the
+J414s 120-Hz workaround, while this driver currently discards the catalog and
+uses iBoot `SET_MODE`. Repair transport first, then replace that hybrid with a
+native IOMFB 60/120 path.
+
+The KMD SHA-256 is
+`28205288D17CF35FA1673E50FBFE53ED2F12DBDF3AD287A44BA6E1FF8DF3E14A`;
 the packaged Honeykrisp SHA-256 is
-`BB8C8F680FE54C84D2FC52D6DE49BAB42F24C09855C523D56FE88E557AA71776`.
-Evidence is under `build/gputriage/807-120-order/`.
+`A5F3EBC00ABE282D5F3421C506ED0BBFE696C8986CA86D70D9CF214C79E393C9`.
+Evidence is under `build/gputriage/808-120-1s/`; the start record SHA-256 is
+`1CCA57DC15FB42CD9993BE305C3A64FAD0FD4302451C0A4FC367097FC983054D`.
 
 ### 0.1.806: publication fixes built; 120 Hz default blocks DCP startup
 

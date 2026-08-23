@@ -5,6 +5,35 @@ on hardware. Each entry identifies the tested artifact, the bounded test, and
 the observed result. A failed experiment remains here when the next version
 supersedes its implementation.
 
+## 0.1.808.0 - one-second DCPEP allowance rules out endpoint latency
+
+- Date: 2026-08-23
+- Target: J414s, 3024x1964, default 120 Hz candidate
+- Package state: sole ranked package `oem350.inf`, version `0.1.808.0`
+- KMD SHA-256:
+  `28205288D17CF35FA1673E50FBFE53ED2F12DBDF3AD287A44BA6E1FF8DF3E14A`
+- Honeykrisp SHA-256:
+  `A5F3EBC00ABE282D5F3421C506ED0BBFE696C8986CA86D70D9CF214C79E393C9`
+- Change: retain 0.1.807's Asahi endpoint order and terminal dirty-epoch
+  handling, but give DCPEP InitComplete Asahi's one-second AFK
+  application-endpoint allowance instead of 500 ms. No timing, mode,
+  scanout, or GPU-submit behavior changed.
+- Verification before deployment: AppleDcp normal plus ASan/UBSan behavior
+  suites, strict unified ARM64 `/O2 /W4 /WX`, packed-u64 code generation,
+  queue/TDR/linked-stack, catalog, signature, and package gates passed.
+- Hardware result: negative startup after live deployment and one physical
+  reset. SYSTEM endpoint `0x20` completed. DCPEP sent SetShmem word
+  `0x0100100100000040` for DVA `0x10010010000`, then observed zero endpoint
+  messages and zero callbacks over 66 polls / 1,011,541 us. StartDevice ended
+  `CM_PROB_FAILED_POST_START` at RTKit stage one; iBoot AFK, IOMFB, timing
+  selection, scanout, and GPU submission never ran.
+- Verdict: reject the latency hypothesis and do not lengthen another timeout.
+  Preserve the ordering/containment fixes and resolve the DCPEP shared-memory
+  visibility, doorbell, coherency/barrier, or firmware-epoch discrepancy
+  against Asahi.
+- Preserved evidence: `build/gputriage/808-120-1s/`; exact start-record SHA-256
+  `1CCA57DC15FB42CD9993BE305C3A64FAD0FD4302451C0A4FC367097FC983054D`.
+
 ## 0.1.807.0 - Asahi endpoint order fixed; DCPEP still misses 500 ms
 
 - Date: 2026-08-23
