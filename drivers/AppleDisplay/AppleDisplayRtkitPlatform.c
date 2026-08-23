@@ -4174,7 +4174,8 @@ NTSTATUS AppleDisplayRtkitPlatformSetPanelPower(
 }
 
 NTSTATUS AppleDisplayRtkitPlatformBoot(
-    _Inout_ PAPPLE_DISPLAY_RTKIT_PLATFORM Platform)
+    _Inout_ PAPPLE_DISPLAY_RTKIT_PLATFORM Platform,
+    _In_ BOOLEAN Fixed120Requested)
 {
     uint8_t Request[ASI_DCP_IB_HDR_ONLY_MSG_SIZE];
     uint8_t Response[ASI_DCP_IB_RXHDR_SIZE +
@@ -4186,6 +4187,7 @@ NTSTATUS AppleDisplayRtkitPlatformBoot(
     uint32_t ReplyLength;
     uint32_t EffectiveRefreshHz;
     ULONG Attempt;
+    BOOLEAN DcpepInitAttempted = FALSE;
     bool Hpd;
     int CoreStatus;
     NTSTATUS Status;
@@ -4200,6 +4202,7 @@ NTSTATUS AppleDisplayRtkitPlatformBoot(
     Platform->SurfacePublished = FALSE;
     Platform->IbootReady = FALSE;
     Platform->SelectedTimingFps16_16 = 0;
+    Platform->Fixed120Enabled = FALSE;
     Platform->DcpepReady = FALSE;
     Platform->DcpepInitStatus = STATUS_NOT_SUPPORTED;
     /* A retried boot must not inherit a prior attempt's client state; the
@@ -4220,6 +4223,14 @@ NTSTATUS AppleDisplayRtkitPlatformBoot(
         return STATUS_IO_TIMEOUT;
     }
     Platform->Booted = TRUE;
+
+    /* Match both working references before touching DCPEP. Linux dcp_start()
+     * completes systemep_init() before iomfb_start_rtkit(), and m1n1 starts
+     * endpoint 0x20 before 0x37. The endpoints share one RTKit application
+     * FIFO, so reversing them can strand DCPEP's InitComplete behind an
+     * unserviced SYSTEM announcement. */
+    if (Platform->DcpClientMode == APPLE_DISPLAY_DCP_CLIENT_IOMFB)
+        AppleDisplaySystemEndpointStart(Platform);
 
     /*
      * Start dcpep at the same protocol boundary as the reference client:
@@ -4257,6 +4268,7 @@ NTSTATUS AppleDisplayRtkitPlatformBoot(
                 Platform->DcpepShared.device_address,
                 &AppleDisplayDcpepOps, Platform);
             if (CoreStatus == ASI_DCP_DCPEP_RUNTIME_OK) {
+                DcpepInitAttempted = TRUE;
                 CoreStatus =
                     asi_dcp_dcpep_runtime_initialize(&Platform->Dcpep);
             }
@@ -4268,6 +4280,17 @@ NTSTATUS AppleDisplayRtkitPlatformBoot(
                 asi_dcp_dcpep_runtime_stop(&Platform->Dcpep);
             }
         }
+    }
+    /* SetShmem is an ownership boundary on the shared RTKit FIFO. Once it was
+     * transmitted, a timeout is not a clean optional-feature miss: a late
+     * endpoint-0x37 word can surface while iBoot AFK is pumping and cannot be
+     * dispatched after the local DCPEP runtime was stopped. 0.1.806 measured
+     * exactly that secondary AFK failure. Quiesce the epoch through the outer
+     * failed-Start cleanup instead of entering a second protocol on dirty
+     * transport state. */
+    if (DcpepInitAttempted && !Platform->DcpepReady &&
+        Platform->DcpClientMode == APPLE_DISPLAY_DCP_CLIENT_IOMFB) {
+        return Platform->DcpepInitStatus;
     }
     /*
      * IOMFB AP-client bring-up.  Asahi runs iomfb_start (the A401 chain)
@@ -4282,9 +4305,8 @@ NTSTATUS AppleDisplayRtkitPlatformBoot(
         Platform->DcpClientMode == APPLE_DISPLAY_DCP_CLIENT_IOMFB) {
         NTSTATUS IomfbStatus;
 
-        /* System endpoint first, like every working reference client; the
-         * A401 chain follows regardless of its outcome. */
-        AppleDisplaySystemEndpointStart(Platform);
+        /* SYSTEM was started before DCPEP, matching Asahi. The A401 chain
+         * follows regardless of the optional SYSTEM service result. */
         IomfbStatus = AppleDisplayIomfbClientBringUp(Platform);
 
         if (NT_SUCCESS(IomfbStatus)) {
@@ -4385,6 +4407,11 @@ NTSTATUS AppleDisplayRtkitPlatformBoot(
         return STATUS_DEVICE_NOT_CONNECTED;
     }
 
+    /* Refresh policy becomes live only now. SetShmem, InitComplete, IOMFB
+     * first_client_open and iBoot AFK therefore execute byte-for-byte
+     * independently of the requested Windows rate. */
+    Platform->Fixed120Enabled =
+        Fixed120Requested && Platform->IomfbClientOpen;
     Platform->BootStage = APPLE_DISPLAY_DCP_BOOT_TIMING;
     g_takeover_step = 1u;
     Status = AppleDisplayIbootGetSelectedMode(

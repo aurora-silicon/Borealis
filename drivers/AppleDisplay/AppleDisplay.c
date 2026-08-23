@@ -1151,7 +1151,9 @@ static NTSTATUS AppleDisplayRestoreInheritedForHandoffLocked(
             AppleDisplayIomfbBreadcrumbSink;
         Device->DcpPlatform.Rtkit.IomfbBreadcrumbContext = Device;
 #endif
-        Status = AppleDisplayRtkitPlatformBoot(&Device->DcpPlatform.Rtkit);
+        Status = AppleDisplayRtkitPlatformBoot(
+            &Device->DcpPlatform.Rtkit,
+            AppleDisplayFixed120Enabled(Device));
     } else if (!Device->DcpPlatform.Rtkit.PanelPowered ||
                !Device->DcpPlatform.Rtkit.SurfacePublished) {
         Status = AppleDisplayRtkitPlatformSetPanelPower(
@@ -1906,7 +1908,6 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
     }
     if (Device->DcpPlatform.InheritedFramebufferReady &&
         AppleDisplayDcpTakeoverEnabled(Device)) {
-        Device->DcpPlatform.Rtkit.Fixed120Enabled = Fixed120Enabled;
         /* Read the client-mode knob fresh every StartDevice so IBOOT/IOMFB is
          * selectable per boot without reinstalling.  Default IBOOT keeps the
          * proven completion path; the boot below never touches IOMFB code
@@ -1930,7 +1931,8 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
          * may clear this latch. */
         ExAcquireFastMutex(&Device->DcpRuntimeLock);
         Device->DcpTakeoverActive = TRUE;
-        Status = AppleDisplayRtkitPlatformBoot(&Device->DcpPlatform.Rtkit);
+        Status = AppleDisplayRtkitPlatformBoot(
+            &Device->DcpPlatform.Rtkit, Fixed120Enabled);
         ExReleaseFastMutex(&Device->DcpRuntimeLock);
         /* Bring-up outcome, durable even when a later start stage fails:
          * with the breadcrumbs above, one boot distinguishes "died at step
@@ -6359,7 +6361,9 @@ static NTSTATUS AppleDisplaySetPowerState(_In_ const PVOID MiniportDeviceContext
         /* Re-read the knob on resume so it is never cached across a boot. */
         Device->DcpPlatform.Rtkit.DcpClientMode =
             AppleDisplayDcpClientMode(Device);
-        Status = AppleDisplayRtkitPlatformBoot(&Device->DcpPlatform.Rtkit);
+        Status = AppleDisplayRtkitPlatformBoot(
+            &Device->DcpPlatform.Rtkit,
+            Device->ActiveFixed120Enabled);
         if (!NT_SUCCESS(Status)) {
             DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_ERROR_LEVEL,
                        "AppleDisplay: DCP resume failed stage=%lu status=%x\n",

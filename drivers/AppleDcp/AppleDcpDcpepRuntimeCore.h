@@ -88,8 +88,11 @@ enum asi_dcp_dcpep_runtime_status {
  * RTKit's generic 4096-poll budget and the Windows pump stalled for one
  * microsecond, so a healthy endpoint that needed more than roughly 4 ms to
  * publish InitComplete was silently demoted to the iBoot-only path.  Use a
- * real elapsed-time contract instead.  The platform wait hook sleeps for this
- * interval; the monotonic clock, not the number of polls, is authoritative. */
+ * real elapsed-time contract instead. Keep the measured 500-ms ceiling while
+ * endpoint ordering is corrected; Asahi's longer readiness budget is a
+ * separate variable and can be tested only if a correctly ordered endpoint
+ * still replies late. The monotonic clock, not the number of polls, is
+ * authoritative. */
 #define ASI_DCP_DCPEP_INIT_TIMEOUT_US UINT64_C(500000)
 /* A pushed command must either receive its ACK or poison the live command
  * channel within a bounded time. The display worker arms its wake for this

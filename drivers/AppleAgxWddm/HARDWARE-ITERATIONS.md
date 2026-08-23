@@ -5,6 +5,37 @@ on hardware. Each entry identifies the tested artifact, the bounded test, and
 the observed result. A failed experiment remains here when the next version
 supersedes its implementation.
 
+## 0.1.807.0 - Asahi endpoint order fixed; DCPEP still misses 500 ms
+
+- Date: 2026-08-23
+- Target: J414s, 3024x1964, default 120 Hz candidate
+- Package state: sole ranked package `oem348.inf`, version `0.1.807.0`
+- KMD SHA-256:
+  `C79187505B70F2BCAA28C3A8D01FE6A5C64CAB05F1F2B9498164EAFCCDD63AC8`
+- Honeykrisp SHA-256:
+  `BB8C8F680FE54C84D2FC52D6DE49BAB42F24C09855C523D56FE88E557AA71776`
+- Change: in IOMFB mode, complete SYSTEM endpoint `0x20` before starting
+  DCPEP `0x37`, matching Asahi Linux and m1n1. Treat any failure after
+  `SetShmem` as terminal for the shared RTKit epoch rather than stopping the
+  DCPEP parser and continuing into iBoot AFK. Pass the 120 request into Boot
+  and latch it only at the post-AFK timing boundary. Keep the DCPEP deadline
+  at 500 ms to isolate endpoint ordering.
+- Verification: AppleDcp and AppleDisplay normal plus ASan/UBSan suites, the
+  full WDDM normal plus ASan/UBSan suite, kernel safety, strict ARM64
+  `/O2 /W4 /WX`, packed-u64 codegen, queue/TDR/linked-stack, catalog,
+  signature, and package gates passed.
+- Hardware result: negative startup. A physical-reset boot with the default
+  120 gate ended `CM_PROB_FAILED_POST_START`. SYSTEM completed successfully;
+  DCPEP transmitted `SetShmem` for DVA `0x10010010000`, received zero endpoint
+  messages, and timed out after 504.873 ms / 34 polls. The driver returned at
+  RTKit stage one and did not enter iBoot AFK, eliminating 0.1.806's secondary
+  dirty-FIFO handshake failure. IOMFB and timing selection never ran.
+- Verdict: keep the ordering and containment fixes, reject 0.1.807 as a
+  startup milestone, and fix forward. Test Asahi's one-second per-endpoint
+  allowance next; only then consider its three-second whole-DCP readiness
+  window.
+- Preserved evidence: `build/gputriage/807-120-order/`.
+
 ## 0.1.806.0 - publication fix built; default 120 policy rejects startup
 
 - Date: 2026-08-23

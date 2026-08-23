@@ -248,8 +248,9 @@ typedef struct _APPLE_DISPLAY_RTKIT_PLATFORM {
      * InitComplete.  Optional-path failures are retained even though iBoot
      * takeover continues at 60 Hz. */
     NTSTATUS DcpepInitStatus;
-    /* Default-on device policy. Explicit zero keeps takeover at fixed 60 Hz;
-     * 120 still requires a live IOMFB client session. */
+    /* Post-AFK timing-stage latch. The registry policy is passed to Boot and
+     * copied here only after both endpoint handshakes and IOMFB client-open;
+     * no refresh policy may perturb RTKit/DCPEP startup. */
     BOOLEAN Fixed120Enabled;
     BOOLEAN Hpd;
     BOOLEAN SurfaceConfigured;
@@ -279,7 +280,8 @@ NTSTATUS AppleDisplayRtkitPlatformPrepare(
  * discovery, HPD polling, mode discovery/selection, SET_MODE, and SET_SURFACE.
  * The caller must quiesce after every failed boot attempt. */
 NTSTATUS AppleDisplayRtkitPlatformBoot(
-    _Inout_ PAPPLE_DISPLAY_RTKIT_PLATFORM Platform);
+    _Inout_ PAPPLE_DISPLAY_RTKIT_PLATFORM Platform,
+    _In_ BOOLEAN Fixed120Requested);
 
 NTSTATUS AppleDisplayRtkitPlatformConfigureSurface(
     _Inout_ PAPPLE_DISPLAY_RTKIT_PLATFORM Platform,

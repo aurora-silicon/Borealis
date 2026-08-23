@@ -1,4 +1,4 @@
-# GPU handoff - AppleAgxWddm, as of 0.1.806.0 (2026-08-23)
+# GPU handoff - AppleAgxWddm, as of 0.1.807.0 (2026-08-23)
 
 Target: J414s (M2 Pro MacBook Pro), profile `internal-storage`, driver
 `AppleAgxWddm` on `ACPI\NTAS0024`. Unified GPU + display miniport, WDDM 2.1.
@@ -7,7 +7,37 @@ Everything below is measured on hardware unless it says otherwise. Tick values
 are the ARM generic timer at **24 MHz**, so 1 tick = 41.67 ns. Every number in
 this file has been converted for you.
 
-### Current operator state: publication fixes built; 120 Hz default blocks DCP startup
+### Current operator state: Asahi endpoint order fixed; DCPEP still exceeds 500 ms
+
+0.1.807.0 is installed as the sole ranked `oem348.inf`. It starts and
+handshakes SYSTEM endpoint `0x20` before DCPEP `0x37` in IOMFB mode, matching
+both Asahi Linux and m1n1. Once DCPEP `SetShmem` has been transmitted, any
+initialization failure is terminal for that RTKit epoch; the driver no longer
+stops its endpoint-0x37 parser and then enters iBoot AFK, where a late DCPEP
+word has no legal consumer. The fixed-120 request is also passed into Boot and
+latched only after DCPEP, IOMFB, and iBoot AFK have all completed. The 500 ms
+DCPEP deadline was deliberately unchanged so this iteration isolated ordering.
+
+The physical-reset default-120 boot still ended
+`CM_PROB_FAILED_POST_START`, but the failure moved exactly as designed. SYSTEM
+completed with `STATUS_SUCCESS`. DCPEP sent `SetShmem` for DVA
+`0x10010010000`, received zero endpoint messages, and timed out after 504.873
+ms / 34 polls. Boot returned immediately at RTKit stage one; it did not enter
+the iBoot endpoint or reproduce 0.1.806's secondary AFK-handshake failure.
+IOMFB and timing selection were never reached, so this remains independent of
+the requested refresh policy.
+
+0.1.807 is a negative startup iteration but an accepted containment result.
+Keep the endpoint order and dirty-epoch terminal rule. The next isolated test
+should use Asahi's one-second AFK endpoint allowance for DCPEP InitComplete;
+only if that still fails should the whole-DCP readiness window approach
+Asahi's three-second bound. The KMD SHA-256 is
+`C79187505B70F2BCAA28C3A8D01FE6A5C64CAB05F1F2B9498164EAFCCDD63AC8`;
+the packaged Honeykrisp SHA-256 is
+`BB8C8F680FE54C84D2FC52D6DE49BAB42F24C09855C523D56FE88E557AA71776`.
+Evidence is under `build/gputriage/807-120-order/`.
+
+### 0.1.806: publication fixes built; 120 Hz default blocks DCP startup
 
 0.1.806.0 is installed as the sole ranked `oem350.inf`. It keeps 0.1.805's
 allocation-granular read-retention fast path and fixes both halves of the
