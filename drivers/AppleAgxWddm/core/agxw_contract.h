@@ -153,7 +153,7 @@ _Static_assert(sizeof(struct agxw_adapter_identity) == 48, "sizeof adapter_ident
  * public paging failure actionable without logging or registry I/O from the
  * paging callback. */
 #define AGXW_PAGING_DIAGNOSTICS_MAGIC   0x44504741u /* 'AGPD' */
-#define AGXW_PAGING_DIAGNOSTICS_VERSION 131u
+#define AGXW_PAGING_DIAGNOSTICS_VERSION 132u
 
 /* v96: small crash-resilient event rings for the first desktop frames.  A
  * compositor can fill several full-screen buffers before its first flip is
@@ -2749,6 +2749,20 @@ struct agxw_paging_diagnostics {
     uint64_t allocation_shadow_copy_in_same_sync_skips;
     uint64_t allocation_shadow_copy_in_same_sync_skip_bytes;
     uint64_t allocation_shadow_copy_epochs;
+
+    /* v132: one locked-submit mapping epoch. UAT hits reuse an L3 table base
+     * but still read the exact live leaf. Ownership hits skip only the
+     * physical registry hash and revalidate the live fallback record and its
+     * generation before acquiring another lifetime reference. */
+    uint64_t submit_uat_walk_cache_hits;
+    uint64_t submit_uat_walk_cache_misses;
+    uint64_t submit_resolution_cache_epoch_stale;
+    uint64_t submit_ownership_cache_hits;
+    uint64_t submit_ownership_cache_misses;
+    uint64_t submit_ownership_cache_stale;
+    uint64_t submit_ownership_cache_overflows;
+    uint64_t submit_resolution_cache_bypass_pages;
+    uint64_t submit_resolution_cache_epoch_restarts;
 };
 
 /* Why AgxwCreateAllocation refused at stage AGXW_CREATE_ALLOCATION_FAILURE_ENTRY
@@ -2770,7 +2784,7 @@ struct agxw_paging_diagnostics {
 #define AGXW_SUBMIT_WALK_SITE_RETAIN_WRITE   2u
 #define AGXW_SUBMIT_WALK_SITE_RETAIN_READ    3u
 
-_Static_assert(sizeof(struct agxw_paging_diagnostics) == 12752,
+_Static_assert(sizeof(struct agxw_paging_diagnostics) == 12824,
                "sizeof paging_diagnostics");
 
 /* Why an AGXW_ALLOC_ADOPT_EXISTING CreateAllocation was refused (v51

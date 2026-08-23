@@ -3495,6 +3495,37 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
             allocation_shadow_copy_epochs,
             AllocationShadowCopyEpochs);
 #undef AGXW_COPY_V131_U64
+#define AGXW_COPY_V132_U64(Field, Member)                                \
+        diagnostics.Field = (uint64_t)InterlockedCompareExchange64(      \
+            &Adapter->Member, 0, 0)
+        AGXW_COPY_V132_U64(
+            submit_uat_walk_cache_hits,
+            SubmitUatWalkCacheHits);
+        AGXW_COPY_V132_U64(
+            submit_uat_walk_cache_misses,
+            SubmitUatWalkCacheMisses);
+        AGXW_COPY_V132_U64(
+            submit_resolution_cache_epoch_stale,
+            SubmitResolutionCacheEpochStale);
+        AGXW_COPY_V132_U64(
+            submit_ownership_cache_hits,
+            SubmitOwnershipCacheHits);
+        AGXW_COPY_V132_U64(
+            submit_ownership_cache_misses,
+            SubmitOwnershipCacheMisses);
+        AGXW_COPY_V132_U64(
+            submit_ownership_cache_stale,
+            SubmitOwnershipCacheStale);
+        AGXW_COPY_V132_U64(
+            submit_ownership_cache_overflows,
+            SubmitOwnershipCacheOverflows);
+        AGXW_COPY_V132_U64(
+            submit_resolution_cache_bypass_pages,
+            SubmitResolutionCacheBypassPages);
+        AGXW_COPY_V132_U64(
+            submit_resolution_cache_epoch_restarts,
+            SubmitResolutionCacheEpochRestarts);
+#undef AGXW_COPY_V132_U64
         /* v52: exact AGBP bitmap census and last CreateAllocation failure. */
         AgxwFillMemoryDiagnostics(Adapter, diagnosticsOutput);
         /* v51: adoption counters + the on-demand read of the latched

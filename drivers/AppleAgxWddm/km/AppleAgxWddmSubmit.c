@@ -947,6 +947,15 @@ VOID AgxwSubmitScratchRelease(PAGXW_ADAPTER Adapter)
                           AGXW_SUBMIT_PUBLICATION_TAG);
         Adapter->SubmitScratchPublication = NULL;
     }
+    if (Adapter->SubmitResolutionScratch != NULL) {
+        RtlZeroMemory(
+            Adapter->SubmitResolutionScratch,
+            sizeof(*Adapter->SubmitResolutionScratch));
+        ExFreePoolWithTag(
+            Adapter->SubmitResolutionScratch,
+            AGXW_SUBMIT_RESOLUTION_TAG);
+        Adapter->SubmitResolutionScratch = NULL;
+    }
     Adapter->SubmitScratchCmdbufBytes = 0u;
     (VOID)InterlockedExchange(&Adapter->SubmitScratchInUse, 0);
 }
@@ -980,6 +989,19 @@ VOID AgxwSubmitScratchProvision(PAGXW_ADAPTER Adapter)
         Adapter->SubmitScratchTransaction == NULL ||
         Adapter->SubmitScratchPublication == NULL) {
         AgxwSubmitScratchRelease(Adapter);
+        return;
+    }
+    /* Optional optimization storage. Its absence does not withdraw the five
+     * established scratch buffers or change submission behavior. */
+    Adapter->SubmitResolutionScratch =
+        (struct agxw_submit_resolution_storage *)ExAllocatePool2(
+            POOL_FLAG_PAGED, sizeof(*Adapter->SubmitResolutionScratch),
+            AGXW_SUBMIT_RESOLUTION_TAG);
+    if (Adapter->SubmitResolutionScratch != NULL) {
+        /* Stamps make per-submit reset O(1), but the first epoch still needs
+         * a known-empty table. Pool contents are not implicitly zeroed. */
+        agxw_submit_resolution_storage_reset(
+            Adapter->SubmitResolutionScratch);
     }
 }
 
@@ -1952,9 +1974,9 @@ static NTSTATUS AgxwSubmitApplyShadowRangePolicyLocked(
      *
      * This caches the L3 table base only. Every page still reads its own leaf
      * entry, so nothing about the result is inferred, and the cache is
-     * invalidated by any change of context, TTBAT base or L3 window. DeviceLock
-     * is held across the whole read-set sync, which is what makes the tables
-     * stable for its lifetime. */
+     * keyed by exact context, TTBAT base and L3 window. DeviceLock is held
+     * across the whole read-set sync, which is what makes the tables stable
+     * for its lifetime. */
     RtlZeroMemory(&walk_cache, sizeof(walk_cache));
     for (current = first; current < end;) {
         uint64_t physical = 0u;
@@ -2751,19 +2773,89 @@ static NTSTATUS AgxwSubmitSyncRenderMetaExecutablesLocked(
     return STATUS_SUCCESS;
 }
 
+/* DeviceLock pins both the user page tables and the shadow registry. The
+ * table caches only shadow-owner identity inside one locked epoch. Every page
+ * walk still reads the live leaf; the cache skips the physical-owner registry
+ * lookup, never permission validation or lifetime acquisition. */
+static NTSTATUS AgxwSubmitRetentionResolutionBeginLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ PAGXW_DEVICE Device,
+    _Inout_ struct agxw_submit_resolution_storage *Storage,
+    _Out_ struct agxw_submit_resolution_cache *Cache,
+    _In_ BOOLEAN Restart)
+{
+    uintptr_t vm_identity = 0u;
+    uint64_t mapping_generation = 0u;
+    LONG64 next_stamp;
+    NTSTATUS status;
+
+    if (Adapter == NULL || Device == NULL || Storage == NULL || Cache == NULL)
+        return STATUS_INVALID_PARAMETER;
+    status = AgxwUserUatSubmitEpochLocked(
+        Device, &vm_identity, &mapping_generation);
+    if (!NT_SUCCESS(status))
+        return status;
+    next_stamp = InterlockedIncrement64(
+        &Adapter->SubmitResolutionScratchEpoch);
+    if (next_stamp <= 0) {
+        /* Practically unreachable wrap. Clear before reusing stamp one so an
+         * ancient entry can never become current again. */
+        agxw_submit_resolution_storage_reset(Storage);
+        (VOID)InterlockedExchange64(
+            &Adapter->SubmitResolutionScratchEpoch, 1);
+        next_stamp = 1;
+    }
+    if (agxw_submit_resolution_cache_begin(
+            Cache, Storage, (uint64_t)next_stamp,
+            vm_identity, mapping_generation) !=
+        AGXW_SUBMIT_RESOLUTION_HIT)
+        return STATUS_INVALID_DEVICE_STATE;
+    if (Restart && AgxwDiagnosticsCountersEnabled(Adapter)) {
+        (VOID)InterlockedIncrement64(
+            &Adapter->SubmitResolutionCacheEpochRestarts);
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS AgxwSubmitRetentionWalkPageLocked(
+    _In_ const struct agxw_dma_copy_source *Source,
+    _Inout_ struct ntasi_agx_uat_walk_cache *WalkCache,
+    uint64_t GpuVa,
+    _Out_ int *WalkStatus,
+    _Out_ uint64_t *Physical,
+    _Out_ uint64_t *Leaf)
+{
+    if (WalkStatus != NULL)
+        *WalkStatus = NTASI_AGX_UAT_ERR_ARGUMENT;
+    if (Physical != NULL)
+        *Physical = 0u;
+    if (Leaf != NULL)
+        *Leaf = 0u;
+    if (Source == NULL || WalkCache == NULL || WalkStatus == NULL ||
+        Physical == NULL || Leaf == NULL)
+        return STATUS_INVALID_PARAMETER;
+    *WalkStatus = ntasi_agx_uat_walk_cached(
+        &ntasi_agx_uat_params_g13g14, Source->read64,
+        Source->context, Source->ttbat_physical, Source->vm_id,
+        GpuVa, WalkCache, Physical, Leaf);
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS AgxwSubmitRetainWritebackRangeLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ const struct agxw_dma_copy_source *Source,
     _Inout_ PAGXW_SUBMIT_BACKING Backing,
     uint64_t GpuVa, uint64_t Length,
+    _Inout_ struct ntasi_agx_uat_walk_cache *WalkCache,
+    _Inout_opt_ struct agxw_submit_resolution_cache *ResolutionCache,
     _Inout_opt_ uint64_t *VisitedPages)
 {
     const uint64_t page_mask = NTASI_AGX_UAT_PAGE_SIZE - 1u;
     uint64_t end;
-    struct ntasi_agx_uat_walk_cache walk_cache;
     uint64_t current;
 
     if (Adapter == NULL || Source == NULL || Backing == NULL ||
+        WalkCache == NULL ||
         Length == 0u || GpuVa > UINT64_MAX - Length)
         return STATUS_INVALID_PARAMETER;
     end = GpuVa + Length;
@@ -2772,20 +2864,22 @@ static NTSTATUS AgxwSubmitRetainWritebackRangeLocked(
                      AGXW_VM_KERNEL_CARVEOUT_SIZE &&
          AGXW_VM_KERNEL_CARVEOUT_BASE < end))
         return STATUS_ACCESS_VIOLATION;
-    /* Same L3 window sharing as the sync pass: without this the retain
-     * pass re-walked every page of the declared set at four physical
-     * reads each, which is the cost the sync pass had already been
-     * taught to avoid. */
-    RtlZeroMemory(&walk_cache, sizeof(walk_cache));
+    /* The caller owns one cache for the complete locked retention phase.
+     * Keeping it across attachment ranges avoids re-reading TTBAT/L1/L2 at
+     * every short-range boundary. The cached walker still reads the live leaf
+     * for every page and keys each borrowed base by exact VM/L3 window. */
     current = GpuVa & ~page_mask;
     while (current < end) {
         uint64_t physical = 0u;
         uint64_t leaf = 0u;
         NTSTATUS status;
-        int walk_status = ntasi_agx_uat_walk_cached(
-            &ntasi_agx_uat_params_g13g14, Source->read64,
-            Source->context, Source->ttbat_physical, Source->vm_id,
-            current, &walk_cache, &physical, &leaf);
+        int walk_status;
+
+        status = AgxwSubmitRetentionWalkPageLocked(
+            Source, WalkCache,
+            current, &walk_status, &physical, &leaf);
+        if (!NT_SUCCESS(status))
+            return status;
 
         if (VisitedPages != NULL)
             (*VisitedPages)++;
@@ -2800,8 +2894,9 @@ static NTSTATUS AgxwSubmitRetainWritebackRangeLocked(
          * before publication unless the live leaf grants GPU write access. */
         if ((ntasi_agx_uat_perm_gpu(leaf) & NTASI_AGX_UAT_PERM_W) == 0u)
             return STATUS_ACCESS_DENIED;
-        status = AgxwQueueSubmitBackingRetainWritebackPhysicalLocked(
-            Adapter, Backing, physical);
+        status =
+            AgxwQueueSubmitBackingRetainWritebackPhysicalCachedLocked(
+                Adapter, Backing, physical, ResolutionCache);
         if (!NT_SUCCESS(status))
             return status;
         if (current > UINT64_MAX - NTASI_AGX_UAT_PAGE_SIZE)
@@ -2813,9 +2908,12 @@ static NTSTATUS AgxwSubmitRetainWritebackRangeLocked(
 
 static NTSTATUS AgxwSubmitRetainAttachmentsWritebackLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ PAGXW_DEVICE Device,
     _In_ const struct agxw_dma_copy_source *Source,
     _In_ const struct ntasi_agx_submit_plan *Plan,
-    _Inout_ PAGXW_SUBMIT_BACKING Backing)
+    _Inout_ PAGXW_SUBMIT_BACKING Backing,
+    _Inout_ struct ntasi_agx_uat_walk_cache *WalkCache,
+    _Inout_opt_ struct agxw_submit_resolution_cache *ResolutionCache)
 {
     LARGE_INTEGER start;
     BOOLEAN measure;
@@ -2823,8 +2921,19 @@ static NTSTATUS AgxwSubmitRetainAttachmentsWritebackLocked(
     uint32_t command_index;
     NTSTATUS result = STATUS_SUCCESS;
 
-    if (Adapter == NULL || Source == NULL || Plan == NULL || Backing == NULL)
+    if (Adapter == NULL || Device == NULL || Source == NULL || Plan == NULL ||
+        Backing == NULL || WalkCache == NULL)
         return STATUS_INVALID_PARAMETER;
+    if (ResolutionCache != NULL &&
+        !AgxwUserUatSubmitEpochCurrentLocked(
+            Device, ResolutionCache->vm_identity,
+            ResolutionCache->mapping_generation)) {
+        if (AgxwDiagnosticsCountersEnabled(Adapter)) {
+            (VOID)InterlockedIncrement64(
+                &Adapter->SubmitResolutionCacheEpochStale);
+        }
+        return STATUS_RETRY;
+    }
     measure = AgxwDiagnosticsCountersEnabled(Adapter);
     start.QuadPart = measure ? KeQueryPerformanceCounter(NULL).QuadPart : 0;
 
@@ -2855,6 +2964,7 @@ static NTSTATUS AgxwSubmitRetainAttachmentsWritebackLocked(
                 status = AgxwSubmitRetainWritebackRangeLocked(
                     Adapter, Source, Backing,
                     set->items[attachment_index].address, length,
+                    WalkCache, ResolutionCache,
                     measure ? &visited_pages : NULL);
                 if (!NT_SUCCESS(status)) {
                     result = status;
@@ -3092,14 +3202,16 @@ static NTSTATUS AgxwSubmitRetainReadRangeLocked(
     _In_ const struct agxw_dma_copy_source *Source,
     _Inout_ PAGXW_SUBMIT_BACKING Backing,
     uint64_t GpuVa, uint64_t Length,
+    _Inout_ struct ntasi_agx_uat_walk_cache *WalkCache,
+    _Inout_opt_ struct agxw_submit_resolution_cache *ResolutionCache,
     _Inout_opt_ uint64_t *VisitedPages)
 {
     const uint64_t page_mask = NTASI_AGX_UAT_PAGE_SIZE - 1u;
     uint64_t end;
-    struct ntasi_agx_uat_walk_cache walk_cache;
     uint64_t current;
 
     if (Adapter == NULL || Source == NULL || Backing == NULL ||
+        WalkCache == NULL ||
         Length == 0u || GpuVa > UINT64_MAX - Length)
         return STATUS_INVALID_PARAMETER;
     end = GpuVa + Length;
@@ -3108,20 +3220,18 @@ static NTSTATUS AgxwSubmitRetainReadRangeLocked(
                      AGXW_VM_KERNEL_CARVEOUT_SIZE &&
          AGXW_VM_KERNEL_CARVEOUT_BASE < end))
         return STATUS_ACCESS_VIOLATION;
-    /* Same L3 window sharing as the sync pass: without this the retain
-     * pass re-walked every page of the declared set at four physical
-     * reads each, which is the cost the sync pass had already been
-     * taught to avoid. */
-    RtlZeroMemory(&walk_cache, sizeof(walk_cache));
     current = GpuVa & ~page_mask;
     while (current < end) {
         uint64_t physical = 0u;
         uint64_t leaf = 0u;
         NTSTATUS status;
-        int walk_status = ntasi_agx_uat_walk_cached(
-            &ntasi_agx_uat_params_g13g14, Source->read64,
-            Source->context, Source->ttbat_physical, Source->vm_id,
-            current, &walk_cache, &physical, &leaf);
+        int walk_status;
+
+        status = AgxwSubmitRetentionWalkPageLocked(
+            Source, WalkCache,
+            current, &walk_status, &physical, &leaf);
+        if (!NT_SUCCESS(status))
+            return status;
 
         if (VisitedPages != NULL)
             (*VisitedPages)++;
@@ -3151,8 +3261,8 @@ static NTSTATUS AgxwSubmitRetainReadRangeLocked(
         }
         if ((ntasi_agx_uat_perm_gpu(leaf) & NTASI_AGX_UAT_PERM_R) == 0u)
             return STATUS_ACCESS_DENIED;
-        status = AgxwQueueSubmitBackingRetainReadPhysicalLocked(
-            Adapter, Backing, physical);
+        status = AgxwQueueSubmitBackingRetainReadPhysicalCachedLocked(
+            Adapter, Backing, physical, ResolutionCache);
         if (!NT_SUCCESS(status))
             return status;
         if (current > UINT64_MAX - NTASI_AGX_UAT_PAGE_SIZE)
@@ -3166,14 +3276,16 @@ static NTSTATUS AgxwSubmitBuildReadSnapshotRangeLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ const struct agxw_dma_copy_source *Source,
     _Inout_ PAGXW_READ_RETENTION_SNAPSHOT Snapshot,
-    uint64_t GpuVa, uint64_t Length)
+    uint64_t GpuVa, uint64_t Length,
+    _Inout_ struct ntasi_agx_uat_walk_cache *WalkCache,
+    _Inout_opt_ struct agxw_submit_resolution_cache *ResolutionCache)
 {
     const uint64_t page_mask = NTASI_AGX_UAT_PAGE_SIZE - 1u;
     uint64_t end;
-    struct ntasi_agx_uat_walk_cache walk_cache;
     uint64_t current;
 
     if (Adapter == NULL || Source == NULL || Snapshot == NULL ||
+        WalkCache == NULL ||
         Length == 0u || GpuVa > UINT64_MAX - Length)
         return STATUS_INVALID_PARAMETER;
     end = GpuVa + Length;
@@ -3182,15 +3294,18 @@ static NTSTATUS AgxwSubmitBuildReadSnapshotRangeLocked(
                      AGXW_VM_KERNEL_CARVEOUT_SIZE &&
          AGXW_VM_KERNEL_CARVEOUT_BASE < end))
         return STATUS_ACCESS_VIOLATION;
-    RtlZeroMemory(&walk_cache, sizeof(walk_cache));
     current = GpuVa & ~page_mask;
     while (current < end) {
         uint64_t physical = 0u;
         uint64_t leaf = 0u;
-        int walk_status = ntasi_agx_uat_walk_cached(
-            &ntasi_agx_uat_params_g13g14, Source->read64,
-            Source->context, Source->ttbat_physical, Source->vm_id,
-            current, &walk_cache, &physical, &leaf);
+        NTSTATUS resolve_status;
+        int walk_status;
+
+        resolve_status = AgxwSubmitRetentionWalkPageLocked(
+            Source, WalkCache,
+            current, &walk_status, &physical, &leaf);
+        if (!NT_SUCCESS(resolve_status))
+            return resolve_status;
 
         AgxwReadRetentionSnapshotNoteVisitedPageLocked(Snapshot);
         if (walk_status == NTASI_AGX_UAT_ERR_UNMAPPED) {
@@ -3210,8 +3325,9 @@ static NTSTATUS AgxwSubmitBuildReadSnapshotRangeLocked(
             if ((ntasi_agx_uat_perm_gpu(leaf) &
                  NTASI_AGX_UAT_PERM_R) == 0u)
                 return STATUS_ACCESS_DENIED;
-            status = AgxwReadRetentionSnapshotVisitPhysicalLocked(
-                Adapter, Snapshot, physical, &retained_new);
+            status = AgxwReadRetentionSnapshotVisitPhysicalCachedLocked(
+                Adapter, Snapshot, physical, ResolutionCache,
+                &retained_new);
             if (!NT_SUCCESS(status))
                 return status;
             if (retained_new && AgxwDiagnosticsCountersEnabled(Adapter)) {
@@ -3231,7 +3347,9 @@ static NTSTATUS AgxwSubmitRetainDeclaredReadSetLocked(
     _Inout_ PAGXW_DEVICE Device,
     _In_ const struct agxw_dma_copy_source *Source,
     _In_ const struct agxw_submit_private *Private,
-    _Inout_ PAGXW_SUBMIT_BACKING Backing)
+    _Inout_ PAGXW_SUBMIT_BACKING Backing,
+    _Inout_ struct ntasi_agx_uat_walk_cache *WalkCache,
+    _Inout_opt_ struct agxw_submit_resolution_cache *ResolutionCache)
 {
     const struct agxw_submit_read_range *ranges;
     PAGXW_READ_RETENTION_SNAPSHOT snapshot = NULL;
@@ -3249,12 +3367,22 @@ static NTSTATUS AgxwSubmitRetainDeclaredReadSetLocked(
 
     if (Adapter == NULL || Device == NULL || Source == NULL ||
         Device->Adapter != Adapter || Device->VmId != Source->vm_id ||
-        Private == NULL || Backing == NULL)
+        Private == NULL || Backing == NULL || WalkCache == NULL)
         return STATUS_INVALID_PARAMETER;
     if (Private->version != AGXW_SUBMIT_PRIVATE_VERSION_V3 &&
         Private->version != AGXW_SUBMIT_PRIVATE_VERSION_V4 &&
         Private->version != AGXW_SUBMIT_PRIVATE_VERSION_V5)
         return STATUS_SUCCESS;
+    if (ResolutionCache != NULL &&
+        !AgxwUserUatSubmitEpochCurrentLocked(
+            Device, ResolutionCache->vm_identity,
+            ResolutionCache->mapping_generation)) {
+        if (AgxwDiagnosticsCountersEnabled(Adapter)) {
+            (VOID)InterlockedIncrement64(
+                &Adapter->SubmitResolutionCacheEpochStale);
+        }
+        return STATUS_RETRY;
+    }
     read_range_count = agxw_submit_private_read_range_count(Private);
     ranges = agxw_submit_private_read_ranges(Private);
     measure = AgxwDiagnosticsCountersEnabled(Adapter);
@@ -3265,6 +3393,19 @@ static NTSTATUS AgxwSubmitRetainDeclaredReadSetLocked(
     lookup_status = AgxwUserUatReadRetentionLookupLocked(
         Device, ranges, read_range_count, &vm_identity,
         &mapping_generation, &snapshot);
+    if (ResolutionCache != NULL &&
+        (NT_SUCCESS(lookup_status) || lookup_status == STATUS_NOT_FOUND) &&
+        (vm_identity != ResolutionCache->vm_identity ||
+         mapping_generation != ResolutionCache->mapping_generation)) {
+        if (snapshot != NULL)
+            AgxwReadRetentionSnapshotReleaseLocked(Adapter, snapshot);
+        if (measure) {
+            (VOID)InterlockedIncrement64(
+                &Adapter->SubmitResolutionCacheEpochStale);
+        }
+        result = STATUS_RETRY;
+        goto finish;
+    }
     if (NT_SUCCESS(lookup_status)) {
         result = AgxwReadRetentionSnapshotAcquireSubmissionLocked(
             Adapter, snapshot);
@@ -3325,7 +3466,7 @@ static NTSTATUS AgxwSubmitRetainDeclaredReadSetLocked(
         for (index = 0u; index < read_range_count; index++) {
             result = AgxwSubmitBuildReadSnapshotRangeLocked(
                 Adapter, Source, snapshot, ranges[index].gpu_va,
-                ranges[index].length);
+                ranges[index].length, WalkCache, ResolutionCache);
             if (!NT_SUCCESS(result))
                 break;
         }
@@ -3381,7 +3522,8 @@ static NTSTATUS AgxwSubmitRetainDeclaredReadSetLocked(
     for (index = 0u; index < read_range_count; index++) {
         NTSTATUS status = AgxwSubmitRetainReadRangeLocked(
             Adapter, Source, Backing, ranges[index].gpu_va,
-            ranges[index].length, measure ? &visited_pages : NULL);
+            ranges[index].length, WalkCache, ResolutionCache,
+            measure ? &visited_pages : NULL);
 
         if (!NT_SUCCESS(status)) {
             result = status;
@@ -6510,6 +6652,10 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
     SIZE_T cmdbuf_capacity;
     AGXW_SUBMIT_CONTEXT_VIEW view;
     struct agxw_dma_copy_source source;
+    struct ntasi_agx_uat_walk_cache retention_walk_cache = {0};
+    struct agxw_submit_resolution_cache retention_resolution_cache = {0};
+    struct agxw_submit_resolution_cache *active_resolution_cache = NULL;
+    struct agxw_submit_resolution_storage *resolution_storage = NULL;
     AGXW_SUBMIT_READ_CONTEXT read_context;
     struct agxw_dma_header header;
     const struct agxw_submit_private *submit_private = NULL;
@@ -6522,6 +6668,8 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
     uint64_t scene_mask = 0u;
     uint64_t rebind_mask = 0u;
     uint64_t actual_init_mask = 0u;
+    uint64_t retention_uat_hits = 0u;
+    uint64_t retention_uat_misses = 0u;
     uint32_t required_tvb_blocks = 0u;
     uint32_t first_render = UINT32_MAX;
     UINT owner_slot = NTASI_AGX_SUBMISSION_OWNER_NO_SLOT;
@@ -6624,6 +6772,7 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
             adapter->SubmitScratchTransaction;
         publication =
             (PAGXW_SUBMIT_PUBLICATION)adapter->SubmitScratchPublication;
+        resolution_storage = adapter->SubmitResolutionScratch;
         /* Reused, so this replaces the zeroing ExAllocatePool2 used to do. */
         RtlZeroMemory(cmdbuf, cmdbuf_capacity);
         RtlZeroMemory(preflight, sizeof(*preflight));
@@ -7009,14 +7158,28 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
     scenes_transferred = TRUE;
     scene_mask = 0u;
     rebind_mask = 0u;
+    /* One upper-level translation cache spans read and write retention while
+     * DeviceLock pins the VM tables. It owns no mapping or allocation lifetime;
+     * every call below still reads and validates the exact live leaf. */
+    RtlZeroMemory(&retention_walk_cache, sizeof(retention_walk_cache));
+    if (resolution_storage != NULL) {
+        status = AgxwSubmitRetentionResolutionBeginLocked(
+            adapter, device, resolution_storage,
+            &retention_resolution_cache, FALSE);
+        if (!NT_SUCCESS(status))
+            goto unlock;
+        active_resolution_cache = &retention_resolution_cache;
+    }
     diag_stage = 16;
     status = AgxwSubmitRetainDeclaredReadSetLocked(
-        adapter, device, &source, submit_private, backing);
+        adapter, device, &source, submit_private, backing,
+        &retention_walk_cache, active_resolution_cache);
     if (!NT_SUCCESS(status))
         goto unlock;
     diag_stage = 17;
     status = AgxwSubmitRetainAttachmentsWritebackLocked(
-        adapter, &source, &preflight->plan, backing);
+        adapter, device, &source, &preflight->plan, backing,
+        &retention_walk_cache, active_resolution_cache);
     if (!NT_SUCCESS(status))
         goto unlock;
     AgxwSubmitCountAttachmentWriteSet(adapter, &preflight->plan);
@@ -7052,6 +7215,15 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
             adapter, &perf_scope,
             AGXW_SUBMIT_PERF_PHASE_DEVICE_LOCK_REACQUIRE_WAIT);
         ExAcquirePushLockExclusive(&adapter->DeviceLock);
+        /* Paging may have replaced an upper table while DeviceLock was
+         * released. Discard the borrowed L3 base before any possible rebuild;
+         * retaining it across this boundary would turn an optimization into a
+         * stale translation oracle. */
+        retention_uat_hits += retention_walk_cache.hits;
+        retention_uat_misses += retention_walk_cache.misses;
+        RtlZeroMemory(&retention_walk_cache, sizeof(retention_walk_cache));
+        agxw_submit_resolution_cache_end(&retention_resolution_cache);
+        active_resolution_cache = NULL;
         perf_lock_hold_start = AgxwSubmitPerfTransition(
             adapter, &perf_scope,
             AGXW_SUBMIT_PERF_PHASE_BACKING_RETENTION);
@@ -7091,12 +7263,25 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
                 read_context.VmId = view.VmId;
                 source.vm_id = view.VmId;
                 device = adapter->UserDevices[view.VmId];
+                if (resolution_storage != NULL) {
+                    status = AgxwSubmitRetentionResolutionBeginLocked(
+                        adapter, device, resolution_storage,
+                        &retention_resolution_cache, TRUE);
+                    if (NT_SUCCESS(status)) {
+                        active_resolution_cache =
+                            &retention_resolution_cache;
+                    }
+                }
                 diag_stage = 20;
-                status = AgxwSubmitRetainDeclaredReadSetLocked(
-                    adapter, device, &source, submit_private, backing);
+                if (NT_SUCCESS(status)) {
+                    status = AgxwSubmitRetainDeclaredReadSetLocked(
+                        adapter, device, &source, submit_private, backing,
+                        &retention_walk_cache, active_resolution_cache);
+                }
                 if (NT_SUCCESS(status))
                     status = AgxwSubmitRetainAttachmentsWritebackLocked(
-                        adapter, &source, &preflight->plan, backing);
+                        adapter, device, &source, &preflight->plan, backing,
+                        &retention_walk_cache, active_resolution_cache);
             }
         }
         if (!NT_SUCCESS(status)) {
@@ -7574,6 +7759,16 @@ unlock:
             perf_lock_hold_start, perf_lock_hold_end);
     }
 out:
+    retention_uat_hits += retention_walk_cache.hits;
+    retention_uat_misses += retention_walk_cache.misses;
+    agxw_submit_resolution_cache_end(&retention_resolution_cache);
+    if (perf_measure) {
+        (VOID)InterlockedExchangeAdd64(
+            &adapter->SubmitUatWalkCacheHits, (LONG64)retention_uat_hits);
+        (VOID)InterlockedExchangeAdd64(
+            &adapter->SubmitUatWalkCacheMisses,
+            (LONG64)retention_uat_misses);
+    }
     if (perf_scope.active != 0u &&
         perf_scope.active_phase != AGXW_SUBMIT_PERF_PHASE_CLEANUP) {
         (void)AgxwSubmitPerfTransition(

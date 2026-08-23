@@ -269,20 +269,29 @@ typedef int (*ntasi_agx_read64_fn)(void *ctx, uint64_t pa, uint64_t *out);
  * reads where ~9,900 plus a handful would do.
  *
  * Zero-initialise before the first call and pass the same cache for every page
- * of the scan. It caches only the L3 table base and the window that base is
- * valid for, so a hit still reads the real leaf entry and nothing about the
- * result is inferred. The cache is invalidated by any change of context, TTBAT
- * base, or L3 window, and holds no reference to memory that could be freed
- * under it; callers must still hold whatever lock keeps the tables stable, the
- * same as for the uncached walk.
+ * of the scan. Its bounded direct-mapped entries cache only L3 table bases and
+ * the exact context/TTBAT/window each base is valid for, so a hit still reads
+ * the real leaf entry and nothing about the result is inferred. A colliding
+ * context, TTBAT base, or L3 window replaces that one entry. The cache holds no
+ * reference to memory that could be freed under it; callers must still hold
+ * whatever lock keeps the tables stable, the same as for the uncached walk.
  */
-struct ntasi_agx_uat_walk_cache {
+#define NTASI_AGX_UAT_WALK_CACHE_ENTRY_COUNT 16u
+
+struct ntasi_agx_uat_walk_cache_entry {
     uint64_t ttbat_base;
     uint64_t l3_base;
     uint64_t window;   /* va >> NTASI_AGX_UAT_L2_BIT for the cached L3 table */
     uint32_t vm_ctx;
     unsigned sel;
     int valid;
+};
+
+struct ntasi_agx_uat_walk_cache {
+    struct ntasi_agx_uat_walk_cache_entry
+        entries[NTASI_AGX_UAT_WALK_CACHE_ENTRY_COUNT];
+    uint64_t hits;
+    uint64_t misses;
 };
 
 /* Same contract and return codes as ntasi_agx_uat_walk(), plus the cache.

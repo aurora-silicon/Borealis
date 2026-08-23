@@ -1,6 +1,11 @@
 /* SPDX-License-Identifier: MIT */
 #include "agx_uat.h"
 
+_Static_assert(
+    (NTASI_AGX_UAT_WALK_CACHE_ENTRY_COUNT &
+     (NTASI_AGX_UAT_WALK_CACHE_ENTRY_COUNT - 1u)) == 0u,
+    "UAT walk-cache entry count must be a power of two");
+
 #include <stddef.h>
 
 /* uat.py:243-246:
@@ -585,8 +590,10 @@ int ntasi_agx_uat_walk_cached(const struct ntasi_agx_uat_params *p,
                               uint64_t va, struct ntasi_agx_uat_walk_cache *cache,
                               uint64_t *pa_out, uint64_t *leaf_pte_out)
 {
+    struct ntasi_agx_uat_walk_cache_entry *entry;
     unsigned sel;
     uint64_t window;
+    uint32_t slot;
     int rc;
 
     if (cache == NULL)
@@ -598,24 +605,30 @@ int ntasi_agx_uat_walk_cached(const struct ntasi_agx_uat_params *p,
     if (sel > 1)
         return NTASI_AGX_UAT_ERR_ARGUMENT;
     window = va >> NTASI_AGX_UAT_L2_BIT;
-    if (cache->valid && cache->ttbat_base == ttbat_base &&
-        cache->vm_ctx == vm_ctx && cache->sel == sel &&
-        cache->window == window) {
+    slot = (uint32_t)(window ^ (ttbat_base >> NTASI_AGX_UAT_PAGE_BITS) ^
+                      (uint64_t)vm_ctx ^ (uint64_t)sel) &
+           (NTASI_AGX_UAT_WALK_CACHE_ENTRY_COUNT - 1u);
+    entry = &cache->entries[slot];
+    if (entry->valid && entry->ttbat_base == ttbat_base &&
+        entry->vm_ctx == vm_ctx && entry->sel == sel &&
+        entry->window == window) {
         /* Hit: the L3 table is the same one, so only the leaf is unknown. */
-        return ntasi_agx_uat_walk_leaf(p, rd, ctx, cache->l3_base, va,
+        cache->hits++;
+        return ntasi_agx_uat_walk_leaf(p, rd, ctx, entry->l3_base, va,
                                        pa_out, leaf_pte_out);
     }
-    cache->valid = 0;
+    cache->misses++;
+    entry->valid = 0;
     rc = ntasi_agx_uat_walk_l3_base(p, rd, ctx, ttbat_base, vm_ctx, va,
-                                    &cache->l3_base);
+                                    &entry->l3_base);
     if (rc != NTASI_AGX_UAT_OK)
         return rc;
-    cache->ttbat_base = ttbat_base;
-    cache->vm_ctx = vm_ctx;
-    cache->sel = sel;
-    cache->window = window;
-    cache->valid = 1;
-    return ntasi_agx_uat_walk_leaf(p, rd, ctx, cache->l3_base, va,
+    entry->ttbat_base = ttbat_base;
+    entry->vm_ctx = vm_ctx;
+    entry->sel = sel;
+    entry->window = window;
+    entry->valid = 1;
+    return ntasi_agx_uat_walk_leaf(p, rd, ctx, entry->l3_base, va,
                                    pa_out, leaf_pte_out);
 }
 

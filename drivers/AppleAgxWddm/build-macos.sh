@@ -164,6 +164,7 @@ sources=(
     "$driver_dir/core/agxw_scanout.c"
     "$driver_dir/core/agxw_startmode.c"
     "$driver_dir/core/agxw_submit.c"
+    "$driver_dir/core/agxw_submit_resolution.c"
     "$driver_dir/core/agxw_tdr_policy.c"
     "$driver_dir/core/agxw_uat_backend.c"
     "$driver_dir/core/agxw_vm.c"

@@ -1393,6 +1393,48 @@ BOOLEAN AgxwUserUatStateMatchesProcessLocked(
 }
 
 _Use_decl_annotations_
+NTSTATUS AgxwUserUatSubmitEpochLocked(
+    PAGXW_DEVICE Device, uintptr_t *VmIdentity,
+    uint64_t *MappingGeneration)
+{
+    PAGXW_USER_UAT_STATE state;
+
+    if (VmIdentity != NULL)
+        *VmIdentity = 0u;
+    if (MappingGeneration != NULL)
+        *MappingGeneration = 0u;
+    if (Device == NULL || Device->Magic != AGXW_DEVICE_MAGIC ||
+        Device->SystemDevice || Device->UserUatState == NULL ||
+        VmIdentity == NULL || MappingGeneration == NULL ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_PARAMETER;
+    state = Device->UserUatState;
+    if (!AgxwUserUatStateMatchesProcessLocked(
+            state, Device->Adapter, Device->KmdProcess, Device->Pasid))
+        return STATUS_DEVICE_NOT_READY;
+    if (state->PageTableMutationGeneration == 0u)
+        return STATUS_INVALID_DEVICE_STATE;
+    *VmIdentity = (uintptr_t)state;
+    *MappingGeneration = state->PageTableMutationGeneration;
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+BOOLEAN AgxwUserUatSubmitEpochCurrentLocked(
+    PAGXW_DEVICE Device, uintptr_t VmIdentity,
+    uint64_t MappingGeneration)
+{
+    uintptr_t current_identity = 0u;
+    uint64_t current_generation = 0u;
+
+    return VmIdentity != 0u && MappingGeneration != 0u &&
+           NT_SUCCESS(AgxwUserUatSubmitEpochLocked(
+               Device, &current_identity, &current_generation)) &&
+           current_identity == VmIdentity &&
+           current_generation == MappingGeneration;
+}
+
+_Use_decl_annotations_
 NTSTATUS AgxwUserUatReadRetentionLookupLocked(
     PAGXW_DEVICE Device,
     const struct agxw_submit_read_range *Ranges,
@@ -1417,11 +1459,13 @@ NTSTATUS AgxwUserUatReadRetentionLookupLocked(
         KeGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_INVALID_PARAMETER;
     state = Device->UserUatState;
-    if (!AgxwUserUatStateMatchesProcessLocked(
-            state, Device->Adapter, Device->KmdProcess, Device->Pasid))
-        return STATUS_DEVICE_NOT_READY;
-    *VmIdentity = (uintptr_t)state;
-    *MappingGeneration = state->PageTableMutationGeneration;
+    {
+        NTSTATUS status = AgxwUserUatSubmitEpochLocked(
+            Device, VmIdentity, MappingGeneration);
+
+        if (!NT_SUCCESS(status))
+            return status;
+    }
     if (state->ReadRetentionCache == NULL)
         return STATUS_NOT_FOUND;
     if (!AgxwReadRetentionSnapshotMatchesLocked(

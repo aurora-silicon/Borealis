@@ -98,6 +98,7 @@ _Static_assert(DXGKDDI_INTERFACE_VERSION ==
 #include "agxw_queue.h"
 #include "agxw_resources.h"
 #include "agxw_startmode.h"
+#include "agxw_submit_resolution.h"
 #include "agxw_uat_backend.h"
 #include "agxw_vm.h"
 #include "apple_pmgr.h"
@@ -845,6 +846,7 @@ typedef struct _AGXW_ADOPT_DONOR_LATCH {
 #define AGXW_SUBMIT_MEMORY_TAG 'MSGA'
 #define AGXW_SUBMIT_TRANSACTION_TAG 'TSGA'
 #define AGXW_SUBMIT_PUBLICATION_TAG 'LSGA'
+#define AGXW_SUBMIT_RESOLUTION_TAG 'RSGA'
 
 #define AGXW_DISPLAY_ALLOCATION_TRACE_MAGIC 0x54414441u /* 'ADAT', LE */
 #define AGXW_DISPLAY_ALLOCATION_TRACE_VERSION 1u
@@ -3457,6 +3459,21 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG64 AllocationShadowCopyInSameSyncSkips;
     volatile LONG64 AllocationShadowCopyInSameSyncSkipBytes;
 
+    /* Append-only v133 submit-scoped translation/ownership resolution. The
+     * storage is optional reusable scratch. A losing concurrent submit or a
+     * provisioning failure takes the unchanged exact path. */
+    struct agxw_submit_resolution_storage *SubmitResolutionScratch;
+    volatile LONG64 SubmitResolutionScratchEpoch;
+    volatile LONG64 SubmitUatWalkCacheHits;
+    volatile LONG64 SubmitUatWalkCacheMisses;
+    volatile LONG64 SubmitResolutionCacheEpochStale;
+    volatile LONG64 SubmitOwnershipCacheHits;
+    volatile LONG64 SubmitOwnershipCacheMisses;
+    volatile LONG64 SubmitOwnershipCacheStale;
+    volatile LONG64 SubmitOwnershipCacheOverflows;
+    volatile LONG64 SubmitResolutionCacheBypassPages;
+    volatile LONG64 SubmitResolutionCacheEpochRestarts;
+
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Take the firmware down and record where. Use INSTEAD OF assigning
@@ -3668,8 +3685,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x59f38 for the v129 preemption timeline;
  * -> 0x59fb0 for the v130 direct-binding registry and counters;
  * -> 0x59fb8 for the v131 scheduler-notification obligation;
- * -> 0x59fe8 for the v132 submit-scoped shadow-copy epoch and counters. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x59fe8u,
+ * -> 0x59fe8 for the v132 submit-scoped shadow-copy epoch and counters;
+ * -> 0x5a040 for the v133 submit-resolution scratch and counters. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5a040u,
                "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     (FIELD_OFFSET(AGXW_ADAPTER, PreemptAdmissionRundown) & 7u) == 0u,
@@ -4232,6 +4250,11 @@ NTSTATUS AgxwReferenceAllocationShadowPhysicalForSubmissionLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ uint64_t PhysicalAddress,
     _Out_ PAGXW_SUBMISSION_SHADOW_REFERENCE Reference);
+NTSTATUS AgxwReferenceAllocationShadowPhysicalForSubmissionCachedLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ uint64_t PhysicalAddress,
+    _Inout_opt_ struct agxw_submit_resolution_cache *ResolutionCache,
+    _Out_ PAGXW_SUBMISSION_SHADOW_REFERENCE Reference);
 VOID AgxwDereferenceAllocationShadowForSubmissionLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _Inout_ PAGXW_SUBMISSION_SHADOW_REFERENCE Reference);
@@ -4246,6 +4269,12 @@ NTSTATUS AgxwReadRetentionSnapshotVisitPhysicalLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _Inout_ PAGXW_READ_RETENTION_SNAPSHOT Snapshot,
     _In_ uint64_t PhysicalAddress,
+    _Out_opt_ BOOLEAN *RetainedNewAllocation);
+NTSTATUS AgxwReadRetentionSnapshotVisitPhysicalCachedLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _Inout_ PAGXW_READ_RETENTION_SNAPSHOT Snapshot,
+    _In_ uint64_t PhysicalAddress,
+    _Inout_opt_ struct agxw_submit_resolution_cache *ResolutionCache,
     _Out_opt_ BOOLEAN *RetainedNewAllocation);
 BOOLEAN AgxwReadRetentionSnapshotMatchesLocked(
     _In_ const AGXW_READ_RETENTION_SNAPSHOT *Snapshot,
@@ -4816,6 +4845,11 @@ NTSTATUS AgxwQueueSubmitBackingRetainWritebackPhysicalLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _Inout_ PAGXW_SUBMIT_BACKING Backing,
     _In_ uint64_t PhysicalAddress);
+NTSTATUS AgxwQueueSubmitBackingRetainWritebackPhysicalCachedLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _Inout_ PAGXW_SUBMIT_BACKING Backing,
+    _In_ uint64_t PhysicalAddress,
+    _Inout_opt_ struct agxw_submit_resolution_cache *ResolutionCache);
 BOOLEAN AgxwQueueSubmitBackingHasWritebackLocked(
     _In_ const AGXW_SUBMIT_BACKING *Backing);
 VOID AgxwQueueSubmitBackingSetFullscreenDiagnosticLocked(
@@ -4832,6 +4866,11 @@ NTSTATUS AgxwQueueSubmitBackingRetainReadPhysicalLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _Inout_ PAGXW_SUBMIT_BACKING Backing,
     _In_ uint64_t PhysicalAddress);
+NTSTATUS AgxwQueueSubmitBackingRetainReadPhysicalCachedLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _Inout_ PAGXW_SUBMIT_BACKING Backing,
+    _In_ uint64_t PhysicalAddress,
+    _Inout_opt_ struct agxw_submit_resolution_cache *ResolutionCache);
 NTSTATUS AgxwQueueSubmitBackingAdoptReadSnapshotLocked(
     _Inout_ PAGXW_SUBMIT_BACKING Backing,
     _Inout_ PAGXW_READ_RETENTION_SNAPSHOT Snapshot);
@@ -5165,6 +5204,14 @@ BOOLEAN AgxwUserUatStateIsConfiguredLocked(
 BOOLEAN AgxwUserUatStateMatchesProcessLocked(
     _In_ PAGXW_USER_UAT_STATE State, _In_ PAGXW_ADAPTER Adapter,
     _In_ HANDLE KmdProcess, ULONG Pasid);
+NTSTATUS AgxwUserUatSubmitEpochLocked(
+    _In_ PAGXW_DEVICE Device,
+    _Out_ uintptr_t *VmIdentity,
+    _Out_ uint64_t *MappingGeneration);
+BOOLEAN AgxwUserUatSubmitEpochCurrentLocked(
+    _In_ PAGXW_DEVICE Device,
+    _In_ uintptr_t VmIdentity,
+    _In_ uint64_t MappingGeneration);
 /* PASSIVE_LEVEL; caller holds Adapter->DeviceLock. Caller retains physical
  * page ownership. Only missing intermediate tables are KMD-owned, and any
  * failed map rolls back all PTEs/tables before an exact-ASID TLBI. */

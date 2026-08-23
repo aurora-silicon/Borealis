@@ -2619,7 +2619,7 @@ paging_diagnostics:
                    diagnostics.direct_binding_wc_ordered_pages,
                    diagnostics.direct_binding_physical_dedup_pages);
         }
-        if (diagnostics.version >= 129u) {
+        if (diagnostics.version >= 131u) {
             printf("FINAL_SYNC_SHADOW candidate=%" PRIu64
                    " unique=%" PRIu64
                    " same_sync_skips=%" PRIu64
@@ -2630,6 +2630,24 @@ paging_diagnostics:
                    diagnostics.allocation_shadow_copy_in_same_sync_skips,
                    diagnostics.allocation_shadow_copy_in_same_sync_skip_bytes,
                    diagnostics.allocation_shadow_copy_epochs);
+        }
+        if (diagnostics.version >= 132u) {
+            printf("SUBMIT_RESOLUTION uat=%" PRIu64 "/%" PRIu64
+                   " epoch_stale=%" PRIu64
+                   " ownership=%" PRIu64 "/%" PRIu64
+                   "/%" PRIu64 "/%" PRIu64
+                   " bypass=%" PRIu64
+                   " epoch_restart=%" PRIu64
+                   " (hit/miss[/stale/overflow])\n",
+                   diagnostics.submit_uat_walk_cache_hits,
+                   diagnostics.submit_uat_walk_cache_misses,
+                   diagnostics.submit_resolution_cache_epoch_stale,
+                   diagnostics.submit_ownership_cache_hits,
+                   diagnostics.submit_ownership_cache_misses,
+                   diagnostics.submit_ownership_cache_stale,
+                   diagnostics.submit_ownership_cache_overflows,
+                   diagnostics.submit_resolution_cache_bypass_pages,
+                   diagnostics.submit_resolution_cache_epoch_restarts);
         }
         printf("CREATE_ALLOC_ENTRY_REASON 0x%02" PRIx32
                " (1=null_args 2=stopping 4=not_started 8=no_hardware"

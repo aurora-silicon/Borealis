@@ -3423,7 +3423,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/23/2026,0.1.816.0
+DriverVer   = 08/23/2026,0.1.817.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

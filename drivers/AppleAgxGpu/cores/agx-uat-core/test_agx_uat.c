@@ -512,7 +512,9 @@ static void test_walk_cache(void)
     const uint64_t l1_base = 0x20000000ull;
     const uint64_t l2_base = 0x20004000ull;
     const uint64_t l3_base = 0x20008000ull;
+    const uint64_t l3_base_b = 0x20100000ull;
     const uint64_t leaf_pa = 0x2000c000ull;
+    const uint64_t leaf_pa_b = 0x20104000ull;
     const uint64_t va_base = 0x300a01c000ull;   /* L3 idx 7 within its table */
     struct ntasi_agx_uat_prot prot = {.os = 1, .ap = 1, .uxn = 1, .pxn = 0,
                                       .attridx = 0};
@@ -577,6 +579,66 @@ static void test_walk_cache(void)
     check(uncached_reads == 16ul, "walk-cache uncached costs four reads a page");
     check(cached_reads == 7ul,
           "walk-cache cached pays the upper levels once");
+    check(cache.hits == 3u && cache.misses == 1u,
+          "walk-cache reports exact upper-level hits and misses");
+
+    /* Alternate between two L3 windows. A one-entry cache would evict A when
+     * B is walked and pay the three upper reads again on the return to A. */
+    {
+        uint64_t pte_l2_b = 0;
+        uint64_t pte_l3_b = 0;
+        uint64_t pa = 0, leaf = 0;
+        const uint64_t va_b = va_base +
+            (UINT64_C(1) << NTASI_AGX_UAT_L2_BIT);
+
+        check(ntasi_agx_uat_pte_encode(
+                  &ntasi_agx_uat_params_g13g14, l3_base_b,
+                  &prot, &pte_l2_b) == NTASI_AGX_UAT_OK,
+              "walk-cache encode second l2 leaf");
+        check(ntasi_agx_uat_pte_encode(
+                  &ntasi_agx_uat_params_g13g14, leaf_pa_b,
+                  &prot, &pte_l3_b) == NTASI_AGX_UAT_OK,
+              "walk-cache encode second l3 leaf");
+        mock_mem_set(
+            &mem, l2_base + 6u * 8u, pte_l2_b);
+        mock_mem_set(
+            &mem, l3_base_b + 7u * 8u, pte_l3_b);
+        mock_read_count = 0;
+        check(ntasi_agx_uat_walk_cached(
+                  &ntasi_agx_uat_params_g13g14, mock_read64, &mem,
+                  ttbat_base, vm_ctx, va_b, &cache, &pa, &leaf) ==
+                  NTASI_AGX_UAT_OK && pa == leaf_pa_b,
+              "walk-cache resolves second L3 window");
+        check(ntasi_agx_uat_walk_cached(
+                  &ntasi_agx_uat_params_g13g14, mock_read64, &mem,
+                  ttbat_base, vm_ctx, va_base, &cache, &pa, &leaf) ==
+                  NTASI_AGX_UAT_OK && pa == leaf_pa,
+              "walk-cache retains first L3 window across alternation");
+        check(mock_read_count == 5ul &&
+                  cache.hits == 4u && cache.misses == 2u,
+              "multi-window cache pays one full walk and one live leaf");
+    }
+
+    /* Cached upper identity never caches the leaf contents or permissions. */
+    {
+        uint64_t replacement_leaf = 0;
+        uint64_t pa = 0, leaf = 0;
+
+        check(ntasi_agx_uat_pte_encode(
+                  &ntasi_agx_uat_params_g13g14,
+                  leaf_pa + NTASI_AGX_UAT_PAGE_SIZE * 16u,
+                  &prot, &replacement_leaf) == NTASI_AGX_UAT_OK,
+              "walk-cache encode replacement live leaf");
+        mock_mem_set(&mem, l3_base + 7u * 8u, replacement_leaf);
+        mock_read_count = 0;
+        check(ntasi_agx_uat_walk_cached(
+                  &ntasi_agx_uat_params_g13g14, mock_read64, &mem,
+                  ttbat_base, vm_ctx, va_base, &cache, &pa, &leaf) ==
+                  NTASI_AGX_UAT_OK &&
+                  pa == leaf_pa + NTASI_AGX_UAT_PAGE_SIZE * 16u &&
+                  mock_read_count == 1ul,
+              "walk-cache always rereads replacement live leaf");
+    }
 
     /* A NULL cache must behave exactly like the uncached walk. */
     mock_read_count = 0;

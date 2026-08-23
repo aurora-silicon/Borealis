@@ -2973,3 +2973,73 @@ inside the A407 completion and no longer passes the phase counter.
   `88AEC3B8BFFC3EC12C97A26D7E7D408480FF6F21FA3221A6116052EE29B8DBE3`;
   DXVK DXGI
   `AAE0B493281BC65AAA511798039605EDEBF5805E2B4C12A112ACFE4C46DB5EA4`.
+
+## 0.1.817 -- multi-window UAT reuse works; owner hash and timeout remain
+
+- Date: 2026-08-23.
+- Target: J414s, native fixed 120 Hz, diagnostics level 2, ABI v132/12824.
+  The signed package was installed live after stopping the GPU node, clearing
+  and flushing next-boot `ConfigFlags`, and purging 0.1.816. One bounded
+  shutdown attempt was followed by a physical VDM reset and cold
+  `internal-storage --gpu-initdata` boot. No no-GPU boot occurred. The boot
+  selected sole-ranked `oem348.inf`, version `0.1.817.0`, and reached
+  `CM_PROB_NONE`. The guest had 91.6 GiB free after stale Aurora artifact
+  cleanup, so the preceding zero-free-space environment was not present.
+- Change: retain one sixteen-entry direct-mapped cache of exact
+  TTBAT/context/L3-window identities across the complete DeviceLock-held
+  backing-retention phase. A hit still rereads the live L3 leaf. Also cache
+  generation-qualified shadow-owner lookup results in a bounded per-submit
+  table while retaining a real allocation reference on every use. Mapping
+  generation and owner-record generation are revalidated; lock-drop rebuilds
+  start a new epoch.
+- Verification before deployment: full WDDM normal and ASan/UBSan suites,
+  standalone UAT tests, strict ARM64 `/O2 /W4 /WX`, packed-store code
+  generation, queue/TDR/linked-stack gates, diagnostics probe build, package
+  completeness, catalog, signature, and shipped-artifact verification passed.
+- Hardware performance result: useful but incomplete. Immediately before the
+  terminal failure, all 775 SubmitCommand DDI entries had succeeded, 718 real
+  GPU submissions had completed through fence 776, and there were zero
+  outstanding/notifying fence slots, queue poison, firmware-down events, or
+  DCP completion mismatches. The sixteen-window UAT cache recorded 3,645,377
+  hits versus 4,217 misses (99.88%). Total submit CPU time was 58,850,527 ticks
+  at 24 MHz across 729 calls (3.364 ms/call); final synchronization was
+  29,926,555 ticks across 718 submits (1.737 ms/submit). The preceding 0.1.816
+  Steam/cursor capture measured 3.819 ms/call and 2.869 ms final-sync, so the
+  direction is favorable, but the workloads were not identical enough to call
+  the difference a controlled A/B. The user still observed inadequate desktop
+  smoothness.
+- The owner table is rejected as a performance mechanism. It recorded only
+  6,935 hits against 2,480,837 misses and 1,244,023 saturated publications.
+  That sub-percent reuse cannot repay hashing every physical lookup. Keep the
+  UAT upper-walk cache, remove the owner hash in the next iteration, and return
+  ownership resolution to the exact registry path.
+- The attempted 120-frame triangle bracket is invalid as a renderer result:
+  the interactive process returned D3D11 device-creation error `0x887a002d`.
+  Its synthetic 92.45-fps arithmetic is not GPU evidence and is rejected.
+- Hardware stability result: negative. After Steam had been open for the
+  bounded capture, the display and network became unreachable. The preserved
+  hypervisor state again placed CPU 3 in `KeBugCheck2 -> xHalHaltSystem`, with
+  saved bugcheck code `0xC8` (`IRQL_UNEXPECTED_VALUE`). This reproduces the
+  0.1.816 stop class after a live record containing no unfinished GPU or DCP
+  work. It does not implicate the UAT cache. The separately developed scheduler
+  fix must remove display service-only `DxgkCbNotifyDpc` calls that lack a
+  matching `DxgkCbNotifyInterrupt`, then hardware must prove the timeout gone.
+- Preserved evidence:
+  `build/gputriage/bench-tri120-before.txt`,
+  `build/gputriage/bench-tri120-after.txt`, and
+  `build/gputriage/bench-tri120-delta.txt`. The exact CPU state was captured
+  before reset; the concise terminal facts above are the append-only record.
+- Package SHA-256: KMD
+  `D42B0693A89E72DA4D0FDFFAEB49C1410D967611DB5E4092726334D07A8AD2C8`;
+  INF
+  `B879C8259C49A07E94B4E37CAC305819D88CAF6006761A3886B26F11486BBC05`;
+  CAT
+  `AAC6435162EBE647359474BBFDD96EA7E4F9B1CC0B8090D9A8D954F1C14DE9AA`;
+  Honeykrisp
+  `203AC23C8C82407ADB2D180CD83E6D6F279BFE595E1B71AF00919AB8E7D945BC`;
+  Triton
+  `A19A908A2A6D2BB42599368876262AE05A544809995C871E9912D4E324C72406`;
+  DXVK D3D11
+  `A5B022BD92B4F6315D68B55FC5AEAD480E1B4C24C164CE26A172E035BCFC8B6F`;
+  DXVK DXGI
+  `B6980617B35D7EAC3AAD9AAC87F1CD2F8EA755BC12E353589982D473470AE53D`.
