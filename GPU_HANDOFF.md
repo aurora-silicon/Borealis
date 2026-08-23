@@ -1,4 +1,4 @@
-# GPU handoff - AppleAgxWddm, as of 0.1.803.0 (2026-08-22)
+# GPU handoff - AppleAgxWddm, as of 0.1.804.0 (2026-08-23)
 
 Target: J414s (M2 Pro MacBook Pro), profile `internal-storage`, driver
 `AppleAgxWddm` on `ACPI\NTAS0024`. Unified GPU + display miniport, WDDM 2.1.
@@ -7,7 +7,42 @@ Everything below is measured on hardware unless it says otherwise. Tick values
 are the ARM generic timer at **24 MHz**, so 1 tick = 41.67 ns. Every number in
 this file has been converted for you.
 
-### Current operator state: image-map waste removed; preemption still fails
+### Current operator state: fast image path retained; acknowledged preempts retire
+
+0.1.804.0 is installed as the sole ranked `oem306.inf` and is the current
+hardware version. The recurring 0.1.803 Steam failure was an idle-tail lost
+wake, not failed AGX cancellation: `DMA_PREEMPTED` had been published and its
+scheduler DPC generation acknowledged, but the completion-work predicate
+rejected `WAIT_DPC` after all ordinary GPU and fence work drained. No PASSIVE
+owner remained to pop the preemption FIFO, so Windows eventually TDR'd an idle,
+healthy GPU. 0.1.804 treats an acknowledged `WAIT_DPC` generation as pending
+PASSIVE work while preserving the existing admission and replay rules.
+
+The cold-boot hardware test ran Steam for 90 seconds, below the two-minute
+limit. It completed 224 SubmitCommand calls, 222 final-sync passes, and 170
+exact scanouts. The adapter stayed `CM_PROB_NONE`; DWM, Explorer, and all Steam
+processes remained responsive; and diagnostics recorded zero TDRs, GPU faults,
+submit failures, firmware-down transitions, mailbox poison, scanout mismatch,
+or WER entries. Boot-time preemption state reached scheduler-DPC generation
+six and retired to `transaction=0`, which exercises the repaired idle tail.
+
+The stability fix does not regress the 0.1.803 fast path. The measured bracket
+cost 2.741 ms per SubmitCommand, 0.463 ms per final sync, and 0.044 ms for the
+UMD-declared source. It considered 357.1 native pages or 5.58 MiB per successful
+sync. Read retention is now the largest measured stage at 1.309 ms per sync.
+The KMD SHA-256 is
+`7C908CED51F2A4998C0B5431912793EB536CD4BA006BEBEF9C72C084548B7AB2`;
+the packaged Honeykrisp SHA-256 remains
+`A09C5B173667CA24FFFD239BB2195D5D3C4B2DB6065D4A302878C857F4DCAD4C`.
+Evidence is under `build/gputriage/preempt-retire-804/`.
+
+Keep 0.1.804's preemption retirement and lazy image mapping enabled by default.
+The next performance iteration should eliminate the all-live read-retention
+walk, followed by cooperative private DXVK producer epochs and exact dirty
+ranges. Arbitrary Vulkan and all shared/imported/exported allocations remain
+conservative.
+
+### 0.1.803: image-map waste removed; preemption still fails
 
 0.1.803.0 is installed as the sole ranked `oem348.inf`. It retains native
 timelines and adds Honeykrisp commit

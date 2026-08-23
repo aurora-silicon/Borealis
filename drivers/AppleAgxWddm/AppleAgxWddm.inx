@@ -1966,6 +1966,9 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
+; 0.1.804 schedules the PASSIVE preempt-retirement owner when the matching
+; scheduler DPC generation has been acknowledged. This closes the idle-tail
+; lost wake that left DMA_PREEMPTED published in the FIFO until TDR.
 ; 0.1.803 no longer raw-maps every Honeykrisp image plane when memory is bound.
 ; Host image copies map private planes through tracked ownership only on first
 ; CPU access, invalidate conservative source spans, and publish allocation-
@@ -3383,7 +3386,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/22/2026,0.1.803.0
+DriverVer   = 08/23/2026,0.1.804.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

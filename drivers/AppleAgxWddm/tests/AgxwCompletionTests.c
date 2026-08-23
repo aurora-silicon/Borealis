@@ -1259,6 +1259,29 @@ static void test_preempt_terminal_waits_for_exact_dpc_generation(void)
               !agxw_preempt_transaction_needs_timer(
                   AGXW_PREEMPT_TRANSACTION_DRAINING, false),
           "exact DPC wake suppresses preempt timer polling");
+    check(!agxw_preempt_transaction_requires_passive_service(
+              AGXW_PREEMPT_TRANSACTION_WAIT_DPC, target - 1u, target,
+              true, 0u),
+          "preempt waits for its exact DPC before scheduling retirement");
+    check(agxw_preempt_transaction_requires_passive_service(
+              AGXW_PREEMPT_TRANSACTION_WAIT_DPC, target, target,
+              true, 0u),
+          "an acknowledged idle-tail preempt schedules its PASSIVE "
+          "retire owner");
+    check(agxw_preempt_transaction_requires_passive_service(
+              AGXW_PREEMPT_TRANSACTION_WAIT_DPC, 0u, UINT32_MAX,
+              true, 0u),
+          "wrapped DPC acknowledgement schedules PASSIVE retirement");
+    check(agxw_preempt_transaction_requires_passive_service(
+              AGXW_PREEMPT_TRANSACTION_REPLAYING, 0u, 0u,
+              true, 0u) &&
+              agxw_preempt_transaction_requires_passive_service(
+                  AGXW_PREEMPT_TRANSACTION_REPLAYING, 0u, 0u,
+                  false, 1u) &&
+              !agxw_preempt_transaction_requires_passive_service(
+                  AGXW_PREEMPT_TRANSACTION_DRAINING, 0u, 0u,
+                  false, 0u),
+          "PASSIVE scheduling preserves replay and idle transaction policy");
     check(agxw_submit_resubmission_requires_execution(
               false, false, true) &&
               !agxw_submit_resubmission_requires_execution(

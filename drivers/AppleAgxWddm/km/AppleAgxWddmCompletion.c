@@ -773,8 +773,12 @@ static BOOLEAN AgxwCompletionPollWorkOutstanding(PAGXW_ADAPTER Adapter)
      * PASSIVE service pass to atomically reopen the rundown.  Treat that
      * state-machine edge as work in its own right or the queue admission gate
      * can remain closed forever when no post-boundary submit raced it. */
-    if (agxw_preempt_transaction_requires_service(
+    if (agxw_preempt_transaction_requires_passive_service(
             (uint32_t)transaction_state,
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->SchedulerDpcAckGeneration, 0, 0),
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->PreemptTransactionDpcTarget, 0, 0),
             AgxwSubmitPreemptAdmissionIsClosed(Adapter) ? true : false,
             (uint32_t)InterlockedCompareExchange(
                 &Adapter->PreemptHeldSubmitCount, 0, 0)))

@@ -140,6 +140,21 @@ static inline bool agxw_preempt_transaction_needs_timer(
            state != AGXW_PREEMPT_TRANSACTION_WAIT_DPC;
 }
 
+/* The DPC only acknowledges dxgkrnl's notification batch. A PASSIVE owner
+ * must still pop the matching preempt FIFO entry and reopen admission. Treat
+ * a reached WAIT_DPC target as work even when the GPU and every other
+ * scheduler queue are idle, otherwise the final preempt in a burst has no
+ * producer left to queue that owner. */
+static inline bool agxw_preempt_transaction_requires_passive_service(
+    uint32_t state, uint32_t acknowledged_generation,
+    uint32_t target_generation, bool admission_closed, uint32_t held_count)
+{
+    return agxw_preempt_transaction_can_retire(
+               state, acknowledged_generation, target_generation) ||
+           agxw_preempt_transaction_requires_service(
+               state, admission_closed, held_count);
+}
+
 static inline uint32_t agxw_preempt_diagnostic_state(
     uint32_t transaction_state, uint64_t admission_state,
     bool boundary_ready)

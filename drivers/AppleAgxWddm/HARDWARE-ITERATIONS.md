@@ -5,6 +5,46 @@ on hardware. Each entry identifies the tested artifact, the bounded test, and
 the observed result. A failed experiment remains here when the next version
 supersedes its implementation.
 
+## 0.1.804.0 - acknowledged preempt retirement accepted
+
+- Date: 2026-08-23
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole ranked package `oem306.inf`; driver `0.1.804.0` reached
+  the desktop with `CM_PROB_NONE`, DWM and Explorer responsive
+- KMD SHA-256:
+  `7C908CED51F2A4998C0B5431912793EB536CD4BA006BEBEF9C72C084548B7AB2`
+- Honeykrisp SHA-256:
+  `A09C5B173667CA24FFFD239BB2195D5D3C4B2DB6065D4A302878C857F4DCAD4C`
+- Honeykrisp source: combined native-timeline/lazy-image commit
+  `44D18765FF6BD3CAE65FE20A334D01A8918DDBBF`
+- Root cause: after publishing `DMA_PREEMPTED`, dxgkrnl acknowledged the
+  scheduler DPC generation. With no ordinary GPU or fence work left,
+  `AgxwCompletionPollWorkOutstanding()` rejected `WAIT_DPC`; the PASSIVE owner
+  never popped the preemption FIFO and Windows later TDR'd an idle GPU.
+- Change: a reached scheduler-DPC generation now counts as pending PASSIVE
+  preemption work. Existing admission closure, generation ordering, wrap, and
+  replay behavior is unchanged.
+- Verification before deployment: 693 focused completion checks, the
+  ASan/UBSan completion suite, all normal and sanitized WDDM host gates,
+  kernel-safety checks, strict ARM64 WDK build, code-generation, stack, CFG,
+  PE, catalog, signature, and package checks passed.
+- Hardware result: a 90-second Steam bracket completed 224 SubmitCommand calls,
+  222 successful final-sync passes, and 170 exact scanouts. Boot-time preempt
+  state reached scheduler-DPC generation six and retired to `transaction=0`.
+  There was no TDR, GPU fault, submit failure, firmware-down transition,
+  mailbox poison, scanout mismatch, DWM restart, or WER entry. The adapter,
+  DWM, Explorer, and Steam remained responsive; after Steam exit the desktop
+  remained healthy.
+- Performance result: the retained lazy-image path measured 2.741 ms per
+  SubmitCommand, 0.463 ms per final sync, and 0.044 ms for the UMD-declared
+  source. Each successful sync considered 357.1 native pages or 5.58 MiB.
+  Read retention is now the largest measured stage at 1.309 ms per sync.
+- Verdict: accept acknowledged-preempt retirement and keep it enabled. This is
+  a bounded regression/stability acceptance, not final 60 Hz acceptance. Next
+  eliminate the all-live read-retention walk, then cooperative private DXVK
+  producer tracking.
+- Preserved evidence: `build/gputriage/preempt-retire-804/`.
+
 ## 0.1.803.0 - lazy image mapping cuts sync bytes 97%; preemption rejects stability
 
 - Date: 2026-08-22
