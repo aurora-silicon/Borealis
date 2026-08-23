@@ -42,10 +42,10 @@ static void test_layout(void)
     check(sizeof(struct agxw_sync) == 16, "agxw_sync is 16 bytes");
     check(sizeof(struct agxw_submit_private) == 24, "submit_private is 24 bytes");
     check(sizeof(struct agxw_escape_header) == 24, "escape_header is 24 bytes");
-    check(sizeof(struct agxw_paging_diagnostics) == 12840,
-          "paging diagnostics v133 is 12840 bytes");
-    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 133,
-          "paging diagnostics version 133");
+    check(sizeof(struct agxw_paging_diagnostics) == 13016,
+          "paging diagnostics v134 is 13016 bytes");
+    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 134,
+          "paging diagnostics version 134");
     check(sizeof(struct agxw_visibility_event) == 24,
           "visibility event is 24 bytes");
     check(offsetof(struct agxw_paging_diagnostics,
@@ -211,6 +211,12 @@ static void test_layout(void)
     check(offsetof(struct agxw_paging_diagnostics,
                    direct_binding_wc_broadcast_publications) == 12832,
           "WC publication path census ends v133 at +12840");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   submit_va_cache_hits) == 12840,
+          "submit VA cache census appends v134 at +12840");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   submit_va_cache_lock_restarts) == 13008,
+          "submit VA cache census ends v134 at +13016");
     check(AGXW_DISPLAY_DIRECT_V3_DIAGNOSTICS_BYTES == 488u,
           "AppleDisplay DV3D snapshot is 488 bytes");
     /* v108 appended the first-frame publication gate census. */

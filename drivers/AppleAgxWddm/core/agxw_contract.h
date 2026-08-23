@@ -153,7 +153,7 @@ _Static_assert(sizeof(struct agxw_adapter_identity) == 48, "sizeof adapter_ident
  * public paging failure actionable without logging or registry I/O from the
  * paging callback. */
 #define AGXW_PAGING_DIAGNOSTICS_MAGIC   0x44504741u /* 'AGPD' */
-#define AGXW_PAGING_DIAGNOSTICS_VERSION 133u
+#define AGXW_PAGING_DIAGNOSTICS_VERSION 134u
 
 /* v96: small crash-resilient event rings for the first desktop frames.  A
  * compositor can fill several full-screen buffers before its first flip is
@@ -2768,6 +2768,31 @@ struct agxw_paging_diagnostics {
      * legal only for a v5 submit carrying the producer release proof. */
     uint64_t direct_binding_wc_local_publications;
     uint64_t direct_binding_wc_broadcast_publications;
+
+    /* v134: DeviceLock-scoped GPU-VA translation and direct-class reuse.
+     * All counters aggregate once when a locked epoch ends. */
+    uint64_t submit_va_cache_hits;
+    uint64_t submit_va_cache_misses;
+    uint64_t submit_va_cache_bypasses;
+    uint64_t submit_va_cache_publishes;
+    uint64_t submit_va_cache_lookup_probes;
+    uint64_t submit_va_cache_publish_probes;
+    uint64_t submit_va_cache_max_probe;
+    uint64_t submit_va_cache_lookup_probe_exhaustions;
+    uint64_t submit_va_cache_publish_probe_exhaustions;
+    uint64_t submit_va_cache_load_rejects;
+    uint64_t submit_va_cache_cached_unmapped_hits;
+    uint64_t submit_va_cache_exact_walks;
+    uint64_t submit_va_cache_direct_class_hits;
+    uint64_t submit_va_cache_direct_class_misses;
+    uint64_t submit_va_cache_direct_class_bypasses;
+    uint64_t submit_va_cache_direct_class_publishes;
+    uint64_t submit_va_cache_direct_class_slot_validations;
+    uint64_t submit_va_cache_exact_classifies;
+    uint64_t submit_va_cache_occupancy_high_water;
+    uint64_t submit_va_cache_epoch_starts;
+    uint64_t submit_va_cache_epoch_ends;
+    uint64_t submit_va_cache_lock_restarts;
 };
 
 /* Why AgxwCreateAllocation refused at stage AGXW_CREATE_ALLOCATION_FAILURE_ENTRY
@@ -2795,7 +2820,7 @@ _Static_assert(offsetof(struct agxw_paging_diagnostics,
 _Static_assert(offsetof(struct agxw_paging_diagnostics,
                         direct_binding_wc_broadcast_publications) == 12832,
                "paging_diagnostics.wc_broadcast_publications");
-_Static_assert(sizeof(struct agxw_paging_diagnostics) == 12840,
+_Static_assert(sizeof(struct agxw_paging_diagnostics) == 13016,
                "sizeof paging_diagnostics");
 
 /* Why an AGXW_ALLOC_ADOPT_EXISTING CreateAllocation was refused (v51

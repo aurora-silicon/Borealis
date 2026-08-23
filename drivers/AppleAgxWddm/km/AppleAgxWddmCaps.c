@@ -3536,6 +3536,59 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
             direct_binding_wc_broadcast_publications,
             DirectBindingWcBroadcastPublications);
 #undef AGXW_COPY_V133_U64
+#define AGXW_COPY_V134_U64(Field, Member)                                \
+        diagnostics.Field = (uint64_t)InterlockedCompareExchange64(      \
+            &Adapter->Member, 0, 0)
+        AGXW_COPY_V134_U64(submit_va_cache_hits, SubmitVaCacheHits);
+        AGXW_COPY_V134_U64(submit_va_cache_misses, SubmitVaCacheMisses);
+        AGXW_COPY_V134_U64(submit_va_cache_bypasses, SubmitVaCacheBypasses);
+        AGXW_COPY_V134_U64(submit_va_cache_publishes, SubmitVaCachePublishes);
+        AGXW_COPY_V134_U64(
+            submit_va_cache_lookup_probes, SubmitVaCacheLookupProbes);
+        AGXW_COPY_V134_U64(
+            submit_va_cache_publish_probes, SubmitVaCachePublishProbes);
+        AGXW_COPY_V134_U64(submit_va_cache_max_probe, SubmitVaCacheMaxProbe);
+        AGXW_COPY_V134_U64(
+            submit_va_cache_lookup_probe_exhaustions,
+            SubmitVaCacheLookupProbeExhaustions);
+        AGXW_COPY_V134_U64(
+            submit_va_cache_publish_probe_exhaustions,
+            SubmitVaCachePublishProbeExhaustions);
+        AGXW_COPY_V134_U64(
+            submit_va_cache_load_rejects, SubmitVaCacheLoadRejects);
+        AGXW_COPY_V134_U64(
+            submit_va_cache_cached_unmapped_hits,
+            SubmitVaCacheCachedUnmappedHits);
+        AGXW_COPY_V134_U64(
+            submit_va_cache_exact_walks, SubmitVaCacheExactWalks);
+        AGXW_COPY_V134_U64(
+            submit_va_cache_direct_class_hits,
+            SubmitVaCacheDirectClassHits);
+        AGXW_COPY_V134_U64(
+            submit_va_cache_direct_class_misses,
+            SubmitVaCacheDirectClassMisses);
+        AGXW_COPY_V134_U64(
+            submit_va_cache_direct_class_bypasses,
+            SubmitVaCacheDirectClassBypasses);
+        AGXW_COPY_V134_U64(
+            submit_va_cache_direct_class_publishes,
+            SubmitVaCacheDirectClassPublishes);
+        AGXW_COPY_V134_U64(
+            submit_va_cache_direct_class_slot_validations,
+            SubmitVaCacheDirectClassSlotValidations);
+        AGXW_COPY_V134_U64(
+            submit_va_cache_exact_classifies,
+            SubmitVaCacheExactClassifies);
+        AGXW_COPY_V134_U64(
+            submit_va_cache_occupancy_high_water,
+            SubmitVaCacheOccupancyHighWater);
+        AGXW_COPY_V134_U64(
+            submit_va_cache_epoch_starts, SubmitVaCacheEpochStarts);
+        AGXW_COPY_V134_U64(
+            submit_va_cache_epoch_ends, SubmitVaCacheEpochEnds);
+        AGXW_COPY_V134_U64(
+            submit_va_cache_lock_restarts, SubmitVaCacheLockRestarts);
+#undef AGXW_COPY_V134_U64
         /* v52: exact AGBP bitmap census and last CreateAllocation failure. */
         AgxwFillMemoryDiagnostics(Adapter, diagnosticsOutput);
         /* v51: adoption counters + the on-demand read of the latched

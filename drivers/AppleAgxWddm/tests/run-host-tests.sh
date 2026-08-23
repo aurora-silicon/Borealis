@@ -101,6 +101,7 @@ build_and_run agxw-direct-binding \
     "$root/tests/AgxwDirectBindingTests.c"
 
 build_and_run agxw-submit-resolution \
+    -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
     "$root/core/agxw_submit_resolution.c" \
     "$root/tests/AgxwSubmitResolutionTests.c"
 
@@ -369,6 +370,7 @@ if command -v clang >/dev/null 2>&1; then
     clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
         -fsanitize=address,undefined -fno-omit-frame-pointer \
         -I "$root/core" \
+        -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
         "$root/core/agxw_submit_resolution.c" \
         "$root/tests/AgxwSubmitResolutionTests.c" \
         -o "$out/agxw-submit-resolution-sanitize"

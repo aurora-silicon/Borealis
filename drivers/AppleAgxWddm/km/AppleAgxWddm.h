@@ -3478,6 +3478,34 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG64 DirectBindingWcLocalPublications;
     volatile LONG64 DirectBindingWcBroadcastPublications;
 
+    /* Append-only v134 locked submit GPU-VA resolution cache. These two
+     * stack pointers are valid only while DeviceLock remains held. Every
+     * release clears both before dropping the lock. */
+    struct agxw_submit_resolution_cache *SubmitActiveResolutionCache;
+    struct ntasi_agx_uat_walk_cache *SubmitActiveUatWalkCache;
+    volatile LONG64 SubmitVaCacheHits;
+    volatile LONG64 SubmitVaCacheMisses;
+    volatile LONG64 SubmitVaCacheBypasses;
+    volatile LONG64 SubmitVaCachePublishes;
+    volatile LONG64 SubmitVaCacheLookupProbes;
+    volatile LONG64 SubmitVaCachePublishProbes;
+    volatile LONG64 SubmitVaCacheMaxProbe;
+    volatile LONG64 SubmitVaCacheLookupProbeExhaustions;
+    volatile LONG64 SubmitVaCachePublishProbeExhaustions;
+    volatile LONG64 SubmitVaCacheLoadRejects;
+    volatile LONG64 SubmitVaCacheCachedUnmappedHits;
+    volatile LONG64 SubmitVaCacheExactWalks;
+    volatile LONG64 SubmitVaCacheDirectClassHits;
+    volatile LONG64 SubmitVaCacheDirectClassMisses;
+    volatile LONG64 SubmitVaCacheDirectClassBypasses;
+    volatile LONG64 SubmitVaCacheDirectClassPublishes;
+    volatile LONG64 SubmitVaCacheDirectClassSlotValidations;
+    volatile LONG64 SubmitVaCacheExactClassifies;
+    volatile LONG64 SubmitVaCacheOccupancyHighWater;
+    volatile LONG64 SubmitVaCacheEpochStarts;
+    volatile LONG64 SubmitVaCacheEpochEnds;
+    volatile LONG64 SubmitVaCacheLockRestarts;
+
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Take the firmware down and record where. Use INSTEAD OF assigning
@@ -3691,8 +3719,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x59fb8 for the v131 scheduler-notification obligation;
  * -> 0x59fe8 for the v132 submit-scoped shadow-copy epoch and counters;
  * -> 0x5a040 for the submit-resolution scratch and counters;
- * -> 0x5a050 for the v133 WC publication-path counters. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5a050u,
+ * -> 0x5a050 for the v133 WC publication-path counters;
+ * -> 0x5a110 for the v134 submit GPU-VA cache pointers and counters. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5a110u,
                "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     (FIELD_OFFSET(AGXW_ADAPTER, PreemptAdmissionRundown) & 7u) == 0u,
@@ -4256,11 +4285,6 @@ NTSTATUS AgxwReferenceAllocationShadowPhysicalForSubmissionLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ uint64_t PhysicalAddress,
     _Out_ PAGXW_SUBMISSION_SHADOW_REFERENCE Reference);
-NTSTATUS AgxwReferenceAllocationShadowPhysicalForSubmissionCachedLocked(
-    _Inout_ PAGXW_ADAPTER Adapter,
-    _In_ uint64_t PhysicalAddress,
-    _Inout_opt_ struct agxw_submit_resolution_cache *ResolutionCache,
-    _Out_ PAGXW_SUBMISSION_SHADOW_REFERENCE Reference);
 VOID AgxwDereferenceAllocationShadowForSubmissionLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _Inout_ PAGXW_SUBMISSION_SHADOW_REFERENCE Reference);
@@ -4275,12 +4299,6 @@ NTSTATUS AgxwReadRetentionSnapshotVisitPhysicalLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _Inout_ PAGXW_READ_RETENTION_SNAPSHOT Snapshot,
     _In_ uint64_t PhysicalAddress,
-    _Out_opt_ BOOLEAN *RetainedNewAllocation);
-NTSTATUS AgxwReadRetentionSnapshotVisitPhysicalCachedLocked(
-    _Inout_ PAGXW_ADAPTER Adapter,
-    _Inout_ PAGXW_READ_RETENTION_SNAPSHOT Snapshot,
-    _In_ uint64_t PhysicalAddress,
-    _Inout_opt_ struct agxw_submit_resolution_cache *ResolutionCache,
     _Out_opt_ BOOLEAN *RetainedNewAllocation);
 BOOLEAN AgxwReadRetentionSnapshotMatchesLocked(
     _In_ const AGXW_READ_RETENTION_SNAPSHOT *Snapshot,
@@ -4851,11 +4869,6 @@ NTSTATUS AgxwQueueSubmitBackingRetainWritebackPhysicalLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _Inout_ PAGXW_SUBMIT_BACKING Backing,
     _In_ uint64_t PhysicalAddress);
-NTSTATUS AgxwQueueSubmitBackingRetainWritebackPhysicalCachedLocked(
-    _Inout_ PAGXW_ADAPTER Adapter,
-    _Inout_ PAGXW_SUBMIT_BACKING Backing,
-    _In_ uint64_t PhysicalAddress,
-    _Inout_opt_ struct agxw_submit_resolution_cache *ResolutionCache);
 BOOLEAN AgxwQueueSubmitBackingHasWritebackLocked(
     _In_ const AGXW_SUBMIT_BACKING *Backing);
 VOID AgxwQueueSubmitBackingSetFullscreenDiagnosticLocked(
@@ -4872,11 +4885,6 @@ NTSTATUS AgxwQueueSubmitBackingRetainReadPhysicalLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _Inout_ PAGXW_SUBMIT_BACKING Backing,
     _In_ uint64_t PhysicalAddress);
-NTSTATUS AgxwQueueSubmitBackingRetainReadPhysicalCachedLocked(
-    _Inout_ PAGXW_ADAPTER Adapter,
-    _Inout_ PAGXW_SUBMIT_BACKING Backing,
-    _In_ uint64_t PhysicalAddress,
-    _Inout_opt_ struct agxw_submit_resolution_cache *ResolutionCache);
 NTSTATUS AgxwQueueSubmitBackingAdoptReadSnapshotLocked(
     _Inout_ PAGXW_SUBMIT_BACKING Backing,
     _Inout_ PAGXW_READ_RETENTION_SNAPSHOT Snapshot);

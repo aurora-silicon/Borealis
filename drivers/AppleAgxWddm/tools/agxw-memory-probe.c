@@ -2655,6 +2655,43 @@ paging_diagnostics:
                    diagnostics.direct_binding_wc_local_publications,
                    diagnostics.direct_binding_wc_broadcast_publications);
         }
+        if (diagnostics.version >= 134u) {
+            printf("SUBMIT_VA_CACHE translation=%" PRIu64 "/%" PRIu64
+                   "/%" PRIu64 " publish=%" PRIu64
+                   " exact_walk=%" PRIu64
+                   " probes=%" PRIu64 "/%" PRIu64 "/%" PRIu64
+                   " exhaust=%" PRIu64 "/%" PRIu64
+                   " load_reject=%" PRIu64
+                   " cached_unmapped=%" PRIu64
+                   " class=%" PRIu64 "/%" PRIu64 "/%" PRIu64
+                   " publish=%" PRIu64 " slot_validate=%" PRIu64
+                   " exact_classify=%" PRIu64
+                   " occupancy=%" PRIu64
+                   " epoch=%" PRIu64 "/%" PRIu64
+                   " lock_restart=%" PRIu64 "\n",
+                   diagnostics.submit_va_cache_hits,
+                   diagnostics.submit_va_cache_misses,
+                   diagnostics.submit_va_cache_bypasses,
+                   diagnostics.submit_va_cache_publishes,
+                   diagnostics.submit_va_cache_exact_walks,
+                   diagnostics.submit_va_cache_lookup_probes,
+                   diagnostics.submit_va_cache_publish_probes,
+                   diagnostics.submit_va_cache_max_probe,
+                   diagnostics.submit_va_cache_lookup_probe_exhaustions,
+                   diagnostics.submit_va_cache_publish_probe_exhaustions,
+                   diagnostics.submit_va_cache_load_rejects,
+                   diagnostics.submit_va_cache_cached_unmapped_hits,
+                   diagnostics.submit_va_cache_direct_class_hits,
+                   diagnostics.submit_va_cache_direct_class_misses,
+                   diagnostics.submit_va_cache_direct_class_bypasses,
+                   diagnostics.submit_va_cache_direct_class_publishes,
+                   diagnostics.submit_va_cache_direct_class_slot_validations,
+                   diagnostics.submit_va_cache_exact_classifies,
+                   diagnostics.submit_va_cache_occupancy_high_water,
+                   diagnostics.submit_va_cache_epoch_starts,
+                   diagnostics.submit_va_cache_epoch_ends,
+                   diagnostics.submit_va_cache_lock_restarts);
+        }
         printf("CREATE_ALLOC_ENTRY_REASON 0x%02" PRIx32
                " (1=null_args 2=stopping 4=not_started 8=no_hardware"
                " 16=no_firmware 32=no_uat 64=no_pool 128=bad_flags)\n",
