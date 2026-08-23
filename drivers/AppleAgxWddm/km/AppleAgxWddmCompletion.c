@@ -2454,9 +2454,23 @@ _Use_decl_annotations_
 NTSTATUS AgxwCompletionDrainApplicationRing(PAGXW_ADAPTER Adapter)
 {
     NTSTATUS status;
+    LONG application_head;
+    LONG application_tail;
+    LONG accepted_submissions;
 
     if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_INVALID_PARAMETER;
+    application_head = InterlockedCompareExchange(
+        &Adapter->ApplicationRingHead, 0, 0);
+    application_tail = InterlockedCompareExchange(
+        &Adapter->ApplicationRingTail, 0, 0);
+    accepted_submissions = InterlockedCompareExchange(
+        &Adapter->AcceptedSubmissionCount, 0, 0);
+    if (!agxw_completion_drain_has_demand(
+            (uint32_t)application_head, (uint32_t)application_tail,
+            (uint32_t)accepted_submissions)) {
+        return STATUS_SUCCESS;
+    }
     (void)InterlockedIncrement(
         &Adapter->ApplicationCompletionDrainEntryCount);
     if (InterlockedCompareExchange(

@@ -1,4 +1,4 @@
-# GPU handoff - AppleAgxWddm, as of 0.1.810.0 (2026-08-23)
+# GPU handoff - AppleAgxWddm, as of 0.1.811.0 (2026-08-23)
 
 Target: J414s (M2 Pro MacBook Pro), profile `internal-storage`, driver
 `AppleAgxWddm` on `ACPI\NTAS0024`. Unified GPU + display miniport, WDDM 2.1.
@@ -7,7 +7,46 @@ Everything below is measured on hardware unless it says otherwise. Tick values
 are the ARM generic timer at **24 MHz**, so 1 tick = 41.67 ns. Every number in
 this file has been converted for you.
 
-### Current operator state: submit regression repaired; empty-ledger TDR remains
+### Current operator state: false DPC wakes removed; firmware doorbell storm remains
+
+0.1.811.0 is the sole ranked `oem348.inf`. It captures the scheduler request
+generation before checking the raw AGX mailbox ring, queues the mailbox worker
+only when that ring has demand, and returns from an empty application drain
+before acquiring its owner gate. Producer ordering is payload, ring-tail
+publication, then scheduler generation, so a raw message is either visible in
+the current pass or advances a later generation that forces a bounded rerun.
+Display and cursor DPCs no longer manufacture unrelated mailbox callbacks.
+
+The hardware result is negative. Cursor hover feedback worked after desktop
+entry, proving the native cursor plane and Windows input/hit-testing remained
+coherent, then composition froze again. All 453 cursor transactions and all
+623 A407/A408/D589 transactions retired exactly with zero DCP errors. The same
+empty-ledger TDR followed 178 completed submissions and three fully retired
+preempts. Recovery failed at stage 21 with `STATUS_DEVICE_HARDWARE_ERROR` and
+poisoned the firmware.
+
+The fix removed one false source but exposed that the dominant interrupt load
+is real AGX firmware doorbells. Before TDR, 178 submits produced 9,687
+scheduler-DPC generations, 14,123 application-doorbell drains, and 35,011
+message-zero ISR receipts. Submit cost remained fast at 1.622 ms total,
+0.903 ms final sync, and 0.736 ms direct read publication; candidate traffic
+was 21.17 MiB per submit. The stability problem is not submit latency or DCP.
+
+Asahi handles each exact firmware RX doorbell by draining FWLog, KTrace, Stats,
+then Event. Aurora publishes all of those channel rings in initdata but only
+advances Event. The unread auxiliary ring pointers can therefore cause
+firmware to ring continuously. Add exact per-ring pointer/advance telemetry,
+then consume the six FWLog subrings, KTrace, and Stats with Asahi's validation
+and ordering before Event. Keep the 0.1.811 demand gate; do not restore
+unconditional mailbox work.
+
+The KMD SHA-256 is
+`CA9BBC8AFD183CD73C23A6FE915914328CFFC4D64BC5E06C88D5944D58EBE5F2`;
+the packaged Honeykrisp SHA-256 is
+`4970212ADD67C245CB8C75F96CD907F3DF4C5C9BAAD653B1C6B2B2B0BEDD9B5E`.
+Evidence is under `build/gputriage/dpc-demand-811/`.
+
+### 0.1.810: submit regression repaired; empty-ledger TDR remains
 
 0.1.810.0 is the sole ranked `oem350.inf`. It restores the two previously
 hardware-proven Honeykrisp optimizations that were accidentally absent from

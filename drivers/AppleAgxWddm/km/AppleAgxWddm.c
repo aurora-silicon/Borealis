@@ -11,6 +11,7 @@
  */
 
 #include "AppleAgxWddm.h"
+#include "agxw_scheduler_notification.h"
 #include "agxw_tdr_policy.h"
 
 #define AGXW_MAILBOX_RING_TAG 'RMWA'
@@ -2621,29 +2622,42 @@ static VOID AgxwDpcRoutine(const PVOID MiniportDeviceContext)
          * outer Start and Stop windows where the GPU work is gated. */
         if (adapter->DisplayStarted)
             AppleDisplayLibraryDpcRoutine(&adapter->Display);
-        /* Stopping closes new submissions, not the RTKit receive path. Keep
-         * draining raw and retained application messages until MailboxClose
-         * publishes the explicit CLOSED boundary. This is also the wake path
-         * for a retry whose shared completion timer Stop just canceled. */
-        AgxwMailboxQueueWorker(adapter);
-        if (!stopping) {
-            if (adapter->DisplayStarted) {
-                /* Queue newly published flips and exact completions without
-                 * promoting panel-off deferred slots.  Only successful child
-                 * D0 is authoritative permission to retry those presents. */
-                AgxwQueueDisplayFlipWorker(adapter);
-            }
+        if (!stopping && adapter->DisplayStarted) {
+            /* Queue newly published flips and exact completions without
+             * promoting panel-off deferred slots.  Only successful child D0
+             * is authoritative permission to retry those presents. */
+            AgxwQueueDisplayFlipWorker(adapter);
+        }
+        if (notify_available) {
+            /* Coalesce notifications produced by the display child, then
+             * snapshot before inspecting the raw mailbox ring.  Mailbox ISR
+             * publication orders payload -> tail -> request generation, so
+             * work missed by this pass must advance a later generation and
+             * force the bounded rerun below. */
+            KeMemoryBarrier();
+            request_generation = InterlockedCompareExchange(
+                &adapter->SchedulerDpcRequestGeneration, 0, 0);
+            KeMemoryBarrier();
+        }
+        /* Display, cursor and scheduler terminals share this outer DPC, but
+         * none of them imply an AGX mailbox message.  Queue the PASSIVE
+         * mailbox owner only for a published raw entry.  Retained application
+         * retries have their completion-progress/poll owners, and Stop pumps
+         * them explicitly before closing the mailbox. */
+        if (adapter->MailboxRing != NULL &&
+            agxw_scheduler_dpc_mailbox_has_demand(
+                (uint32_t)InterlockedCompareExchange(
+                    &adapter->MailboxRingHead, 0, 0),
+                (uint32_t)InterlockedCompareExchange(
+                    &adapter->MailboxRingTail, 0, 0))) {
+            AgxwMailboxQueueWorker(adapter);
         }
         if (!notify_available)
             break;
         {
-            /* Snapshot after every local retry producer.  A terminal those
-             * routines just published is therefore covered by this one
-             * canonical NotifyDpc rather than deterministically forcing a
-             * redundant pass. */
-            KeMemoryBarrier();
-            request_generation = InterlockedCompareExchange(
-                &adapter->SchedulerDpcRequestGeneration, 0, 0);
+            /* Acknowledge exactly the generation captured before service.
+             * Any producer that arrived during this pass advances the live
+             * generation and is consumed by the bounded rerun. */
             adapter->DxgkInterface.DxgkCbNotifyDpc(
                 adapter->DxgkInterface.DeviceHandle);
             (void)InterlockedIncrement(&adapter->SchedulerDpcNotifyCount);

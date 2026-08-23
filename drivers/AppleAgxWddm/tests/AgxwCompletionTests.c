@@ -1291,6 +1291,27 @@ static void test_preempt_terminal_waits_for_exact_dpc_generation(void)
           "only nonpaging GPU resubmissions execute their DMA again");
 }
 
+static void test_dpc_mailbox_and_completion_demand(void)
+{
+    check(!agxw_scheduler_dpc_mailbox_has_demand(7u, 7u) &&
+              agxw_scheduler_dpc_mailbox_has_demand(7u, 8u) &&
+              agxw_scheduler_dpc_mailbox_has_demand(255u, 0u),
+          "shared DPC queues mailbox work only for a published raw entry");
+    check(!agxw_completion_drain_has_demand(3u, 3u, 0u) &&
+              agxw_completion_drain_has_demand(3u, 4u, 0u) &&
+              agxw_completion_drain_has_demand(3u, 3u, 1u),
+          "completion drain runs only for an application entry or accepted work");
+
+    /* Producer order is payload -> tail -> generation.  If the pass captured
+     * the old generation and missed the later tail, the later generation is
+     * necessarily residual.  If it captured the new generation, the tail was
+     * already visible and the current pass services it. */
+    check(agxw_scheduler_dpc_mailbox_has_demand(9u, 10u) &&
+              !agxw_scheduler_dpc_generation_reached(40u, 41u) &&
+              agxw_scheduler_dpc_generation_reached(41u, 41u),
+          "mailbox publication is current demand or a later DPC generation");
+}
+
 int main(void)
 {
     test_success_retry_and_exact_retirement();
@@ -1308,6 +1329,7 @@ int main(void)
     test_scheduler_timer_retries_dpc_and_queues_worker();
     test_preempt_admission_epochs_define_exact_boundaries();
     test_preempt_terminal_waits_for_exact_dpc_generation();
+    test_dpc_mailbox_and_completion_demand();
     printf("AgxwCompletionTests: PASS (%u checks)\n", checks);
     return 0;
 }

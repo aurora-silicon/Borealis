@@ -2631,3 +2631,51 @@ inside the A407 completion and no longer passes the phase counter.
   DXVK DXGI
   `DA7206EB4A0155A6A9637934AB71DE8993D92C975E9363D52985DEF17D404D1C`.
   Evidence is under `build/gputriage/cumulative-hk-810/`.
+
+## 0.1.811 -- demand-gate shared DPC; real firmware doorbell storm remains
+
+- Date: 2026-08-23.
+- Target: J414s, diagnostics level 2, ABI v127/12472. The package was installed
+  as the sole ranked `oem348.inf`, followed by a one-shot shutdown that
+  completed in one second, a physical VDM reset, and a cold
+  `internal-storage --gpu-initdata` boot. The gate stopped at the first panel
+  freeze within two minutes of desktop entry.
+- The shared outer WDDM DPC now services display/flip producers, snapshots the
+  scheduler request generation, then queues the AGX mailbox worker only if its
+  raw ring is nonempty. Because the ISR publishes payload and tail before it
+  advances that generation, work is either visible to this pass or forces the
+  next. Empty application drains with zero accepted submissions return before
+  the owner CAS. The full normal/sanitized host suite and ARM64 `/W4 /WX`,
+  code-generation, queue/TDR/linked-stack, package, catalog, and signature
+  gates passed.
+- Stability result: negative. Cursor hover feedback initially worked, then
+  composition froze again. All 453 cursor-origin transactions completed;
+  DCP A407/A408/D589 were exactly 623/623/623 with no push, reply, length,
+  token, overlap, or event-queue failures. This rules out cursor-plane
+  corruption and preserves the hardware cursor path.
+- The same empty-ledger TDR recurred after all 178 accepted submissions and
+  all three preempts retired. Outstanding/notifying fences were zero, no GPU
+  fault was reported, and scheduler generations matched 9687/9687. Recovery
+  again failed at stage 21 with `0xc0000483`, firmware-down reached five, and
+  the mailbox was poisoned.
+- The demand gate removed a false producer but did not remove the dominant
+  load: 178 submits produced 9,687 scheduler-DPC generations, 14,123
+  application-doorbell drains, and 35,011 message-zero ISR receipts. Aurora
+  publishes Event, six FWLog, KTrace, and Stats rings but drains only Event;
+  Asahi drains FWLog/KTrace/Stats/Event for every firmware doorbell. Instrument
+  and then advance those exact auxiliary rings in Asahi order.
+- Performance stayed near 0.1.810: 1.622 ms total SubmitCommand,
+  0.903 ms final synchronization, 0.736 ms direct read publication, and
+  21.17 MiB candidates per submit. The remaining submission cost is being
+  developed independently from this stability fix.
+- Package SHA-256: KMD
+  `CA9BBC8AFD183CD73C23A6FE915914328CFFC4D64BC5E06C88D5944D58EBE5F2`;
+  Honeykrisp
+  `4970212ADD67C245CB8C75F96CD907F3DF4C5C9BAAD653B1C6B2B0BEDD9B5E`;
+  Triton
+  `763541395297ECBB54D6C92D53348688F87B62C393A75331AECA13E4226B3906`;
+  DXVK D3D11
+  `AFE1D5F879EAC3710927EDEBD92DD0CD8294898752E0B688AA7FC6FA417915C7`;
+  DXVK DXGI
+  `CDBB4B9CE1E44C57837EE28F7B976315BBCC1C562E196E8F9AA712D5ABD5A3B3`.
+  Evidence is under `build/gputriage/dpc-demand-811/`.

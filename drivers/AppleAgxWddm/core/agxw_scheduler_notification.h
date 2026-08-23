@@ -99,6 +99,29 @@ static inline bool agxw_scheduler_dpc_generation_reached(
     return (int32_t)(acknowledged - target) >= 0;
 }
 
+/* The raw mailbox producer publishes its ring tail before it increments the
+ * scheduler-DPC generation.  A DPC which snapshots that generation first may
+ * therefore service the mailbox only on actual ring demand: a producer is
+ * either visible in the current pass or necessarily creates a later
+ * generation which forces another pass. */
+static inline bool agxw_scheduler_dpc_mailbox_has_demand(
+    uint32_t raw_head, uint32_t raw_tail)
+{
+    return raw_head != raw_tail;
+}
+
+/* An application-doorbell or an accepted hardware submission is the complete
+ * demand set for the application completion drain.  Raw mailbox messages are
+ * converted to application entries by the mailbox worker before it calls the
+ * drain, and a newly accepted submission owns its independent poll wake. */
+static inline bool agxw_completion_drain_has_demand(
+    uint32_t application_head, uint32_t application_tail,
+    uint32_t accepted_submissions)
+{
+    return application_head != application_tail ||
+           accepted_submissions != 0u;
+}
+
 enum agxw_preempt_transaction_state {
     AGXW_PREEMPT_TRANSACTION_DRAINING = 0,
     AGXW_PREEMPT_TRANSACTION_NEEDS_DPC = 1,
