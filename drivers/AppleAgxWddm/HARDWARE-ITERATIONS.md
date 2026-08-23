@@ -2527,7 +2527,7 @@ stack buffer is freed before the ACK lands.
 inside the A407 completion and no longer passes the phase counter.
 `completions=97 completed=97` is the proof it runs.
 
-## 0.1.809 -- native 120 Hz succeeds; lost preempt notification wedges AGX
+## 0.1.809 -- native 120 Hz and cursor succeed; empty-ledger TDR wedges AGX
 
 - Date: 2026-08-23.
 - Target: J414s, diagnostics level 2, ABI v127/12472. The signed package was
@@ -2550,15 +2550,25 @@ inside the A407 completion and no longer passes the phase counter.
   0xa4 after completed generation 0xa3. Firmware completion progress matched
   on every pipe, there was no GPU fault, and the TDR fence census found zero
   outstanding scheduler fences.
-- The failure is the preemption-notification path. Dxgkrnl issued four preempt
-  commands. Deferred acknowledgement succeeded four times, but the completion
-  tail recorded only three events and three publications with one notification
-  still pending (`PREEMPT_TAIL ... pending=1`). TDR then physically stopped the
-  ASC. In-place recovery never observed firmware halt after 100000 polls; the
-  retained full restart reached stage 21 (`ASC_RESTART_FIRMWARE`) and failed
-  `STATUS_DEVICE_HARDWARE_ERROR`. The adapter was intentionally wedged instead
-  of bugchecking Windows: `FIRMWARE_DOWN count=5`, `mailbox_poisoned=1`, and
-  ISR gate mask `0xd4`.
+- The preemption path is explicitly ruled out by the full record. Dxgkrnl
+  issued four commands and `PreemptDeferredSuccesses=4`; that counter advances
+  only after the exact fence/epoch FIFO head is synchronized, its target DPC
+  generation is acknowledged, and the head is popped. FIFO depth was zero,
+  the transaction was reopened, and scheduler DPC generations matched
+  9050/9050. The three tail publications plus one scheduler-worker publication
+  account for all four. `PREEMPT_TAIL pending=1` is a last-value boolean sampled
+  immediately after the third publication while its DPC was expected, not a
+  residual FIFO count.
+- The exact TDR trigger is not yet proven. At ResetFromTimeout entry the KMD
+  ledger was empty: zero outstanding or notifying fences, all 171 accepted
+  hardware submissions completed, all four preempts retired, no reported GPU
+  fault, and no residual scheduler DPC generation. The final display flip
+  returned `STATUS_DEVICE_BUSY` only after recovery closed the adapter. TDR
+  physically stopped the ASC; in-place recovery never observed firmware halt
+  after 100000 polls, and the retained full restart reached stage 21
+  (`ASC_RESTART_FIRMWARE`) before failing `STATUS_DEVICE_HARDWARE_ERROR`. The
+  adapter was intentionally wedged instead of bugchecking Windows:
+  `FIRMWARE_DOWN count=5`, `mailbox_poisoned=1`, ISR gate mask `0xd4`.
 - The submit work before the wedge still establishes the remaining performance
   target. Across 171 submits the driver spent 6.644 ms/submit total, including
   5.394 ms/submit in final synchronization and 4.265 ms/submit in read-cache
@@ -2566,7 +2576,8 @@ inside the A407 completion and no longer passes the phase counter.
   136.94 MiB/submit), of which 91,369 pages were duplicates. The new
   Honeykrisp dirty/conservative BO workset is built and active, but KMD cache
   publication remains the dominant cost.
-- Result: negative. Native 120 Hz and the mode transaction are proven, but the
-  iteration is not stable because a lost preemption acknowledgement wedges the
-  GPU. Fix the notification handoff first, then resume the submission-only
-  cache-ownership and idle-efficiency work.
+- Result: negative. Native 120 Hz, the mode transaction, and hardware cursor
+  are proven, but the iteration is not stable because dxgkrnl enters TDR after
+  the driver's visible work ledgers have already drained. Capture the missing
+  scheduler packet/progress identity at the reset boundary, then resume the
+  submission-only cache-ownership and idle-efficiency work.
