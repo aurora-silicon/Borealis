@@ -2937,6 +2937,28 @@ inside the A407 completion and no longer passes the phase counter.
   not persist a new bugcheck for this occurrence. The hardware-cursor path is
   therefore still rejected as stable even though the 0.1.816 submit path and
   its bounded rendering gate passed.
+- Exact reproduction after the premature-reset occurrence: negative, with the
+  terminal state preserved before reset. At the visible freeze, all 6,820
+  SubmitCommand entries had succeeded, completion fence 6,821 had been
+  reported, and the TDR fence census contained zero outstanding or notifying
+  slots. DCP transport was also exact: 16,272 A407 sends, A408 replies, and
+  D589 doorbells, with zero overlap, context/token overwrite, or dropped
+  completion. Cursor traffic nevertheless issued 11,327 full atomic DCP swaps
+  against 4,940 primary swaps. Dxgkrnl invoked ResetFromTimeout only
+  21,294,363 ticks at 24 MHz (0.887 s) after the last valid GPU completion.
+  Recovery then exhausted 100,000 polls at stage 21 because the requested
+  queue boundary did not exist (`STATUS_NOT_FOUND`), returned
+  `STATUS_DEVICE_HARDWARE_ERROR`, poisoned firmware/completion state, and
+  disabled vblank. The preserved CPU-3 context stopped in
+  `KeBugCheck2 -> xHalHaltSystem`; its saved bugcheck code was `0xC8`
+  (`IRQL_UNEXPECTED_VALUE`). This rules out a stuck AGX submission or a lost
+  DCP reply for this occurrence. The remaining cursor-load failure is a false
+  scheduler timeout/progress-accounting problem followed by a recovery path
+  that incorrectly treats an already-idle queue with no boundary as fatal.
+- Preserved exact evidence:
+  `build/gputriage/816-steam-cursor-lag-20260823-064908.txt`,
+  `build/gputriage/816-cursor-hang-live-20260823-065124.txt`, and
+  `build/gputriage/hv-state-816-cursor-hang-paused-20260823-065301.txt`.
 - Package SHA-256: KMD
   `8D75D49557EBFFD81B8677BC443AA38BFC346B94561D02F06D5E2B992E0C167B`;
   INF
