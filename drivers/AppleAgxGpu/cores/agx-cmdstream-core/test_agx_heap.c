@@ -62,6 +62,60 @@ static void test_growth_alignment_and_reuse(void)
           "active byte/count accounting excludes aborted object");
 }
 
+static void test_reserve_scan_census(void)
+{
+    struct ntasi_agx_heap heap;
+    struct ntasi_agx_heap_config config = standard_config(false);
+    struct ntasi_agx_heap_allocation first;
+    struct ntasi_agx_heap_allocation second;
+
+    check(ntasi_agx_heap_init(&heap, &config) == NTASI_AGX_HEAP_OK,
+          "initialize heap scan census");
+    check(!heap.reserve_census && heap.reserve_calls == 0 &&
+              heap.reserve_node_scans == 0 && heap.reserve_gap_scans == 0 &&
+              heap.reserve_free_slot_scans == 0,
+          "heap scan census defaults to disabled and empty");
+    check(ntasi_agx_heap_reserve(&heap, 0x80, 0, &first) ==
+              NTASI_AGX_HEAP_OK && heap.reserve_calls == 0 &&
+              heap.reserve_node_scans == 0 && heap.reserve_gap_scans == 0 &&
+              heap.reserve_free_slot_scans == 0,
+          "disabled heap scan census does not mutate telemetry");
+    check(ntasi_agx_heap_init(&heap, &config) == NTASI_AGX_HEAP_OK,
+          "reset heap before enabling scan census");
+    heap.reserve_census = true;
+    check(ntasi_agx_heap_reserve(&heap, 0x80, 0, &first) ==
+              NTASI_AGX_HEAP_OK,
+          "first scan-census reservation grows an empty heap");
+    check(heap.reserve_calls == 1 &&
+              heap.reserve_free_slot_scans == 1 &&
+              heap.reserve_gap_scans == 0 &&
+              heap.reserve_node_scans == 0,
+          "empty heap records one free-slot probe and no gap walk");
+    check(ntasi_agx_heap_reserve(&heap, 0x80, 0, &second) ==
+              NTASI_AGX_HEAP_OK,
+          "second scan-census reservation reuses the mapped block");
+    check(heap.reserve_calls == 2 &&
+              heap.reserve_free_slot_scans == 3 &&
+              heap.reserve_gap_scans == 2 &&
+              heap.reserve_node_scans ==
+                  2u * NTASI_AGX_HEAP_MAX_NODES,
+          "occupied prefix reports exact free-slot, gap and node scans");
+
+    config.cpu_mapped = false;
+    check(ntasi_agx_heap_init(&heap, &config) == NTASI_AGX_HEAP_OK,
+          "initialize contiguous GPU heap scan census");
+    heap.reserve_census = true;
+    check(ntasi_agx_heap_reserve(&heap, 0x80, 0, &first) ==
+              NTASI_AGX_HEAP_OK &&
+              ntasi_agx_heap_reserve(&heap, 0x80, 0, &second) ==
+              NTASI_AGX_HEAP_OK && heap.reserve_calls == 2 &&
+              heap.reserve_free_slot_scans == 3 &&
+              heap.reserve_gap_scans == 3 &&
+              heap.reserve_node_scans ==
+                  3u * NTASI_AGX_HEAP_MAX_NODES,
+          "contiguous GPU heap reports exact whole-range scans");
+}
+
 static void test_atomic_publish_and_abort(void)
 {
     struct ntasi_agx_heap heap;
@@ -299,6 +353,7 @@ static void test_argument_guards(void)
 int main(void)
 {
     test_growth_alignment_and_reuse();
+    test_reserve_scan_census();
     test_atomic_publish_and_abort();
     test_quarantine_and_collection();
     test_block_boundaries();

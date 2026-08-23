@@ -107,10 +107,14 @@ static bool node_occupies(const struct ntasi_agx_heap_node *node,
 
 static bool find_best_gap(const struct ntasi_agx_heap *heap, uint64_t size,
                           uint64_t alignment, uint64_t *dva_out,
-                          uint16_t *block_out)
+                          uint16_t *block_out, uint64_t *node_scans_out,
+                          uint64_t *gap_scans_out)
 {
     uint64_t best_waste = UINT64_MAX;
     uint64_t best_dva = 0;
+    uint64_t node_scans = 0;
+    uint64_t gap_scans = 0;
+    bool census = node_scans_out != NULL && gap_scans_out != NULL;
     uint16_t best_block = 0;
     uint32_t b;
 
@@ -125,6 +129,11 @@ static bool find_best_gap(const struct ntasi_agx_heap *heap, uint64_t size,
             uint64_t candidate_end;
             uint32_t i;
 
+            if (census) {
+                gap_scans++;
+                node_scans += NTASI_AGX_HEAP_MAX_NODES;
+            }
+
             for (i = 0; i < NTASI_AGX_HEAP_MAX_NODES; i++) {
                 const struct ntasi_agx_heap_node *node = &heap->nodes[i];
 
@@ -138,7 +147,7 @@ static bool find_best_gap(const struct ntasi_agx_heap *heap, uint64_t size,
 
             if (!align_up(cursor, alignment, &candidate) ||
                 !add_u64(candidate, size, &candidate_end))
-                return false;
+                goto fail;
             if (candidate_end <= next_start) {
                 uint64_t waste = next_start - candidate_end;
                 if (waste < best_waste) {
@@ -154,10 +163,21 @@ static bool find_best_gap(const struct ntasi_agx_heap *heap, uint64_t size,
     }
 
     if (best_waste == UINT64_MAX)
-        return false;
+        goto fail;
     *dva_out = best_dva;
     *block_out = best_block;
+    if (census) {
+        *node_scans_out = node_scans;
+        *gap_scans_out = gap_scans;
+    }
     return true;
+
+fail:
+    if (census) {
+        *node_scans_out = node_scans;
+        *gap_scans_out = gap_scans;
+    }
+    return false;
 }
 
 /* GPU-only Asahi heaps are one contiguous GPU VA range: backing-object
@@ -165,11 +185,16 @@ static bool find_best_gap(const struct ntasi_agx_heap *heap, uint64_t size,
  * CPU-mapped heaps instead use find_best_gap(), whose per-block search models
  * the guard nodes needed because their CPU VAs are not contiguous. */
 static bool find_best_gpu_gap(const struct ntasi_agx_heap *heap, uint64_t size,
-                              uint64_t alignment, uint64_t *dva_out)
+                              uint64_t alignment, uint64_t *dva_out,
+                              uint64_t *node_scans_out,
+                              uint64_t *gap_scans_out)
 {
     uint64_t cursor = heap->config.base;
     uint64_t best_waste = UINT64_MAX;
     uint64_t best_dva = 0;
+    uint64_t node_scans = 0;
+    uint64_t gap_scans = 0;
+    bool census = node_scans_out != NULL && gap_scans_out != NULL;
 
     for (;;) {
         uint64_t next_start = heap->config.end;
@@ -177,6 +202,11 @@ static bool find_best_gpu_gap(const struct ntasi_agx_heap *heap, uint64_t size,
         uint64_t candidate;
         uint64_t candidate_end;
         uint32_t i;
+
+        if (census) {
+            gap_scans++;
+            node_scans += NTASI_AGX_HEAP_MAX_NODES;
+        }
 
         for (i = 0; i < NTASI_AGX_HEAP_MAX_NODES; i++) {
             const struct ntasi_agx_heap_node *node = &heap->nodes[i];
@@ -190,7 +220,7 @@ static bool find_best_gpu_gap(const struct ntasi_agx_heap *heap, uint64_t size,
         }
         if (!align_up(cursor, alignment, &candidate) ||
             !add_u64(candidate, size, &candidate_end))
-            return false;
+            goto fail;
         if (candidate_end <= next_start) {
             uint64_t waste = next_start - candidate_end;
 
@@ -205,9 +235,20 @@ static bool find_best_gpu_gap(const struct ntasi_agx_heap *heap, uint64_t size,
     }
 
     if (best_waste == UINT64_MAX)
-        return false;
+        goto fail;
     *dva_out = best_dva;
+    if (census) {
+        *node_scans_out = node_scans;
+        *gap_scans_out = gap_scans;
+    }
     return true;
+
+fail:
+    if (census) {
+        *node_scans_out = node_scans;
+        *gap_scans_out = gap_scans;
+    }
+    return false;
 }
 
 static uint16_t block_for_dva(const struct ntasi_agx_heap *heap, uint64_t dva)
@@ -232,12 +273,16 @@ int ntasi_agx_heap_reserve(struct ntasi_agx_heap *heap, uint64_t size,
     uint64_t use_alignment;
     uint64_t reserved_size;
     uint64_t dva;
+    uint64_t node_scans = 0;
+    uint64_t gap_scans = 0;
     uint16_t block;
     uint32_t slot;
     bool needs_growth;
 
     if (heap == NULL || out == NULL || size == 0)
         return NTASI_AGX_HEAP_ERR_ARGUMENT;
+    if (heap->reserve_census)
+        heap->reserve_calls++;
     if (heap->next_reservation_sequence == UINT64_MAX)
         return NTASI_AGX_HEAP_ERR_CAPACITY;
     use_alignment = alignment == 0 ? heap->config.min_alignment : alignment;
@@ -252,25 +297,38 @@ int ntasi_agx_heap_reserve(struct ntasi_agx_heap *heap, uint64_t size,
         if (heap->nodes[slot].state == NTASI_AGX_HEAP_NODE_FREE)
             break;
     }
+    if (heap->reserve_census) {
+        heap->reserve_free_slot_scans +=
+            slot == NTASI_AGX_HEAP_MAX_NODES ? slot : slot + 1u;
+    }
     if (slot == NTASI_AGX_HEAP_MAX_NODES)
         return NTASI_AGX_HEAP_ERR_CAPACITY;
 
     if (!heap->config.cpu_mapped) {
         uint64_t allocation_end;
 
-        if (!find_best_gpu_gap(heap, reserved_size, use_alignment, &dva) ||
+        if (!find_best_gpu_gap(
+                heap, reserved_size, use_alignment, &dva,
+                heap->reserve_census ? &node_scans : NULL,
+                heap->reserve_census ? &gap_scans : NULL) ||
             !add_u64(dva, reserved_size, &allocation_end))
-            return NTASI_AGX_HEAP_ERR_CAPACITY;
+            goto reserve_capacity;
         block = block_for_dva(heap, dva);
         needs_growth = allocation_end > heap->top;
-    } else if (!find_best_gap(heap, reserved_size, use_alignment, &dva,
-                              &block)) {
+    } else if (!find_best_gap(
+                   heap, reserved_size, use_alignment, &dva, &block,
+                   heap->reserve_census ? &node_scans : NULL,
+                   heap->reserve_census ? &gap_scans : NULL)) {
         if (!align_up(heap->top, use_alignment, &dva))
-            return NTASI_AGX_HEAP_ERR_CAPACITY;
+            goto reserve_capacity;
         block = (uint16_t)heap->block_count;
         needs_growth = true;
     } else {
         needs_growth = false;
+    }
+    if (heap->reserve_census) {
+        heap->reserve_node_scans += node_scans;
+        heap->reserve_gap_scans += gap_scans;
     }
 
     if (needs_growth) {
@@ -327,6 +385,13 @@ int ntasi_agx_heap_reserve(struct ntasi_agx_heap *heap, uint64_t size,
     allocation.block = block;
     *out = allocation;
     return NTASI_AGX_HEAP_OK;
+
+reserve_capacity:
+    if (heap->reserve_census) {
+        heap->reserve_node_scans += node_scans;
+        heap->reserve_gap_scans += gap_scans;
+    }
+    return NTASI_AGX_HEAP_ERR_CAPACITY;
 }
 
 int ntasi_agx_heap_checkpoint(

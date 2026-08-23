@@ -159,6 +159,7 @@ _Static_assert(APPLE_DISPLAY_EMBEDDED_DDI_INTERFACE_VERSION ==
  * note in AppleAgxWddmMemory.c): the batch mapping still cannot outlive the
  * copy that took it, so no cached pointer can survive a rebind. */
 #define AGXW_SOURCE_ALIAS_BATCH_PAGES 512u
+#define AGXW_FINAL_SYNC_SEEN_CAPACITY 32768u
 
 /* v92 scanout-candidate census threshold: a SHAREABLE CreateAllocation of at
  * least this many bytes is counted as a full-screen-class DWM composition
@@ -3334,6 +3335,34 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG PreemptTransactionReopenCount;
     volatile LONG PreemptTransactionInvariantFailures;
 
+    /* Append-only v125 submit cost attribution.  Keep the scratch table and
+     * counters at the true tail so crash-decoder offsets remain stable. */
+    volatile LONG64 SubmitBackingStageCalls[
+        AGXW_SUBMIT_BACKING_PERF_STAGE_COUNT];
+    volatile LONG64 SubmitBackingStageTicks[
+        AGXW_SUBMIT_BACKING_PERF_STAGE_COUNT];
+    volatile LONG64 HeapReserveCalls;
+    volatile LONG64 HeapReserveNodeScans;
+    volatile LONG64 HeapReserveGapScans;
+    volatile LONG64 HeapReserveFreeSlotScans;
+    volatile LONG64 HeapFirmwareFlushCalls;
+    volatile LONG64 HeapFirmwareFlushCompletions;
+    volatile LONG64 HeapFirmwareFlushTicks;
+    volatile LONG64 HeapFirmwareFlushPolls;
+    volatile LONG64 HeapFirmwareFlushObjects;
+    volatile LONG64 HeapFirmwareFlushBytes;
+    volatile LONG64 FinalSyncDirectCandidatePages;
+    volatile LONG64 FinalSyncDirectUniquePages;
+    volatile LONG64 FinalSyncDirectDuplicatePages;
+    volatile LONG64 FinalSyncDirectOverflowPages;
+    volatile LONG64 FinalSyncSourceCalls[
+        AGXW_FINAL_SYNC_PERF_SOURCE_COUNT];
+    volatile LONG64 FinalSyncSourceTicks[
+        AGXW_FINAL_SYNC_PERF_SOURCE_COUNT];
+    struct agxw_direct_page_seen_entry *SubmitDirectFlushSeenTable;
+    ULONG SubmitDirectFlushSeenCapacity;
+    ULONG SubmitDirectFlushSeenEpoch;
+
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Take the firmware down and record where. Use INSTEAD OF assigning
@@ -3406,6 +3435,48 @@ static __forceinline VOID AgxwPerfRecordQpcInterval(
     }
     (VOID)InterlockedIncrement64(Calls);
     (VOID)InterlockedExchangeAdd64(Ticks, (LONG64)elapsed);
+}
+
+static __forceinline LARGE_INTEGER AgxwPerfCounterStart(
+    _In_opt_ const AGXW_ADAPTER *Adapter)
+{
+    LARGE_INTEGER start;
+
+    start.QuadPart = AgxwDiagnosticsCountersEnabled(Adapter) ?
+        KeQueryPerformanceCounter(NULL).QuadPart : -1;
+    return start;
+}
+
+static __forceinline VOID AgxwSubmitBackingPerfStop(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    enum agxw_submit_backing_perf_stage Stage,
+    LARGE_INTEGER Start)
+{
+    LARGE_INTEGER end;
+
+    if (Adapter == NULL || Start.QuadPart < 0 ||
+        (uint32_t)Stage >= AGXW_SUBMIT_BACKING_PERF_STAGE_COUNT)
+        return;
+    end = KeQueryPerformanceCounter(NULL);
+    AgxwPerfRecordQpcInterval(
+        &Adapter->SubmitBackingStageCalls[(uint32_t)Stage],
+        &Adapter->SubmitBackingStageTicks[(uint32_t)Stage], Start, end);
+}
+
+static __forceinline VOID AgxwFinalSyncPerfStop(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    enum agxw_final_sync_perf_source Source,
+    LARGE_INTEGER Start)
+{
+    LARGE_INTEGER end;
+
+    if (Adapter == NULL || Start.QuadPart < 0 ||
+        (uint32_t)Source >= AGXW_FINAL_SYNC_PERF_SOURCE_COUNT)
+        return;
+    end = KeQueryPerformanceCounter(NULL);
+    AgxwPerfRecordQpcInterval(
+        &Adapter->FinalSyncSourceCalls[(uint32_t)Source],
+        &Adapter->FinalSyncSourceTicks[(uint32_t)Source], Start, end);
 }
 
 static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
@@ -3495,8 +3566,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x58f68 for the v123 materializer attribution;
  * -> 0x58fb0 for the v124 VM coherency attribution;
  * -> 0x59410 for the append-only preemption admission epoch FIFO,
- *    held-submit list, transaction state and counters. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x59410u,
+ *    held-submit list, transaction state and counters;
+ * -> 0x59590 for the v125 submit substage counters and direct-page table. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x59590u,
                "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     (FIELD_OFFSET(AGXW_ADAPTER, PreemptAdmissionRundown) & 7u) == 0u,
@@ -3988,8 +4060,15 @@ NTSTATUS AgxwCaptureAllocationShadowSourceForDiagnosticsLocked(
  * directly instead of paying a failed stage first. */
 typedef struct _AGXW_DIRECT_FLUSH_RUN {
     ULONG PageCount;
+    ULONG SeenEpoch;
+    uint64_t CandidatePages;
+    uint64_t UniquePages;
+    uint64_t DuplicatePages;
+    uint64_t OverflowPages;
     BOOLEAN DeviceWritesMemory;
     BOOLEAN Usable;
+    BOOLEAN CensusEnabled;
+    BOOLEAN CensusPublished;
     UCHAR Accounting;
 } AGXW_DIRECT_FLUSH_RUN, *PAGXW_DIRECT_FLUSH_RUN;
 
@@ -4006,6 +4085,9 @@ VOID AgxwDirectFlushRunBeginAccounted(
     _In_opt_ PAGXW_ADAPTER Adapter, _Out_ PAGXW_DIRECT_FLUSH_RUN Run,
     _In_ BOOLEAN DeviceWritesMemory,
     _In_ AGXW_DIRECT_FLUSH_ACCOUNTING Accounting);
+VOID AgxwDirectFlushRunNoteCandidate(
+    _Inout_ PAGXW_ADAPTER Adapter, _Inout_ PAGXW_DIRECT_FLUSH_RUN Run,
+    _In_ uint64_t PhysicalAddress);
 _Must_inspect_result_
 NTSTATUS AgxwDirectFlushRunAdd(
     _Inout_ PAGXW_ADAPTER Adapter, _Inout_ PAGXW_DIRECT_FLUSH_RUN Run,

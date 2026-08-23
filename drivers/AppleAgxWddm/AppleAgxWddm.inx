@@ -1966,6 +1966,11 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
+; 0.1.800 adds zero-policy-change timing and census counters for every backing
+; preparation stage, heap reserve scan, firmware-cache flush, and final-sync
+; source. Direct physical pages are counted by candidate, unique, duplicate,
+; and overflow status so the next hardware bracket can distinguish redundant
+; KMD publication from UMD whole-BO declarations before either is removed.
 ; 0.1.799 provisions physical shadow pages only when a fragmented VM-private
 ; UAT leaf needs them. Shared, imported and display-capable allocations remain
 ; eager, but their cached leases stay inside the fixed AGBP extent with a
@@ -3363,7 +3368,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/22/2026,0.1.799.0
+DriverVer   = 08/22/2026,0.1.800.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

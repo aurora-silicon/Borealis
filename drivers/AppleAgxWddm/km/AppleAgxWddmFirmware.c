@@ -813,6 +813,10 @@ static int32_t AgxwFirmwareInitializeHeaps(void *Context)
         adapter->HeapSetState = NULL;
         return (int32_t)STATUS_DEVICE_CONFIGURATION_ERROR;
     }
+    if (AgxwDiagnosticsCountersEnabled(adapter)) {
+        for (index = 0u; index < NTASI_AGX_HEAP_CLASS_COUNT; index++)
+            adapter->HeapSetState->heaps[index].reserve_census = true;
+    }
     adapter->HeapSet = adapter->HeapSetState;
     return 0;
 }

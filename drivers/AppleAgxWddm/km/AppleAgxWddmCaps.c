@@ -3266,6 +3266,64 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
             vm_private_clean_fallback_pages,
             VmPrivateCleanFallbackPages);
 #undef AGXW_COPY_ATTRIBUTION_U64
+        {
+            uint32_t index;
+
+            for (index = 0u;
+                 index < AGXW_SUBMIT_BACKING_PERF_STAGE_COUNT; index++) {
+                diagnostics.submit_backing_stage_calls[index] =
+                    (uint64_t)InterlockedCompareExchange64(
+                        &Adapter->SubmitBackingStageCalls[index], 0, 0);
+                diagnostics.submit_backing_stage_ticks[index] =
+                    (uint64_t)InterlockedCompareExchange64(
+                        &Adapter->SubmitBackingStageTicks[index], 0, 0);
+            }
+            for (index = 0u;
+                 index < AGXW_FINAL_SYNC_PERF_SOURCE_COUNT; index++) {
+                diagnostics.final_sync_source_calls[index] =
+                    (uint64_t)InterlockedCompareExchange64(
+                        &Adapter->FinalSyncSourceCalls[index], 0, 0);
+                diagnostics.final_sync_source_ticks[index] =
+                    (uint64_t)InterlockedCompareExchange64(
+                        &Adapter->FinalSyncSourceTicks[index], 0, 0);
+            }
+        }
+#define AGXW_COPY_V125_U64(Field, Member)                                \
+        diagnostics.Field = (uint64_t)InterlockedCompareExchange64(      \
+            &Adapter->Member, 0, 0)
+        AGXW_COPY_V125_U64(heap_reserve_calls, HeapReserveCalls);
+        AGXW_COPY_V125_U64(
+            heap_reserve_node_scans, HeapReserveNodeScans);
+        AGXW_COPY_V125_U64(
+            heap_reserve_gap_scans, HeapReserveGapScans);
+        AGXW_COPY_V125_U64(
+            heap_reserve_free_slot_scans, HeapReserveFreeSlotScans);
+        AGXW_COPY_V125_U64(
+            heap_firmware_flush_calls, HeapFirmwareFlushCalls);
+        AGXW_COPY_V125_U64(
+            heap_firmware_flush_completions,
+            HeapFirmwareFlushCompletions);
+        AGXW_COPY_V125_U64(
+            heap_firmware_flush_ticks, HeapFirmwareFlushTicks);
+        AGXW_COPY_V125_U64(
+            heap_firmware_flush_polls, HeapFirmwareFlushPolls);
+        AGXW_COPY_V125_U64(
+            heap_firmware_flush_objects, HeapFirmwareFlushObjects);
+        AGXW_COPY_V125_U64(
+            heap_firmware_flush_bytes, HeapFirmwareFlushBytes);
+        AGXW_COPY_V125_U64(
+            final_sync_direct_candidate_pages,
+            FinalSyncDirectCandidatePages);
+        AGXW_COPY_V125_U64(
+            final_sync_direct_unique_pages,
+            FinalSyncDirectUniquePages);
+        AGXW_COPY_V125_U64(
+            final_sync_direct_duplicate_pages,
+            FinalSyncDirectDuplicatePages);
+        AGXW_COPY_V125_U64(
+            final_sync_direct_overflow_pages,
+            FinalSyncDirectOverflowPages);
+#undef AGXW_COPY_V125_U64
         /* v52: exact AGBP bitmap census and last CreateAllocation failure. */
         AgxwFillMemoryDiagnostics(Adapter, diagnosticsOutput);
         /* v51: adoption counters + the on-demand read of the latched

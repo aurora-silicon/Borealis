@@ -42,10 +42,10 @@ static void test_layout(void)
     check(sizeof(struct agxw_sync) == 16, "agxw_sync is 16 bytes");
     check(sizeof(struct agxw_submit_private) == 24, "submit_private is 24 bytes");
     check(sizeof(struct agxw_escape_header) == 24, "escape_header is 24 bytes");
-    check(sizeof(struct agxw_paging_diagnostics) == 11968,
-          "paging diagnostics v124 is 11968 bytes");
-    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 124,
-          "paging diagnostics version 124");
+    check(sizeof(struct agxw_paging_diagnostics) == 12336,
+          "paging diagnostics v125 is 12336 bytes");
+    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 125,
+          "paging diagnostics version 125");
     check(sizeof(struct agxw_visibility_event) == 24,
           "visibility event is 24 bytes");
     check(offsetof(struct agxw_paging_diagnostics,
@@ -142,6 +142,27 @@ static void test_layout(void)
     check(offsetof(struct agxw_paging_diagnostics,
                    vm_private_clean_fallback_pages) == 11960,
           "VM private clean attribution ends v124 at +11968");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   submit_backing_stage_calls) == 11968,
+          "backing substage calls append v125 at +11968");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   submit_backing_stage_ticks) == 12056,
+          "backing substage ticks begin at +12056");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   heap_reserve_calls) == 12144,
+          "heap reserve census begins at +12144");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   heap_firmware_flush_calls) == 12176,
+          "firmware heap flush census begins at +12176");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   final_sync_direct_candidate_pages) == 12224,
+          "final-sync direct census begins at +12224");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   final_sync_source_calls) == 12256,
+          "final-sync source calls begin at +12256");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   final_sync_source_ticks) == 12296,
+          "final-sync source ticks end v125 at +12336");
     check(AGXW_DISPLAY_DIRECT_V3_DIAGNOSTICS_BYTES == 488u,
           "AppleDisplay DV3D snapshot is 488 bytes");
     /* v108 appended the first-frame publication gate census. */
@@ -1583,6 +1604,46 @@ static void test_perf_attribution(void)
           "performance scope rejects an invalid initial phase");
 }
 
+static void test_direct_page_census(void)
+{
+    struct agxw_direct_page_seen_entry entries[4];
+    uint64_t candidates = 0u;
+    uint64_t unique = 0u;
+    uint64_t duplicates = 0u;
+    uint64_t overflow = 0u;
+
+    memset(entries, 0, sizeof(entries));
+    check(agxw_direct_page_census_add(
+              entries, 4u, 1u, UINT64_C(0x4000),
+              &candidates, &unique, &duplicates, &overflow) == 0,
+          "direct-page census accepts its first unique page");
+    check(agxw_direct_page_census_add(
+              entries, 4u, 1u, UINT64_C(0x4000),
+              &candidates, &unique, &duplicates, &overflow) == 1,
+          "direct-page census identifies an exact duplicate");
+    check(agxw_direct_page_census_add(
+              entries, 4u, 1u, UINT64_C(0x8000),
+              &candidates, &unique, &duplicates, &overflow) == 0 &&
+          agxw_direct_page_census_add(
+              entries, 4u, 1u, UINT64_C(0xc000),
+              &candidates, &unique, &duplicates, &overflow) == 0 &&
+          agxw_direct_page_census_add(
+              entries, 4u, 1u, UINT64_C(0x10000),
+              &candidates, &unique, &duplicates, &overflow) == 0,
+          "direct-page census fills every set slot");
+    check(agxw_direct_page_census_add(
+              entries, 4u, 1u, UINT64_C(0x14000),
+              &candidates, &unique, &duplicates, &overflow) == 0 &&
+              candidates == 6u && unique == 5u && duplicates == 1u &&
+              overflow == 1u,
+          "full direct-page set reports overflow without losing a candidate");
+    check(agxw_direct_page_census_add(
+              entries, 4u, 2u, UINT64_C(0x4000),
+              &candidates, &unique, &duplicates, &overflow) == 0 &&
+              candidates == 7u && unique == 6u,
+          "new census epoch reuses the table without clearing it");
+}
+
 int main(void)
 {
     test_layout();
@@ -1602,6 +1663,7 @@ int main(void)
     test_escape();
     test_page_conversion();
     test_perf_attribution();
+    test_direct_page_census();
 
     printf("agxw-contract: OK (%d checks)\n", g_checks);
     return 0;

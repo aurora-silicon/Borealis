@@ -81,6 +81,11 @@ struct ntasi_agx_heap {
     uint64_t next_reservation_sequence;
     uint64_t next_quarantine_sequence;
     uint64_t lifecycle_epoch;
+    uint64_t reserve_calls;
+    uint64_t reserve_node_scans;
+    uint64_t reserve_gap_scans;
+    uint64_t reserve_free_slot_scans;
+    bool reserve_census;
     uint32_t block_count;
     uint32_t active_count;
     uint32_t quarantine_count;

@@ -5,6 +5,51 @@ on hardware. Each entry identifies the tested artifact, the bounded test, and
 the observed result. A failed experiment remains here when the next version
 supersedes its implementation.
 
+## 0.1.800.0 - attribution accepted; linear heap scan is the largest CPU cost
+
+- Date: 2026-08-22
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole ranked package `oem306.inf`; driver `0.1.800.0` reached
+  the desktop with `CM_PROB_NONE`, DWM and Explorer alive
+- KMD SHA-256:
+  `23CD8E3E07812DD4AD1D0D914B15511D1B24A8A435832EC0D90B6B4CAE54FBB9`
+- Change: observation-only diagnostics v125, 12,336 bytes, attribute every
+  backing stage, heap reservation scan, firmware-cache flush, final-sync
+  source, and direct physical page candidate/unique/duplicate/overflow count.
+  Allocation, synchronization, scheduler, and display policy are unchanged.
+- Verification before deployment: the complete normal and ASan/UBSan suites,
+  427 contract checks, 689 completion checks, strict ARM64 `/O2 /W4 /WX`,
+  code-generation and stack audits, package completeness, catalog coverage,
+  embedded signatures, and signing passed.
+- Baseline result: the diagnostic record matched the source ABI exactly. At
+  desktop settle, 160 submissions recorded zero TDR, fault, poison,
+  firmware-down state, backing failure, create-allocation failure, elastic
+  backing, cached spill, or display mismatch. Fixed backing held 14,902 pages.
+- Heap result: before the existing preemption/TDR failure stopped useful work,
+  the Steam bracket added 18 SubmitCommand calls and 2,746 heap reservations.
+  Those reservations performed 248,208,896 node inspections, 484,783 gap
+  inspections, and 412,144 free-slot inspections: 90,389 node inspections per
+  reservation. Global reserve cost 8.549 ms and VM reserve cost 3.132 ms per
+  SubmitCommand. This measured 11.681 ms makes the linear heap allocator the
+  largest current CPU bottleneck.
+- Final-sync result: 16 successful sync passes declared 140.41 MiB and cost
+  5.652 ms per submit. Derived plan, compute-executable, and render-meta passes
+  cost 0.387, 0.006, and 0.124 ms; direct publish cost 0.166 ms. The physical
+  census recorded 9,495.6 candidate pages, 8,979.6 unique pages, and exactly
+  516 duplicate pages, 8.06 MiB, per submit with zero overflow. UMD whole-BO
+  declarations dominate KMD duplicate publication.
+- Stability result: only nine new presents completed before one TDR attempt
+  failed at ASC restart stage 21 with `0xc0000483`. Completion poison reached
+  one, firmware-down five, mailbox poison one, and two preemption terminals
+  remained queued. No GPU fault report, backing/allocation failure, elastic
+  growth, or cached spill occurred. The version is rejected as a stability
+  milestone but its observation-only counters remain useful.
+- Verdict: keep diagnostics v125. Land the already-validated indexed heap
+  allocator next, then remove Honeykrisp's unconditional image-plane raw maps
+  and make v5 derived sync validation-only as separately attributable changes.
+- Preserved evidence:
+  `build/gputriage/submit-substage-800/{baseline.txt,steam-after.txt,failure-status.txt}`.
+
 ## 0.1.799.0 - private shadow demand paging accepted; Fast-IPI crash remains
 
 - Date: 2026-08-22

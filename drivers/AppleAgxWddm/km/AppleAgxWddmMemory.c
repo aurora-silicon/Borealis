@@ -1879,6 +1879,18 @@ static VOID AgxwSubmitDirectFlushWindowRelease(PAGXW_ADAPTER Adapter)
 {
     AgxwDisplaySeedWindowRelease(Adapter);
     AgxwSubmitScratchRelease(Adapter);
+    if (Adapter != NULL && Adapter->SubmitDirectFlushSeenTable != NULL) {
+        RtlZeroMemory(
+            Adapter->SubmitDirectFlushSeenTable,
+            (SIZE_T)Adapter->SubmitDirectFlushSeenCapacity *
+                sizeof(*Adapter->SubmitDirectFlushSeenTable));
+        ExFreePoolWithTag(
+            Adapter->SubmitDirectFlushSeenTable,
+            AGXW_ALLOCATION_SHADOW_META_TAG);
+        Adapter->SubmitDirectFlushSeenTable = NULL;
+        Adapter->SubmitDirectFlushSeenCapacity = 0u;
+        Adapter->SubmitDirectFlushSeenEpoch = 0u;
+    }
     if (Adapter == NULL || Adapter->SubmitDirectFlushMdl == NULL)
         return;
     RtlZeroMemory(
@@ -1908,6 +1920,20 @@ static BOOLEAN AgxwSubmitDirectFlushWindowProvision(PAGXW_ADAPTER Adapter)
         return FALSE;
     Adapter->SubmitDirectFlushMdlBytes = mdl_bytes;
     Adapter->SubmitDirectFlushPageCapacity = AGXW_SOURCE_ALIAS_BATCH_PAGES;
+    if (AgxwDiagnosticsCountersEnabled(Adapter)) {
+        SIZE_T seen_bytes =
+            (SIZE_T)AGXW_FINAL_SYNC_SEEN_CAPACITY *
+                sizeof(*Adapter->SubmitDirectFlushSeenTable);
+
+        Adapter->SubmitDirectFlushSeenTable =
+            (struct agxw_direct_page_seen_entry *)ExAllocatePool2(
+                POOL_FLAG_NON_PAGED, seen_bytes,
+                AGXW_ALLOCATION_SHADOW_META_TAG);
+        if (Adapter->SubmitDirectFlushSeenTable != NULL) {
+            Adapter->SubmitDirectFlushSeenCapacity =
+                AGXW_FINAL_SYNC_SEEN_CAPACITY;
+        }
+    }
     /* Seed source window. Sized for the seed window rather than the flush
      * capacity, because a seed maps source and destination at once and the
      * destination borrows the flush MDL above. Failure is not fatal: without
@@ -5329,14 +5355,75 @@ VOID AgxwDirectFlushRunBeginAccounted(
     PAGXW_ADAPTER Adapter, PAGXW_DIRECT_FLUSH_RUN Run,
     BOOLEAN DeviceWritesMemory, AGXW_DIRECT_FLUSH_ACCOUNTING Accounting)
 {
+    ULONG epoch = 0u;
+
     if (Run == NULL)
         return;
     Run->PageCount = 0u;
+    Run->SeenEpoch = 0u;
+    Run->CandidatePages = 0u;
+    Run->UniquePages = 0u;
+    Run->DuplicatePages = 0u;
+    Run->OverflowPages = 0u;
     Run->DeviceWritesMemory = DeviceWritesMemory;
+    Run->CensusEnabled =
+        Adapter != NULL &&
+        Accounting == AgxwDirectFlushAccountingReadSet &&
+        AgxwDiagnosticsCountersEnabled(Adapter);
+    Run->CensusPublished = FALSE;
     Run->Accounting = (UCHAR)Accounting;
     Run->Usable = Adapter != NULL &&
                   Adapter->SubmitDirectFlushMdl != NULL &&
                   Adapter->SubmitDirectFlushPageCapacity != 0u;
+    if (Run->CensusEnabled &&
+        Adapter->SubmitDirectFlushSeenTable != NULL &&
+        Adapter->SubmitDirectFlushSeenCapacity != 0u) {
+        epoch = ++Adapter->SubmitDirectFlushSeenEpoch;
+        if (epoch == 0u) {
+            RtlZeroMemory(
+                Adapter->SubmitDirectFlushSeenTable,
+                (SIZE_T)Adapter->SubmitDirectFlushSeenCapacity *
+                    sizeof(*Adapter->SubmitDirectFlushSeenTable));
+            epoch = ++Adapter->SubmitDirectFlushSeenEpoch;
+        }
+        Run->SeenEpoch = epoch;
+    }
+}
+
+VOID AgxwDirectFlushRunNoteCandidate(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _Inout_ PAGXW_DIRECT_FLUSH_RUN Run,
+    uint64_t PhysicalAddress)
+{
+    if (Adapter == NULL || Run == NULL || !Run->CensusEnabled)
+        return;
+    (VOID)agxw_direct_page_census_add(
+        Adapter->SubmitDirectFlushSeenTable,
+        Adapter->SubmitDirectFlushSeenCapacity, Run->SeenEpoch,
+        PhysicalAddress, &Run->CandidatePages, &Run->UniquePages,
+        &Run->DuplicatePages, &Run->OverflowPages);
+}
+
+static VOID AgxwDirectFlushRunPublishCensus(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _Inout_ PAGXW_DIRECT_FLUSH_RUN Run)
+{
+    if (Adapter == NULL || Run == NULL || Run->CensusPublished ||
+        !Run->CensusEnabled)
+        return;
+    Run->CensusPublished = TRUE;
+    (VOID)InterlockedExchangeAdd64(
+        &Adapter->FinalSyncDirectCandidatePages,
+        (LONG64)Run->CandidatePages);
+    (VOID)InterlockedExchangeAdd64(
+        &Adapter->FinalSyncDirectUniquePages,
+        (LONG64)Run->UniquePages);
+    (VOID)InterlockedExchangeAdd64(
+        &Adapter->FinalSyncDirectDuplicatePages,
+        (LONG64)Run->DuplicatePages);
+    (VOID)InterlockedExchangeAdd64(
+        &Adapter->FinalSyncDirectOverflowPages,
+        (LONG64)Run->OverflowPages);
 }
 
 static VOID AgxwDirectFlushRunNoteFallback(
@@ -5458,6 +5545,7 @@ NTSTATUS AgxwDirectFlushRunAdd(
     uint64_t PhysicalAddress)
 {
     const uint64_t page_mask = NTASI_AGX_BO_UAT_PAGE_SIZE - 1u;
+    uint64_t physical = PhysicalAddress & ~page_mask;
     PPFN_NUMBER pfns;
     ULONG subpage;
 
@@ -5466,7 +5554,7 @@ NTSTATUS AgxwDirectFlushRunAdd(
     if (!Run->Usable) {
         AgxwDirectFlushRunNoteFallback(Adapter, Run);
         return AgxwFlushDirectPhysicalForDeviceLocked(
-            Adapter, PhysicalAddress & ~page_mask,
+            Adapter, physical,
             Run->DeviceWritesMemory);
     }
     if (Run->PageCount >= Adapter->SubmitDirectFlushPageCapacity) {
@@ -5481,7 +5569,7 @@ NTSTATUS AgxwDirectFlushRunAdd(
                 return status;
             AgxwDirectFlushRunNoteFallback(Adapter, Run);
             return AgxwFlushDirectPhysicalForDeviceLocked(
-                Adapter, PhysicalAddress & ~page_mask,
+                Adapter, physical,
                 Run->DeviceWritesMemory);
         }
     }
@@ -5490,7 +5578,7 @@ NTSTATUS AgxwDirectFlushRunAdd(
         Run->Usable = FALSE;
         AgxwDirectFlushRunNoteFallback(Adapter, Run);
         return AgxwFlushDirectPhysicalForDeviceLocked(
-            Adapter, PhysicalAddress & ~page_mask,
+            Adapter, physical,
             Run->DeviceWritesMemory);
     }
     for (subpage = 0u;
@@ -5498,7 +5586,7 @@ NTSTATUS AgxwDirectFlushRunAdd(
         pfns[(SIZE_T)Run->PageCount *
                  (NTASI_AGX_BO_UAT_PAGE_SIZE / PAGE_SIZE) +
              subpage] =
-            (PFN_NUMBER)(((PhysicalAddress & ~page_mask) +
+            (PFN_NUMBER)((physical +
                           (uint64_t)subpage * PAGE_SIZE) >> PAGE_SHIFT);
     }
     Run->PageCount++;
@@ -5509,13 +5597,19 @@ _Use_decl_annotations_
 NTSTATUS AgxwDirectFlushRunFinish(
     PAGXW_ADAPTER Adapter, PAGXW_DIRECT_FLUSH_RUN Run)
 {
+    NTSTATUS status;
+
     if (Adapter == NULL || Run == NULL)
         return STATUS_INVALID_PARAMETER;
-    if (Run->PageCount == 0u)
-        return STATUS_SUCCESS;
-    if (!Run->Usable)
-        return AgxwDirectFlushRunPublishFallbackLocked(Adapter, Run);
-    return AgxwDirectFlushRunPublishLocked(Adapter, Run);
+    if (Run->PageCount == 0u) {
+        status = STATUS_SUCCESS;
+    } else if (!Run->Usable) {
+        status = AgxwDirectFlushRunPublishFallbackLocked(Adapter, Run);
+    } else {
+        status = AgxwDirectFlushRunPublishLocked(Adapter, Run);
+    }
+    AgxwDirectFlushRunPublishCensus(Adapter, Run);
+    return status;
 }
 
 /* Seed a freshly created scanout surface with the image currently on the panel.

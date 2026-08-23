@@ -1,4 +1,4 @@
-# GPU handoff - AppleAgxWddm, as of 0.1.799.0 (2026-08-22)
+# GPU handoff - AppleAgxWddm, as of 0.1.800.0 (2026-08-22)
 
 Target: J414s (M2 Pro MacBook Pro), profile `internal-storage`, driver
 `AppleAgxWddm` on `ACPI\NTAS0024`. Unified GPU + display miniport, WDDM 2.1.
@@ -7,7 +7,50 @@ Everything below is measured on hardware unless it says otherwise. Tick values
 are the ARM generic timer at **24 MHz**, so 1 tick = 41.67 ns. Every number in
 this file has been converted for you.
 
-### Current operator state: keep demand-backed private shadows; final sync is dominant
+### Current operator state: replace the linear heap allocator first
+
+0.1.800.0 is installed as the sole ranked `oem306.inf`. It cold-booted to the
+desktop with `CM_PROB_NONE`, diagnostics v125 at exactly 12,336 bytes, and KMD
+SHA-256
+`23CD8E3E07812DD4AD1D0D914B15511D1B24A8A435832EC0D90B6B4CAE54FBB9`.
+This version changes no synchronization or allocation policy. It attributes
+each backing stage, heap reservation scan, firmware-cache flush, final-sync
+source, and direct physical page as candidate, unique, duplicate, or census
+overflow. The normal and ASan/UBSan suites, 427 contract checks, 689 completion
+checks, ARM64 `/O2 /W4 /WX`, code-generation and stack audits, package gates,
+catalog coverage, and signing passed.
+
+The counters changed the optimization order. In the short Steam bracket, only
+18 SubmitCommand calls and 16 successful final-sync passes completed before
+the existing preemption/TDR failure poisoned the adapter. Even that bounded
+window added 2,746 heap reservations and **248,208,896 node inspections**:
+90,389 inspections per reservation. Global reserve cost 8.549 ms and VM
+reserve cost 3.132 ms per SubmitCommand, 11.681 ms together. This is larger
+than every final-sync source combined. Land the indexed heap allocator on
+commit `e96be11aaffaeb8851c3c7ec26b3787f8be98958` next. Its validated topology
+caps a worst-case reserve at 512 nodes plus 128 gaps, uses a free-slot bitmap,
+performs linear rollback validation, and dequeues garbage directly.
+
+Final-sync attribution is now exact enough to order its follow-ups. Over the
+same 16 successful submissions, the UMD-declared source cost 5.652 ms and
+declared 140.41 MiB per submit. The derived KMD plan, compute-executable, and
+render-meta passes cost 0.387, 0.006, and 0.124 ms respectively; direct publish
+cost 0.166 ms. The physical census saw 9,495.6 candidate native pages per
+submit, 8,979.6 unique pages, and exactly 516 duplicate pages, 8.06 MiB, with
+zero census overflow. Honeykrisp's false whole-BO declarations therefore
+remain the primary sync target. KMD v5 validation-only derived walks are a
+safe secondary win after or alongside lazy image mapping.
+
+The bracket was a stability rejection, not a performance acceptance. Only nine
+new presents completed before one TDR attempt failed at ASC restart stage 21
+with `0xc0000483`; completion poison became one, firmware-down became five,
+mailbox poison became one, and two preemption terminals remained queued. There
+was no GPU fault report, backing failure, create-allocation failure, elastic
+backing, or cached spill. The instrumentation is observation-only, so preserve
+it and fix forward. Evidence is under
+`build/gputriage/submit-substage-800/{baseline.txt,steam-after.txt,failure-status.txt}`.
+
+### 0.1.799: keep demand-backed private shadows
 
 0.1.799.0 reached the desktop as the sole ranked `oem348.inf` package with
 `CM_PROB_NONE` and the visible name `Apple M2 Pro GPU`. Its KMD SHA-256 is

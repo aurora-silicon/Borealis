@@ -356,6 +356,7 @@ static NTSTATUS AgxwQueueVmHeapEnsureLocked(
 {
     PAGXW_QUEUE_BACKEND_STATE state;
     PAGXW_QUEUE_VM_HEAP_RUNTIME runtime;
+    uint32_t heap_class;
     uint32_t vm_id;
     NTSTATUS status;
 
@@ -460,6 +461,11 @@ static NTSTATUS AgxwQueueVmHeapEnsureLocked(
             *FailureStep = 117u;
         ExFreePoolWithTag(runtime, AGXW_QUEUE_VM_HEAP_TAG);
         return status;
+    }
+    if (AgxwDiagnosticsCountersEnabled(Adapter)) {
+        for (heap_class = 0u;
+             heap_class < NTASI_AGX_VM_HEAP_CLASS_COUNT; heap_class++)
+            runtime->Set.heaps[heap_class].reserve_census = true;
     }
     runtime->Adapter = Adapter;
     runtime->Device = Device;
@@ -2417,8 +2423,11 @@ static BOOLEAN AgxwQueueHeapFlushPendingLocked(
  * rptr target and never enqueues a duplicate or collects newer retirement.
  * DeviceLock is the WDDM DeviceControl single-producer lock.
  */
-static NTSTATUS AgxwQueueHeapFlushFirmwareCacheLocked(
-    _Inout_ PAGXW_ADAPTER Adapter)
+static NTSTATUS AgxwQueueHeapFlushFirmwareCacheLockedInner(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _Out_opt_ uint64_t *Polls,
+    _Out_opt_ uint64_t *Objects,
+    _Out_opt_ uint64_t *Bytes)
 {
     PAGXW_QUEUE_BACKEND_STATE state;
     struct ntasi_agx_destroy_context context;
@@ -2428,6 +2437,12 @@ static NTSTATUS AgxwQueueHeapFlushFirmwareCacheLocked(
     int result;
     NTSTATUS status;
 
+    if (Polls != NULL)
+        *Polls = 0u;
+    if (Objects != NULL)
+        *Objects = 0u;
+    if (Bytes != NULL)
+        *Bytes = 0u;
     if (Adapter == NULL || Adapter->QueueBackendState == NULL ||
         Adapter->HeapSetState == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_INVALID_PARAMETER;
@@ -2459,6 +2474,16 @@ static NTSTATUS AgxwQueueHeapFlushFirmwareCacheLocked(
         if (result != NTASI_AGX_HEAP_SET_OK)
             return STATUS_DEVICE_HARDWARE_ERROR;
         state->HeapFlushGarbageSnapshotted = TRUE;
+        if (Objects != NULL) {
+            *Objects =
+                (uint64_t)state->HeapFlushGarbage.private_count +
+                state->HeapFlushGarbage.gpu_ro_count;
+        }
+        if (Bytes != NULL) {
+            *Bytes =
+                state->HeapFlushGarbage.private_bytes +
+                state->HeapFlushGarbage.gpu_ro_bytes;
+        }
     }
     if (!state->HeapFlushGarbageSnapshotted)
         return STATUS_INVALID_DEVICE_STATE;
@@ -2516,6 +2541,8 @@ static NTSTATUS AgxwQueueHeapFlushFirmwareCacheLocked(
              index < AGXW_QUEUE_CONTEXT_DESTROY_POLL_LIMIT; index++) {
             bool acknowledged = false;
 
+            if (Polls != NULL)
+                (*Polls)++;
             KeMemoryBarrier();
             result = ntasi_agx_devctrl_destroy_observe(
                 &live, &state->HeapFlushTransaction, &acknowledged);
@@ -2541,6 +2568,41 @@ static NTSTATUS AgxwQueueHeapFlushFirmwareCacheLocked(
         &state->HeapFlushGarbage, sizeof(state->HeapFlushGarbage));
     state->HeapFlushGarbageSnapshotted = FALSE;
     return STATUS_SUCCESS;
+}
+
+static NTSTATUS AgxwQueueHeapFlushFirmwareCacheLocked(
+    _Inout_ PAGXW_ADAPTER Adapter)
+{
+    LARGE_INTEGER start;
+    LARGE_INTEGER end;
+    uint64_t polls = 0u;
+    uint64_t objects = 0u;
+    uint64_t bytes = 0u;
+    BOOLEAN measure = AgxwDiagnosticsCountersEnabled(Adapter);
+    NTSTATUS status;
+
+    start.QuadPart = measure ?
+        KeQueryPerformanceCounter(NULL).QuadPart : -1;
+    status = AgxwQueueHeapFlushFirmwareCacheLockedInner(
+        Adapter, measure ? &polls : NULL,
+        measure ? &objects : NULL, measure ? &bytes : NULL);
+
+    if (!measure)
+        return status;
+    end = KeQueryPerformanceCounter(NULL);
+    AgxwPerfRecordQpcInterval(
+        &Adapter->HeapFirmwareFlushCalls,
+        &Adapter->HeapFirmwareFlushTicks, start, end);
+    (VOID)InterlockedExchangeAdd64(
+        &Adapter->HeapFirmwareFlushPolls, (LONG64)polls);
+    (VOID)InterlockedExchangeAdd64(
+        &Adapter->HeapFirmwareFlushObjects, (LONG64)objects);
+    (VOID)InterlockedExchangeAdd64(
+        &Adapter->HeapFirmwareFlushBytes, (LONG64)bytes);
+    if (NT_SUCCESS(status))
+        (VOID)InterlockedIncrement64(
+            &Adapter->HeapFirmwareFlushCompletions);
+    return status;
 }
 
 static NTSTATUS AgxwQueueHeapEnsureNodeCapacityLocked(
@@ -5265,21 +5327,92 @@ VOID AgxwQueueElideRedundantPriorBarriersLocked(
     }
 }
 
+struct agxw_queue_heap_scan_census {
+    uint64_t calls;
+    uint64_t node_scans;
+    uint64_t gap_scans;
+    uint64_t free_slot_scans;
+};
+
+static VOID AgxwQueueHeapScanCensusRead(
+    _In_reads_(HeapCount) const struct ntasi_agx_heap *Heaps,
+    uint32_t HeapCount,
+    _Out_ struct agxw_queue_heap_scan_census *Census)
+{
+    uint32_t index;
+
+    RtlZeroMemory(Census, sizeof(*Census));
+    for (index = 0u; index < HeapCount; index++) {
+        Census->calls += Heaps[index].reserve_calls;
+        Census->node_scans += Heaps[index].reserve_node_scans;
+        Census->gap_scans += Heaps[index].reserve_gap_scans;
+        Census->free_slot_scans += Heaps[index].reserve_free_slot_scans;
+    }
+}
+
+static VOID AgxwQueueHeapScanCensusRecord(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ const struct agxw_queue_heap_scan_census *Before,
+    _In_ const struct agxw_queue_heap_scan_census *After)
+{
+    if (!AgxwDiagnosticsCountersEnabled(Adapter))
+        return;
+    (VOID)InterlockedExchangeAdd64(
+        &Adapter->HeapReserveCalls,
+        (LONG64)(After->calls - Before->calls));
+    (VOID)InterlockedExchangeAdd64(
+        &Adapter->HeapReserveNodeScans,
+        (LONG64)(After->node_scans - Before->node_scans));
+    (VOID)InterlockedExchangeAdd64(
+        &Adapter->HeapReserveGapScans,
+        (LONG64)(After->gap_scans - Before->gap_scans));
+    (VOID)InterlockedExchangeAdd64(
+        &Adapter->HeapReserveFreeSlotScans,
+        (LONG64)(After->free_slot_scans - Before->free_slot_scans));
+}
+
 static NTSTATUS AgxwQueueSubmitGlobalPrepareLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ const struct ntasi_agx_submission_memory_plan *Memory,
     _Inout_ PAGXW_SUBMIT_BACKING Backing)
 {
+    struct agxw_queue_heap_scan_census scan_before;
+    struct agxw_queue_heap_scan_census scan_after;
+    LARGE_INTEGER perf_start;
+    BOOLEAN reserve_measuring = FALSE;
     uint32_t index;
     NTSTATUS status;
 
+    perf_start = AgxwPerfCounterStart(Adapter);
     status = AgxwQueueHeapEnsureNodeCapacityLocked(Adapter, Memory);
+    AgxwSubmitBackingPerfStop(
+        Adapter, AGXW_SUBMIT_BACKING_PERF_CAPACITY, perf_start);
     if (!NT_SUCCESS(status))
-        return status;
+        goto done;
+    reserve_measuring = AgxwDiagnosticsCountersEnabled(Adapter);
+    if (reserve_measuring) {
+        AgxwQueueHeapScanCensusRead(
+            Adapter->HeapSetState->heaps, NTASI_AGX_HEAP_CLASS_COUNT,
+            &scan_before);
+    }
+    perf_start = AgxwPerfCounterStart(Adapter);
     if (ntasi_agx_heap_transaction_begin(
             Adapter->HeapSetState, &Backing->GlobalTransaction) !=
-        NTASI_AGX_HEAP_SET_OK)
-        return STATUS_INVALID_DEVICE_STATE;
+        NTASI_AGX_HEAP_SET_OK) {
+        status = STATUS_INVALID_DEVICE_STATE;
+        AgxwSubmitBackingPerfStop(
+            Adapter, AGXW_SUBMIT_BACKING_PERF_GLOBAL_RESERVE,
+            perf_start);
+        if (reserve_measuring) {
+            AgxwQueueHeapScanCensusRead(
+                Adapter->HeapSetState->heaps, NTASI_AGX_HEAP_CLASS_COUNT,
+                &scan_after);
+            AgxwQueueHeapScanCensusRecord(
+                Adapter, &scan_before, &scan_after);
+        }
+        reserve_measuring = FALSE;
+        goto done;
+    }
     Backing->GlobalOpen = TRUE;
     for (index = 0u; index < Memory->global_count; index++) {
         const struct ntasi_agx_submission_global_spec *spec =
@@ -5297,13 +5430,27 @@ static NTSTATUS AgxwQueueSubmitGlobalPrepareLocked(
             goto rollback;
         }
     }
+    AgxwSubmitBackingPerfStop(
+        Adapter, AGXW_SUBMIT_BACKING_PERF_GLOBAL_RESERVE, perf_start);
+    if (reserve_measuring) {
+        AgxwQueueHeapScanCensusRead(
+            Adapter->HeapSetState->heaps, NTASI_AGX_HEAP_CLASS_COUNT,
+            &scan_after);
+        AgxwQueueHeapScanCensusRecord(
+            Adapter, &scan_before, &scan_after);
+    }
+    reserve_measuring = FALSE;
+    perf_start = AgxwPerfCounterStart(Adapter);
     status = AgxwQueueProvisionNewBlocksLocked(
         Adapter, &Backing->GlobalTransaction);
+    AgxwSubmitBackingPerfStop(
+        Adapter, AGXW_SUBMIT_BACKING_PERF_PROVISION, perf_start);
     if (!NT_SUCCESS(status)) {
         if (Backing->GlobalTransaction.state != NTASI_AGX_HEAP_TX_OPEN)
             Backing->GlobalOpen = FALSE;
         return status;
     }
+    perf_start = AgxwPerfCounterStart(Adapter);
     for (index = 0u; index < Memory->global_count; index++) {
         const struct ntasi_agx_submission_global_spec *spec =
             &Memory->global[index];
@@ -5314,8 +5461,12 @@ static NTSTATUS AgxwQueueSubmitGlobalPrepareLocked(
         status = AgxwQueueAllocationViewLocked(
             Adapter, &Backing->GlobalTransaction.allocations[index],
             AGXW_QUEUE_NO_PIPE, &view);
-        if (!NT_SUCCESS(status))
+        if (!NT_SUCCESS(status)) {
+            AgxwSubmitBackingPerfStop(
+                Adapter, AGXW_SUBMIT_BACKING_PERF_BINDING_BUILD,
+                perf_start);
             return status;
+        }
         RtlZeroMemory(binding, sizeof(*binding));
         binding->dva = view.dva;
         binding->reserved_size =
@@ -5328,10 +5479,22 @@ static NTSTATUS AgxwQueueSubmitGlobalPrepareLocked(
         binding->memory_class = spec->heap_class;
         binding->lifetime = spec->lifetime;
     }
+    AgxwSubmitBackingPerfStop(
+        Adapter, AGXW_SUBMIT_BACKING_PERF_BINDING_BUILD, perf_start);
     Backing->GlobalCount = Memory->global_count;
-    return STATUS_SUCCESS;
+    status = STATUS_SUCCESS;
+    goto done;
 
 rollback:
+    if (reserve_measuring) {
+        AgxwSubmitBackingPerfStop(
+            Adapter, AGXW_SUBMIT_BACKING_PERF_GLOBAL_RESERVE,
+            perf_start);
+        AgxwQueueHeapScanCensusRead(
+            Adapter->HeapSetState->heaps, NTASI_AGX_HEAP_CLASS_COUNT,
+            &scan_after);
+        AgxwQueueHeapScanCensusRecord(Adapter, &scan_before, &scan_after);
+    }
     if (ntasi_agx_heap_transaction_rollback(
             Adapter->HeapSetState, &Backing->GlobalTransaction) !=
         NTASI_AGX_HEAP_SET_OK) {
@@ -5339,6 +5502,7 @@ rollback:
         return STATUS_DEVICE_HARDWARE_ERROR;
     }
     Backing->GlobalOpen = FALSE;
+done:
     return status;
 }
 
@@ -5346,14 +5510,38 @@ static NTSTATUS AgxwQueueSubmitVmPrepareLocked(
     _In_ const struct ntasi_agx_submission_memory_plan *Memory,
     _Inout_ PAGXW_SUBMIT_BACKING Backing)
 {
+    PAGXW_ADAPTER adapter;
+    struct agxw_queue_heap_scan_census scan_before;
+    struct agxw_queue_heap_scan_census scan_after;
+    LARGE_INTEGER perf_start;
+    BOOLEAN reserve_measuring = FALSE;
     uint32_t index;
     uint32_t selected = 0u;
     NTSTATUS status;
 
+    adapter = Backing->VmRuntime->Adapter;
+    reserve_measuring = AgxwDiagnosticsCountersEnabled(adapter);
+    if (reserve_measuring) {
+        AgxwQueueHeapScanCensusRead(
+            Backing->VmRuntime->Set.heaps,
+            NTASI_AGX_VM_HEAP_CLASS_COUNT, &scan_before);
+    }
+    perf_start = AgxwPerfCounterStart(adapter);
+
     status = AgxwQueueVmHeapStatus(ntasi_agx_vm_heap_transaction_begin(
         &Backing->VmRuntime->Set, &Backing->VmTransaction));
-    if (!NT_SUCCESS(status))
+    if (!NT_SUCCESS(status)) {
+        AgxwSubmitBackingPerfStop(
+            adapter, AGXW_SUBMIT_BACKING_PERF_VM_RESERVE, perf_start);
+        if (reserve_measuring) {
+            AgxwQueueHeapScanCensusRead(
+                Backing->VmRuntime->Set.heaps,
+                NTASI_AGX_VM_HEAP_CLASS_COUNT, &scan_after);
+            AgxwQueueHeapScanCensusRecord(
+                adapter, &scan_before, &scan_after);
+        }
         return status;
+    }
     Backing->VmOpen = TRUE;
     for (index = 0u; index < Memory->vm_count; index++) {
         const struct ntasi_agx_submission_vm_spec *spec = &Memory->vm[index];
@@ -5363,8 +5551,20 @@ static NTSTATUS AgxwQueueSubmitVmPrepareLocked(
         if (spec->lifetime == NTASI_AGX_MEMORY_LIFETIME_QUEUE_BUFFER)
             continue;
         if (spec->lifetime != NTASI_AGX_MEMORY_LIFETIME_SUBMISSION ||
-            spec->memory_class > NTASI_AGX_VM_MEMORY_GPU_FW_PRIVATE_RW)
+            spec->memory_class > NTASI_AGX_VM_MEMORY_GPU_FW_PRIVATE_RW) {
+            AgxwSubmitBackingPerfStop(
+                adapter, AGXW_SUBMIT_BACKING_PERF_VM_RESERVE,
+                perf_start);
+            if (reserve_measuring) {
+                AgxwQueueHeapScanCensusRead(
+                    Backing->VmRuntime->Set.heaps,
+                    NTASI_AGX_VM_HEAP_CLASS_COUNT, &scan_after);
+                AgxwQueueHeapScanCensusRecord(
+                    adapter, &scan_before, &scan_after);
+            }
+            reserve_measuring = FALSE;
             return STATUS_NOT_SUPPORTED;
+        }
         heap_class = spec->memory_class ==
                              NTASI_AGX_VM_MEMORY_GPU_SHARED_RW ?
                          NTASI_AGX_VM_HEAP_GPU_SHARED :
@@ -5383,13 +5583,27 @@ static NTSTATUS AgxwQueueSubmitVmPrepareLocked(
         status = STATUS_INVALID_PARAMETER;
         goto rollback;
     }
+    AgxwSubmitBackingPerfStop(
+        adapter, AGXW_SUBMIT_BACKING_PERF_VM_RESERVE, perf_start);
+    if (reserve_measuring) {
+        AgxwQueueHeapScanCensusRead(
+            Backing->VmRuntime->Set.heaps,
+            NTASI_AGX_VM_HEAP_CLASS_COUNT, &scan_after);
+        AgxwQueueHeapScanCensusRecord(
+            adapter, &scan_before, &scan_after);
+        reserve_measuring = FALSE;
+    }
+    perf_start = AgxwPerfCounterStart(adapter);
     status = AgxwQueueVmHeapProvisionLocked(
         Backing->VmRuntime, &Backing->VmTransaction);
+    AgxwSubmitBackingPerfStop(
+        adapter, AGXW_SUBMIT_BACKING_PERF_PROVISION, perf_start);
     if (!NT_SUCCESS(status)) {
         if (Backing->VmTransaction.state != NTASI_AGX_VM_HEAP_TX_OPEN)
             Backing->VmOpen = FALSE;
         return status;
     }
+    perf_start = AgxwPerfCounterStart(adapter);
     for (index = 0u; index < selected; index++) {
         const struct ntasi_agx_vm_heap_transaction_allocation *allocation =
             &Backing->VmTransaction.allocations[index];
@@ -5403,6 +5617,9 @@ static NTSTATUS AgxwQueueSubmitVmPrepareLocked(
             Backing->VmRuntime, allocation, &cpu);
         if (!NT_SUCCESS(status)) {
             AGXW_QUEUE_NOTE_POISON(Backing->VmRuntime, 50);
+            AgxwSubmitBackingPerfStop(
+                adapter, AGXW_SUBMIT_BACKING_PERF_BINDING_BUILD,
+                perf_start);
             return status;
         }
         RtlZeroMemory(&indexed->binding, sizeof(indexed->binding));
@@ -5415,10 +5632,21 @@ static NTSTATUS AgxwQueueSubmitVmPrepareLocked(
         indexed->binding.memory_class = spec->memory_class;
         indexed->binding.lifetime = spec->lifetime;
     }
+    AgxwSubmitBackingPerfStop(
+        adapter, AGXW_SUBMIT_BACKING_PERF_BINDING_BUILD, perf_start);
     Backing->VmCount = selected;
     return STATUS_SUCCESS;
 
 rollback:
+    AgxwSubmitBackingPerfStop(
+        adapter, AGXW_SUBMIT_BACKING_PERF_VM_RESERVE, perf_start);
+    if (reserve_measuring) {
+        AgxwQueueHeapScanCensusRead(
+            Backing->VmRuntime->Set.heaps,
+            NTASI_AGX_VM_HEAP_CLASS_COUNT, &scan_after);
+        AgxwQueueHeapScanCensusRecord(
+            adapter, &scan_before, &scan_after);
+    }
     if (ntasi_agx_vm_heap_transaction_rollback(
             &Backing->VmRuntime->Set, &Backing->VmTransaction) !=
         NTASI_AGX_VM_HEAP_OK) {
@@ -5619,6 +5847,10 @@ NTSTATUS AgxwQueueSubmitBackingPrepareLocked(
 {
     PAGXW_SUBMIT_BACKING backing;
     PAGXW_QUEUE_VM_HEAP_RUNTIME vm_runtime;
+    struct agxw_queue_heap_scan_census tpc_scan_before;
+    struct agxw_queue_heap_scan_census tpc_scan_after;
+    LARGE_INTEGER perf_start;
+    BOOLEAN measure;
     NTSTATUS status;
 
     if (Backing != NULL)
@@ -5644,8 +5876,11 @@ NTSTATUS AgxwQueueSubmitBackingPrepareLocked(
         Adapter, Device, &vm_runtime, NULL);
     if (!NT_SUCCESS(status))
         return status;
+    perf_start = AgxwPerfCounterStart(Adapter);
     backing = (PAGXW_SUBMIT_BACKING)ExAllocatePool2(
         POOL_FLAG_NON_PAGED, sizeof(*backing), AGXW_QUEUE_SUBMIT_TAG);
+    AgxwSubmitBackingPerfStop(
+        Adapter, AGXW_SUBMIT_BACKING_PERF_ALLOCATION, perf_start);
     if (backing == NULL)
         return STATUS_INSUFFICIENT_RESOURCES;
     /* ExAllocatePool2 zero-initializes unless POOL_FLAG_UNINITIALIZED is
@@ -5675,18 +5910,40 @@ NTSTATUS AgxwQueueSubmitBackingPrepareLocked(
     status = AgxwQueueSubmitVmPrepareLocked(Memory, backing);
     if (!NT_SUCCESS(status))
         goto fail;
+    measure = AgxwDiagnosticsCountersEnabled(Adapter);
+    if (measure) {
+        AgxwQueueHeapScanCensusRead(
+            vm_runtime->Set.heaps, NTASI_AGX_VM_HEAP_CLASS_COUNT,
+            &tpc_scan_before);
+    }
+    perf_start = AgxwPerfCounterStart(Adapter);
     status = AgxwQueueSubmitTpcPrepareLocked(
         Adapter, View, Memory, Transaction, backing);
+    AgxwSubmitBackingPerfStop(
+        Adapter, AGXW_SUBMIT_BACKING_PERF_TPC, perf_start);
+    if (measure) {
+        AgxwQueueHeapScanCensusRead(
+            vm_runtime->Set.heaps, NTASI_AGX_VM_HEAP_CLASS_COUNT,
+            &tpc_scan_after);
+        AgxwQueueHeapScanCensusRecord(
+            Adapter, &tpc_scan_before, &tpc_scan_after);
+    }
     if (!NT_SUCCESS(status))
         goto fail;
+    perf_start = AgxwPerfCounterStart(Adapter);
     if (ntasi_agx_submission_binding_set_build(
             Memory, backing->GlobalBindings, backing->GlobalCount,
             backing->VmBindings, backing->VmCount,
             Memory->final_tpc_size != 0u ? &backing->TpcBinding : NULL,
             &backing->Bindings) != NTASI_AGX_SUBMISSION_BINDINGS_OK) {
         status = STATUS_DEVICE_CONFIGURATION_ERROR;
+        AgxwSubmitBackingPerfStop(
+            Adapter, AGXW_SUBMIT_BACKING_PERF_BINDING_BUILD,
+            perf_start);
         goto fail;
     }
+    AgxwSubmitBackingPerfStop(
+        Adapter, AGXW_SUBMIT_BACKING_PERF_BINDING_BUILD, perf_start);
     *Backing = backing;
     return STATUS_SUCCESS;
 

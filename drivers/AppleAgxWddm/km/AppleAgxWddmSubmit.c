@@ -2066,15 +2066,25 @@ static NTSTATUS AgxwSubmitApplyShadowRangePolicyLocked(
                 status = AgxwFlushDirectPhysicalForDeviceLocked(
                     Adapter, physical & ~page_mask,
                     Action == AGXW_SUBMIT_SHADOW_MARK_GPU_DIRTY);
-            } else if (InterlockedCompareExchange(
-                           &Adapter->TunableDirectFlushPolicy, 0, 0) != 0) {
-                /* Experiment only, off by default. The page is still walked,
-                 * classified and counted; only the clean is skipped, and only
-                 * for the whole-device advisory read set. */
-                status = STATUS_SUCCESS;
             } else {
-                status = AgxwDirectFlushRunAdd(
-                    Adapter, FlushRun, physical & ~page_mask);
+                /* Observation only. Keep publishing duplicates until a
+                 * hardware run proves their volume and a separate
+                 * optimization changes that contract. Count candidates even
+                 * when the experimental direct-clean bypass is active. */
+                if (FlushRun->CensusEnabled) {
+                    AgxwDirectFlushRunNoteCandidate(
+                        Adapter, FlushRun, physical & ~page_mask);
+                }
+                if (InterlockedCompareExchange(
+                        &Adapter->TunableDirectFlushPolicy, 0, 0) != 0) {
+                    /* Experiment only, off by default. The page is still
+                     * walked, classified and counted; only the clean is
+                     * skipped, and only for the whole-device advisory set. */
+                    status = STATUS_SUCCESS;
+                } else {
+                    status = AgxwDirectFlushRunAdd(
+                        Adapter, FlushRun, physical & ~page_mask);
+                }
             }
         } else if (NT_SUCCESS(status) && Perf != NULL) {
             Perf->shadow_pages++;
@@ -2750,6 +2760,12 @@ finish:
                 &Adapter->SubmitPerfWriteRetainTicks,
                 end.QuadPart - start.QuadPart);
         }
+        AgxwPerfRecordQpcInterval(
+            &Adapter->SubmitBackingStageCalls[
+                AGXW_SUBMIT_BACKING_PERF_WRITE_RETENTION],
+            &Adapter->SubmitBackingStageTicks[
+                AGXW_SUBMIT_BACKING_PERF_WRITE_RETENTION],
+            start, end);
     }
     return result;
 }
@@ -3077,6 +3093,12 @@ static NTSTATUS AgxwSubmitRetainDeclaredReadSetLocked(
                 &Adapter->SubmitPerfReadRetainTicks,
                 end.QuadPart - start.QuadPart);
         }
+        AgxwPerfRecordQpcInterval(
+            &Adapter->SubmitBackingStageCalls[
+                AGXW_SUBMIT_BACKING_PERF_READ_RETENTION],
+            &Adapter->SubmitBackingStageTicks[
+                AGXW_SUBMIT_BACKING_PERF_READ_RETENTION],
+            start, end);
     }
     return result;
 }
@@ -6081,6 +6103,7 @@ static NTSTATUS AgxwSubmitSyncAllInputsForGpuLocked(
     _Out_ uint64_t *FailureVa)
 {
     AGXW_DIRECT_FLUSH_RUN flush_run;
+    LARGE_INTEGER source_start;
     NTSTATUS status;
     NTSTATUS flush_status;
 
@@ -6094,24 +6117,41 @@ static NTSTATUS AgxwSubmitSyncAllInputsForGpuLocked(
     Adapter->SubmitDirectFlushRun = &flush_run;
 
     *FailureStage = 1001;
+    source_start = AgxwPerfCounterStart(Adapter);
     status = AgxwSubmitSyncDeclaredReadSetLocked(Adapter, Source, Private);
+    AgxwFinalSyncPerfStop(
+        Adapter, AGXW_FINAL_SYNC_PERF_DECLARED, source_start);
     if (NT_SUCCESS(status)) {
         *FailureStage = 1002;
+        source_start = AgxwPerfCounterStart(Adapter);
         status = AgxwSubmitSyncPlanForGpuLocked(
             Adapter, Source, View, Plan, FailureStage, FailureVa);
+        AgxwFinalSyncPerfStop(
+            Adapter, AGXW_FINAL_SYNC_PERF_PLAN, source_start);
     }
     if (NT_SUCCESS(status)) {
         *FailureStage = 1003;
+        source_start = AgxwPerfCounterStart(Adapter);
         status = AgxwSubmitSyncComputeExecutablesLocked(
             Adapter, Source, View, Plan);
+        AgxwFinalSyncPerfStop(
+            Adapter, AGXW_FINAL_SYNC_PERF_COMPUTE_EXECUTABLES,
+            source_start);
     }
     if (NT_SUCCESS(status)) {
         *FailureStage = 1004;
+        source_start = AgxwPerfCounterStart(Adapter);
         status = AgxwSubmitSyncRenderMetaExecutablesLocked(
             Adapter, Source, View, Plan, FailureStage);
+        AgxwFinalSyncPerfStop(
+            Adapter, AGXW_FINAL_SYNC_PERF_RENDER_EXECUTABLES,
+            source_start);
     }
 
+    source_start = AgxwPerfCounterStart(Adapter);
     flush_status = AgxwDirectFlushRunFinish(Adapter, &flush_run);
+    AgxwFinalSyncPerfStop(
+        Adapter, AGXW_FINAL_SYNC_PERF_DIRECT_PUBLISH, source_start);
     Adapter->SubmitDirectFlushRun = NULL;
     if (NT_SUCCESS(status) && !NT_SUCCESS(flush_status)) {
         *FailureStage = 1005;
@@ -6183,6 +6223,7 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
     LARGE_INTEGER perf_end;
     LARGE_INTEGER perf_lock_hold_start;
     LARGE_INTEGER perf_lock_hold_end;
+    LARGE_INTEGER backing_stage_start;
     LONG diag_stage = 1;
     uint32_t diag_vm_id = UINT32_MAX;
     uint32_t diag_owner_pid = 0u;
@@ -6230,6 +6271,7 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
     perf_end.QuadPart = 0;
     perf_lock_hold_start.QuadPart = 0;
     perf_lock_hold_end.QuadPart = 0;
+    backing_stage_start.QuadPart = -1;
     if (perf_measure && perf_start.QuadPart >= 0) {
         (void)agxw_perf_scope_begin(
             &perf_scope, (uint64_t)perf_start.QuadPart,
@@ -6701,15 +6743,20 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
         }
         fallback_gate_acquired = TRUE;
         diag_stage = 19;
+        backing_stage_start = AgxwPerfCounterStart(adapter);
         status = AgxwQueueSubmitBackingValidateWritebackLocked(
             adapter, backing);
         if (NT_SUCCESS(status))
             status = AgxwQueueSubmitBackingValidateReadsLocked(
                 adapter, backing);
+        AgxwSubmitBackingPerfStop(
+            adapter, AGXW_SUBMIT_BACKING_PERF_VALIDATION,
+            backing_stage_start);
         if (status == STATUS_RETRY) {
             /* Paging replaced a clean fallback leaf while the lock was
              * dropped. Rebuild the full exact vector from the live VM before
              * any heap/token/firmware publication. */
+            backing_stage_start = AgxwPerfCounterStart(adapter);
             status = AgxwQueueSubmitBackingResetWritebackLocked(
                 adapter, backing);
             if (NT_SUCCESS(status))
@@ -6718,6 +6765,9 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
             if (NT_SUCCESS(status))
                 status = AgxwResolveSubmitContextLocked(
                     pSubmitCommand->hContext, adapter, &view);
+            AgxwSubmitBackingPerfStop(
+                adapter, AGXW_SUBMIT_BACKING_PERF_REBUILD,
+                backing_stage_start);
             if (NT_SUCCESS(status)) {
                 read_context.VmId = view.VmId;
                 source.vm_id = view.VmId;

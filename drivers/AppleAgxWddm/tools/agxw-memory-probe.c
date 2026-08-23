@@ -2389,6 +2389,93 @@ paging_diagnostics:
                    diagnostics.vm_private_clean_runs,
                    diagnostics.vm_private_clean_fallback_pages);
         }
+        if (diagnostics.version >= 125u) {
+#define AGXW_BACKING_STAGE(Stage) \
+            diagnostics.submit_backing_stage_calls[(Stage)], \
+            diagnostics.submit_backing_stage_ticks[(Stage)]
+            printf("SUBMIT_BACKING_SPLIT_A allocation=%" PRIu64 "/%" PRIu64
+                   " capacity=%" PRIu64 "/%" PRIu64
+                   " global_reserve=%" PRIu64 "/%" PRIu64
+                   " vm_reserve=%" PRIu64 "/%" PRIu64
+                   " tpc=%" PRIu64 "/%" PRIu64
+                   " provision=%" PRIu64 "/%" PRIu64
+                   " (calls/ticks)\n",
+                   AGXW_BACKING_STAGE(
+                       AGXW_SUBMIT_BACKING_PERF_ALLOCATION),
+                   AGXW_BACKING_STAGE(
+                       AGXW_SUBMIT_BACKING_PERF_CAPACITY),
+                   AGXW_BACKING_STAGE(
+                       AGXW_SUBMIT_BACKING_PERF_GLOBAL_RESERVE),
+                   AGXW_BACKING_STAGE(
+                       AGXW_SUBMIT_BACKING_PERF_VM_RESERVE),
+                   AGXW_BACKING_STAGE(
+                       AGXW_SUBMIT_BACKING_PERF_TPC),
+                   AGXW_BACKING_STAGE(
+                       AGXW_SUBMIT_BACKING_PERF_PROVISION));
+            printf("SUBMIT_BACKING_SPLIT_B binding=%" PRIu64 "/%" PRIu64
+                   " read_retention=%" PRIu64 "/%" PRIu64
+                   " write_retention=%" PRIu64 "/%" PRIu64
+                   " validation=%" PRIu64 "/%" PRIu64
+                   " rebuild=%" PRIu64 "/%" PRIu64
+                   " (calls/ticks)\n",
+                   AGXW_BACKING_STAGE(
+                       AGXW_SUBMIT_BACKING_PERF_BINDING_BUILD),
+                   AGXW_BACKING_STAGE(
+                       AGXW_SUBMIT_BACKING_PERF_READ_RETENTION),
+                   AGXW_BACKING_STAGE(
+                       AGXW_SUBMIT_BACKING_PERF_WRITE_RETENTION),
+                   AGXW_BACKING_STAGE(
+                       AGXW_SUBMIT_BACKING_PERF_VALIDATION),
+                   AGXW_BACKING_STAGE(
+                       AGXW_SUBMIT_BACKING_PERF_REBUILD));
+#undef AGXW_BACKING_STAGE
+            printf("HEAP_RESERVE calls=%" PRIu64
+                   " node_scans=%" PRIu64
+                   " gap_scans=%" PRIu64
+                   " free_slot_scans=%" PRIu64 "\n",
+                   diagnostics.heap_reserve_calls,
+                   diagnostics.heap_reserve_node_scans,
+                   diagnostics.heap_reserve_gap_scans,
+                   diagnostics.heap_reserve_free_slot_scans);
+            printf("HEAP_FIRMWARE_FLUSH calls=%" PRIu64
+                   " completions=%" PRIu64
+                   " ticks=%" PRIu64
+                   " polls=%" PRIu64
+                   " objects=%" PRIu64
+                   " bytes=%" PRIu64 "\n",
+                   diagnostics.heap_firmware_flush_calls,
+                   diagnostics.heap_firmware_flush_completions,
+                   diagnostics.heap_firmware_flush_ticks,
+                   diagnostics.heap_firmware_flush_polls,
+                   diagnostics.heap_firmware_flush_objects,
+                   diagnostics.heap_firmware_flush_bytes);
+            printf("FINAL_SYNC_DIRECT candidate=%" PRIu64
+                   " unique=%" PRIu64
+                   " duplicate=%" PRIu64
+                   " overflow=%" PRIu64 "\n",
+                   diagnostics.final_sync_direct_candidate_pages,
+                   diagnostics.final_sync_direct_unique_pages,
+                   diagnostics.final_sync_direct_duplicate_pages,
+                   diagnostics.final_sync_direct_overflow_pages);
+#define AGXW_FINAL_SOURCE(Source) \
+            diagnostics.final_sync_source_calls[(Source)], \
+            diagnostics.final_sync_source_ticks[(Source)]
+            printf("FINAL_SYNC_SOURCE declared=%" PRIu64 "/%" PRIu64
+                   " plan=%" PRIu64 "/%" PRIu64
+                   " compute_exec=%" PRIu64 "/%" PRIu64
+                   " render_exec=%" PRIu64 "/%" PRIu64
+                   " direct_publish=%" PRIu64 "/%" PRIu64
+                   " (calls/ticks)\n",
+                   AGXW_FINAL_SOURCE(AGXW_FINAL_SYNC_PERF_DECLARED),
+                   AGXW_FINAL_SOURCE(AGXW_FINAL_SYNC_PERF_PLAN),
+                   AGXW_FINAL_SOURCE(
+                       AGXW_FINAL_SYNC_PERF_COMPUTE_EXECUTABLES),
+                   AGXW_FINAL_SOURCE(
+                       AGXW_FINAL_SYNC_PERF_RENDER_EXECUTABLES),
+                   AGXW_FINAL_SOURCE(
+                       AGXW_FINAL_SYNC_PERF_DIRECT_PUBLISH));
+#undef AGXW_FINAL_SOURCE
+        }
         printf("CREATE_ALLOC_ENTRY_REASON 0x%02" PRIx32
                " (1=null_args 2=stopping 4=not_started 8=no_hardware"
                " 16=no_firmware 32=no_uat 64=no_pool 128=bad_flags)\n",

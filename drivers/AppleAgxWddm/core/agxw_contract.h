@@ -153,7 +153,7 @@ _Static_assert(sizeof(struct agxw_adapter_identity) == 48, "sizeof adapter_ident
  * public paging failure actionable without logging or registry I/O from the
  * paging callback. */
 #define AGXW_PAGING_DIAGNOSTICS_MAGIC   0x44504741u /* 'AGPD' */
-#define AGXW_PAGING_DIAGNOSTICS_VERSION 124u
+#define AGXW_PAGING_DIAGNOSTICS_VERSION 125u
 
 /* v96: small crash-resilient event rings for the first desktop frames.  A
  * compositor can fill several full-screen buffers before its first flip is
@@ -185,6 +185,84 @@ enum agxw_submit_perf_phase {
     AGXW_SUBMIT_PERF_PHASE_CLEANUP = 9u,
     AGXW_SUBMIT_PERF_PHASE_COUNT = 10u,
 };
+
+/* v125 backing preparation and retention attribution.  The stages are
+ * disjoint.  Provision covers ordinary global and VM backing growth; TPC owns
+ * its complete queue-retained preparation path, including any TPC growth. */
+enum agxw_submit_backing_perf_stage {
+    AGXW_SUBMIT_BACKING_PERF_ALLOCATION = 0u,
+    AGXW_SUBMIT_BACKING_PERF_CAPACITY = 1u,
+    AGXW_SUBMIT_BACKING_PERF_GLOBAL_RESERVE = 2u,
+    AGXW_SUBMIT_BACKING_PERF_VM_RESERVE = 3u,
+    AGXW_SUBMIT_BACKING_PERF_TPC = 4u,
+    AGXW_SUBMIT_BACKING_PERF_PROVISION = 5u,
+    AGXW_SUBMIT_BACKING_PERF_BINDING_BUILD = 6u,
+    AGXW_SUBMIT_BACKING_PERF_READ_RETENTION = 7u,
+    AGXW_SUBMIT_BACKING_PERF_WRITE_RETENTION = 8u,
+    AGXW_SUBMIT_BACKING_PERF_VALIDATION = 9u,
+    AGXW_SUBMIT_BACKING_PERF_REBUILD = 10u,
+    AGXW_SUBMIT_BACKING_PERF_STAGE_COUNT = 11u,
+};
+
+enum agxw_final_sync_perf_source {
+    AGXW_FINAL_SYNC_PERF_DECLARED = 0u,
+    AGXW_FINAL_SYNC_PERF_PLAN = 1u,
+    AGXW_FINAL_SYNC_PERF_COMPUTE_EXECUTABLES = 2u,
+    AGXW_FINAL_SYNC_PERF_RENDER_EXECUTABLES = 3u,
+    AGXW_FINAL_SYNC_PERF_DIRECT_PUBLISH = 4u,
+    AGXW_FINAL_SYNC_PERF_SOURCE_COUNT = 5u,
+};
+
+struct agxw_direct_page_seen_entry {
+    uint64_t physical_address;
+    uint32_t epoch;
+    uint32_t reserved;
+};
+
+/* Observation-only exact set accounting for the final-sync direct pages.
+ * A full or unavailable table keeps the candidate as unique and increments
+ * overflow so the exported unique count never masquerades as exact. */
+static inline int agxw_direct_page_census_add(
+    struct agxw_direct_page_seen_entry *entries,
+    uint32_t capacity, uint32_t epoch, uint64_t physical_address,
+    uint64_t *candidate_pages, uint64_t *unique_pages,
+    uint64_t *duplicate_pages, uint64_t *overflow_pages)
+{
+    uint32_t slot;
+    uint32_t probes;
+
+    if (candidate_pages == NULL || unique_pages == NULL ||
+        duplicate_pages == NULL || overflow_pages == NULL)
+        return -1;
+    (*candidate_pages)++;
+    if (entries == NULL || capacity == 0u || epoch == 0u ||
+        (capacity & (capacity - 1u)) != 0u) {
+        (*unique_pages)++;
+        (*overflow_pages)++;
+        return 0;
+    }
+    slot = (uint32_t)(((physical_address >> 14) *
+                       UINT64_C(11400714819323198485)) &
+                      (capacity - 1u));
+    for (probes = 0u; probes < capacity; probes++) {
+        struct agxw_direct_page_seen_entry *entry = &entries[slot];
+
+        if (entry->epoch != epoch) {
+            entry->physical_address = physical_address;
+            entry->epoch = epoch;
+            (*unique_pages)++;
+            return 0;
+        }
+        if (entry->physical_address == physical_address) {
+            (*duplicate_pages)++;
+            return 1;
+        }
+        slot = (slot + 1u) & (capacity - 1u);
+    }
+    (*unique_pages)++;
+    (*overflow_pages)++;
+    return 0;
+}
 
 /* Small per-submit state used to split one QPC timeline without storing a
  * timestamp for every phase on the kernel stack. transition() returns the
@@ -2562,6 +2640,30 @@ struct agxw_paging_diagnostics {
     uint64_t vm_private_clean_pages;
     uint64_t vm_private_clean_runs;
     uint64_t vm_private_clean_fallback_pages;
+
+    /* v125: submit backing, heap search, firmware-cache flush, and final-sync
+     * attribution.  Calls and ticks are cumulative adapter-lifetime totals.
+     * Direct-page uniqueness is exact while overflow_pages is zero. */
+    uint64_t submit_backing_stage_calls[
+        AGXW_SUBMIT_BACKING_PERF_STAGE_COUNT];
+    uint64_t submit_backing_stage_ticks[
+        AGXW_SUBMIT_BACKING_PERF_STAGE_COUNT];
+    uint64_t heap_reserve_calls;
+    uint64_t heap_reserve_node_scans;
+    uint64_t heap_reserve_gap_scans;
+    uint64_t heap_reserve_free_slot_scans;
+    uint64_t heap_firmware_flush_calls;
+    uint64_t heap_firmware_flush_completions;
+    uint64_t heap_firmware_flush_ticks;
+    uint64_t heap_firmware_flush_polls;
+    uint64_t heap_firmware_flush_objects;
+    uint64_t heap_firmware_flush_bytes;
+    uint64_t final_sync_direct_candidate_pages;
+    uint64_t final_sync_direct_unique_pages;
+    uint64_t final_sync_direct_duplicate_pages;
+    uint64_t final_sync_direct_overflow_pages;
+    uint64_t final_sync_source_calls[AGXW_FINAL_SYNC_PERF_SOURCE_COUNT];
+    uint64_t final_sync_source_ticks[AGXW_FINAL_SYNC_PERF_SOURCE_COUNT];
 };
 
 /* Why AgxwCreateAllocation refused at stage AGXW_CREATE_ALLOCATION_FAILURE_ENTRY
@@ -2583,7 +2685,7 @@ struct agxw_paging_diagnostics {
 #define AGXW_SUBMIT_WALK_SITE_RETAIN_WRITE   2u
 #define AGXW_SUBMIT_WALK_SITE_RETAIN_READ    3u
 
-_Static_assert(sizeof(struct agxw_paging_diagnostics) == 11968,
+_Static_assert(sizeof(struct agxw_paging_diagnostics) == 12336,
                "sizeof paging_diagnostics");
 
 /* Why an AGXW_ALLOC_ADOPT_EXISTING CreateAllocation was refused (v51
