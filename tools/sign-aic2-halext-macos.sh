@@ -10,11 +10,10 @@ input=${INPUT_DLL:-$project_dir/build/qemu-aic2/package/HalExtAppleInterruptCont
 output=${OUTPUT_DLL:-$project_dir/build/aic-hal-live-winpe-canary/HalExtAppleInterruptController-test-signed.dll}
 signing_time=${SOURCE_DATE_EPOCH:-1785903600}
 pfx=$wdk_cert_dir/OEM_HAL_Extension_Test_Cert_2017.pfx
-intermediate=$wdk_cert_dir/OEM_Intermediate_Cert_2017.cer
 signer=${OSSLSIGNCODE:-$(command -v osslsigncode || true)}
 
 [[ -n $signer && -x $signer ]] || { print -u2 'missing osslsigncode'; exit 2; }
-for required in "$input" "$pfx" "$intermediate"; do
+for required in "$input" "$pfx"; do
     [[ -f $required ]] || { print -u2 "missing HAL signing input: $required"; exit 2; }
 done
 [[ ! -e $output ]] || { print -u2 "refusing to overwrite signed HAL: $output"; exit 2; }
@@ -29,9 +28,8 @@ cleanup() {
 trap cleanup EXIT
 
 "$signer" sign \
-    -pkcs12 "$pfx" -pass '' -ac "$intermediate" -h sha256 \
+    -pkcs12 "$pfx" -pass '' -h sha256 \
     -time "$signing_time" \
-    -n 'Aurora Silicon Apple AIC2 HAL Extension' \
     -in "$input" -out "$temporary" >/dev/null
 
 verification=$("$signer" verify -in "$temporary" 2>&1 || true)

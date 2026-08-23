@@ -3543,6 +3543,11 @@ inside the A407 completion and no longer passes the phase counter.
 ## 0.1.826 -- Fast-IPI transport wake retires at acceptance
 
 - Date: 2026-08-23.
+- Correction: the originally reported 71.6-second result did not exercise c245.
+  DriverStore selected `oem354.inf`, but the early HAL loader used the older
+  accepted System32 image. Its loaded `.text` was 52,440 bytes with SHA-256
+  `E988BB870FFC6D68A8511EF3EFA9AECEC7A229A191FB17CB0CFC1BF7B15AE386`.
+  The apparent positive c245 result is invalid.
 - Target: J414s, native fixed 120 Hz, diagnostics level 2, ABI v135/13112.
   The AIC HAL package and versioned GPU package were installed live, followed
   by a one-shot shutdown, physical reset, and cold GPU-enabled
@@ -3565,18 +3570,33 @@ inside the A407 completion and no longer passes the phase counter.
   suites passed, 33/33 HAL hardware contract tests passed against the built
   artifact, and default, diagnostics, and QEMU-doorbell ARM64 variants passed.
   The installed HAL DLL SHA-256 matched the locally built candidate exactly.
-- Hardware result: positive for the exact former trigger. With Steam loaded,
-  the interactive hardware-cursor task executed at least 5,641 moves over
-  71.6 seconds before the harness was deliberately stopped inside the
-  two-minute limit. SSH, DWM, Explorer, Steam, and the GPU devnode remained
-  responsive. No `0x1DB`, `0x101`, or other bugcheck occurred.
-- GPU correctness result: the first measured 30-second stress interval
-  completed 334 hardware kicks, 301 presents, and 300 exact scanout
+- Exact c245 hardware result: negative. Package `1.0.0.8` used the proven
+  leaf-only HAL signature envelope, Windows validated both the DLL and catalog,
+  and the cold boot loaded c245 `.text`: 52,600 bytes with SHA-256
+  `099F15885531C5F65628A6548DB4CC5F799511D77CF473AD0945975FA98EC76F`.
+  During driver loading Windows stalled in a cache-sweep IPI rendezvous before
+  SSH became reachable. CPU 8 waited in `KiIpiWaitForRequestBarrier` under
+  `KiSweepDcacheBySetWay`; CPU 9 originated `KeIpiGenericCall` from
+  `MiTransformValidPteViaIpi`.
+- Exact failure boundary: m1n1 had no outstanding transport state on any live
+  CPU, every emitted generation had a matching commit, and all 32 HAL
+  transport-control words were zero. The remaining bug is above the physical
+  wake: the HAL admitted multiple simultaneously active tokens for the same
+  Windows class-0 IPI while retaining another class-0 pending bit. CPU 0 held
+  raw tokens `0x70040001` and `0x71040001` with `PendingIpiMask == 1`; CPU 1
+  held `0x6c040001` and `0x6d040001` plus a hardware token with the same pending
+  bit. Accept-time transport retirement is required, but a new generation must
+  not republish an equal-class Windows line before the prior token's controller
+  EOI. Different-class nesting remains required.
+- Original GPU correctness observation, collected with the old HAL: the first
+  measured 30-second stress interval completed 334 hardware kicks, 301
+  presents, and 300 exact scanout
   completions. The final record contained 2,115 completed kicks and 2,069
   presents/exact completions. TDR attempts, GPU faults, poison, kick timeout or
   failure, display mismatch, and outstanding fences were zero.
-- Performance observation: this version intentionally changes interrupt
-  transport, not submit memory work. The 30-second stress interval averaged
+- Original GPU performance observation, collected with the old HAL: this
+  version intentionally changes interrupt transport, not submit memory work.
+  The 30-second stress interval averaged
   2.556 ms per SubmitCommand and 1.749 ms per final synchronization while
   visiting 3,594.0 direct pages per real submit. The whole-vector WC
   certificate remained low-yield: four hits and 1,028 hit pages against 334
@@ -3588,7 +3608,7 @@ inside the A407 completion and no longer passes the phase counter.
   `build/gputriage/826/final.txt`,
   `build/gputriage/826/final-health.txt`, and
   `build/gputriage/826/cursor-log.txt`.
-- Package SHA-256: AIC HAL DLL
+- Rejected `1.0.0.7` package SHA-256: AIC HAL DLL
   `D2C84552AF43CEDA2C2021CAD99B605F9F5AF8CD5B0C1F573CD0F6AA8F87668B`;
   AIC HAL INF
   `FA465BB0BD10A1B58CB6548D84E65766C98A4871F6F7F70BC41AAE2C32A7A469`;
@@ -3600,6 +3620,12 @@ inside the A407 completion and no longer passes the phase counter.
   `1BA0917D4CA258C01F2DA115708F64B2B3D4BCE280B74B821595CB11B7791845`;
   GPU CAT
   `3C8BFBB6EDB2ECBA7A18F9A32280104652D41296C15BFB6E1D5564349BC996CC`.
+- Exact loaded `1.0.0.8` package SHA-256: AIC HAL DLL
+  `C3EA5E98E611289831BD0B8D59EDCB7510DFACC1E3EDADB94C33BE95DA70ED05`;
+  AIC HAL INF
+  `A8ECE6FBE735501FF28C089DA0FFECDD24F1B26585818174B4E1A9E5EC019FD6`;
+  AIC HAL CAT
+  `79031008A7E5C28C9893DD96A4760C1ED03AA949668B09FFA44E26CAF05823E1`.
 
 ## 0.1.827 -- per-page WC topology certificate works; C8 blocks the gate
 
