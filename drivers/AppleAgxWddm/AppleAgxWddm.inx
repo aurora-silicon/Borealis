@@ -1966,6 +1966,12 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
+; 0.1.801 replaces the firmware heap's repeated 512-slot scans with one
+; DVA-ordered occupied list, a two-level free-slot bitmap, and a FIFO garbage
+; queue. Rollback token membership is a fixed bitmap rather than a nested
+; search. Diagnostics v125 count the actual indexed node and gap visits; the
+; 0.1.800 Steam bracket measured 248,208,896 node inspections over only 2,746
+; reservations, making this the largest remaining SubmitCommand CPU cost.
 ; 0.1.800 adds zero-policy-change timing and census counters for every backing
 ; preparation stage, heap reserve scan, firmware-cache flush, and final-sync
 ; source. Direct physical pages are counted by candidate, unique, duplicate,
@@ -3368,7 +3374,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/22/2026,0.1.800.0
+DriverVer   = 08/22/2026,0.1.801.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

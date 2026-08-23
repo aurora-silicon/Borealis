@@ -1,4 +1,4 @@
-# GPU handoff - AppleAgxWddm, as of 0.1.800.0 (2026-08-22)
+# GPU handoff - AppleAgxWddm, as of 0.1.801.0 (2026-08-22)
 
 Target: J414s (M2 Pro MacBook Pro), profile `internal-storage`, driver
 `AppleAgxWddm` on `ACPI\NTAS0024`. Unified GPU + display miniport, WDDM 2.1.
@@ -7,9 +7,44 @@ Everything below is measured on hardware unless it says otherwise. Tick values
 are the ARM generic timer at **24 MHz**, so 1 tick = 41.67 ns. Every number in
 this file has been converted for you.
 
-### Current operator state: replace the linear heap allocator first
+### Current operator state: final synchronization is 86% of submit cost
 
-0.1.800.0 is installed as the sole ranked `oem306.inf`. It cold-booted to the
+0.1.801.0 is installed as the sole ranked `oem348.inf`. It cold-booted to the
+desktop with `CM_PROB_NONE`, DWM and Explorer responsive, and diagnostics v125
+at exactly 12,336 bytes. The KMD SHA-256 is
+`A3D21878FA2EC5AD274C04C5E517F9AFE51F86B1F134F2213562348B02E38FF2`.
+The complete normal and ASan/UBSan suites, 427 contract checks, 689 completion
+checks, ARM64 `/O2 /W4 /WX`, code-generation and stack audits, package gates,
+catalog coverage, and signing passed.
+
+The firmware heap now maintains a DVA-ordered occupied list, a two-level
+free-slot bitmap, a FIFO garbage queue, and bitmap rollback membership. In the
+45-second Steam bracket, 9,044 reservations averaged 140.25 occupied-node and
+155.84 gap visits; every free-slot lookup took one bitmap lookup. Global plus
+VM reserve cost fell from 11.681 ms per SubmitCommand on 0.1.800 to 0.0425 ms,
+about 275x cheaper. Whole SubmitCommand CPU cost fell from 20.292 to 13.665 ms.
+The indexed allocator is accepted and remains the default.
+
+The same bracket completed 224 SubmitCommand calls, 222 final-sync passes, and
+197 exact scanouts with no TDR, GPU fault, submit failure, firmware-down state,
+mailbox poison, allocation failure, elastic backing, cached spill, or DWM WER
+entry. After Steam exited, the adapter remained `CM_PROB_NONE` and DWM and
+Explorer remained responsive. This is a bounded optimization acceptance, not
+the final stability or 60 Hz acceptance.
+
+Final synchronization is now the dominant target: 11.762 ms per successful
+submit, about 86% of total submit CPU time, for 13,301.2 candidate native pages
+or 207.83 MiB per submit. The UMD-declared source alone costs 11.424 ms. Derived
+KMD plan, compute-executable, and render-meta walks cost 0.140, 0.004, and 0.031
+ms; direct publication costs 0.161 ms. Land Honeykrisp's lazy image-plane map
+and exact host-copy spans first, then independently test v5 validation-only
+derived walks. Remove Honeykrisp's redundant submit worker through native WDDM
+timeline semantics as a separate stability/performance iteration. Evidence is
+under `build/gputriage/indexed-heap-801/`.
+
+### 0.1.800: attribution found the linear heap allocator
+
+0.1.800.0 was installed as the sole ranked `oem306.inf`. It cold-booted to the
 desktop with `CM_PROB_NONE`, diagnostics v125 at exactly 12,336 bytes, and KMD
 SHA-256
 `23CD8E3E07812DD4AD1D0D914B15511D1B24A8A435832EC0D90B6B4CAE54FBB9`.
@@ -133,13 +168,7 @@ Performance evidence is under `build/gputriage/sparse-799-baseline.txt`,
 `7890013F2BFE2BD229E360EB8382FB0AEE03A1FB63213F4F843E7B767A61BB38`.
 
 After final-sync instrumentation and dirty-epoch work, measure the indexed heap
-allocator already validated on commit
-`e96be11aaffaeb8851c3c7ec26b3787f8be98958`. Its randomized parity and
-full-capacity tests reduce worst-case reserve search from 327,680 slot
-inspections to 512 nodes plus 128 block gaps, free lookup to a bitmap, rollback
-validation from quadratic to linear, and 512-object garbage collection from
-262,144 scans to 512 dequeues. Keep it as an independently attributable
-hardware iteration.
+allocator described above supersedes this earlier ordering.
 
 ### 0.1.796.1 retained VM gain; preemption admission was still open
 

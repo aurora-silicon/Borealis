@@ -16,6 +16,13 @@
 
 #define NTASI_AGX_HEAP_MAX_BLOCKS 128u
 #define NTASI_AGX_HEAP_MAX_NODES 512u
+#define NTASI_AGX_HEAP_FREE_WORDS (NTASI_AGX_HEAP_MAX_NODES / 64u)
+#define NTASI_AGX_HEAP_SLOT_NONE UINT16_MAX
+
+#if (NTASI_AGX_HEAP_MAX_NODES % 64u) != 0 || \
+    NTASI_AGX_HEAP_FREE_WORDS >= 64u
+#error "AGX heap free-slot bitmap constants are inconsistent"
+#endif
 
 enum ntasi_agx_heap_status {
     NTASI_AGX_HEAP_OK = 0,
@@ -91,6 +98,26 @@ struct ntasi_agx_heap {
     uint32_t quarantine_count;
     struct ntasi_agx_heap_block blocks[NTASI_AGX_HEAP_MAX_BLOCKS];
     struct ntasi_agx_heap_node nodes[NTASI_AGX_HEAP_MAX_NODES];
+
+    /*
+     * Host-only indexes. The heap object is private to one compiled driver and
+     * every owner allocates it with sizeof. Tokens, allocations, backing
+     * requests, and all firmware-visible data keep their exact ABI.
+     *
+     * The two-level bitmap returns the lowest free token slot without a
+     * 512-node scan. The DVA links cover every non-free node, including
+     * quarantined nodes, in ascending address order. The quarantine links
+     * preserve retirement order without searching for the oldest object.
+     */
+    uint64_t free_slot_summary;
+    uint64_t free_slot_words[NTASI_AGX_HEAP_FREE_WORDS];
+    uint16_t occupied_head;
+    uint16_t occupied_tail;
+    uint16_t quarantine_head;
+    uint16_t quarantine_tail;
+    uint16_t dva_next[NTASI_AGX_HEAP_MAX_NODES];
+    uint16_t dva_previous[NTASI_AGX_HEAP_MAX_NODES];
+    uint16_t quarantine_next[NTASI_AGX_HEAP_MAX_NODES];
 };
 
 /* Captures the heap-growth boundary before a platform transaction begins.

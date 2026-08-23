@@ -5,6 +5,40 @@ on hardware. Each entry identifies the tested artifact, the bounded test, and
 the observed result. A failed experiment remains here when the next version
 supersedes its implementation.
 
+## 0.1.801.0 - indexed firmware heap accepted; final sync is now dominant
+
+- Date: 2026-08-22
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole ranked package `oem348.inf`; driver `0.1.801.0` reached
+  the desktop with `CM_PROB_NONE`, DWM and Explorer responsive
+- KMD SHA-256:
+  `A3D21878FA2EC5AD274C04C5E517F9AFE51F86B1F134F2213562348B02E38FF2`
+- Change: replace repeated 512-slot firmware-heap scans with a DVA-ordered
+  occupied list, two-level free-slot bitmap, FIFO garbage queue, and bitmap
+  rollback validation. Diagnostics count actual indexed node and gap visits.
+- Verification before deployment: focused heap tests and the complete AGX
+  command-stream, WDDM normal, and ASan/UBSan suites passed, including 427
+  contract and 689 completion checks. Strict ARM64 `/O2 /W4 /WX`, codegen,
+  stack, package, catalog, embedded-signature, and signing gates passed.
+- Heap result: a 45-second Steam bracket added 9,044 reservations. They
+  averaged 140.25 occupied-node visits, 155.84 gap visits, and exactly one
+  free-slot bitmap lookup. Global plus VM reserve cost fell from 11.681 ms per
+  SubmitCommand on 0.1.800 to 0.0425 ms, about 275x cheaper.
+- Submit result: 224 SubmitCommand calls and 222 successful final-sync passes
+  completed. Whole submit CPU cost fell from 20.292 to 13.665 ms. Final sync is
+  now 11.762 ms, about 86% of the total, and considers 207.83 MiB per submit;
+  the UMD-declared source alone costs 11.424 ms.
+- Stability result: 197 exact scanouts completed. No TDR, GPU fault, submit
+  failure, firmware-down state, mailbox poison, allocation failure, elastic
+  backing, cached spill, or new DWM WER entry appeared. After Steam exited,
+  the adapter remained `CM_PROB_NONE` and DWM and Explorer were responsive.
+- Verdict: accept the indexed allocator and keep it enabled by default. This
+  is a bounded optimization acceptance, not final stability or 60 Hz
+  acceptance. Next remove Honeykrisp's false image-plane maps and whole-BO
+  dirty declarations; native WDDM timeline semantics should independently
+  remove its redundant submit worker and command-buffer lifetime race.
+- Preserved evidence: `build/gputriage/indexed-heap-801/`.
+
 ## 0.1.800.0 - attribution accepted; linear heap scan is the largest CPU cost
 
 - Date: 2026-08-22
