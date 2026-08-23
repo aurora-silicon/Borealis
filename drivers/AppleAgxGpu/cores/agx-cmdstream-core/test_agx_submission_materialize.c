@@ -51,6 +51,13 @@ static uint64_t align_up(uint64_t value, uint64_t alignment)
     return (value + alignment - 1u) & ~(alignment - 1u);
 }
 
+static uint64_t test_clock(void *context)
+{
+    uint64_t *tick = context;
+
+    return (*tick)++;
+}
+
 static void stream_append(struct stream_builder *builder, uint16_t type,
                           uint16_t vdm_barrier, const void *payload,
                           uint16_t payload_size)
@@ -412,6 +419,35 @@ static void test_mixed_materialization(void)
     fixture_free(f);
 }
 
+static void test_materialization_profile(void)
+{
+    struct fixture *f = fixture_new();
+    struct ntasi_agx_submission_materialize_diag diag = {0};
+    uint64_t expected_global_bytes = 0u;
+    uint64_t expected_vm_bytes = 0u;
+    uint64_t tick = 0u;
+
+    for (uint32_t i = 0u; i < f->bindings->global_count; i++)
+        expected_global_bytes += f->bindings->global[i].size;
+    for (uint32_t i = 0u; i < f->bindings->vm_count; i++)
+        expected_vm_bytes += f->bindings->vm[i].binding.size;
+    diag.read_clock = test_clock;
+    diag.clock_context = &tick;
+    check(ntasi_agx_submission_materialize_ex(
+              &f->submit, &f->memory, f->bindings, &f->reservation,
+              &f->resources, f->timestamps, f->scene_slot, f->result,
+              &diag) == NTASI_AGX_SUBMISSION_MATERIALIZE_OK,
+          "profiled materialization succeeds");
+    check(diag.validate_ticks == 1u && diag.dry_run_ticks == 1u &&
+              diag.global_clear_ticks == 1u && diag.vm_clear_ticks == 1u &&
+              diag.write_run_ticks == 1u,
+          "profile clock splits every deterministic materializer pass");
+    check(diag.global_clear_bytes == expected_global_bytes &&
+              diag.vm_clear_bytes == expected_vm_bytes,
+          "profile counts exact cleared global and VM binding bytes");
+    fixture_free(f);
+}
+
 static void test_fragment_attachment_suppression(void)
 {
     struct fixture *normal = fixture_new_internal(true);
@@ -608,6 +644,7 @@ static void test_stats_payload_alignment(void)
 int main(void)
 {
     test_mixed_materialization();
+    test_materialization_profile();
     test_fragment_attachment_suppression();
     test_index_zero_prior_event();
     test_tvb_growth_is_fail_closed();

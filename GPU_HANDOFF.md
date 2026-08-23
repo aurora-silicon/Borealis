@@ -1,4 +1,4 @@
-# GPU handoff - AppleAgxWddm, as of 0.1.794 (2026-08-22)
+# GPU handoff - AppleAgxWddm, as of 0.1.795 (2026-08-22)
 
 Target: J414s (M2 Pro MacBook Pro), profile `internal-storage`, driver
 `AppleAgxWddm` on `ACPI\NTAS0024`. Unified GPU + display miniport, WDDM 2.1.
@@ -7,9 +7,47 @@ Everything below is measured on hardware unless it says otherwise. Tick values
 are the ARM generic timer at **24 MHz**, so 1 tick = 41.67 ns. Every number in
 this file has been converted for you.
 
-### Current operator state: 0.1.794 removes duplicate binding clears
+### Current operator state: 0.1.795 proves uncached VM clear dominates
 
-0.1.794 is installed as the sole ranked `oem348.inf` package. Its KMD SHA-256
+0.1.795 is installed as the sole ranked `oem306.inf` package. Its visible name
+is `Apple M2 Pro GPU`; its KMD SHA-256 is
+`00543E50DAA7A683A4B1613708890363F1849CE4FCF06707942D52DA06E1E540`.
+Diagnostics v123 times validation, dry-run, global clear, VM clear, and command
+writes inside the portable materializer and counts exact cleared bytes. The
+clock callback is disabled below diagnostics level one, and submission policy
+is unchanged.
+
+The warm 23.084-second shell bracket advanced 412 submits and 208 exact
+presents, or 9.01 presents/s. Total submit cost was 36.443 ms/call:
+backing/retention 11.550 ms, final synchronization 6.864 ms, and materialization
+17.118 ms. VM clear alone consumed 16.998 ms, 99.30% of materialization, while
+zeroing 10.76 MB per call through the CPU's noncached mapping at only 632.8
+MB/s. Validation, dry-run, global clear, and command writes together cost only
+0.116 ms/call. All 33 preempts completed, with no TDR, fault, poison,
+firmware-down, submit failure, or display mismatch.
+
+The bundled m1n1 `113ef305` TLBI fast-path candidate also passed a bounded
+Steam load. Steam reached nine processes and ran for about 100 seconds; DWM and
+Explorer remained responsive in every sample and the previous CPU3
+`CLOCK_WATCHDOG_TIMEOUT` did not recur. Per-CPU TLBI counters advanced during
+startup, then stopped changing after the burst completed. The settled GPU
+sample had 70 of 70 preempts complete and no accepted, publishing, or hardware
+poll left.
+
+The next implementation target is now exact rather than speculative. GPU
+shared backing must use cached CPU mappings while retaining the independent
+GPU UAT shared-coherent attribute. Materialization already overwrites the full
+logical VM bindings, so stage only the current transaction's PFNs and perform
+one exact clean before firmware publication. Do not clean whole shared blocks:
+that could evict stale neighboring CPU cache lines over GPU-owned allocations.
+After this change, remove quadratic backing metadata work and then attack final
+input synchronization. Evidence is under
+`build/gputriage/submit-qpc-795/boot1/` and
+`build/gputriage/steam-tlbi-113ef/`.
+
+### 0.1.794 removed duplicate binding clears
+
+0.1.794 was installed as the sole ranked `oem348.inf` package. Its KMD SHA-256
 is `FF9D7D6F5F9248191548C6BEBA35EF63EB9A01373D6D708EA88B1B2E2C8605C9`;
 the deployed Honeykrisp UMD SHA-256 is
 `AC95CD5800E8C28165403BCCEBF620896D8AA1C3C2677629AEB6641945240769`.

@@ -42,10 +42,10 @@ static void test_layout(void)
     check(sizeof(struct agxw_sync) == 16, "agxw_sync is 16 bytes");
     check(sizeof(struct agxw_submit_private) == 24, "submit_private is 24 bytes");
     check(sizeof(struct agxw_escape_header) == 24, "escape_header is 24 bytes");
-    check(sizeof(struct agxw_paging_diagnostics) == 11808,
-          "paging diagnostics v122 is 11808 bytes");
-    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 122,
-          "paging diagnostics version 122");
+    check(sizeof(struct agxw_paging_diagnostics) == 11896,
+          "paging diagnostics v123 is 11896 bytes");
+    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 123,
+          "paging diagnostics version 123");
     check(sizeof(struct agxw_visibility_event) == 24,
           "visibility event is 24 bytes");
     check(offsetof(struct agxw_paging_diagnostics,
@@ -130,6 +130,12 @@ static void test_layout(void)
     check(offsetof(struct agxw_paging_diagnostics,
                    read_retention_release_ticks) == 11800,
           "completion read release ends v122 at +11808");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   materialize_core_calls) == 11808,
+          "materializer attribution appends v123 at +11808");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   materialize_vm_clear_bytes) == 11888,
+          "materializer attribution ends v123 at +11896");
     check(AGXW_DISPLAY_DIRECT_V3_DIAGNOSTICS_BYTES == 488u,
           "AppleDisplay DV3D snapshot is 488 bytes");
     /* v108 appended the first-frame publication gate census. */

@@ -1966,6 +1966,15 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
+; 0.1.795 diagnostics v123 splits the remaining materialization cost into
+; topology validation, deterministic dry run, global clear, VM clear, write
+; run and optional deep-capture tail. It also counts the exact bytes cleared in
+; global and per-VM bindings. The portable core takes an optional monotonic
+; clock callback, so profiling adds no platform dependency and remains absent
+; when diagnostics are disabled. The installed hardware description is the
+; concise product name "Apple M2 Pro GPU"; adapter topology remains available
+; through WDDM capabilities and diagnostics instead of being embedded in the
+; user-facing name.
 ; 0.1.794 clears each submission-lifetime firmware binding once. The
 ; deterministic first materialization pass validates every destination, then
 ; one central clear establishes Asahi's array_empty_tagged zero-before-use
@@ -3326,7 +3335,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/22/2026,0.1.794.0
+DriverVer   = 08/22/2026,0.1.795.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
@@ -3571,7 +3580,7 @@ HKLM,"SOFTWARE\Khronos\Vulkan\Drivers","%13%\asahi_d3dkmt_icd.json",%REG_DWORD%,
 ProviderString           = "Aurora Silicon"
 StdMfg                   = "Aurora Silicon"
 DiskName                 = "Aurora Silicon AGX WDDM Installation Disk"
-AppleAgxWddm.DeviceDesc  = "Apple M2 Pro GPU and Display (AGX/DCP WDDM)"
+AppleAgxWddm.DeviceDesc  = "Apple M2 Pro GPU"
 AppleAgxWddm.ProbeDeviceDesc = "Apple AGX WDDM capability probe (no hardware)"
 AppleAgxWddm.SVCDESC     = "Apple AGX/DCP Full WDDM Miniport"
 

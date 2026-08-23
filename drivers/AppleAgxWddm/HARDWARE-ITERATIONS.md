@@ -5,6 +5,47 @@ on hardware. Each entry identifies the tested artifact, the bounded test, and
 the observed result. A failed experiment remains here when the next version
 supersedes its implementation.
 
+## 0.1.795 - accepted attribution: uncached VM clear is 99.3% of materialization
+
+- Date: 2026-08-22
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole ranked package `oem306.inf`; driver `0.1.795.0` reached
+  the desktop with `CM_PROB_NONE` and the visible name `Apple M2 Pro GPU`
+- KMD SHA-256:
+  `00543E50DAA7A683A4B1613708890363F1849CE4FCF06707942D52DA06E1E540`
+- Honeykrisp UMD SHA-256:
+  `DAF1770EF988680277C6569CF80C30FF1046E8F9886F4AC0202F6BC3A0A54807`
+- Change: diagnostics v123 times the portable materializer's validation,
+  dry-run, global clear, VM clear, and command-write intervals and counts exact
+  cleared bytes. The clock callback is active only at diagnostics level one or
+  higher. Serialization and synchronization policy are unchanged.
+- Verification before deployment: the complete normal and ASan/UBSan host
+  suites, ARM64 `/O2 /W4 /WX`, packed-store and linked-stack audits, package
+  completeness, catalog coverage, and signing all passed.
+- First hardware bracket: 12 scheduled Start, Search, and Control Center cycles
+  completed in 23.964 seconds. It advanced 318 submits and 124 exact presents,
+  or 5.17 presents/s. Total submit cost was 28.032 ms/call; materialization was
+  12.918 ms/call, backing/retention 9.104 ms/call, and final synchronization
+  5.440 ms/call. All 25 new preempts completed.
+- Warm repeat: the same workload completed in 23.084 seconds. It advanced 412
+  submits and 208 exact presents, or 9.01 presents/s. Total submit cost was
+  36.443 ms/call; materialization was 17.118 ms/call, backing/retention 11.550
+  ms/call, and final synchronization 6.864 ms/call. All 33 new preempts
+  completed.
+- Exact attribution: warm VM clear consumed 16.998 of 17.118 ms/call, or 99.30%
+  of materialization. It zeroed 10.76 MB/call through the CPU's noncached
+  mapping at only 632.8 MB/s. Validation, dry-run, global clear, and command
+  writes together consumed 0.116 ms/call.
+- Health: both brackets and the settled post-Steam sample had zero TDR recovery,
+  fault report, poison, firmware-down, submit failure, and display completion
+  mismatch. The settled sample had no accepted, publishing, or hardware-poll
+  work left.
+- Verdict: accept and keep the exact profiler and simple GPU name. Reject
+  throughput. Replace the conflated CPU-noncached/GPU-uncached shared mapping
+  with cached CPU access plus an exact transaction-scoped publication clean.
+- Preserved evidence: `build/gputriage/submit-qpc-795/boot1/` and
+  `build/gputriage/steam-tlbi-113ef/`.
+
 ## 0.1.794 - accepted: duplicate binding clears removed
 
 - Date: 2026-08-22

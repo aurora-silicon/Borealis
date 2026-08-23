@@ -153,7 +153,7 @@ _Static_assert(sizeof(struct agxw_adapter_identity) == 48, "sizeof adapter_ident
  * public paging failure actionable without logging or registry I/O from the
  * paging callback. */
 #define AGXW_PAGING_DIAGNOSTICS_MAGIC   0x44504741u /* 'AGPD' */
-#define AGXW_PAGING_DIAGNOSTICS_VERSION 122u
+#define AGXW_PAGING_DIAGNOSTICS_VERSION 123u
 
 /* v96: small crash-resilient event rings for the first desktop frames.  A
  * compositor can fill several full-screen buffers before its first flip is
@@ -2531,6 +2531,21 @@ struct agxw_paging_diagnostics {
     uint64_t read_retention_release_refs;
     uint64_t read_retention_release_slots;
     uint64_t read_retention_release_ticks;
+
+    /* v123: split the materialization interval into the portable core, the
+     * optional deep-capture tail, and the core's deterministic passes. Byte
+     * totals are the exact ranges cleared, including recycled VM scratch. */
+    uint64_t materialize_core_calls;
+    uint64_t materialize_core_ticks;
+    uint64_t materialize_capture_calls;
+    uint64_t materialize_capture_ticks;
+    uint64_t materialize_validate_ticks;
+    uint64_t materialize_dry_run_ticks;
+    uint64_t materialize_global_clear_ticks;
+    uint64_t materialize_vm_clear_ticks;
+    uint64_t materialize_write_run_ticks;
+    uint64_t materialize_global_clear_bytes;
+    uint64_t materialize_vm_clear_bytes;
 };
 
 /* Why AgxwCreateAllocation refused at stage AGXW_CREATE_ALLOCATION_FAILURE_ENTRY
@@ -2552,7 +2567,7 @@ struct agxw_paging_diagnostics {
 #define AGXW_SUBMIT_WALK_SITE_RETAIN_WRITE   2u
 #define AGXW_SUBMIT_WALK_SITE_RETAIN_READ    3u
 
-_Static_assert(sizeof(struct agxw_paging_diagnostics) == 11808,
+_Static_assert(sizeof(struct agxw_paging_diagnostics) == 11896,
                "sizeof paging_diagnostics");
 
 /* Why an AGXW_ALLOC_ADOPT_EXISTING CreateAllocation was refused (v51

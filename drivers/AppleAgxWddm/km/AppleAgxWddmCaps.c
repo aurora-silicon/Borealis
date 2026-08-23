@@ -3197,6 +3197,39 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
         AGXW_COPY_ATTRIBUTION_U64(
             read_retention_release_ticks,
             ReadRetentionReleaseTicks);
+        AGXW_COPY_ATTRIBUTION_U64(
+            materialize_core_calls,
+            MaterializeCoreCalls);
+        AGXW_COPY_ATTRIBUTION_U64(
+            materialize_core_ticks,
+            MaterializeCoreTicks);
+        AGXW_COPY_ATTRIBUTION_U64(
+            materialize_capture_calls,
+            MaterializeCaptureCalls);
+        AGXW_COPY_ATTRIBUTION_U64(
+            materialize_capture_ticks,
+            MaterializeCaptureTicks);
+        AGXW_COPY_ATTRIBUTION_U64(
+            materialize_validate_ticks,
+            MaterializeValidateTicks);
+        AGXW_COPY_ATTRIBUTION_U64(
+            materialize_dry_run_ticks,
+            MaterializeDryRunTicks);
+        AGXW_COPY_ATTRIBUTION_U64(
+            materialize_global_clear_ticks,
+            MaterializeGlobalClearTicks);
+        AGXW_COPY_ATTRIBUTION_U64(
+            materialize_vm_clear_ticks,
+            MaterializeVmClearTicks);
+        AGXW_COPY_ATTRIBUTION_U64(
+            materialize_write_run_ticks,
+            MaterializeWriteRunTicks);
+        AGXW_COPY_ATTRIBUTION_U64(
+            materialize_global_clear_bytes,
+            MaterializeGlobalClearBytes);
+        AGXW_COPY_ATTRIBUTION_U64(
+            materialize_vm_clear_bytes,
+            MaterializeVmClearBytes);
 #undef AGXW_COPY_ATTRIBUTION_U64
         /* v52: exact AGBP bitmap census and last CreateAllocation failure. */
         AgxwFillMemoryDiagnostics(Adapter, diagnosticsOutput);

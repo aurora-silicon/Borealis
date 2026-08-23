@@ -3338,6 +3338,20 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG64 ReadRetentionReleaseSlots;
     volatile LONG64 ReadRetentionReleaseTicks;
 
+    /* Append-only v123 materializer attribution. The portable pass uses the
+     * optional KMD QPC callback only while diagnostics counters are enabled. */
+    volatile LONG64 MaterializeCoreCalls;
+    volatile LONG64 MaterializeCoreTicks;
+    volatile LONG64 MaterializeCaptureCalls;
+    volatile LONG64 MaterializeCaptureTicks;
+    volatile LONG64 MaterializeValidateTicks;
+    volatile LONG64 MaterializeDryRunTicks;
+    volatile LONG64 MaterializeGlobalClearTicks;
+    volatile LONG64 MaterializeVmClearTicks;
+    volatile LONG64 MaterializeWriteRunTicks;
+    volatile LONG64 MaterializeGlobalClearBytes;
+    volatile LONG64 MaterializeVmClearBytes;
+
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Take the firmware down and record where. Use INSTEAD OF assigning
@@ -3495,8 +3509,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x58de0 for the v120 read-set reuse census and per-VM signatures;
  * -> 0x58e00 for the v121 final-completion preempt handoff proof;
  * -> 0x58e20 for the v121 PASSIVE scheduler-worker transaction;
- * -> 0x58f10 for the v122 submit/completion timing attribution. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x58f10u,
+ * -> 0x58f10 for the v122 submit/completion timing attribution;
+ * -> 0x58f68 for the v123 materializer attribution. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x58f68u,
                 "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, CreateAllocationFailureCount) == 0x57338u,
@@ -3547,6 +3562,12 @@ _Static_assert(
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, ReadRetentionReleaseTicks) == 0x58f08u,
     "AGXW_ADAPTER v122 attribution tail end");
+_Static_assert(
+    FIELD_OFFSET(AGXW_ADAPTER, MaterializeCoreCalls) == 0x58f10u,
+    "AGXW_ADAPTER v123 materializer offset");
+_Static_assert(
+    FIELD_OFFSET(AGXW_ADAPTER, MaterializeVmClearBytes) == 0x58f60u,
+    "AGXW_ADAPTER v123 materializer tail end");
 
 #define AGXW_DEVICE_MAGIC 0x44565847u /* 'GXVD' */
 #define AGXW_CONTEXT_MAGIC 0x54584347u /* 'GCXT' */

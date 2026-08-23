@@ -116,6 +116,19 @@ struct ntasi_agx_submission_materialize_diag {
     uint32_t pipe;
     uint32_t expected;
     uint32_t actual;
+    /* Optional platform clock. The materializer remains freestanding when
+     * this is NULL; a platform profiler can supply a monotonic tick source to
+     * split the deterministic pass without placing platform APIs in this
+     * portable core. */
+    uint64_t (*read_clock)(void *context);
+    void *clock_context;
+    uint64_t validate_ticks;
+    uint64_t dry_run_ticks;
+    uint64_t global_clear_ticks;
+    uint64_t vm_clear_ticks;
+    uint64_t write_run_ticks;
+    uint64_t global_clear_bytes;
+    uint64_t vm_clear_bytes;
 };
 
 int ntasi_agx_submission_materialize_ex(

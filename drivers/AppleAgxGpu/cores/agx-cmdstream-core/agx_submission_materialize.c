@@ -27,6 +27,33 @@ static void diag_note(struct ntasi_agx_submission_materialize_diag *diag,
     diag->actual = actual;
 }
 
+static uint64_t diag_clock(
+    const struct ntasi_agx_submission_materialize_diag *diag)
+{
+    return diag != NULL && diag->read_clock != NULL ?
+        diag->read_clock(diag->clock_context) : 0u;
+}
+
+static void diag_elapsed(
+    struct ntasi_agx_submission_materialize_diag *diag,
+    uint64_t *ticks, uint64_t start)
+{
+    uint64_t end;
+
+    if (diag == NULL || diag->read_clock == NULL || ticks == NULL)
+        return;
+    end = diag_clock(diag);
+    if (end >= start)
+        *ticks += end - start;
+}
+
+static void diag_bytes_add(uint64_t *total, uint64_t bytes)
+{
+    if (total == NULL)
+        return;
+    *total = *total > UINT64_MAX - bytes ? UINT64_MAX : *total + bytes;
+}
+
 static void put_u64le(uint8_t *p, uint64_t value)
 {
     volatile uint8_t *bytes = p;
@@ -792,16 +819,30 @@ int ntasi_agx_submission_materialize_ex(
     struct ntasi_agx_submission_materialized *out,
     struct ntasi_agx_submission_materialize_diag *diag)
 {
+    uint64_t start;
     int rc;
 
     if (out == NULL)
         return NTASI_AGX_SUBMISSION_MATERIALIZE_ERR_ARGUMENT;
+    if (diag != NULL) {
+        diag->validate_ticks = 0u;
+        diag->dry_run_ticks = 0u;
+        diag->global_clear_ticks = 0u;
+        diag->vm_clear_ticks = 0u;
+        diag->write_run_ticks = 0u;
+        diag->global_clear_bytes = 0u;
+        diag->vm_clear_bytes = 0u;
+    }
+    start = diag_clock(diag);
     rc = validate_topology(diag, submit, memory, bindings, reservation, resources,
                            user_timestamps, scene_slot);
+    diag_elapsed(diag, diag != NULL ? &diag->validate_ticks : NULL, start);
     if (rc != NTASI_AGX_SUBMISSION_MATERIALIZE_OK)
         return rc;
+    start = diag_clock(diag);
     rc = run_pass(submit, memory, bindings, reservation, resources,
                   user_timestamps, scene_slot, false, NULL, diag);
+    diag_elapsed(diag, diag != NULL ? &diag->dry_run_ticks : NULL, start);
     if (rc != NTASI_AGX_SUBMISSION_MATERIALIZE_OK)
         return rc;
 
@@ -811,15 +852,31 @@ int ntasi_agx_submission_materialize_ex(
      * writers consume this zeroed baseline and write only their firmware
      * records. The retained queue TPC generation is intentionally not part of
      * vm[] and is cleared only when a fresh generation is allocated. */
-    for (uint32_t i = 0; i < bindings->global_count; i++)
+    start = diag_clock(diag);
+    for (uint32_t i = 0; i < bindings->global_count; i++) {
         memset((void *)bindings->global[i].cpu_address, 0,
                (size_t)bindings->global[i].size);
-    for (uint32_t i = 0; i < bindings->vm_count; i++)
+        if (diag != NULL)
+            diag_bytes_add(
+                &diag->global_clear_bytes, bindings->global[i].size);
+    }
+    diag_elapsed(diag, diag != NULL ? &diag->global_clear_ticks : NULL,
+                 start);
+    start = diag_clock(diag);
+    for (uint32_t i = 0; i < bindings->vm_count; i++) {
         memset((void *)bindings->vm[i].binding.cpu_address, 0,
                (size_t)bindings->vm[i].binding.size);
+        if (diag != NULL)
+            diag_bytes_add(
+                &diag->vm_clear_bytes, bindings->vm[i].binding.size);
+    }
+    diag_elapsed(diag, diag != NULL ? &diag->vm_clear_ticks : NULL, start);
     memset(out, 0, sizeof(*out));
-    return run_pass(submit, memory, bindings, reservation, resources,
-                    user_timestamps, scene_slot, true, out, diag);
+    start = diag_clock(diag);
+    rc = run_pass(submit, memory, bindings, reservation, resources,
+                  user_timestamps, scene_slot, true, out, diag);
+    diag_elapsed(diag, diag != NULL ? &diag->write_run_ticks : NULL, start);
+    return rc;
 }
 
 /* Compatibility entry point: same behaviour, no failure-site reporting. */

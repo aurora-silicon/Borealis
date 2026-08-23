@@ -218,6 +218,22 @@ static __forceinline LARGE_INTEGER AgxwSubmitPerfFinish(
     return now;
 }
 
+static uint64_t AgxwSubmitMaterializeClock(void *Context)
+{
+    LARGE_INTEGER now;
+
+    UNREFERENCED_PARAMETER(Context);
+    now = KeQueryPerformanceCounter(NULL);
+    return now.QuadPart >= 0 ? (uint64_t)now.QuadPart : 0u;
+}
+
+static __forceinline VOID AgxwSubmitPerfAdd64(
+    _Inout_ volatile LONG64 *Target, uint64_t Value)
+{
+    if (Target != NULL && Value <= (uint64_t)MAXLONGLONG)
+        (VOID)InterlockedExchangeAdd64(Target, (LONG64)Value);
+}
+
 /*
  * VidMm can back one logical 64-KiB allocation with fragmented 4-KiB pages.
  * Those pages are CPU-mapped write-combined by the UMD, while AGX consumes a
@@ -6216,19 +6232,79 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
         fallback_gate_acquired = FALSE;
     }
     diag_stage = 24;
-    status = AgxwQueueSubmitTransactionMaterializeLocked(
-        adapter, &view, &preflight->plan, memory, backing,
-        transaction);
+    transaction->materialize_diag.read_clock = perf_measure ?
+        AgxwSubmitMaterializeClock : NULL;
+    transaction->materialize_diag.clock_context = NULL;
+    {
+        LARGE_INTEGER core_start;
+        LARGE_INTEGER core_end;
+
+        core_start.QuadPart = perf_measure ?
+            KeQueryPerformanceCounter(NULL).QuadPart : 0;
+        status = AgxwQueueSubmitTransactionMaterializeLocked(
+            adapter, &view, &preflight->plan, memory, backing,
+            transaction);
+        core_end.QuadPart = perf_measure ?
+            KeQueryPerformanceCounter(NULL).QuadPart : 0;
+        if (perf_measure) {
+            (VOID)InterlockedIncrement64(&adapter->MaterializeCoreCalls);
+            if (core_end.QuadPart >= core_start.QuadPart) {
+                AgxwSubmitPerfAdd64(
+                    &adapter->MaterializeCoreTicks,
+                    (uint64_t)(core_end.QuadPart - core_start.QuadPart));
+            }
+            AgxwSubmitPerfAdd64(
+                &adapter->MaterializeValidateTicks,
+                transaction->materialize_diag.validate_ticks);
+            AgxwSubmitPerfAdd64(
+                &adapter->MaterializeDryRunTicks,
+                transaction->materialize_diag.dry_run_ticks);
+            AgxwSubmitPerfAdd64(
+                &adapter->MaterializeGlobalClearTicks,
+                transaction->materialize_diag.global_clear_ticks);
+            AgxwSubmitPerfAdd64(
+                &adapter->MaterializeVmClearTicks,
+                transaction->materialize_diag.vm_clear_ticks);
+            AgxwSubmitPerfAdd64(
+                &adapter->MaterializeWriteRunTicks,
+                transaction->materialize_diag.write_run_ticks);
+            AgxwSubmitPerfAdd64(
+                &adapter->MaterializeGlobalClearBytes,
+                transaction->materialize_diag.global_clear_bytes);
+            AgxwSubmitPerfAdd64(
+                &adapter->MaterializeVmClearBytes,
+                transaction->materialize_diag.vm_clear_bytes);
+        }
+    }
     if (!NT_SUCCESS(status))
         goto unlock;
-    AgxwSubmitDiagCaptureComputeMaterializedLocked(
-        adapter, &source, &view, &preflight->plan, backing,
-        transaction);
-    AgxwSubmitDiagCaptureRenderMaterializedLocked(
-        adapter, &source, &view, &preflight->plan, memory, backing,
-        transaction, pSubmitCommand->SubmissionFenceId,
-        memory_options.init_buffer_prediction_valid,
-        memory_options.init_buffer_predicted, actual_init_mask);
+    {
+        LARGE_INTEGER capture_start;
+        LARGE_INTEGER capture_end;
+
+        capture_start.QuadPart = perf_measure ?
+            KeQueryPerformanceCounter(NULL).QuadPart : 0;
+        AgxwSubmitDiagCaptureComputeMaterializedLocked(
+            adapter, &source, &view, &preflight->plan, backing,
+            transaction);
+        AgxwSubmitDiagCaptureRenderMaterializedLocked(
+            adapter, &source, &view, &preflight->plan, memory, backing,
+            transaction, pSubmitCommand->SubmissionFenceId,
+            memory_options.init_buffer_prediction_valid,
+            memory_options.init_buffer_predicted, actual_init_mask);
+        capture_end.QuadPart = perf_measure ?
+            KeQueryPerformanceCounter(NULL).QuadPart : 0;
+        if (perf_measure) {
+            (VOID)InterlockedIncrement64(
+                &adapter->MaterializeCaptureCalls);
+            if (capture_end.QuadPart >= capture_start.QuadPart) {
+                AgxwSubmitPerfAdd64(
+                    &adapter->MaterializeCaptureTicks,
+                    (uint64_t)(capture_end.QuadPart -
+                               capture_start.QuadPart));
+            }
+        }
+    }
     if (AgxwDiagnosticsCountersEnabled(adapter)) {
         uint32_t index;
 

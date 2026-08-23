@@ -2342,6 +2342,29 @@ paging_diagnostics:
                    diagnostics.read_retention_release_slots,
                    diagnostics.read_retention_release_ticks);
         }
+        if (diagnostics.version >= 123u) {
+            printf("MATERIALIZE_CORE core=%" PRIu64 "/%" PRIu64
+                   " capture=%" PRIu64 "/%" PRIu64
+                   " (calls/ticks)\n",
+                   diagnostics.materialize_core_calls,
+                   diagnostics.materialize_core_ticks,
+                   diagnostics.materialize_capture_calls,
+                   diagnostics.materialize_capture_ticks);
+            printf("MATERIALIZE_SPLIT validate=%" PRIu64
+                   " dry_run=%" PRIu64
+                   " global_clear=%" PRIu64
+                   " vm_clear=%" PRIu64
+                   " write_run=%" PRIu64
+                   " global_bytes=%" PRIu64
+                   " vm_bytes=%" PRIu64 "\n",
+                   diagnostics.materialize_validate_ticks,
+                   diagnostics.materialize_dry_run_ticks,
+                   diagnostics.materialize_global_clear_ticks,
+                   diagnostics.materialize_vm_clear_ticks,
+                   diagnostics.materialize_write_run_ticks,
+                   diagnostics.materialize_global_clear_bytes,
+                   diagnostics.materialize_vm_clear_bytes);
+        }
         printf("CREATE_ALLOC_ENTRY_REASON 0x%02" PRIx32
                " (1=null_args 2=stopping 4=not_started 8=no_hardware"
                " 16=no_firmware 32=no_uat 64=no_pool 128=bad_flags)\n",
