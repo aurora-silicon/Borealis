@@ -1705,7 +1705,7 @@ static VOID AgxwDisplayPresentCompletion(
     slot->Completion = *Completion;
     KeMemoryBarrier();
     (VOID)InterlockedExchange(&slot->Ready, AGXW_DISPLAY_FLIP_READY);
-    (void)AgxwCompletionQueueDpc(adapter);
+    (void)AgxwCompletionQueueServiceDpc(adapter);
 }
 
 static NTSTATUS AgxwDisplayEvictRetiredSurface(
@@ -3453,7 +3453,7 @@ static NTSTATUS AgxwDisplayQueueMpoPlaneDisable(
     KeMemoryBarrier();
     (VOID)InterlockedExchange(&slot->Ready, AGXW_DISPLAY_FLIP_READY);
     AgxwDisplayPublicationLeave(Adapter);
-    (VOID)AgxwCompletionQueueDpc(Adapter);
+    (VOID)AgxwCompletionQueueServiceDpc(Adapter);
     return STATUS_SUCCESS;
 }
 
@@ -3791,7 +3791,7 @@ NTSTATUS AgxwDisplayQueueFlipForBlt(
     KeMemoryBarrier();
     (VOID)InterlockedExchange(&slot->Ready, 1);
     (VOID)InterlockedIncrement(&Adapter->DisplayBltFlipQueuedCount);
-    (void)AgxwCompletionQueueDpc(Adapter);
+    (void)AgxwCompletionQueueServiceDpc(Adapter);
     return STATUS_SUCCESS;
 }
 
@@ -4098,7 +4098,7 @@ static NTSTATUS AgxwSetVidPnSourceAddressInternal(
     (VOID)InterlockedExchange64(
         &adapter->DisplaySetAddressAcceptedGeneration, generation);
     AgxwDisplayPublicationLeave(adapter);
-    (void)AgxwCompletionQueueDpc(adapter);
+    (void)AgxwCompletionQueueServiceDpc(adapter);
     return AgxwTraceSetAddressResult(
         adapter, STATUS_SUCCESS, AGXW_SET_ADDRESS_ACCEPTED);
 }

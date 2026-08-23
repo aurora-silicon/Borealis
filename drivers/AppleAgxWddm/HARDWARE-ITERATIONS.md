@@ -3043,3 +3043,67 @@ inside the A407 completion and no longer passes the phase counter.
   `A5B022BD92B4F6315D68B55FC5AEAD480E1B4C24C164CE26A172E035BCFC8B6F`;
   DXVK DXGI
   `B6980617B35D7EAC3AAD9AAC87F1CD2F8EA755BC12E353589982D473470AE53D`.
+
+## 0.1.818 -- display DPC pairing corrected; independent C8 remains
+
+- Date: 2026-08-23.
+- Target: J414s, native fixed 120 Hz, diagnostics level 2, ABI v132/12824.
+  The signed package was installed after stopping the live GPU, clearing and
+  flushing `ConfigFlags`, and purging 0.1.817. One bounded shutdown attempt
+  was followed by a physical VDM reset and cold
+  `internal-storage --gpu-initdata` boot. No no-GPU boot occurred. The boot
+  selected sole-ranked `oem351.inf`, version `0.1.818.0`, and reached
+  `CM_PROB_NONE` with 98.24 GB free.
+- Change: four producers which publish only driver-private display work now
+  request a service DPC without creating a scheduler notification obligation:
+  DCP present completion, MPO plane disable, BLT flip, and source-address
+  publication. The two display paths which successfully report a real MPO or
+  VSync interrupt retain the notifying DPC path.
+- Verification before deployment: full WDDM and AppleDisplay normal plus
+  ASan/UBSan suites, strict ARM64 `/O2 /W4 /WX`, packed-store code generation,
+  queue/TDR/linked-stack gates, package completeness, catalog coverage,
+  signatures, and shipped-artifact verification passed.
+- DPC-contract result: positive. During the 88-second Steam plus continuous
+  cursor bracket, scheduler DPC request and acknowledgement generations both
+  advanced by 49,069 and drained exactly at 54,837 with no active owner. The
+  notifying count advanced by 21,226, closely accounting for 18,882 reported
+  VSync interrupts, 2,355 terminal notifications, and the small legacy/preempt
+  remainder instead of also tracking the 2,282 private display completions and
+  2,282 source-address publications. All 2,360 SubmitCommand entries succeeded;
+  2,282 DCP transactions completed exactly through A407, A408, and D589; all
+  display slots drained; and the last live snapshot had zero TDR attempts,
+  outstanding/notifying fences, firmware-down events, poison, or DCP mismatch.
+- Performance result: still inadequate. The controlled bracket delivered only
+  25.93 presents and exact completions per second. Total SubmitCommand CPU time
+  was 257,238,195 ticks at 24 MHz over 2,360 calls, or 4.542 ms/call. Final
+  synchronization consumed 206,024,037 ticks over 2,353 real submits, or
+  3.648 ms/submit. The clean/declared path remains dominant; this iteration was
+  a scheduler-contract correction, not a submit-cost improvement.
+- Stability result: negative. Immediately after the clean after-probe, SSH and
+  the desktop became unreachable. Hypervisor state was captured before reset.
+  CPU 9 was in `KeBugCheck2 -> xHalHaltSystem` with saved `x21=0xc8`
+  (`IRQL_UNEXPECTED_VALUE`); the interrupted stack contained
+  `AppleAgxWddm.sys+0x3be24` followed by `dxgmms2`. The exact 0.1.818 map places
+  that RVA at `AgxwGetAllocationBindingIdentityLocked+0x34`. Because the
+  seconds-earlier snapshot had no timeout or unfinished GPU/display work, this
+  C8 is independent of the removed false NotifyDpc obligations and must be
+  debugged as an IRQL/interrupt-return failure. The valid pairing fix remains.
+- Preserved evidence: `build/gputriage/818-before.txt`,
+  `build/gputriage/818-after.txt`, `build/gputriage/818-delta.txt`,
+  `build/gputriage/hv-state-818-steam-cursor-c8.txt`,
+  `build/gputriage/hv-cpu-states-818-steam-cursor-c8.json`, and
+  `build/gputriage/hv-cpu9-818-steam-cursor-c8.json`.
+- Package SHA-256: KMD
+  `3F5686AB92418163BFAADAA30F71FAFC63C9C92CE3FB8C7FDF5F923137F102C3`;
+  INF
+  `7EC2DA554E066AE0234F845B83EFFC83765FC34B54D96C567425268522B0F3E3`;
+  CAT
+  `72258FDBF724C388EF5C9C25D59152E92209ED04F9E85BA3653F8C6E7738FD82`;
+  Honeykrisp
+  `3DDA2D04AD2B431E472E7879471B19699557B8D45999261F80DA968140F6EB27`;
+  Triton
+  `BEF5F1530CD68B677A34D5D64C417225111E96A0BBA40B2E828A90ED3F6791B2`;
+  DXVK D3D11
+  `971CE66998F94C7F78E1834038BD37B9154E3CE761FAC86A844241BABC4699A9`;
+  DXVK DXGI
+  `5A1B73A4334929307FF960D297E5B91F2A864BF3F715CF6562454527912889EF`.
