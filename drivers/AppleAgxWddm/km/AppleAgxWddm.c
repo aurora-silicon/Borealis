@@ -2487,10 +2487,10 @@ static BOOLEAN AgxwInterruptRoutine(const PVOID MiniportDeviceContext,
             &adapter->Display, MessageNumber)) {
         claimed = TRUE;
         (VOID)InterlockedIncrement(&adapter->IsrDisplayClaims);
-        /* Publish into the outer generation even when dxgkrnl coalesces a DPC
-         * at the callback tail. The child queued bit then has a guaranteed
-         * later consumer and cannot strand teardown rundown. */
-        (void)AgxwCompletionQueueDpc(adapter);
+        /* Publish durable outer service demand even when dxgkrnl coalesces a
+         * DPC at the callback tail.  The child has not notified the scheduler:
+         * its queued bit only needs a later PASSIVE consumer. */
+        (void)AgxwCompletionQueueServiceDpc(adapter);
     }
 
     /* Which owner, if any, holds the RTKit handshake right now.  Recorded for
@@ -2580,7 +2580,7 @@ static BOOLEAN AgxwInterruptRoutine(const PVOID MiniportDeviceContext,
          * check.  Queue it only when no gate is up: a DPC that is guaranteed
          * to bail is DISPATCH time spent at whatever rate the firmware talks. */
         if (claimed && !discard && gate == 0) {
-            (void)AgxwCompletionQueueDpc(adapter);
+            (void)AgxwCompletionQueueServiceDpc(adapter);
         }
     }
 
@@ -2598,6 +2598,8 @@ static VOID AgxwDpcRoutine(const PVOID MiniportDeviceContext)
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)MiniportDeviceContext;
     BOOLEAN notify_available;
     LONG request_generation;
+    LONG notify_request_generation;
+    LONG notify_ack_generation;
     ULONG pass;
     BOOLEAN stopping;
 
@@ -2638,6 +2640,10 @@ static VOID AgxwDpcRoutine(const PVOID MiniportDeviceContext)
             KeMemoryBarrier();
             request_generation = InterlockedCompareExchange(
                 &adapter->SchedulerDpcRequestGeneration, 0, 0);
+            notify_request_generation = InterlockedCompareExchange(
+                &adapter->SchedulerNotifyRequestGeneration, 0, 0);
+            notify_ack_generation = InterlockedCompareExchange(
+                &adapter->SchedulerNotifyAckGeneration, 0, 0);
             KeMemoryBarrier();
         }
         /* Display, cursor and scheduler terminals share this outer DPC, but
@@ -2659,9 +2665,17 @@ static VOID AgxwDpcRoutine(const PVOID MiniportDeviceContext)
             /* Acknowledge exactly the generation captured before service.
              * Any producer that arrived during this pass advances the live
              * generation and is consumed by the bounded rerun. */
-            adapter->DxgkInterface.DxgkCbNotifyDpc(
-                adapter->DxgkInterface.DeviceHandle);
-            (void)InterlockedIncrement(&adapter->SchedulerDpcNotifyCount);
+            if (agxw_scheduler_dpc_notify_required(
+                    (uint32_t)notify_request_generation,
+                    (uint32_t)notify_ack_generation)) {
+                adapter->DxgkInterface.DxgkCbNotifyDpc(
+                    adapter->DxgkInterface.DeviceHandle);
+                (void)InterlockedIncrement(
+                    &adapter->SchedulerDpcNotifyCount);
+                (void)InterlockedExchange(
+                    &adapter->SchedulerNotifyAckGeneration,
+                    notify_request_generation);
+            }
             (void)InterlockedExchange(
                 &adapter->SchedulerDpcAckGeneration, request_generation);
             KeMemoryBarrier();

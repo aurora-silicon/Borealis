@@ -645,6 +645,37 @@ int agxw_submit_private_validate(const struct agxw_submit_private *submit,
     return 0;
 }
 
+enum agxw_submit_input_sync_mode
+agxw_submit_private_derived_sync_mode(
+    const struct agxw_submit_private *submit)
+{
+    const uint32_t complete = AGXW_SUBMIT_READ_SET_COMPLETE |
+                              AGXW_SUBMIT_CLEAN_SET_COMPLETE;
+
+    if (submit != NULL &&
+        submit->version == AGXW_SUBMIT_PRIVATE_VERSION_V5 &&
+        submit->struct_size == sizeof(struct agxw_submit_private_v5) &&
+        (submit->flags & ~AGXW_SUBMIT_FLAGS_ALL) == 0u &&
+        (submit->flags & complete) == complete) {
+        return AGXW_SUBMIT_INPUT_SYNC_VALIDATE_ONLY;
+    }
+    return AGXW_SUBMIT_INPUT_SYNC_PUBLISH;
+}
+
+enum agxw_submit_input_page_action
+agxw_submit_derived_page_action(
+    enum agxw_submit_input_sync_mode sync_mode,
+    enum agxw_submit_direct_probe_result direct_probe)
+{
+    if (sync_mode != AGXW_SUBMIT_INPUT_SYNC_VALIDATE_ONLY)
+        return AGXW_SUBMIT_INPUT_PAGE_PUBLISH;
+    if (direct_probe == AGXW_SUBMIT_DIRECT_PROBE_MATCH)
+        return AGXW_SUBMIT_INPUT_PAGE_VALIDATED;
+    if (direct_probe == AGXW_SUBMIT_DIRECT_PROBE_MISSING)
+        return AGXW_SUBMIT_INPUT_PAGE_SHADOW_FALLBACK;
+    return AGXW_SUBMIT_INPUT_PAGE_REJECT;
+}
+
 int agxw_escape_validate(const struct agxw_escape_header *escape,
                          uint32_t blob_size, uint32_t *out_required_payload)
 {

@@ -160,6 +160,50 @@ static void test_primary_absorbs_aux(void)
           "accepted queued primary absorbs auxiliary update");
 }
 
+static void test_rejected_aux_generation_retirement(void)
+{
+    struct asi_disp_transaction_core core;
+    struct asi_disp_transaction_request cursor = request(30u, 3u, 0);
+    struct asi_disp_transaction_request next;
+    enum asi_disp_transaction_submit_result result;
+    uint64_t rejected_generation;
+    uint64_t newer_generation;
+    uint64_t next_generation;
+    bool has_next;
+
+    check(asi_disp_transaction_init(&core) == ASI_DISP_TRANSACTION_OK,
+          "reject exact init");
+    rejected_generation = asi_disp_transaction_note_aux(&core, 3u);
+    check(asi_disp_transaction_submit(&core, &cursor, true, &result) ==
+              ASI_DISP_TRANSACTION_OK &&
+              result == ASI_DISP_TRANSACTION_START,
+          "reject exact starts auxiliary command");
+    check(asi_disp_transaction_finish(
+              &core, rejected_generation, false, true, &next,
+              &next_generation, &has_next) == ASI_DISP_TRANSACTION_OK &&
+              !has_next && core.pending_aux_generation == 0u,
+          "rejected exact generation is not retried forever");
+
+    check(asi_disp_transaction_init(&core) == ASI_DISP_TRANSACTION_OK,
+          "reject stale init");
+    rejected_generation = asi_disp_transaction_note_aux(&core, 3u);
+    check(asi_disp_transaction_submit(&core, &cursor, true, &result) ==
+              ASI_DISP_TRANSACTION_OK &&
+              result == ASI_DISP_TRANSACTION_START,
+          "reject stale starts auxiliary command");
+    newer_generation = asi_disp_transaction_note_aux(&core, 3u);
+    check(asi_disp_transaction_submit(&core, &cursor, true, &result) ==
+              ASI_DISP_TRANSACTION_OK &&
+              result == ASI_DISP_TRANSACTION_COALESCED,
+          "newer auxiliary state coalesces behind rejected command");
+    check(asi_disp_transaction_finish(
+              &core, rejected_generation, false, true, &next,
+              &next_generation, &has_next) == ASI_DISP_TRANSACTION_OK &&
+              has_next && next_generation == newer_generation &&
+              core.command_active != 0u,
+          "rejection preserves and starts only the newer generation");
+}
+
 static void test_brightness_to_v3_command_and_d589_lifetimes_split(void)
 {
     struct asi_disp_transaction_core core;
@@ -457,6 +501,7 @@ int main(void)
     test_single_owner_fifo();
     test_aux_coalescing();
     test_primary_absorbs_aux();
+    test_rejected_aux_generation_retirement();
     test_brightness_to_v3_command_and_d589_lifetimes_split();
     test_fifo_wraparound();
     test_queue_capacity();

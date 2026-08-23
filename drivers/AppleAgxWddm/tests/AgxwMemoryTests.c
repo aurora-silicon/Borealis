@@ -49,6 +49,32 @@ static void test_native_page_span(void)
           "native span rejects a range past the block end");
 }
 
+static void test_shadow_copy_epoch(void)
+{
+    uint8_t reset = UINT8_MAX;
+    uint64_t epoch;
+
+    epoch = agxw_shadow_copy_epoch_advance(0u, &reset);
+    check(epoch == 1u && reset == 0u,
+          "the first shadow-copy epoch is nonzero");
+    epoch = agxw_shadow_copy_epoch_advance(epoch, &reset);
+    check(epoch == 2u && reset == 0u,
+          "ordinary shadow-copy epochs advance exactly once");
+    epoch = agxw_shadow_copy_epoch_advance(UINT64_MAX, &reset);
+    check(epoch == 1u && reset == 1u,
+          "shadow-copy epoch wrap requests a page-stamp reset");
+    check(agxw_shadow_copy_epoch_advance(7u, NULL) == 0u,
+          "an epoch cannot begin without wrap-reset ownership");
+
+    check(agxw_shadow_copy_epoch_is_duplicate(9u, 9u) == 1,
+          "a page copied in this submit is a duplicate");
+    check(agxw_shadow_copy_epoch_is_duplicate(9u, 8u) == 0,
+          "an older page stamp still needs publication");
+    check(agxw_shadow_copy_epoch_is_duplicate(0u, 0u) == 0 &&
+              agxw_shadow_copy_epoch_is_duplicate(0u, 9u) == 0,
+          "standalone callers never deduplicate without an active epoch");
+}
+
 static struct agxw_alloc_private make_allocation(uint64_t size, uint32_t flags)
 {
     struct agxw_alloc_private allocation;
@@ -469,6 +495,7 @@ static void test_malformed_requests(void)
 int main(void)
 {
     test_native_page_span();
+    test_shadow_copy_epoch();
     test_vulkan_bo();
     test_allocation_policy();
     test_sparse_shadow_policy();

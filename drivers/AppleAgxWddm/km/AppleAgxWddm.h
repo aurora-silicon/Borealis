@@ -3439,6 +3439,24 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG64 DirectBindingWcOrderedPages;
     volatile LONG64 DirectBindingPhysicalDedupPages;
 
+    /* Append-only v131 scheduler-notification obligation.  The outer DPC is
+     * also used to move ISR-captured AGX/DCP messages to their PASSIVE
+     * owners; those service callbacks must not call DxgkCbNotifyDpc unless a
+     * producer actually paired them with DxgkCbNotifyInterrupt. */
+    volatile LONG SchedulerNotifyRequestGeneration;
+    volatile LONG SchedulerNotifyAckGeneration;
+
+    /* Append-only v132 submit-scoped shadow-copy authority. Epoch zero means
+     * standalone semantics: no page is suppressed. The active value and page
+     * stamps are mutated only under DeviceLock; cumulative fields are read by
+     * the lock-free diagnostics snapshot through interlocked operations. */
+    volatile LONG64 AllocationShadowCopyEpochs;
+    ULONG64 AllocationShadowActiveCopyEpoch;
+    volatile LONG64 AllocationShadowCopyInCandidatePages;
+    volatile LONG64 AllocationShadowCopyInUniquePages;
+    volatile LONG64 AllocationShadowCopyInSameSyncSkips;
+    volatile LONG64 AllocationShadowCopyInSameSyncSkipBytes;
+
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Take the firmware down and record where. Use INSTEAD OF assigning
@@ -3648,8 +3666,10 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x59618 for the v127 allocation CPU-cache-class census;
  * -> 0x596f0 for the v128 auxiliary RX geometry and census;
  * -> 0x59f38 for the v129 preemption timeline;
- * -> 0x59fb0 for the v130 direct-binding registry and counters. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x59fb0u,
+ * -> 0x59fb0 for the v130 direct-binding registry and counters;
+ * -> 0x59fb8 for the v131 scheduler-notification obligation;
+ * -> 0x59fe8 for the v132 submit-scoped shadow-copy epoch and counters. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x59fe8u,
                "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     (FIELD_OFFSET(AGXW_ADAPTER, PreemptAdmissionRundown) & 7u) == 0u,
@@ -4129,6 +4149,16 @@ NTSTATUS AgxwLookupAllocationShadowPhysicalLocked(
 NTSTATUS AgxwSyncAllocationShadowRunForGpuLocked(
     PAGXW_ADAPTER Adapter, AGXW_ALLOCATION *Allocation,
     SIZE_T FirstPage, SIZE_T PageCount);
+
+/* Bracket one final submit sync. Epoch zero remains reserved for standalone
+ * display/paging and legacy callers, which therefore keep copying exactly as
+ * before. DeviceLock is held for both calls and the complete bracket. */
+NTSTATUS AgxwBeginAllocationShadowCopyEpochLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _Out_ uint64_t *EpochOut);
+NTSTATUS AgxwEndAllocationShadowCopyEpochLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ uint64_t Epoch);
 
 NTSTATUS AgxwSyncAllocationShadowPhysicalForGpuLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
@@ -5052,6 +5082,7 @@ NTSTATUS AgxwSynchronizeDxgkInterrupt(
     _In_ ULONG MessageNumber,
     _Out_ PBOOLEAN ReturnValue);
 BOOLEAN AgxwCompletionQueueDpc(_Inout_ PAGXW_ADAPTER Adapter);
+BOOLEAN AgxwCompletionQueueServiceDpc(_Inout_ PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwCompletionRetryDpc(_Inout_ PAGXW_ADAPTER Adapter);
 VOID AgxwCompletionWakePreemptDpcAck(_Inout_ PAGXW_ADAPTER Adapter);
 VOID AgxwCompletionInitializeDeferred(_Inout_ PAGXW_ADAPTER Adapter);

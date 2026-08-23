@@ -2619,6 +2619,18 @@ paging_diagnostics:
                    diagnostics.direct_binding_wc_ordered_pages,
                    diagnostics.direct_binding_physical_dedup_pages);
         }
+        if (diagnostics.version >= 129u) {
+            printf("FINAL_SYNC_SHADOW candidate=%" PRIu64
+                   " unique=%" PRIu64
+                   " same_sync_skips=%" PRIu64
+                   " skip_bytes=%" PRIu64
+                   " epochs=%" PRIu64 "\n",
+                   diagnostics.allocation_shadow_copy_in_candidate_pages,
+                   diagnostics.allocation_shadow_copy_in_unique_pages,
+                   diagnostics.allocation_shadow_copy_in_same_sync_skips,
+                   diagnostics.allocation_shadow_copy_in_same_sync_skip_bytes,
+                   diagnostics.allocation_shadow_copy_epochs);
+        }
         printf("CREATE_ALLOC_ENTRY_REASON 0x%02" PRIx32
                " (1=null_args 2=stopping 4=not_started 8=no_hardware"
                " 16=no_firmware 32=no_uat 64=no_pool 128=bad_flags)\n",

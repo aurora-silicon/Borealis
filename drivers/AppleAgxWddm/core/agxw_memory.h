@@ -93,6 +93,17 @@ enum agxw_shadow_backing_event {
 int agxw_shadow_backing_transition(
     uint8_t *state, enum agxw_shadow_backing_event event);
 
+/* Advance the submit-scoped source->shadow publication epoch. Epoch zero is
+ * reserved for callers outside a final submit sync, so wrapping UINT64_MAX
+ * returns one and tells the KMD to clear every live page's old stamp first. */
+uint64_t agxw_shadow_copy_epoch_advance(
+    uint64_t current_epoch, uint8_t *reset_page_epochs);
+
+/* A zero active epoch deliberately never suppresses a copy: display refresh,
+ * paging, and legacy standalone callers retain their pre-epoch semantics. */
+int agxw_shadow_copy_epoch_is_duplicate(
+    uint64_t active_epoch, uint64_t page_epoch);
+
 /*
  * Validate one complete CreateAllocation request and produce the WDDM-neutral
  * output policy for its single allocation.

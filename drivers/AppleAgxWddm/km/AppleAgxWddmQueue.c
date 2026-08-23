@@ -1567,6 +1567,108 @@ static VOID AgxwQueueFlushTransactionLocked(
     KeMemoryBarrier();
 }
 
+/* A submission transaction writes a small set of command records into the
+ * adapter-global cached heaps.  The general heap publisher above flushes each
+ * touched backing block in full, which is appropriate for long-lived objects
+ * whose exact dirty range is not retained.  Submission backing does retain
+ * every allocation, so cleaning a complete 1-MiB PRIVATE/GPU_RO block for a
+ * few pages of WorkCommands and microsequences is unnecessary.
+ *
+ * Stage exactly the native pages intersecting the caller-requested extent of
+ * every cached allocation.  The materializer writes no bytes outside
+ * real_size, and the page run deliberately rounds outward, so every authored
+ * cache line is included.  Neighboring live allocations may share a boundary
+ * page; cleaning that page is benign and the run de-duplicates it.
+ *
+ * Unlike the general helper, this can fail while constructing the temporary
+ * page window.  Its sole caller is still before heap publication, queue arm,
+ * and transport visibility, so returning the failure preserves the existing
+ * transaction abort/rollback boundary. */
+static NTSTATUS AgxwQueueFlushSubmissionTransactionLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ const struct ntasi_agx_heap_transaction *Transaction)
+{
+    AGXW_DIRECT_FLUSH_RUN run;
+    NTSTATUS status = STATUS_SUCCESS;
+    NTSTATUS finish_status;
+    uint32_t index;
+
+    if (Adapter == NULL || Transaction == NULL ||
+        Transaction->allocation_count >
+            NTASI_AGX_HEAP_SET_MAX_ALLOCATIONS ||
+        (Transaction->state != NTASI_AGX_HEAP_TX_OPEN &&
+         Transaction->state != NTASI_AGX_HEAP_TX_PUBLISHED))
+        return STATUS_INVALID_PARAMETER;
+
+    AgxwDirectFlushRunBeginAccounted(
+        Adapter, &run, FALSE, AgxwDirectFlushAccountingNone);
+    for (index = 0u; index < Transaction->allocation_count; index++) {
+        const struct ntasi_agx_heap_transaction_allocation *allocation =
+            &Transaction->allocations[index];
+        PAGXW_QUEUE_HEAP_BLOCK block;
+        uint64_t first_page;
+        uint64_t page_count;
+        uint64_t page;
+
+        if (allocation->heap_class >= NTASI_AGX_HEAP_CLASS_COUNT ||
+            allocation->reserved != 0u ||
+            allocation->allocation.token.reserved != 0u ||
+            allocation->allocation.block >= NTASI_AGX_HEAP_MAX_BLOCKS ||
+            allocation->allocation.real_size == 0u ||
+            allocation->allocation.real_size >
+                allocation->allocation.size) {
+            status = STATUS_DEVICE_CONFIGURATION_ERROR;
+            break;
+        }
+        block = &Adapter->QueueBackendState->Blocks[
+            allocation->heap_class][allocation->allocation.block];
+        if (!block->Mapped || block->Backing.CpuAddress == NULL ||
+            agxw_native_page_span(
+                block->Dva, block->Backing.Size,
+                allocation->allocation.dva,
+                allocation->allocation.real_size,
+                NTASI_AGX_BO_UAT_PAGE_SIZE,
+                &first_page, &page_count) != AGXW_MEMORY_OK ||
+            first_page > block->Backing.PageCount ||
+            page_count > block->Backing.PageCount - first_page) {
+            status = STATUS_DEVICE_CONFIGURATION_ERROR;
+            break;
+        }
+        if (block->Backing.CacheType != MmCached)
+            continue;
+        if (block->Backing.Mdl == NULL ||
+            block->Backing.PhysicalPages == NULL ||
+            block->Backing.PageCount == 0u ||
+            block->Backing.PageCount >
+                UINT64_MAX / NTASI_AGX_BO_UAT_PAGE_SIZE ||
+            block->Backing.Size !=
+                block->Backing.PageCount * NTASI_AGX_BO_UAT_PAGE_SIZE) {
+            status = STATUS_DEVICE_CONFIGURATION_ERROR;
+            break;
+        }
+        for (page = 0u; page < page_count; page++) {
+            uint64_t physical =
+                block->Backing.PhysicalPages[first_page + page];
+
+            if (physical == 0u || physical >= (UINT64_C(1) << 48) ||
+                (physical & (NTASI_AGX_BO_UAT_PAGE_SIZE - 1u)) != 0u) {
+                status = STATUS_DEVICE_CONFIGURATION_ERROR;
+                break;
+            }
+            status = AgxwDirectFlushRunAdd(Adapter, &run, physical);
+            if (!NT_SUCCESS(status))
+                break;
+        }
+        if (!NT_SUCCESS(status))
+            break;
+    }
+    finish_status = AgxwDirectFlushRunFinish(Adapter, &run);
+    if (NT_SUCCESS(status) && !NT_SUCCESS(finish_status))
+        status = finish_status;
+    KeMemoryBarrier();
+    return status;
+}
+
 static NTSTATUS AgxwQueueEnsureTvbLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _Inout_ PAGXW_QUEUE_RUNTIME Runtime,
@@ -6971,7 +7073,10 @@ NTSTATUS AgxwQueueSubmitBackingPublishLocked(
         (Backing->SceneMask != 0u && !Backing->TpcPrepared) ||
         (Backing->SceneMask == 0u && Backing->TpcPrepared))
         return STATUS_INVALID_PARAMETER;
-    AgxwQueueFlushTransactionLocked(Adapter, &Backing->GlobalTransaction);
+    status = AgxwQueueFlushSubmissionTransactionLocked(
+        Adapter, &Backing->GlobalTransaction);
+    if (!NT_SUCCESS(status))
+        return status;
     status = AgxwQueueVmHeapFlushTransactionLocked(
         Backing->VmRuntime, &Backing->VmTransaction);
     if (!NT_SUCCESS(status))

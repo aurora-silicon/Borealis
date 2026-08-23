@@ -86,6 +86,24 @@ int agxw_shadow_backing_transition(
     return AGXW_MEMORY_OK;
 }
 
+uint64_t agxw_shadow_copy_epoch_advance(
+    uint64_t current_epoch, uint8_t *reset_page_epochs)
+{
+    uint64_t next_epoch;
+
+    if (reset_page_epochs == NULL)
+        return 0u;
+    next_epoch = current_epoch + 1u;
+    *reset_page_epochs = next_epoch == 0u ? 1u : 0u;
+    return next_epoch == 0u ? 1u : next_epoch;
+}
+
+int agxw_shadow_copy_epoch_is_duplicate(
+    uint64_t active_epoch, uint64_t page_epoch)
+{
+    return active_epoch != 0u && active_epoch == page_epoch ? 1 : 0;
+}
+
 int agxw_create_allocation_plan(
     const struct agxw_resource_private *resource,
     uint32_t resource_blob_size,

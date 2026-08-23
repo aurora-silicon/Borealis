@@ -153,7 +153,7 @@ _Static_assert(sizeof(struct agxw_adapter_identity) == 48, "sizeof adapter_ident
  * public paging failure actionable without logging or registry I/O from the
  * paging callback. */
 #define AGXW_PAGING_DIAGNOSTICS_MAGIC   0x44504741u /* 'AGPD' */
-#define AGXW_PAGING_DIAGNOSTICS_VERSION 130u
+#define AGXW_PAGING_DIAGNOSTICS_VERSION 131u
 
 /* v96: small crash-resilient event rings for the first desktop frames.  A
  * compositor can fill several full-screen buffers before its first flip is
@@ -2738,6 +2738,17 @@ struct agxw_paging_diagnostics {
     uint64_t direct_binding_wc_publication_calls;
     uint64_t direct_binding_wc_ordered_pages;
     uint64_t direct_binding_physical_dedup_pages;
+
+    /* v131: exact submit-scoped source->shadow publication deduplication.
+     * candidate_pages equals successful unique pages plus same-sync skips and
+     * any failed copy attempts. skip_bytes is the physical copy traffic
+     * avoided; epochs counts final submit sync brackets, never standalone
+     * display/paging refreshes. */
+    uint64_t allocation_shadow_copy_in_candidate_pages;
+    uint64_t allocation_shadow_copy_in_unique_pages;
+    uint64_t allocation_shadow_copy_in_same_sync_skips;
+    uint64_t allocation_shadow_copy_in_same_sync_skip_bytes;
+    uint64_t allocation_shadow_copy_epochs;
 };
 
 /* Why AgxwCreateAllocation refused at stage AGXW_CREATE_ALLOCATION_FAILURE_ENTRY
@@ -2759,7 +2770,7 @@ struct agxw_paging_diagnostics {
 #define AGXW_SUBMIT_WALK_SITE_RETAIN_WRITE   2u
 #define AGXW_SUBMIT_WALK_SITE_RETAIN_READ    3u
 
-_Static_assert(sizeof(struct agxw_paging_diagnostics) == 12712,
+_Static_assert(sizeof(struct agxw_paging_diagnostics) == 12752,
                "sizeof paging_diagnostics");
 
 /* Why an AGXW_ALLOC_ADOPT_EXISTING CreateAllocation was refused (v51
@@ -3584,6 +3595,42 @@ int agxw_context_private_validate(const struct agxw_context_private *ctx,
  * `blob_size` covers the header and the syncs together. */
 int agxw_submit_private_validate(const struct agxw_submit_private *submit,
                                  uint32_t blob_size);
+
+/* A v5 clean vector owns the complete CPU-to-GPU ownership handoff. Derived
+ * plan and executable ranges still need their normal mapping, permission and
+ * command-shape validation. A generation-qualified direct leaf can therefore
+ * omit duplicate cache maintenance already covered by clean_ranges. A direct
+ * registry miss still takes the full shadow lookup/copy fallback.
+ *
+ * The caller has already validated the complete private-data blob. This
+ * selector still falls back unless the v5 header and completeness flags are
+ * exact, so malformed metadata cannot opt out of publication. */
+enum agxw_submit_input_sync_mode {
+    AGXW_SUBMIT_INPUT_SYNC_PUBLISH = 0,
+    AGXW_SUBMIT_INPUT_SYNC_VALIDATE_ONLY = 1,
+};
+
+enum agxw_submit_direct_probe_result {
+    AGXW_SUBMIT_DIRECT_PROBE_MATCH = 0,
+    AGXW_SUBMIT_DIRECT_PROBE_MISSING = 1,
+    AGXW_SUBMIT_DIRECT_PROBE_INVALID = 2,
+};
+
+enum agxw_submit_input_page_action {
+    AGXW_SUBMIT_INPUT_PAGE_PUBLISH = 0,
+    AGXW_SUBMIT_INPUT_PAGE_VALIDATED = 1,
+    AGXW_SUBMIT_INPUT_PAGE_SHADOW_FALLBACK = 2,
+    AGXW_SUBMIT_INPUT_PAGE_REJECT = 3,
+};
+
+enum agxw_submit_input_sync_mode
+agxw_submit_private_derived_sync_mode(
+    const struct agxw_submit_private *submit);
+
+enum agxw_submit_input_page_action
+agxw_submit_derived_page_action(
+    enum agxw_submit_input_sync_mode sync_mode,
+    enum agxw_submit_direct_probe_result direct_probe);
 
 static inline const struct agxw_submit_read_range *
 agxw_submit_private_read_ranges(const struct agxw_submit_private *submit)

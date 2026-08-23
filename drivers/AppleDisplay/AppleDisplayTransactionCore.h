@@ -91,7 +91,8 @@ int asi_disp_transaction_submit(
     enum asi_disp_transaction_submit_result *result);
 
 /* Release the active command context after A408 ACK or a pre-A408 failure.
- * accepted says the active A408 carried its captured auxiliary generation.
+ * A terminal verdict consumes the exact active auxiliary generation; a newer
+ * coalesced generation remains pending independently of acceptance.
  * allow_pending_aux permits an idle follow-up transaction for state that was
  * changed after that snapshot. Queued primary work always has priority. */
 int asi_disp_transaction_finish(

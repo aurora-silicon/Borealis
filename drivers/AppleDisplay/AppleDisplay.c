@@ -51,8 +51,10 @@ static DXGKDDI_CONTROL_ETW_LOGGING AppleDisplayControlEtwLogging;
 static DXGKDDI_QUERYADAPTERINFO AppleDisplayQueryAdapterInfo;
 static DXGKDDI_SETPOINTERPOSITION AppleDisplaySetPointerPosition;
 static DXGKDDI_SETPOINTERSHAPE AppleDisplaySetPointerShape;
+#if APPLE_DISPLAY_HARDWARE_CURSOR_ENABLED
 static NTSTATUS AppleDisplayAllocateCursorLocked(
     _Inout_ PAPPLE_DISPLAY_DEVICE Device);
+#endif
 static NTSTATUS AppleDisplayReleaseCursorLocked(
     _Inout_ PAPPLE_DISPLAY_DEVICE Device);
 static NTSTATUS AppleDisplayReplayCursorLocked(
@@ -87,6 +89,15 @@ static VOID AppleDisplayQueueRingWorker(
 static VOID AppleDisplayRingWorker(_In_ PVOID Context);
 static VOID AppleDisplayQueueRingWorkerLocked(
     _Inout_ PAPPLE_DISPLAY_DEVICE Device);
+static VOID AppleDisplayPumpCursorLocked(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device);
+static VOID AppleDisplayCursorWorker(_In_ PVOID Context);
+static VOID AppleDisplayScheduleCursor(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device, _In_ uint64_t Now100ns);
+static NTSTATUS AppleDisplayCursorWorkerInitialize(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device);
+static VOID AppleDisplayCursorWorkerTeardown(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device);
 static VOID AppleDisplayCancelDcpepWatchdog(VOID);
 static VOID AppleDisplayRingWorkerTeardown(
     _Inout_ PAPPLE_DISPLAY_DEVICE Device);
@@ -119,11 +130,11 @@ static const GUID GUID_APPLE_DISPLAY_GPU_INTERFACE_V2 =
 static const GUID GUID_APPLE_DISPLAY_GPU_INTERFACE_V3 =
     APPLE_DISPLAY_GPU_INTERFACE_V3_GUID_INITIALIZER;
 
-/* Eight DCP-id owners can survive delayed D589 completion. A chain can pin
- * nine distinct images, plus one newer coalesced desired image. Eleven slots
- * leave SetPointerShape one writable surface without touching DCP-owned data. */
-#define APPLE_DISPLAY_CURSOR_BUFFER_COUNT \
-    (ASI_DISP_TRANSACTION_TOKEN_CAPACITY + 3u)
+/* Motion reuses the active image. Shape changes rotate across three mapped
+ * images and wait rather than overwrite one still named by DCP. */
+#define APPLE_DISPLAY_CURSOR_BUFFER_COUNT 3u
+#define APPLE_DISPLAY_CURSOR_SHADOW_COUNT 2u
+#define APPLE_DISPLAY_CURSOR_NO_INDEX ((ULONG)~0u)
 #define APPLE_DISPLAY_CURSOR_PAGES_PER_BUFFER                         \
     (ASI_DISP_CURSOR_BUFFER_SIZE / NTASI_DART_PAGE_SIZE)
 _Static_assert(ASI_DISP_CURSOR_BUFFER_SIZE % NTASI_DART_PAGE_SIZE == 0u,
@@ -133,21 +144,44 @@ _Static_assert(APPLE_DISPLAY_CURSOR_BUFFER_COUNT <= 64u,
 typedef struct _APPLE_DISPLAY_CURSOR_BUFFER {
     VOID *CpuAddress;
     uint64_t PhysicalAddress;
+    uint64_t ShapeGeneration;
     struct asi_disp_scanout_mapping Mapping;
 } APPLE_DISPLAY_CURSOR_BUFFER;
+
+typedef struct _APPLE_DISPLAY_CURSOR_SHADOW {
+    VOID *CpuAddress;
+    struct asi_disp_cursor_shape Shape;
+} APPLE_DISPLAY_CURSOR_SHADOW;
 
 typedef struct _APPLE_DISPLAY_CURSOR_CONTEXT {
     PAPPLE_DISPLAY_DEVICE Owner;
     VOID *RawAllocation;
     SIZE_T RawAllocationSize;
+    VOID *ShadowAllocation;
     APPLE_DISPLAY_CURSOR_BUFFER Buffers[APPLE_DISPLAY_CURSOR_BUFFER_COUNT];
+    APPLE_DISPLAY_CURSOR_SHADOW Shadows[APPLE_DISPLAY_CURSOR_SHADOW_COUNT];
     struct asi_disp_cursor_shape Shape;
     struct asi_disp_cursor_rects Rects;
     ULONG ActiveBuffer;
+    ULONG DesiredShadow;
+    ULONG WorkerShadow;
     INT X;
     INT Y;
+    uint64_t DesiredGeneration;
+    uint64_t PublishedGeneration;
+    uint64_t SubmittedGeneration;
+    uint64_t ObservedAcceptedGeneration;
+    uint64_t RejectedGeneration;
+    uint64_t ShapeGeneration;
+    uint64_t PublishedShapeGeneration;
+    uint64_t LastAttemptTime100ns;
+    uint64_t LastPublishTime100ns;
     BOOLEAN Allocated;
     BOOLEAN CapabilityReady;
+    BOOLEAN AdmissionOpen;
+    BOOLEAN ImmediateWorkQueued;
+    BOOLEAN TimerArmed;
+    BOOLEAN ActiveBufferValid;
     BOOLEAN ShapeValid;
     struct asi_disp_cursor_visibility Visibility;
     BOOLEAN Uncertain;
@@ -159,6 +193,21 @@ typedef struct _APPLE_DISPLAY_CURSOR_CONTEXT {
  * (standalone KMDOD or embedded full miniport) has one independently owned
  * context; Owner prevents a second device from aliasing it. */
 static APPLE_DISPLAY_CURSOR_CONTEXT AppleDisplayCursor;
+static KSPIN_LOCK AppleDisplayCursorLock;
+/* Shape DDIs are normally serialized by dxgkrnl, but keep staging correct even
+ * if a caller violates that assumption. Position never waits on this lock. */
+static EX_PUSH_LOCK AppleDisplayCursorShapeLock;
+static EX_RUNDOWN_REF AppleDisplayCursorDdiRundown;
+/* 0 = never initialized, 1 = open, 2 = rundown completed. */
+static volatile LONG AppleDisplayCursorDdiRundownState;
+
+#if APPLE_DISPLAY_HARDWARE_CURSOR_ENABLED
+static NTSTATUS AppleDisplaySelectCursorBufferLocked(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device,
+    _In_ PAPPLE_DISPLAY_CURSOR_CONTEXT Cursor,
+    _In_ ULONG CurrentBuffer,
+    _Out_ ULONG *BufferIndex);
+#endif
 
 static PAPPLE_DISPLAY_CURSOR_CONTEXT AppleDisplayCursorForDevice(
     _In_ PAPPLE_DISPLAY_DEVICE Device)
@@ -166,74 +215,104 @@ static PAPPLE_DISPLAY_CURSOR_CONTEXT AppleDisplayCursorForDevice(
     return AppleDisplayCursor.Owner == Device ? &AppleDisplayCursor : NULL;
 }
 
+static uint64_t AppleDisplayCursorNextGenerationLocked(
+    _Inout_ PAPPLE_DISPLAY_CURSOR_CONTEXT Cursor)
+{
+    Cursor->DesiredGeneration++;
+    if (Cursor->DesiredGeneration == 0u)
+        Cursor->DesiredGeneration++;
+    return Cursor->DesiredGeneration;
+}
+
+static BOOLEAN AppleDisplayCursorDdiAcquire(
+    _In_ PAPPLE_DISPLAY_DEVICE Device,
+    _Outptr_ PAPPLE_DISPLAY_CURSOR_CONTEXT *CursorOut)
+{
+    PAPPLE_DISPLAY_CURSOR_CONTEXT Cursor;
+    KIRQL OldIrql;
+    BOOLEAN Ready;
+
+    if (Device == NULL || CursorOut == NULL ||
+        InterlockedCompareExchange(
+            &AppleDisplayCursorDdiRundownState, 0, 0) != 1 ||
+        !ExAcquireRundownProtection(&AppleDisplayCursorDdiRundown)) {
+        return FALSE;
+    }
+    KeAcquireSpinLock(&AppleDisplayCursorLock, &OldIrql);
+    Cursor = AppleDisplayCursorForDevice(Device);
+    Ready = Cursor != NULL && Cursor->Allocated &&
+            Cursor->CapabilityReady && Cursor->AdmissionOpen;
+    KeReleaseSpinLock(&AppleDisplayCursorLock, OldIrql);
+    if (!Ready) {
+        ExReleaseRundownProtection(&AppleDisplayCursorDdiRundown);
+        return FALSE;
+    }
+    *CursorOut = Cursor;
+    return TRUE;
+}
+
+static VOID AppleDisplayCursorDdiRelease(VOID)
+{
+    ExReleaseRundownProtection(&AppleDisplayCursorDdiRundown);
+}
+
+static VOID AppleDisplayCursorCloseAdmissionLocked(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device)
+{
+    PAPPLE_DISPLAY_CURSOR_CONTEXT Cursor;
+    KIRQL OldIrql;
+
+    KeAcquireSpinLock(&AppleDisplayCursorLock, &OldIrql);
+    Cursor = AppleDisplayCursorForDevice(Device);
+    if (Cursor != NULL) {
+        Cursor->AdmissionOpen = FALSE;
+        Cursor->CapabilityReady = FALSE;
+        Cursor->ImmediateWorkQueued = FALSE;
+        Cursor->TimerArmed = FALSE;
+    }
+    KeReleaseSpinLock(&AppleDisplayCursorLock, OldIrql);
+    if (InterlockedCompareExchange(
+            &AppleDisplayCursorDdiRundownState, 2, 1) == 1) {
+        ExWaitForRundownProtectionRelease(&AppleDisplayCursorDdiRundown);
+    }
+}
+
 static VOID AppleDisplayCursorFirmwareStateLostLocked(
     _Inout_ PAPPLE_DISPLAY_DEVICE Device, _In_ BOOLEAN ProvenQuiesced)
 {
-    PAPPLE_DISPLAY_CURSOR_CONTEXT Cursor =
-        AppleDisplayCursorForDevice(Device);
+    PAPPLE_DISPLAY_CURSOR_CONTEXT Cursor;
+    KIRQL OldIrql;
 
-    if (Cursor == NULL)
-        return;
-    asi_disp_cursor_visibility_lose_firmware_state(&Cursor->Visibility);
-    if (ProvenQuiesced)
-        Cursor->Uncertain = FALSE;
+    KeAcquireSpinLock(&AppleDisplayCursorLock, &OldIrql);
+    Cursor = AppleDisplayCursorForDevice(Device);
+    if (Cursor != NULL) {
+        asi_disp_cursor_visibility_lose_firmware_state(&Cursor->Visibility);
+        if (Cursor->ShapeValid)
+            (VOID)AppleDisplayCursorNextGenerationLocked(Cursor);
+        if (ProvenQuiesced)
+            Cursor->Uncertain = FALSE;
+    }
+    KeReleaseSpinLock(&AppleDisplayCursorLock, OldIrql);
 }
 
-/* Replay retained WDDM intent into the current DCP epoch. Cursor storage stays
- * mapped across child-power and adapter-power transitions. Only a panel-off
- * acknowledgement or physical quiesce clears hardware visibility. */
+/* Mark retained WDDM intent dirty for the paced PASSIVE worker. Lifecycle
+ * paths never publish a cursor transaction recursively while holding their
+ * primary display operation. */
 static NTSTATUS AppleDisplayReplayCursorLocked(
     _Inout_ PAPPLE_DISPLAY_DEVICE Device)
 {
-    PAPPLE_DISPLAY_CURSOR_CONTEXT Cursor =
-        AppleDisplayCursorForDevice(Device);
-    struct asi_disp_cursor_rects Rects;
-    BOOLEAN HardwareVisible;
-    NTSTATUS Status;
+    PAPPLE_DISPLAY_CURSOR_CONTEXT Cursor;
+    KIRQL OldIrql;
 
-    if (Cursor == NULL || !Cursor->Allocated || !Cursor->ShapeValid)
-        return STATUS_SUCCESS;
-    if (Cursor->Uncertain)
-        return STATUS_DEVICE_NOT_READY;
-
-    HardwareVisible = asi_disp_cursor_visibility_target(
-                          &Cursor->Visibility, true,
-                          Device->SourceVisible != FALSE,
-                          Device->DcpPlatform.Rtkit.PanelPowered != FALSE)
-                          ? TRUE
-                          : FALSE;
-    RtlZeroMemory(&Rects, sizeof(Rects));
-    if (HardwareVisible &&
-        asi_disp_cursor_clip(
-            &Cursor->Shape, Cursor->X, Cursor->Y,
-            Device->FrameBuffer.width, Device->FrameBuffer.height,
-            &Rects) != ASI_DISP_CURSOR_OK) {
-        return STATUS_INVALID_PARAMETER;
+    KeAcquireSpinLock(&AppleDisplayCursorLock, &OldIrql);
+    Cursor = AppleDisplayCursorForDevice(Device);
+    if (Cursor != NULL && Cursor->Allocated && Cursor->ShapeValid &&
+        Cursor->AdmissionOpen) {
+        (VOID)AppleDisplayCursorNextGenerationLocked(Cursor);
     }
-    HardwareVisible = HardwareVisible && Rects.visible ? TRUE : FALSE;
-    if (!HardwareVisible && !Cursor->Visibility.hardware_visible)
-        return STATUS_SUCCESS;
-
-    Status = AppleDisplayRtkitPlatformPublishCursor(
-        &Device->DcpPlatform.Rtkit, HardwareVisible,
-        HardwareVisible
-            ? Cursor->Buffers[Cursor->ActiveBuffer].Mapping.iova
-            : 0u,
-        HardwareVisible ? Cursor->Shape.surface_width : 0u,
-        HardwareVisible ? Cursor->Shape.surface_height : 0u,
-        HardwareVisible ? Cursor->Shape.stride : 0u,
-        Rects.src_x, Rects.src_y, Rects.dst_x, Rects.dst_y,
-        Rects.width, Rects.height);
-    AppleDisplayQueueRingWorkerLocked(Device);
-    if (NT_SUCCESS(Status)) {
-        Cursor->Rects = Rects;
-        asi_disp_cursor_visibility_commit(
-            &Cursor->Visibility, HardwareVisible != FALSE);
-    } else if (Status == STATUS_IO_TIMEOUT ||
-               Status == STATUS_DEVICE_PROTOCOL_ERROR) {
-        Cursor->Uncertain = TRUE;
-    }
-    return Status;
+    KeReleaseSpinLock(&AppleDisplayCursorLock, OldIrql);
+    AppleDisplayScheduleCursor(Device, KeQueryInterruptTime());
+    return STATUS_SUCCESS;
 }
 /* dispmprt declares the standard GUID through DEFINE_GUID, which requires
  * uuid.lib or one translation unit with INITGUID.  The freestanding miniport
@@ -1363,6 +1442,7 @@ static NTSTATUS AppleDisplayCleanupStartTakeover(
         return STATUS_INVALID_PARAMETER;
     ExAcquireFastMutex(&Device->DcpRuntimeLock);
     Device->ScanoutQuiescing = TRUE;
+    AppleDisplayCursorCloseAdmissionLocked(Device);
     (VOID)AppleDisplayInterfaceCloseAdmission(Device);
     if (!IsListEmpty(&Device->ScanoutList) ||
         Device->ScanoutState.active_handle != NULL) {
@@ -1576,6 +1656,11 @@ static NTSTATUS AppleDisplayInitializeDeviceStorage(
         APPLE_DISPLAY_INTERFACE_CLOSED);
     Device->PhysicalDeviceObject = PhysicalDeviceObject;
     ExInitializeFastMutex(&Device->DcpRuntimeLock);
+    if (InterlockedCompareExchange(
+            &AppleDisplayCursorDdiRundownState, 0, 0) == 0 &&
+        AppleDisplayCursor.Owner == NULL) {
+        KeInitializeSpinLock(&AppleDisplayCursorLock);
+    }
     InitializeListHead(&Device->ScanoutList);
     asi_disp_scanout_state_init(&Device->ScanoutState);
     KeInitializeSpinLock(&Device->PresentEventLock);
@@ -1663,6 +1748,7 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
      * then retry the idempotent platform release. */
     ExAcquireFastMutex(&Device->DcpRuntimeLock);
     Device->ScanoutQuiescing = TRUE;
+    AppleDisplayCursorCloseAdmissionLocked(Device);
     (VOID)AppleDisplayInterfaceCloseAdmission(Device);
     ExReleaseFastMutex(&Device->DcpRuntimeLock);
     AppleDisplayClosePresentCallback(Device);
@@ -2415,6 +2501,7 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
     Device->AdapterPowerState = PowerDeviceD0;
     ExAcquireFastMutex(&Device->DcpRuntimeLock);
     Device->DcpTakeoverActive = TakeoverActive;
+#if APPLE_DISPLAY_HARDWARE_CURSOR_ENABLED
     if (TakeoverActive && Device->DcpPlatform.Rtkit.IomfbClientOpen) {
         Status = AppleDisplayAllocateCursorLocked(Device);
         if (!NT_SUCCESS(Status)) {
@@ -2427,6 +2514,7 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
             return NT_SUCCESS(CleanupStatus) ? Status : CleanupStatus;
         }
     }
+#endif
     /* Latched once, so it must not depend on a transient readiness bit:
      * DcpepReady can still be false at StartDevice and become true moments
      * later, and the stale FALSE then refused brightness for the whole boot.
@@ -2441,16 +2529,23 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
     AppleDisplayInterfaceOpenAdmission(Device);
     ExReleaseFastMutex(&Device->DcpRuntimeLock);
     AppleDisplayProbeSwapCompletion(Device);
+#if APPLE_DISPLAY_HARDWARE_CURSOR_ENABLED
     ExAcquireFastMutex(&Device->DcpRuntimeLock);
     {
         PAPPLE_DISPLAY_CURSOR_CONTEXT Cursor =
             AppleDisplayCursorForDevice(Device);
+        KIRQL OldIrql;
 
+        KeAcquireSpinLock(&AppleDisplayCursorLock, &OldIrql);
         if (Cursor != NULL && Cursor->Allocated &&
-            Device->D589CompletionProven)
+            Device->D589CompletionProven) {
             Cursor->CapabilityReady = TRUE;
+            Cursor->AdmissionOpen = TRUE;
+        }
+        KeReleaseSpinLock(&AppleDisplayCursorLock, OldIrql);
     }
     ExReleaseFastMutex(&Device->DcpRuntimeLock);
+#endif
     DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_INFO_LEVEL,
                "AppleDisplay: started POST framebuffer pa=%llx "
                "%lux%lu pitch=%lu format=%u\n",
@@ -2519,6 +2614,7 @@ static NTSTATUS AppleDisplayStopDevice(_In_ const PVOID MiniportDeviceContext)
      * the next StopDevice attempt. */
     ExAcquireFastMutex(&Device->DcpRuntimeLock);
     Device->ScanoutQuiescing = TRUE;
+    AppleDisplayCursorCloseAdmissionLocked(Device);
     (VOID)AppleDisplayInterfaceCloseAdmission(Device);
     ExReleaseFastMutex(&Device->DcpRuntimeLock);
     AppleDisplayClosePresentCallback(Device);
@@ -2605,6 +2701,7 @@ static NTSTATUS AppleDisplayStopDeviceAndReleasePostDisplayOwnership(
 
     ExAcquireFastMutex(&Device->DcpRuntimeLock);
     Device->ScanoutQuiescing = TRUE;
+    AppleDisplayCursorCloseAdmissionLocked(Device);
     (VOID)AppleDisplayInterfaceCloseAdmission(Device);
     ExReleaseFastMutex(&Device->DcpRuntimeLock);
     AppleDisplayClosePresentCallback(Device);
@@ -2672,6 +2769,7 @@ static NTSTATUS AppleDisplayRemoveDeviceCommon(
 
         ExAcquireFastMutex(&Device->DcpRuntimeLock);
         Device->ScanoutQuiescing = TRUE;
+        AppleDisplayCursorCloseAdmissionLocked(Device);
         (VOID)AppleDisplayInterfaceCloseAdmission(Device);
         ExReleaseFastMutex(&Device->DcpRuntimeLock);
         AppleDisplayClosePresentCallback(Device);
@@ -2893,19 +2991,23 @@ static NTSTATUS AppleDisplayQueryAdapterInfo(
         RtlZeroMemory(Caps, sizeof(*Caps));
         Caps->WDDMVersion = DXGKDDI_WDDMv1_2;
         Caps->HighestAcceptableAddress.QuadPart = -1;
-        ExAcquireFastMutex(&Device->DcpRuntimeLock);
+#if APPLE_DISPLAY_HARDWARE_CURSOR_ENABLED
+        KIRQL OldIrql;
+
+        KeAcquireSpinLock(&AppleDisplayCursorLock, &OldIrql);
         {
             PAPPLE_DISPLAY_CURSOR_CONTEXT Cursor =
                 AppleDisplayCursorForDevice(Device);
 
             if (Cursor != NULL && Cursor->Allocated &&
-                Cursor->CapabilityReady) {
+                Cursor->CapabilityReady && Cursor->AdmissionOpen) {
                 Caps->MaxPointerWidth = ASI_DISP_CURSOR_MAX_WIDTH;
                 Caps->MaxPointerHeight = ASI_DISP_CURSOR_MAX_HEIGHT;
                 Caps->PointerCaps.Color = 1;
             }
         }
-        ExReleaseFastMutex(&Device->DcpRuntimeLock);
+        KeReleaseSpinLock(&AppleDisplayCursorLock, OldIrql);
+#endif
         Caps->SupportNonVGA = TRUE; /* no VGA on this platform, ever */
         /* SupportSmoothRotation=TRUE restored in 0.1.190 (matches viogpu and the
          * converging 0.1.178/179).  0.1.188 set it FALSE on the theory it seeded
@@ -5989,6 +6091,215 @@ static volatile LONG AppleDisplayRingWorkRundownCompleted;
 static PEX_TIMER AppleDisplayDcpepWatchdogTimer;
 static volatile LONG AppleDisplayDcpepWatchdogState;
 
+/* Cursor pacing has an independent lifetime and never wakes the mailbox-ring
+ * consumer.  One timer represents the next refresh deadline and one reusable
+ * work item owns each PASSIVE attempt. */
+static WORK_QUEUE_ITEM AppleDisplayCursorWorkItem;
+static volatile LONG AppleDisplayCursorWorkQueued;
+static EX_RUNDOWN_REF AppleDisplayCursorWorkRundown;
+static volatile LONG AppleDisplayCursorWorkRundownCompleted;
+static PEX_TIMER AppleDisplayCursorTimer;
+/* 0 = absent, 1 = initializing, 2 = open, 3 = closing. */
+static volatile LONG AppleDisplayCursorAsyncState;
+
+static BOOLEAN AppleDisplayCursorWorkerEnter(
+    _In_ PAPPLE_DISPLAY_DEVICE Device)
+{
+    if (Device == NULL ||
+        InterlockedCompareExchange(
+            &AppleDisplayCursorAsyncState, 0, 0) != 2 ||
+        InterlockedCompareExchangePointer(
+            (PVOID volatile *)&AppleDisplayAsyncOwner, NULL, NULL) != Device ||
+        !ExAcquireRundownProtection(&AppleDisplayCursorWorkRundown)) {
+        return FALSE;
+    }
+    if (InterlockedCompareExchange(
+            &AppleDisplayCursorAsyncState, 0, 0) != 2 ||
+        InterlockedCompareExchangePointer(
+            (PVOID volatile *)&AppleDisplayAsyncOwner, NULL, NULL) != Device) {
+        ExReleaseRundownProtection(&AppleDisplayCursorWorkRundown);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static VOID AppleDisplayCursorClearImmediateWake(
+    _In_ PAPPLE_DISPLAY_DEVICE Device)
+{
+    PAPPLE_DISPLAY_CURSOR_CONTEXT Cursor;
+    KIRQL OldIrql;
+
+    KeAcquireSpinLock(&AppleDisplayCursorLock, &OldIrql);
+    Cursor = AppleDisplayCursorForDevice(Device);
+    if (Cursor != NULL)
+        Cursor->ImmediateWorkQueued = FALSE;
+    KeReleaseSpinLock(&AppleDisplayCursorLock, OldIrql);
+}
+
+static BOOLEAN AppleDisplayQueueCursorWorker(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device)
+{
+    if (!AppleDisplayCursorWorkerEnter(Device))
+        return FALSE;
+    if (!Device->Started || Device->ScanoutQuiescing ||
+        InterlockedCompareExchange(
+            &AppleDisplayCursorWorkQueued, 1, 0) != 0) {
+        ExReleaseRundownProtection(&AppleDisplayCursorWorkRundown);
+        return Device->Started && !Device->ScanoutQuiescing;
+    }
+    ExQueueWorkItem(&AppleDisplayCursorWorkItem, DelayedWorkQueue);
+    return TRUE;
+}
+
+static VOID AppleDisplayCursorTimerCallback(
+    PEX_TIMER Timer, PVOID Context)
+{
+    PAPPLE_DISPLAY_DEVICE Device = (PAPPLE_DISPLAY_DEVICE)Context;
+    PAPPLE_DISPLAY_CURSOR_CONTEXT Cursor;
+    KIRQL OldIrql;
+
+    UNREFERENCED_PARAMETER(Timer);
+    KeAcquireSpinLock(&AppleDisplayCursorLock, &OldIrql);
+    Cursor = AppleDisplayCursorForDevice(Device);
+    if (Cursor != NULL)
+        Cursor->TimerArmed = FALSE;
+    KeReleaseSpinLock(&AppleDisplayCursorLock, OldIrql);
+    AppleDisplayScheduleCursor(Device, KeQueryInterruptTime());
+}
+
+static NTSTATUS AppleDisplayCursorWorkerInitialize(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device)
+{
+    LONG State;
+
+    if (Device == NULL)
+        return STATUS_INVALID_PARAMETER;
+    State = InterlockedCompareExchange(&AppleDisplayCursorAsyncState, 1, 0);
+    if (State == 2)
+        return STATUS_SUCCESS;
+    if (State != 0)
+        return STATUS_DEVICE_BUSY;
+    if (InterlockedCompareExchange(
+            &AppleDisplayCursorWorkRundownCompleted, 0, 0) != 0) {
+        ExReInitializeRundownProtection(&AppleDisplayCursorWorkRundown);
+        (VOID)InterlockedExchange(
+            &AppleDisplayCursorWorkRundownCompleted, 0);
+    } else {
+        ExInitializeRundownProtection(&AppleDisplayCursorWorkRundown);
+    }
+    ExInitializeWorkItem(&AppleDisplayCursorWorkItem,
+                         AppleDisplayCursorWorker, Device);
+    (VOID)InterlockedExchange(&AppleDisplayCursorWorkQueued, 0);
+    AppleDisplayCursorTimer = ExAllocateTimer(
+        AppleDisplayCursorTimerCallback, Device, EX_TIMER_HIGH_RESOLUTION);
+    if (AppleDisplayCursorTimer == NULL) {
+        ExWaitForRundownProtectionRelease(&AppleDisplayCursorWorkRundown);
+        (VOID)InterlockedExchange(
+            &AppleDisplayCursorWorkRundownCompleted, 1);
+        (VOID)InterlockedExchange(&AppleDisplayCursorAsyncState, 0);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    (VOID)InterlockedExchange(&AppleDisplayCursorAsyncState, 2);
+    return STATUS_SUCCESS;
+}
+
+static VOID AppleDisplayCursorWorkerTeardown(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device)
+{
+    PEX_TIMER Timer;
+    LONG State;
+
+    if (Device == NULL ||
+        InterlockedCompareExchangePointer(
+            (PVOID volatile *)&AppleDisplayAsyncOwner, NULL, NULL) != Device) {
+        return;
+    }
+    State = InterlockedCompareExchange(&AppleDisplayCursorAsyncState, 3, 2);
+    if (InterlockedCompareExchange(
+            &AppleDisplayCursorWorkRundownCompleted, 1, 0) == 0) {
+        ExWaitForRundownProtectionRelease(&AppleDisplayCursorWorkRundown);
+    }
+    if (State == 2 || State == 3) {
+        Timer = (PEX_TIMER)InterlockedExchangePointer(
+            (PVOID volatile *)&AppleDisplayCursorTimer, NULL);
+        if (Timer != NULL)
+            (VOID)ExDeleteTimer(Timer, TRUE, TRUE, NULL);
+    }
+    (VOID)InterlockedExchange(&AppleDisplayCursorWorkQueued, 0);
+    (VOID)InterlockedExchange(&AppleDisplayCursorAsyncState, 0);
+}
+
+static VOID AppleDisplayScheduleCursor(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device, _In_ uint64_t Now100ns)
+{
+    PAPPLE_DISPLAY_CURSOR_CONTEXT Cursor;
+    PEX_TIMER Timer;
+    LARGE_INTEGER Due;
+    KIRQL OldIrql;
+    uint64_t Elapsed100ns;
+    uint64_t Period100ns;
+    uint64_t Remaining100ns;
+    BOOLEAN QueueNow;
+    BOOLEAN ArmTimer;
+
+    if (Device == NULL || !AppleDisplayCursorWorkerEnter(Device))
+        return;
+    if (!Device->Started || Device->ScanoutQuiescing ||
+        !Device->DcpTakeoverActive ||
+        !Device->DcpPlatform.Rtkit.DcpepReady ||
+        !Device->DcpPlatform.Rtkit.IomfbClientOpen) {
+        ExReleaseRundownProtection(&AppleDisplayCursorWorkRundown);
+        return;
+    }
+    Period100ns = Device->ActiveVsyncPeriod100ns != 0u
+                      ? Device->ActiveVsyncPeriod100ns
+                      : 166667u;
+    QueueNow = FALSE;
+    ArmTimer = FALSE;
+    Remaining100ns = 0u;
+    KeAcquireSpinLock(&AppleDisplayCursorLock, &OldIrql);
+    Cursor = AppleDisplayCursorForDevice(Device);
+    if (Cursor != NULL && Cursor->Allocated && Cursor->AdmissionOpen &&
+        Cursor->CapabilityReady && !Cursor->Uncertain &&
+        Cursor->DesiredGeneration != Cursor->PublishedGeneration &&
+        Cursor->DesiredGeneration != Cursor->RejectedGeneration &&
+        !Cursor->ImmediateWorkQueued && !Cursor->TimerArmed) {
+        Elapsed100ns = Cursor->LastAttemptTime100ns == 0u
+                           ? Period100ns
+                           : Now100ns - Cursor->LastAttemptTime100ns;
+        if (Elapsed100ns >= Period100ns) {
+            Cursor->ImmediateWorkQueued = TRUE;
+            QueueNow = TRUE;
+        } else {
+            Remaining100ns = Period100ns - Elapsed100ns;
+            Cursor->TimerArmed = TRUE;
+            ArmTimer = TRUE;
+        }
+    }
+    KeReleaseSpinLock(&AppleDisplayCursorLock, OldIrql);
+
+    if (QueueNow && !AppleDisplayQueueCursorWorker(Device))
+        AppleDisplayCursorClearImmediateWake(Device);
+    if (!ArmTimer) {
+        ExReleaseRundownProtection(&AppleDisplayCursorWorkRundown);
+        return;
+    }
+    Timer = AppleDisplayCursorTimer;
+    if (Timer == NULL || InterlockedCompareExchange(
+                             &AppleDisplayCursorAsyncState, 0, 0) != 2) {
+        KeAcquireSpinLock(&AppleDisplayCursorLock, &OldIrql);
+        Cursor = AppleDisplayCursorForDevice(Device);
+        if (Cursor != NULL)
+            Cursor->TimerArmed = FALSE;
+        KeReleaseSpinLock(&AppleDisplayCursorLock, OldIrql);
+        ExReleaseRundownProtection(&AppleDisplayCursorWorkRundown);
+        return;
+    }
+    Due.QuadPart = -(LONGLONG)(Remaining100ns != 0u ? Remaining100ns : 1u);
+    (VOID)ExSetTimer(Timer, Due.QuadPart, 0, NULL);
+    ExReleaseRundownProtection(&AppleDisplayCursorWorkRundown);
+}
+
 static VOID AppleDisplayDcpepWatchdogCallback(
     PEX_TIMER Timer, PVOID Context)
 {
@@ -6001,6 +6312,7 @@ static NTSTATUS AppleDisplayRingWorkerInitialize(
 {
     PVOID Owner;
     LONG State;
+    NTSTATUS Status;
 
     if (Device == NULL)
         return STATUS_INVALID_PARAMETER;
@@ -6046,6 +6358,22 @@ static NTSTATUS AppleDisplayRingWorkerInitialize(
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     (VOID)InterlockedExchange(&AppleDisplayDcpepWatchdogState, 2);
+    Status = AppleDisplayCursorWorkerInitialize(Device);
+    if (!NT_SUCCESS(Status)) {
+        PEX_TIMER Timer = (PEX_TIMER)InterlockedExchangePointer(
+            (PVOID volatile *)&AppleDisplayDcpepWatchdogTimer, NULL);
+
+        if (Timer != NULL)
+            (VOID)ExDeleteTimer(Timer, TRUE, TRUE, NULL);
+        if (InterlockedCompareExchange(
+                &AppleDisplayRingWorkRundownCompleted, 1, 0) == 0) {
+            ExWaitForRundownProtectionRelease(&AppleDisplayRingWorkRundown);
+        }
+        (VOID)InterlockedExchange(&AppleDisplayDcpepWatchdogState, 0);
+        (VOID)InterlockedCompareExchangePointer(
+            (PVOID volatile *)&AppleDisplayAsyncOwner, NULL, Device);
+        return Status;
+    }
     return STATUS_SUCCESS;
 }
 
@@ -6234,6 +6562,7 @@ static NTSTATUS AppleDisplayStopAsyncConsumers(
     }
     if (Attempt == 10000u)
         return STATUS_DEVICE_BUSY;
+    AppleDisplayCursorWorkerTeardown(Device);
     AppleDisplayRingWorkerTeardown(Device);
     ExAcquireFastMutex(&Device->DcpRuntimeLock);
     AppleDisplayDcpepRingAttach(NULL);
@@ -6259,12 +6588,276 @@ static BOOLEAN AppleDisplayReleaseAsyncOwner(
         InterlockedCompareExchange(
             &AppleDisplayDcpepWatchdogState, 0, 0) != 0 ||
         InterlockedCompareExchange(
-            &AppleDisplayRingWorkRundownCompleted, 0, 0) == 0) {
+            &AppleDisplayCursorAsyncState, 0, 0) != 0 ||
+        InterlockedCompareExchange(
+            &AppleDisplayRingWorkRundownCompleted, 0, 0) == 0 ||
+        InterlockedCompareExchange(
+            &AppleDisplayCursorWorkRundownCompleted, 0, 0) == 0) {
         return FALSE;
     }
     return InterlockedCompareExchangePointer(
                (PVOID volatile *)&AppleDisplayAsyncOwner, NULL, Device) ==
            Device;
+}
+
+/* Fold the newest WDDM cursor intent into at most one DCP transaction per
+ * active refresh interval. DcpRuntimeLock is held by the caller; the short
+ * cursor spin lock protects only retained CPU state against pointer DDIs. */
+static VOID AppleDisplayPumpCursorLocked(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device)
+{
+#if APPLE_DISPLAY_HARDWARE_CURSOR_ENABLED
+    PAPPLE_DISPLAY_CURSOR_CONTEXT Cursor;
+    APPLE_DISPLAY_ACCEPTED_CURSOR Accepted;
+    struct asi_disp_cursor_shape Shape;
+    struct asi_disp_cursor_rects Rects;
+    ULONG CurrentBuffer;
+    ULONG BufferIndex;
+    ULONG ShadowIndex;
+    uint64_t DesiredGeneration;
+    uint64_t SubmittedGeneration;
+    uint64_t RejectedGeneration;
+    uint64_t ShapeGeneration;
+    uint64_t PublishedShapeGeneration;
+    uint64_t Now100ns;
+    uint64_t Period100ns;
+    KIRQL OldIrql;
+    INT X;
+    INT Y;
+    BOOLEAN RequestedVisible;
+    BOOLEAN HardwareVisible;
+    BOOLEAN HardwareWasVisible;
+    BOOLEAN ActiveBufferValid;
+    BOOLEAN ShapeValid;
+    BOOLEAN NeedShapeCopy;
+    BOOLEAN Admitted;
+    BOOLEAN Pending;
+    NTSTATUS Status;
+
+    if (Device == NULL)
+        return;
+    if (!Device->Started || Device->ScanoutQuiescing ||
+        !Device->DcpTakeoverActive ||
+        !Device->DcpPlatform.Rtkit.DcpepReady ||
+        !Device->DcpPlatform.Rtkit.IomfbClientOpen) {
+        return;
+    }
+    if (asi_disp_swap_presents_closed(&Device->DcpPlatform.Rtkit.Swap)) {
+        KeAcquireSpinLock(&AppleDisplayCursorLock, &OldIrql);
+        Cursor = AppleDisplayCursorForDevice(Device);
+        if (Cursor != NULL)
+            Cursor->Uncertain = TRUE;
+        KeReleaseSpinLock(&AppleDisplayCursorLock, OldIrql);
+        return;
+    }
+
+    Now100ns = KeQueryInterruptTime();
+    Period100ns = Device->ActiveVsyncPeriod100ns != 0u
+                      ? Device->ActiveVsyncPeriod100ns
+                      : 166667u;
+    KeAcquireSpinLock(&AppleDisplayCursorLock, &OldIrql);
+    Cursor = AppleDisplayCursorForDevice(Device);
+    SubmittedGeneration = Cursor != NULL ? Cursor->SubmittedGeneration : 0u;
+    KeReleaseSpinLock(&AppleDisplayCursorLock, OldIrql);
+    AppleDisplayRtkitPlatformQueryCursorPublication(
+        &Device->DcpPlatform.Rtkit, SubmittedGeneration, &Accepted, &Pending,
+        &RejectedGeneration);
+
+    KeAcquireSpinLock(&AppleDisplayCursorLock, &OldIrql);
+    Cursor = AppleDisplayCursorForDevice(Device);
+    if (Cursor != NULL)
+        Cursor->RejectedGeneration = RejectedGeneration;
+    if (Cursor != NULL && Accepted.Valid && Accepted.Generation != 0u &&
+        Accepted.Generation != Cursor->ObservedAcceptedGeneration) {
+        Cursor->ObservedAcceptedGeneration = Accepted.Generation;
+        Cursor->PublishedGeneration = Accepted.Generation;
+        Cursor->LastPublishTime100ns = Now100ns;
+        Cursor->Rects.src_x = Accepted.SrcX;
+        Cursor->Rects.src_y = Accepted.SrcY;
+        Cursor->Rects.dst_x = Accepted.DstX;
+        Cursor->Rects.dst_y = Accepted.DstY;
+        Cursor->Rects.width = Accepted.RectWidth;
+        Cursor->Rects.height = Accepted.RectHeight;
+        asi_disp_cursor_visibility_commit(
+            &Cursor->Visibility, Accepted.Visible != FALSE);
+        if (Accepted.Visible) {
+            BOOLEAN BufferFound = FALSE;
+
+            for (BufferIndex = 0;
+                 BufferIndex < APPLE_DISPLAY_CURSOR_BUFFER_COUNT;
+                 BufferIndex++) {
+                if (Cursor->Buffers[BufferIndex].Mapping.iova !=
+                    Accepted.DeviceAddress) {
+                    continue;
+                }
+                Cursor->ActiveBuffer = BufferIndex;
+                Cursor->ActiveBufferValid = TRUE;
+                Cursor->PublishedShapeGeneration =
+                    Cursor->Buffers[BufferIndex].ShapeGeneration;
+                BufferFound = TRUE;
+                break;
+            }
+            if (!BufferFound)
+                Cursor->Uncertain = TRUE;
+        }
+    }
+    if (Cursor != NULL && Cursor->SubmittedGeneration != 0u &&
+        (Cursor->SubmittedGeneration == Accepted.Generation || !Pending)) {
+        Cursor->SubmittedGeneration = 0u;
+    }
+    if (Cursor == NULL || !Cursor->Allocated || !Cursor->AdmissionOpen ||
+        !Cursor->CapabilityReady || Cursor->Uncertain ||
+        Cursor->DesiredGeneration == Cursor->RejectedGeneration ||
+        Cursor->DesiredGeneration == Cursor->PublishedGeneration ||
+        (Cursor->LastAttemptTime100ns != 0u &&
+         Now100ns - Cursor->LastAttemptTime100ns < Period100ns)) {
+        KeReleaseSpinLock(&AppleDisplayCursorLock, OldIrql);
+        return;
+    }
+    /* Account the attempt before clipping, buffer selection, or transport
+     * admission. Busy/failure paths therefore cannot turn high-rate input into
+     * high-rate global-lock workers. */
+    Cursor->LastAttemptTime100ns = Now100ns;
+    DesiredGeneration = Cursor->DesiredGeneration;
+    SubmittedGeneration = Cursor->SubmittedGeneration;
+    if (SubmittedGeneration == DesiredGeneration && Pending) {
+        KeReleaseSpinLock(&AppleDisplayCursorLock, OldIrql);
+        return;
+    }
+    ShapeGeneration = Cursor->ShapeGeneration;
+    PublishedShapeGeneration = Cursor->PublishedShapeGeneration;
+    Shape = Cursor->Shape;
+    ShapeValid = Cursor->ShapeValid;
+    X = Cursor->X;
+    Y = Cursor->Y;
+    RequestedVisible = Cursor->Visibility.requested_visible != 0u;
+    HardwareWasVisible = Cursor->Visibility.hardware_visible != 0u;
+    ActiveBufferValid = Cursor->ActiveBufferValid;
+    CurrentBuffer = ActiveBufferValid
+                        ? Cursor->ActiveBuffer
+                        : APPLE_DISPLAY_CURSOR_BUFFER_COUNT;
+    ShadowIndex = Cursor->DesiredShadow;
+    NeedShapeCopy = ShapeValid &&
+                    (!ActiveBufferValid ||
+                     ShapeGeneration != PublishedShapeGeneration);
+    Cursor->WorkerShadow = NeedShapeCopy
+                               ? ShadowIndex
+                               : APPLE_DISPLAY_CURSOR_NO_INDEX;
+    KeReleaseSpinLock(&AppleDisplayCursorLock, OldIrql);
+
+    RtlZeroMemory(&Rects, sizeof(Rects));
+    HardwareVisible = FALSE;
+    if (RequestedVisible && ShapeValid && Device->SourceVisible &&
+        Device->DcpPlatform.Rtkit.PanelPowered) {
+        if (asi_disp_cursor_clip(
+                &Shape, X, Y, Device->FrameBuffer.width,
+                Device->FrameBuffer.height, &Rects) !=
+            ASI_DISP_CURSOR_OK) {
+            goto CursorPumpReleaseShadow;
+        }
+        HardwareVisible = Rects.visible ? TRUE : FALSE;
+    }
+
+    /* If firmware is already hidden, invisible intent is purely local. A
+     * later show/source replay bumps the generation and copies the newest
+     * shape before making the plane visible. */
+    if (!HardwareVisible && !HardwareWasVisible &&
+        SubmittedGeneration == 0u) {
+        KeAcquireSpinLock(&AppleDisplayCursorLock, &OldIrql);
+        Cursor = AppleDisplayCursorForDevice(Device);
+        if (Cursor != NULL) {
+            Cursor->PublishedGeneration = DesiredGeneration;
+            Cursor->WorkerShadow = APPLE_DISPLAY_CURSOR_NO_INDEX;
+        }
+        KeReleaseSpinLock(&AppleDisplayCursorLock, OldIrql);
+        return;
+    }
+
+    BufferIndex = CurrentBuffer;
+    if (HardwareVisible && NeedShapeCopy) {
+        if (ShadowIndex >= APPLE_DISPLAY_CURSOR_SHADOW_COUNT ||
+            AppleDisplaySelectCursorBufferLocked(
+                Device, &AppleDisplayCursor, CurrentBuffer,
+                &BufferIndex) != STATUS_SUCCESS) {
+            goto CursorPumpReleaseShadow;
+        }
+        RtlCopyMemory(
+            AppleDisplayCursor.Buffers[BufferIndex].CpuAddress,
+            AppleDisplayCursor.Shadows[ShadowIndex].CpuAddress,
+            ASI_DISP_CURSOR_BUFFER_SIZE);
+        AppleDisplayCursor.Buffers[BufferIndex].ShapeGeneration =
+            ShapeGeneration;
+        KeMemoryBarrier();
+    }
+    if (HardwareVisible &&
+        BufferIndex >= APPLE_DISPLAY_CURSOR_BUFFER_COUNT) {
+        goto CursorPumpReleaseShadow;
+    }
+
+    Admitted = FALSE;
+    Status = AppleDisplayRtkitPlatformPublishCursor(
+        &Device->DcpPlatform.Rtkit, DesiredGeneration, HardwareVisible,
+        HardwareVisible
+            ? AppleDisplayCursor.Buffers[BufferIndex].Mapping.iova
+            : 0u,
+        HardwareVisible ? Shape.surface_width : 0u,
+        HardwareVisible ? Shape.surface_height : 0u,
+        HardwareVisible ? Shape.stride : 0u,
+        Rects.src_x, Rects.src_y, Rects.dst_x, Rects.dst_y,
+        Rects.width, Rects.height, &Admitted);
+    if (NT_SUCCESS(Status) && Admitted)
+        AppleDisplayArmDcpepWatchdogLocked(Device);
+
+    KeAcquireSpinLock(&AppleDisplayCursorLock, &OldIrql);
+    Cursor = AppleDisplayCursorForDevice(Device);
+    if (Cursor != NULL) {
+        Cursor->WorkerShadow = APPLE_DISPLAY_CURSOR_NO_INDEX;
+        if (NT_SUCCESS(Status) && Admitted) {
+            Cursor->SubmittedGeneration = DesiredGeneration;
+        } else if (Status == STATUS_IO_TIMEOUT ||
+                   Status == STATUS_DEVICE_PROTOCOL_ERROR) {
+            Cursor->Uncertain = TRUE;
+        }
+    }
+    KeReleaseSpinLock(&AppleDisplayCursorLock, OldIrql);
+    return;
+
+CursorPumpReleaseShadow:
+    KeAcquireSpinLock(&AppleDisplayCursorLock, &OldIrql);
+    Cursor = AppleDisplayCursorForDevice(Device);
+    if (Cursor != NULL)
+        Cursor->WorkerShadow = APPLE_DISPLAY_CURSOR_NO_INDEX;
+    KeReleaseSpinLock(&AppleDisplayCursorLock, OldIrql);
+#else
+    UNREFERENCED_PARAMETER(Device);
+#endif
+}
+
+static VOID AppleDisplayCursorWorker(_In_ PVOID Context)
+{
+    PAPPLE_DISPLAY_DEVICE Device = (PAPPLE_DISPLAY_DEVICE)Context;
+    PAPPLE_DISPLAY_CURSOR_CONTEXT Cursor;
+    uint64_t Now100ns;
+    KIRQL OldIrql;
+
+    (VOID)InterlockedExchange(&AppleDisplayCursorWorkQueued, 0);
+    AppleDisplayCursorClearImmediateWake(Device);
+    Now100ns = KeQueryInterruptTime();
+    if (Device->Started && !Device->ScanoutQuiescing &&
+        ExTryToAcquireFastMutex(&Device->DcpRuntimeLock)) {
+        AppleDisplayPumpCursorLocked(Device);
+        ExReleaseFastMutex(&Device->DcpRuntimeLock);
+    } else {
+        /* Lock contention is one paced attempt, never a reason to wait behind
+         * a present or mailbox drain.  The one-shot timer owns the retry. */
+        KeAcquireSpinLock(&AppleDisplayCursorLock, &OldIrql);
+        Cursor = AppleDisplayCursorForDevice(Device);
+        if (Cursor != NULL && Cursor->AdmissionOpen)
+            Cursor->LastAttemptTime100ns = Now100ns;
+        KeReleaseSpinLock(&AppleDisplayCursorLock, OldIrql);
+    }
+    AppleDisplayScheduleCursor(Device, KeQueryInterruptTime());
+    ExReleaseRundownProtection(&AppleDisplayCursorWorkRundown);
 }
 
 static VOID AppleDisplayRingWorker(_In_ PVOID Context)
@@ -6275,7 +6868,7 @@ static VOID AppleDisplayRingWorker(_In_ PVOID Context)
 
     ExAcquireFastMutex(&Device->DcpRuntimeLock);
     /* This work item has been dequeued. Permit one successor to cover a DPC,
-     * timer expiry, or command publication that arrives during this run. */
+     * watchdog expiry, or command publication that arrives during this run. */
     (VOID)InterlockedExchange(&AppleDisplayRingWorkQueued, 0);
     {
         uint32_t pushed = asi_dcp_dcpep_runtime_outstanding(
@@ -6310,6 +6903,7 @@ static VOID AppleDisplayRingWorker(_In_ PVOID Context)
                     AppleDisplayRtkitPlatformFailDcpepCommand(
                         &Device->DcpPlatform.Rtkit, CoreStatus);
                     Device->ScanoutQuiescing = TRUE;
+                    AppleDisplayCursorCloseAdmissionLocked(Device);
                     NeedPhysicalQuiesce = TRUE;
                     break;
                 }
@@ -6727,6 +7321,7 @@ NTSTATUS AppleDisplayBeginScanoutQuiesce(
         return STATUS_DEVICE_NOT_READY;
     }
     Device->ScanoutQuiescing = TRUE;
+    AppleDisplayCursorCloseAdmissionLocked(Device);
     (VOID)AppleDisplayInterfaceCloseAdmission(Device);
     if (Device->ScanoutQuiesced &&
         Device->DcpPlatform.Rtkit.QuiesceComplete) {
@@ -8425,12 +9020,14 @@ static NTSTATUS AppleDisplaySetPointerPosition(
     _In_ const DXGKARG_SETPOINTERPOSITION *pSetPointerPosition)
 {
     PAPPLE_DISPLAY_DEVICE Device = AppleDisplayFromContext((PVOID)hAdapter);
+#if APPLE_DISPLAY_HARDWARE_CURSOR_ENABLED
     PAPPLE_DISPLAY_CURSOR_CONTEXT Cursor;
     struct asi_disp_cursor_position_policy Policy;
-    struct asi_disp_cursor_rects Rects;
-    BOOLEAN HardwareVisible;
+    KIRQL OldIrql;
+    BOOLEAN Changed;
     NTSTATUS Status;
     int CoreStatus;
+#endif
 
     if (Device == NULL || pSetPointerPosition == NULL ||
         KeGetCurrentIrql() != PASSIVE_LEVEL) {
@@ -8439,113 +9036,59 @@ static NTSTATUS AppleDisplaySetPointerPosition(
     if (pSetPointerPosition->VidPnSourceId != APPLE_DISPLAY_VIDPN_SOURCE_ID) {
         return STATUS_INVALID_PARAMETER;
     }
-    ExAcquireFastMutex(&Device->DcpRuntimeLock);
-    Cursor = AppleDisplayCursorForDevice(Device);
+#if !APPLE_DISPLAY_HARDWARE_CURSOR_ENABLED
+    return pSetPointerPosition->Flags.Visible ? STATUS_UNSUCCESSFUL
+                                              : STATUS_SUCCESS;
+#else
+    /* WDDM permits this DDI to run concurrently with every miniport DDI.
+     * Validate and retain only the latest intent here; DCP publication belongs
+     * exclusively to the coalesced PASSIVE worker. */
     CoreStatus = asi_disp_cursor_position_policy(
         Device->Committed != FALSE,
         pSetPointerPosition->Flags.Visible != 0u,
         pSetPointerPosition->Flags.Procedural != 0u,
         pSetPointerPosition->Flags.Reserved, &Policy);
     if (CoreStatus != ASI_DISP_CURSOR_OK) {
-        Status = CoreStatus == ASI_DISP_CURSOR_ERR_FORMAT
-                     ? STATUS_NOT_SUPPORTED
-                     : STATUS_INVALID_PARAMETER;
-        goto PointerPositionExit;
+        return CoreStatus == ASI_DISP_CURSOR_ERR_FORMAT
+                   ? STATUS_NOT_SUPPORTED
+                   : STATUS_INVALID_PARAMETER;
     }
-    /* WDDM can send pointer DDIs while it is tearing down or rebuilding a
-     * VidPN.  With no committed source there is nothing to position.  Accept
-     * the notification without changing retained intent or touching DCP. */
-    if (!Policy.apply) {
-        Status = STATUS_SUCCESS;
-        goto PointerPositionExit;
-    }
-    if (!Device->Started || Device->ScanoutQuiescing ||
-        (Cursor != NULL && Cursor->Uncertain) ||
-        !Device->DcpPlatform.Rtkit.DcpepReady ||
-        !Device->DcpPlatform.Rtkit.IomfbClientOpen ||
-        asi_disp_swap_presents_closed(&Device->DcpPlatform.Rtkit.Swap)) {
-        Status = STATUS_DEVICE_NOT_READY;
-        goto PointerPositionExit;
-    }
-    if (!pSetPointerPosition->Flags.Visible) {
-        if (Cursor == NULL || !Cursor->Visibility.hardware_visible) {
-            if (Cursor != NULL)
-                asi_disp_cursor_visibility_request(
-                    &Cursor->Visibility, false);
-            Status = STATUS_SUCCESS;
-            goto PointerPositionAccepted;
-        }
-        Status = AppleDisplayRtkitPlatformPublishCursor(
-            &Device->DcpPlatform.Rtkit, FALSE, 0u, 0u, 0u, 0u,
-            0u, 0u, 0u, 0u, 0u, 0u);
-        AppleDisplayQueueRingWorkerLocked(Device);
-        if (NT_SUCCESS(Status)) {
-            asi_disp_cursor_visibility_commit(
-                &Cursor->Visibility, false);
-            asi_disp_cursor_visibility_request(
-                &Cursor->Visibility, false);
-        }
-        goto PointerPositionAccepted;
-    }
-    if (Cursor == NULL || !Cursor->Allocated || !Cursor->ShapeValid) {
-        Status = STATUS_INVALID_DEVICE_STATE;
-        goto PointerPositionExit;
-    }
-    if (asi_disp_cursor_clip(
-            &Cursor->Shape, pSetPointerPosition->X,
-            pSetPointerPosition->Y, Device->FrameBuffer.width,
-            Device->FrameBuffer.height, &Rects) != ASI_DISP_CURSOR_OK) {
-        Status = STATUS_INVALID_PARAMETER;
-        goto PointerPositionExit;
-    }
-    HardwareVisible =
-        Rects.visible && Device->SourceVisible &&
-                Device->DcpPlatform.Rtkit.PanelPowered
-            ? TRUE
-            : FALSE;
-    if (!HardwareVisible && !Cursor->Visibility.hardware_visible) {
-        asi_disp_cursor_visibility_request(&Cursor->Visibility, true);
-        Cursor->Rects = Rects;
-        Status = STATUS_SUCCESS;
-        goto PointerPositionAccepted;
-    }
-    Status = AppleDisplayRtkitPlatformPublishCursor(
-        &Device->DcpPlatform.Rtkit, HardwareVisible,
-        HardwareVisible
-            ? Cursor->Buffers[Cursor->ActiveBuffer].Mapping.iova
-            : 0u,
-        HardwareVisible ? Cursor->Shape.surface_width : 0u,
-        HardwareVisible ? Cursor->Shape.surface_height : 0u,
-        HardwareVisible ? Cursor->Shape.stride : 0u,
-        Rects.src_x, Rects.src_y, Rects.dst_x, Rects.dst_y,
-        Rects.width, Rects.height);
-    AppleDisplayQueueRingWorkerLocked(Device);
-    if (NT_SUCCESS(Status)) {
-        asi_disp_cursor_visibility_commit(
-            &Cursor->Visibility, HardwareVisible != FALSE);
-        asi_disp_cursor_visibility_request(
-            &Cursor->Visibility, true);
-        Cursor->Rects = Rects;
-    } else if (Status == STATUS_IO_TIMEOUT ||
-               Status == STATUS_DEVICE_PROTOCOL_ERROR) {
-        /* Firmware may have consumed this A408 even though its terminal
-         * verdict was lost. Keep both cursor pages pinned until the stop path
-         * establishes a physical RTKit quiesce barrier. */
-        Cursor->Uncertain = TRUE;
-    }
+    if (!Policy.apply)
+        return STATUS_SUCCESS;
+    if (!AppleDisplayCursorDdiAcquire(Device, &Cursor))
+        return pSetPointerPosition->Flags.Visible
+                   ? STATUS_DEVICE_NOT_READY
+                   : STATUS_SUCCESS;
 
-PointerPositionAccepted:
-    if (NT_SUCCESS(Status) && Cursor != NULL &&
-        Policy.update_position) {
+    Changed = FALSE;
+    KeAcquireSpinLock(&AppleDisplayCursorLock, &OldIrql);
+    if (Cursor->Visibility.requested_visible !=
+        (pSetPointerPosition->Flags.Visible != 0u)) {
+        asi_disp_cursor_visibility_request(
+            &Cursor->Visibility,
+            pSetPointerPosition->Flags.Visible != 0u);
+        Changed = TRUE;
+    }
+    /* X/Y are unspecified on a hide notification and must remain intact. */
+    if (Policy.update_position &&
+        (Cursor->X != pSetPointerPosition->X ||
+         Cursor->Y != pSetPointerPosition->Y)) {
         Cursor->X = pSetPointerPosition->X;
         Cursor->Y = pSetPointerPosition->Y;
+        Changed = TRUE;
     }
-PointerPositionExit:
-    ExReleaseFastMutex(&Device->DcpRuntimeLock);
-    AppleDisplayDrainPresentCallbacks(Device);
+    if (Changed)
+        (VOID)AppleDisplayCursorNextGenerationLocked(Cursor);
+    KeReleaseSpinLock(&AppleDisplayCursorLock, OldIrql);
+    if (Changed)
+        AppleDisplayScheduleCursor(Device, KeQueryInterruptTime());
+    Status = STATUS_SUCCESS;
+    AppleDisplayCursorDdiRelease();
     return Status;
+#endif
 }
 
+#if APPLE_DISPLAY_HARDWARE_CURSOR_ENABLED
 static NTSTATUS AppleDisplayAllocateCursorLocked(
     _Inout_ PAPPLE_DISPLAY_DEVICE Device)
 {
@@ -8558,6 +9101,7 @@ static NTSTATUS AppleDisplayAllocateCursorLocked(
     SIZE_T Offset;
     SIZE_T RawSize;
     VOID *Raw;
+    VOID *Shadow;
     ULONG Index;
     int CoreStatus;
 
@@ -8579,7 +9123,8 @@ static NTSTATUS AppleDisplayAllocateCursorLocked(
     /* A failed rollback can leave one or both DART mappings and their backing
      * allocation owned even though the cursor never became publishable. Only
      * the retirement-barrier release path may consume that retained state. */
-    if (Cursor->RawAllocation != NULL || Cursor->Uncertain)
+    if (Cursor->RawAllocation != NULL || Cursor->ShadowAllocation != NULL ||
+        Cursor->Uncertain)
         return STATUS_DEVICE_BUSY;
     RawSize = APPLE_DISPLAY_CURSOR_BUFFER_COUNT *
                   ASI_DISP_CURSOR_BUFFER_SIZE +
@@ -8599,6 +9144,18 @@ static NTSTATUS AppleDisplayAllocateCursorLocked(
         RtlZeroMemory(&AppleDisplayCursor, sizeof(AppleDisplayCursor));
         return STATUS_DEVICE_HARDWARE_ERROR;
     }
+    Shadow = ExAllocatePool2(
+        POOL_FLAG_NON_PAGED,
+        APPLE_DISPLAY_CURSOR_SHADOW_COUNT * ASI_DISP_CURSOR_BUFFER_SIZE,
+        APPLE_DISPLAY_POOL_TAG);
+    if (Shadow == NULL) {
+        MmFreeContiguousMemory(Raw);
+        RtlZeroMemory(&AppleDisplayCursor, sizeof(AppleDisplayCursor));
+        return STATUS_NO_MEMORY;
+    }
+    RtlZeroMemory(
+        Shadow,
+        APPLE_DISPLAY_CURSOR_SHADOW_COUNT * ASI_DISP_CURSOR_BUFFER_SIZE);
     Offset = (SIZE_T)((NTASI_DART_PAGE_SIZE -
                        ((uint64_t)RawPhysical.QuadPart &
                         (NTASI_DART_PAGE_SIZE - 1u))) &
@@ -8606,6 +9163,12 @@ static NTSTATUS AppleDisplayAllocateCursorLocked(
     AlignedPhysical = (uint64_t)RawPhysical.QuadPart + Offset;
     Cursor->RawAllocation = Raw;
     Cursor->RawAllocationSize = RawSize;
+    Cursor->ShadowAllocation = Shadow;
+    for (Index = 0; Index < APPLE_DISPLAY_CURSOR_SHADOW_COUNT; Index++) {
+        Cursor->Shadows[Index].CpuAddress =
+            (uint8_t *)Shadow +
+            (SIZE_T)Index * ASI_DISP_CURSOR_BUFFER_SIZE;
+    }
     for (Index = 0; Index < APPLE_DISPLAY_CURSOR_BUFFER_COUNT; Index++) {
         uint64_t Pages[APPLE_DISPLAY_CURSOR_PAGES_PER_BUFFER];
         uint64_t BufferPhysical =
@@ -8646,30 +9209,45 @@ static NTSTATUS AppleDisplayAllocateCursorLocked(
                 }
             }
             MmFreeContiguousMemory(Cursor->RawAllocation);
+            ExFreePoolWithTag(Cursor->ShadowAllocation,
+                              APPLE_DISPLAY_POOL_TAG);
             RtlZeroMemory(&AppleDisplayCursor, sizeof(AppleDisplayCursor));
             return STATUS_NO_MEMORY;
         }
         RtlZeroMemory(Cursor->Buffers[Index].CpuAddress,
                       ASI_DISP_CURSOR_BUFFER_SIZE);
     }
+    if (InterlockedCompareExchange(
+            &AppleDisplayCursorDdiRundownState, 0, 0) == 2) {
+        ExReInitializeRundownProtection(&AppleDisplayCursorDdiRundown);
+    } else if (InterlockedCompareExchange(
+                   &AppleDisplayCursorDdiRundownState, 0, 0) == 0) {
+        ExInitializeRundownProtection(&AppleDisplayCursorDdiRundown);
+    } else {
+        return STATUS_DEVICE_BUSY;
+    }
     Cursor->Allocated = TRUE;
     Cursor->ActiveBuffer = 0u;
+    Cursor->ActiveBufferValid = FALSE;
+    Cursor->DesiredShadow = APPLE_DISPLAY_CURSOR_NO_INDEX;
+    Cursor->WorkerShadow = APPLE_DISPLAY_CURSOR_NO_INDEX;
+    (VOID)InterlockedExchange(&AppleDisplayCursorDdiRundownState, 1);
     return STATUS_SUCCESS;
 }
 
 static NTSTATUS AppleDisplaySelectCursorBufferLocked(
     _Inout_ PAPPLE_DISPLAY_DEVICE Device,
     _In_ PAPPLE_DISPLAY_CURSOR_CONTEXT Cursor,
+    _In_ ULONG CurrentBuffer,
     _Out_ ULONG *BufferIndex)
 {
     uint64_t ClaimedMask = 0u;
-    uint32_t CurrentBuffer;
     uint32_t CoreBuffer;
     ULONG Offset;
     int CoreStatus;
 
     if (Device == NULL || Cursor == NULL || BufferIndex == NULL ||
-        !Cursor->Allocated) {
+        !Cursor->Allocated || CurrentBuffer > APPLE_DISPLAY_CURSOR_BUFFER_COUNT) {
         return STATUS_INVALID_PARAMETER;
     }
     for (Offset = 0; Offset < APPLE_DISPLAY_CURSOR_BUFFER_COUNT; Offset++) {
@@ -8679,11 +9257,8 @@ static NTSTATUS AppleDisplaySelectCursorBufferLocked(
             ClaimedMask |= UINT64_C(1) << Offset;
         }
     }
-    CurrentBuffer = Cursor->ShapeValid
-                        ? (uint32_t)Cursor->ActiveBuffer
-                        : APPLE_DISPLAY_CURSOR_BUFFER_COUNT;
     CoreStatus = asi_disp_cursor_select_buffer(
-        APPLE_DISPLAY_CURSOR_BUFFER_COUNT, CurrentBuffer, ClaimedMask,
+        APPLE_DISPLAY_CURSOR_BUFFER_COUNT, (uint32_t)CurrentBuffer, ClaimedMask,
         &CoreBuffer);
     if (CoreStatus != ASI_DISP_CURSOR_OK) {
         return CoreStatus == ASI_DISP_CURSOR_ERR_BUSY
@@ -8693,11 +9268,15 @@ static NTSTATUS AppleDisplaySelectCursorBufferLocked(
     *BufferIndex = (ULONG)CoreBuffer;
     return STATUS_SUCCESS;
 }
+#endif
 
 static NTSTATUS AppleDisplayReleaseCursorLocked(
     _Inout_ PAPPLE_DISPLAY_DEVICE Device)
 {
     PAPPLE_DISPLAY_CURSOR_CONTEXT Cursor;
+    VOID *RawAllocation;
+    VOID *ShadowAllocation;
+    KIRQL OldIrql;
     ULONG Index;
     int CoreStatus;
 
@@ -8706,8 +9285,17 @@ static NTSTATUS AppleDisplayReleaseCursorLocked(
     Cursor = AppleDisplayCursorForDevice(Device);
     if (Cursor == NULL)
         return STATUS_SUCCESS;
+    /* Pointer DDIs never acquire DcpRuntimeLock, so closing their independent
+     * rundown while holding it cannot invert a lock order. No CPU shadow or
+     * DART image is freed until every DDI that could name it has returned. */
+    AppleDisplayCursorCloseAdmissionLocked(Device);
     if (Cursor->RawAllocation == NULL) {
+        if (Cursor->ShadowAllocation != NULL)
+            ExFreePoolWithTag(Cursor->ShadowAllocation,
+                              APPLE_DISPLAY_POOL_TAG);
+        KeAcquireSpinLock(&AppleDisplayCursorLock, &OldIrql);
         RtlZeroMemory(&AppleDisplayCursor, sizeof(AppleDisplayCursor));
+        KeReleaseSpinLock(&AppleDisplayCursorLock, OldIrql);
         return STATUS_SUCCESS;
     }
     /* The generic stop phase must establish this proof even when no cursor was
@@ -8729,8 +9317,14 @@ static NTSTATUS AppleDisplayReleaseCursorLocked(
         if (CoreStatus != ASI_DISP_SCANOUT_MAP_OK)
             return STATUS_DEVICE_BUSY;
     }
-    MmFreeContiguousMemory(Cursor->RawAllocation);
+    RawAllocation = Cursor->RawAllocation;
+    ShadowAllocation = Cursor->ShadowAllocation;
+    KeAcquireSpinLock(&AppleDisplayCursorLock, &OldIrql);
     RtlZeroMemory(&AppleDisplayCursor, sizeof(AppleDisplayCursor));
+    KeReleaseSpinLock(&AppleDisplayCursorLock, OldIrql);
+    MmFreeContiguousMemory(RawAllocation);
+    if (ShadowAllocation != NULL)
+        ExFreePoolWithTag(ShadowAllocation, APPLE_DISPLAY_POOL_TAG);
     return STATUS_SUCCESS;
 }
 
@@ -8738,13 +9332,15 @@ static NTSTATUS AppleDisplaySetPointerShape(
     _In_ const HANDLE hAdapter, _In_ const DXGKARG_SETPOINTERSHAPE *pSetPointerShape)
 {
     PAPPLE_DISPLAY_DEVICE Device = AppleDisplayFromContext((PVOID)hAdapter);
+#if APPLE_DISPLAY_HARDWARE_CURSOR_ENABLED
     PAPPLE_DISPLAY_CURSOR_CONTEXT Cursor;
     struct asi_disp_cursor_shape NewShape;
-    struct asi_disp_cursor_rects NewRects;
-    ULONG BufferIndex;
-    BOOLEAN HardwareVisible;
+    VOID *ShadowAddress;
+    ULONG ShadowIndex;
+    KIRQL OldIrql;
     NTSTATUS Status;
     int CoreStatus;
+#endif
 
     if (Device == NULL || pSetPointerShape == NULL ||
         KeGetCurrentIrql() != PASSIVE_LEVEL) {
@@ -8752,104 +9348,79 @@ static NTSTATUS AppleDisplaySetPointerShape(
     }
     if (pSetPointerShape->VidPnSourceId != APPLE_DISPLAY_VIDPN_SOURCE_ID)
         return STATUS_INVALID_PARAMETER;
+#if !APPLE_DISPLAY_HARDWARE_CURSOR_ENABLED
+    return STATUS_NOT_IMPLEMENTED;
+#else
     /* DCP's blend surface consumes premultiplied 32-bpp ARGB only. Never
      * claim monochrome or XOR/masked cursors that this path cannot express. */
     if (pSetPointerShape->Flags.Value != 0x2u)
         return STATUS_NOT_SUPPORTED;
+    if (!Device->Committed)
+        return STATUS_SUCCESS;
+    if (!AppleDisplayCursorDdiAcquire(Device, &Cursor))
+        return STATUS_DEVICE_NOT_READY;
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusive(&AppleDisplayCursorShapeLock);
 
-    ExAcquireFastMutex(&Device->DcpRuntimeLock);
-    Cursor = AppleDisplayCursorForDevice(Device);
-    if (!Device->Committed) {
-        Status = STATUS_SUCCESS;
-        goto PointerShapeExit;
+    /* The caller owns pPixels only for this call. Copy it into a CPU-only
+     * shadow that no DCP transaction can name; the worker later rotates that
+     * snapshot into an unclaimed mapped image. */
+    KeAcquireSpinLock(&AppleDisplayCursorLock, &OldIrql);
+    if (Cursor->WorkerShadow < APPLE_DISPLAY_CURSOR_SHADOW_COUNT) {
+        ShadowIndex = Cursor->WorkerShadow == 0u ? 1u : 0u;
+    } else {
+        ShadowIndex = Cursor->DesiredShadow == 0u ? 1u : 0u;
     }
-    if (!Device->Started || Device->ScanoutQuiescing ||
-        (Cursor != NULL && Cursor->Uncertain) ||
-        asi_disp_swap_presents_closed(&Device->DcpPlatform.Rtkit.Swap)) {
-        Status = STATUS_DEVICE_NOT_READY;
-        goto PointerShapeExit;
-    }
-    if (Cursor == NULL || !Cursor->Allocated ||
-        !Cursor->CapabilityReady) {
-        Status = STATUS_DEVICE_NOT_READY;
-        goto PointerShapeExit;
-    }
-    Status = AppleDisplaySelectCursorBufferLocked(
-        Device, Cursor, &BufferIndex);
-    if (!NT_SUCCESS(Status))
-        goto PointerShapeExit;
+    ShadowAddress = Cursor->Shadows[ShadowIndex].CpuAddress;
+    KeReleaseSpinLock(&AppleDisplayCursorLock, OldIrql);
     __try {
         CoreStatus = asi_disp_cursor_copy_argb(
             pSetPointerShape->pPixels, pSetPointerShape->Width,
             pSetPointerShape->Height, pSetPointerShape->Pitch,
             pSetPointerShape->XHot, pSetPointerShape->YHot,
-            Cursor->Buffers[BufferIndex].CpuAddress,
+            ShadowAddress,
             ASI_DISP_CURSOR_BUFFER_SIZE, &NewShape);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         Status = GetExceptionCode();
-        goto PointerShapeExit;
+        ExReleasePushLockExclusive(&AppleDisplayCursorShapeLock);
+        KeLeaveCriticalRegion();
+        AppleDisplayCursorDdiRelease();
+        return Status;
     }
     if (CoreStatus != ASI_DISP_CURSOR_OK) {
         Status = CoreStatus == ASI_DISP_CURSOR_ERR_FORMAT
                      ? STATUS_NOT_SUPPORTED
                      : STATUS_INVALID_PARAMETER;
-        goto PointerShapeExit;
+        ExReleasePushLockExclusive(&AppleDisplayCursorShapeLock);
+        KeLeaveCriticalRegion();
+        AppleDisplayCursorDdiRelease();
+        return Status;
     }
     KeMemoryBarrier();
-    if (!Cursor->Visibility.requested_visible) {
-        Cursor->Shape = NewShape;
-        Cursor->ShapeValid = TRUE;
-        Cursor->ActiveBuffer = BufferIndex;
-        Status = STATUS_SUCCESS;
-        goto PointerShapeExit;
+    KeAcquireSpinLock(&AppleDisplayCursorLock, &OldIrql);
+    if (!Cursor->AdmissionOpen || !Cursor->Allocated) {
+        KeReleaseSpinLock(&AppleDisplayCursorLock, OldIrql);
+        ExReleasePushLockExclusive(&AppleDisplayCursorShapeLock);
+        KeLeaveCriticalRegion();
+        AppleDisplayCursorDdiRelease();
+        return STATUS_DEVICE_NOT_READY;
     }
-    CoreStatus = asi_disp_cursor_clip(
-        &NewShape, Cursor->X, Cursor->Y,
-        Device->FrameBuffer.width, Device->FrameBuffer.height, &NewRects);
-    if (CoreStatus != ASI_DISP_CURSOR_OK) {
-        Status = STATUS_INVALID_PARAMETER;
-        goto PointerShapeExit;
-    }
-    HardwareVisible =
-        NewRects.visible && Device->SourceVisible &&
-                Device->DcpPlatform.Rtkit.PanelPowered
-            ? TRUE
-            : FALSE;
-    if (!HardwareVisible && !Cursor->Visibility.hardware_visible) {
-        Cursor->Shape = NewShape;
-        Cursor->Rects = NewRects;
-        Cursor->ShapeValid = TRUE;
-        Cursor->ActiveBuffer = BufferIndex;
-        Status = STATUS_SUCCESS;
-        goto PointerShapeExit;
-    }
-    Status = AppleDisplayRtkitPlatformPublishCursor(
-        &Device->DcpPlatform.Rtkit, HardwareVisible,
-        HardwareVisible ? Cursor->Buffers[BufferIndex].Mapping.iova : 0u,
-        HardwareVisible ? NewShape.surface_width : 0u,
-        HardwareVisible ? NewShape.surface_height : 0u,
-        HardwareVisible ? NewShape.stride : 0u,
-        NewRects.src_x, NewRects.src_y, NewRects.dst_x, NewRects.dst_y,
-        NewRects.width, NewRects.height);
-    AppleDisplayQueueRingWorkerLocked(Device);
-    if (NT_SUCCESS(Status)) {
-        Cursor->Shape = NewShape;
-        Cursor->Rects = NewRects;
-        Cursor->ShapeValid = TRUE;
-        asi_disp_cursor_visibility_commit(
-            &Cursor->Visibility, HardwareVisible != FALSE);
-        Cursor->ActiveBuffer = BufferIndex;
-    } else if (Status == STATUS_IO_TIMEOUT ||
-               Status == STATUS_DEVICE_PROTOCOL_ERROR) {
-        /* DCP may have consumed the new page despite a missing verdict. Do
-         * not ever overwrite either page again before physical quiesce. */
-        Cursor->Uncertain = TRUE;
-    }
-
-PointerShapeExit:
-    ExReleaseFastMutex(&Device->DcpRuntimeLock);
-    AppleDisplayDrainPresentCallbacks(Device);
+    Cursor->Shadows[ShadowIndex].Shape = NewShape;
+    Cursor->Shape = NewShape;
+    Cursor->DesiredShadow = ShadowIndex;
+    Cursor->ShapeValid = TRUE;
+    Cursor->ShapeGeneration++;
+    if (Cursor->ShapeGeneration == 0u)
+        Cursor->ShapeGeneration++;
+    (VOID)AppleDisplayCursorNextGenerationLocked(Cursor);
+    KeReleaseSpinLock(&AppleDisplayCursorLock, OldIrql);
+    ExReleasePushLockExclusive(&AppleDisplayCursorShapeLock);
+    KeLeaveCriticalRegion();
+    AppleDisplayScheduleCursor(Device, KeQueryInterruptTime());
+    Status = STATUS_SUCCESS;
+    AppleDisplayCursorDdiRelease();
     return Status;
+#endif
 }
 
 static VOID AppleDisplayCaptureDebugSnapshot(
@@ -9208,18 +9779,24 @@ VOID AppleDisplayLibraryGetVSyncFrequency(
 
 BOOLEAN AppleDisplayLibraryHardwareCursorReady(_In_ const PVOID Context)
 {
+#if !APPLE_DISPLAY_HARDWARE_CURSOR_ENABLED
+    UNREFERENCED_PARAMETER(Context);
+    return FALSE;
+#else
     PAPPLE_DISPLAY_DEVICE Device = AppleDisplayFromContext((PVOID)Context);
     PAPPLE_DISPLAY_CURSOR_CONTEXT Cursor;
+    KIRQL OldIrql;
     BOOLEAN Ready;
 
-    if (Device == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+    if (Device == NULL || KeGetCurrentIrql() > DISPATCH_LEVEL)
         return FALSE;
-    ExAcquireFastMutex(&Device->DcpRuntimeLock);
+    KeAcquireSpinLock(&AppleDisplayCursorLock, &OldIrql);
     Cursor = AppleDisplayCursorForDevice(Device);
     Ready = Cursor != NULL && Cursor->Allocated &&
-            Cursor->CapabilityReady;
-    ExReleaseFastMutex(&Device->DcpRuntimeLock);
+            Cursor->CapabilityReady && Cursor->AdmissionOpen;
+    KeReleaseSpinLock(&AppleDisplayCursorLock, OldIrql);
     return Ready;
+#endif
 }
 
 VOID AppleDisplayLibraryResetDevice(const PVOID Context)

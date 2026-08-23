@@ -166,6 +166,10 @@ typedef struct _AGXW_ALLOCATION_FALLBACK_RECORD {
     AGXW_ALLOCATION_SOURCE_ALIAS Alias;
     struct ntasi_agx_bo_shadow_page Page;
     AGXW_SHADOW_LOOKUP_ENTRY Lookup;
+    /* Nonzero only after this exact source identity has been copied into the
+     * backing during the adapter's active final-submit sync epoch. DeviceLock
+     * serializes the stamp with rebind, release, and every submit walk. */
+    uint64_t LastCopyInSyncEpoch;
     volatile LONG DisplayReferenceCount;
     BOOLEAN TransactionReserve;
 } AGXW_ALLOCATION_FALLBACK_RECORD,
@@ -419,6 +423,77 @@ static PAGXW_ALLOCATION_FALLBACK_RECORD AgxwMemoryFallbackAtLocked(
                    record->PageIndex == PageIndex
                ? record
                : NULL;
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwBeginAllocationShadowCopyEpochLocked(
+    PAGXW_ADAPTER Adapter, uint64_t *EpochOut)
+{
+    AGXW_ALLOCATION *allocation;
+    PAGXW_ALLOCATION_FALLBACK_RECORD reserve_records;
+    uint64_t epoch;
+    uint8_t reset_page_epochs;
+    ULONG reserve_index;
+
+    if (EpochOut != NULL)
+        *EpochOut = 0u;
+    if (Adapter == NULL || EpochOut == NULL ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        Adapter->AllocationShadowActiveCopyEpoch != 0u) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    epoch = agxw_shadow_copy_epoch_advance(
+        (uint64_t)InterlockedCompareExchange64(
+            &Adapter->AllocationShadowCopyEpochs, 0, 0),
+        &reset_page_epochs);
+    if (epoch == 0u)
+        return STATUS_INTEGER_OVERFLOW;
+    if (reset_page_epochs != 0u) {
+        /* Epoch zero is never active.  On the theoretical 2^64-submit wrap,
+         * clear every allocation-owned and transaction-reserve stamp before
+         * epoch one can compare equal to an ancient live record. */
+        for (allocation = Adapter->AllocationList;
+             allocation != NULL; allocation = allocation->Next) {
+            SIZE_T page_index;
+
+            for (page_index = 0u;
+                 allocation->FallbackRecords != NULL &&
+                 page_index < allocation->ShadowPageCount;
+                 page_index++) {
+                allocation->FallbackRecords[page_index]
+                    .LastCopyInSyncEpoch = 0u;
+            }
+        }
+        reserve_records = (PAGXW_ALLOCATION_FALLBACK_RECORD)
+            Adapter->AllocationFallbackRecords;
+        for (reserve_index = 0u;
+             reserve_records != NULL &&
+             reserve_index < Adapter->AllocationFallbackRecordCapacity;
+             reserve_index++) {
+            reserve_records[reserve_index].LastCopyInSyncEpoch = 0u;
+        }
+    }
+    (VOID)InterlockedExchange64(
+        &Adapter->AllocationShadowCopyEpochs, (LONG64)epoch);
+    Adapter->AllocationShadowActiveCopyEpoch = epoch;
+    *EpochOut = epoch;
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwEndAllocationShadowCopyEpochLocked(
+    PAGXW_ADAPTER Adapter, uint64_t Epoch)
+{
+    NTSTATUS status = STATUS_SUCCESS;
+
+    if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_PARAMETER;
+    if (Epoch == 0u || Adapter->AllocationShadowActiveCopyEpoch != Epoch)
+        status = STATUS_INVALID_DEVICE_STATE;
+    /* Never let an internal mismatch leave standalone display/paging callers
+     * inheriting a stale submit epoch. The submit still fails closed. */
+    Adapter->AllocationShadowActiveCopyEpoch = 0u;
+    return status;
 }
 
 /* -------------------------------------------------------------------------
@@ -3011,11 +3086,33 @@ static NTSTATUS AgxwMemoryCopySourceToShadowPageLocked(
     }
     if (AgxwAllocationOwnsCanonicalBacking(Allocation))
         return STATUS_SUCCESS;
+    if (agxw_shadow_copy_epoch_is_duplicate(
+            Adapter->AllocationShadowActiveCopyEpoch,
+            record->LastCopyInSyncEpoch) != 0) {
+        (VOID)InterlockedIncrement64(
+            &Adapter->AllocationShadowCopyInCandidatePages);
+        (VOID)InterlockedIncrement64(
+            &Adapter->AllocationShadowCopyInSameSyncSkips);
+        (VOID)InterlockedExchangeAdd64(
+            &Adapter->AllocationShadowCopyInSameSyncSkipBytes,
+            (LONG64)NTASI_AGX_BO_UAT_PAGE_SIZE);
+        return STATUS_SUCCESS;
+    }
+    if (Adapter->AllocationShadowActiveCopyEpoch != 0u) {
+        (VOID)InterlockedIncrement64(
+            &Adapter->AllocationShadowCopyInCandidatePages);
+    }
     status = AgxwMemoryCopySourceIntoShadowLocked(
         Adapter, &record->Alias, page->source_pa,
         AgxwMemoryShadowBackingAt(Allocation, PageIndex));
     if (!NT_SUCCESS(status)) {
         return status;
+    }
+    if (Adapter->AllocationShadowActiveCopyEpoch != 0u) {
+        record->LastCopyInSyncEpoch =
+            Adapter->AllocationShadowActiveCopyEpoch;
+        (VOID)InterlockedIncrement64(
+            &Adapter->AllocationShadowCopyInUniquePages);
     }
     return STATUS_SUCCESS;
 }
@@ -3814,6 +3911,7 @@ VOID AgxwAbortAllocationLeafTransactionLocked(
             AgxwMemorySourceAliasRelease(&record->Alias);
             RtlZeroMemory(&record->Page, sizeof(record->Page));
             RtlZeroMemory(&record->Lookup, sizeof(record->Lookup));
+            record->LastCopyInSyncEpoch = 0u;
             (VOID)InterlockedExchange(
                 &record->DisplayReferenceCount, 0);
             if (record->TransactionReserve) {
@@ -3920,6 +4018,9 @@ static PAGXW_ALLOCATION_FALLBACK_RECORD AgxwMemoryFallbackReserveLocked(
         }
     }
     if (record != NULL) {
+        /* A free allocation record can be reused after a failed transaction;
+         * it must never inherit the same-submit authority of its old source. */
+        record->LastCopyInSyncEpoch = 0u;
         if (record->TransactionReserve) {
             if (record->BackingOwnership !=
                 AGXW_SHADOW_BACKING_INACTIVE) {
@@ -4855,6 +4956,7 @@ static VOID AgxwMemoryFallbackReleaseCommittedLocked(
 {
     AgxwMemorySourceAliasRelease(&Record->Alias);
     RtlZeroMemory(&Record->Page, sizeof(Record->Page));
+    Record->LastCopyInSyncEpoch = 0u;
     (VOID)InterlockedExchange(&Record->DisplayReferenceCount, 0);
     if (!Record->TransactionReserve && Record->Allocation != NULL &&
         Record->Allocation->Plan.sparse_shadow != 0u) {
@@ -4976,6 +5078,8 @@ VOID AgxwCommitAllocationLeafTransactionLocked(
             }
         }
         publish_record->State = 2u;
+        publish_record->LastCopyInSyncEpoch =
+            adapter->AllocationShadowActiveCopyEpoch;
         AgxwMemoryShadowLookupPublishCommittedLocked(
             adapter, publish_record);
         if (plan->WasBound) {
@@ -4990,6 +5094,12 @@ VOID AgxwCommitAllocationLeafTransactionLocked(
         (VOID)InterlockedExchangeAdd64(
             &adapter->AllocationShadowCopyInBytes,
             (LONG64)NTASI_AGX_BO_UAT_PAGE_SIZE);
+        if (adapter->AllocationShadowActiveCopyEpoch != 0u) {
+            (VOID)InterlockedIncrement64(
+                &adapter->AllocationShadowCopyInCandidatePages);
+            (VOID)InterlockedIncrement64(
+                &adapter->AllocationShadowCopyInUniquePages);
+        }
     }
     AgxwAbortAllocationLeafTransactionLocked(Transaction);
 }
@@ -5070,13 +5180,14 @@ NTSTATUS AgxwLookupAllocationShadowPhysicalLocked(
  * exactly the set of early-outs the per-page path already had, in the same
  * order, so a page this declines is a page that path would have declined. */
 static BOOLEAN AgxwAllocationShadowPageNeedsGpuCopyLocked(
-    AGXW_ALLOCATION *Allocation, SIZE_T PageIndex)
+    PAGXW_ADAPTER Adapter, AGXW_ALLOCATION *Allocation, SIZE_T PageIndex,
+    BOOLEAN AccountSameSyncSkip)
 {
     PAGXW_ALLOCATION_FALLBACK_RECORD record =
         AgxwMemoryFallbackAtLocked(Allocation, PageIndex);
     PAGXW_KERNEL_ALLOCATION backing;
 
-    if (record == NULL || record->Page.bound == 0u ||
+    if (Adapter == NULL || record == NULL || record->Page.bound == 0u ||
         record->Page.source_count != NTASI_AGX_BO_SHADOW_MAX_SUBPAGES)
         return FALSE;
     if (record->Page.gpu_dirty != 0u)
@@ -5086,8 +5197,25 @@ static BOOLEAN AgxwAllocationShadowPageNeedsGpuCopyLocked(
     if (!AgxwMemorySourceAliasMatches(&record->Alias, record->Page.source_pa))
         return FALSE;
     backing = AgxwMemoryShadowBackingAt(Allocation, PageIndex);
-    return backing != NULL && backing->CpuAddress != NULL &&
-           backing->Mdl != NULL;
+    if (backing == NULL || backing->CpuAddress == NULL ||
+        backing->Mdl == NULL) {
+        return FALSE;
+    }
+    if (agxw_shadow_copy_epoch_is_duplicate(
+            Adapter->AllocationShadowActiveCopyEpoch,
+            record->LastCopyInSyncEpoch) != 0) {
+        if (AccountSameSyncSkip) {
+            (VOID)InterlockedIncrement64(
+                &Adapter->AllocationShadowCopyInCandidatePages);
+            (VOID)InterlockedIncrement64(
+                &Adapter->AllocationShadowCopyInSameSyncSkips);
+            (VOID)InterlockedExchangeAdd64(
+                &Adapter->AllocationShadowCopyInSameSyncSkipBytes,
+                (LONG64)NTASI_AGX_BO_UAT_PAGE_SIZE);
+        }
+        return FALSE;
+    }
+    return TRUE;
 }
 
 /* Copy a run of consecutive shadow pages through ONE mapping.
@@ -5129,13 +5257,15 @@ NTSTATUS AgxwSyncAllocationShadowRunForGpuLocked(
         SIZE_T run;
         SIZE_T byte_count;
 
-        if (!AgxwAllocationShadowPageNeedsGpuCopyLocked(Allocation, index)) {
+        if (!AgxwAllocationShadowPageNeedsGpuCopyLocked(
+                Adapter, Allocation, index, TRUE)) {
             index++;
             continue;
         }
         run_end = index + 1u;
         while (run_end < limit &&
-               AgxwAllocationShadowPageNeedsGpuCopyLocked(Allocation, run_end))
+               AgxwAllocationShadowPageNeedsGpuCopyLocked(
+                   Adapter, Allocation, run_end, FALSE))
             run_end++;
         if (run_end - index < 2u) {
             NTSTATUS status = AgxwMemoryCopySourceToShadowPageLocked(
@@ -5164,6 +5294,11 @@ NTSTATUS AgxwSyncAllocationShadowRunForGpuLocked(
             continue;
         }
         byte_count = run * (SIZE_T)NTASI_AGX_BO_UAT_PAGE_SIZE;
+        if (Adapter->AllocationShadowActiveCopyEpoch != 0u) {
+            (VOID)InterlockedExchangeAdd64(
+                &Adapter->AllocationShadowCopyInCandidatePages,
+                (LONG64)run);
+        }
         KeFlushIoBuffers(batch.Alias.Mdl, FALSE, TRUE);
         KeMemoryBarrier();
         RtlCopyMemory(batch.BackingMapping, batch.Mapping, byte_count);
@@ -5173,6 +5308,19 @@ NTSTATUS AgxwSyncAllocationShadowRunForGpuLocked(
         AgxwMemorySourceAliasBatchUnmapLocked(&batch);
         (VOID)InterlockedExchangeAdd64(
             &Adapter->AllocationShadowCopyInBytes, (LONG64)byte_count);
+        if (Adapter->AllocationShadowActiveCopyEpoch != 0u) {
+            SIZE_T copied_page;
+
+            for (copied_page = index;
+                 copied_page < index + run; copied_page++) {
+                Allocation->FallbackRecords[copied_page]
+                    .LastCopyInSyncEpoch =
+                        Adapter->AllocationShadowActiveCopyEpoch;
+            }
+            (VOID)InterlockedExchangeAdd64(
+                &Adapter->AllocationShadowCopyInUniquePages,
+                (LONG64)run);
+        }
         index += run;
     }
     return STATUS_SUCCESS;

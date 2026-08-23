@@ -71,13 +71,18 @@ int asi_disp_transaction_finish(
         has_next == NULL) {
         return ASI_DISP_TRANSACTION_ERR_ARGUMENT;
     }
+    (void)accepted;
     if (core->command_active == 0u)
         return ASI_DISP_TRANSACTION_ERR_STATE;
 
     memset(next_request, 0, sizeof(*next_request));
     *next_aux_generation = 0u;
     *has_next = false;
-    if (accepted && active_aux_generation != 0u &&
+    /* A terminal verdict consumes the exact generation carried by the active
+     * A408 whether it was accepted or rejected.  Clearing a rejected exact
+     * generation prevents a retry loop; a newer coalesced generation remains
+     * pending and may be started below. */
+    if (active_aux_generation != 0u &&
         active_aux_generation == core->pending_aux_generation) {
         core->pending_aux_generation = 0u;
         core->pending_aux_origin = 0u;

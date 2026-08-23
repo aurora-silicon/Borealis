@@ -167,14 +167,15 @@ static NTSTATUS AgxwQueryDriverCaps(PAGXW_ADAPTER Adapter,
     /* --- engine topology: one node, 3D and compute (CONTRACT.md SS5.3) --- */
     caps->GpuEngineTopology.NbAsymetricProcessingNodes = AGXW_NODE_COUNT;
 
-    /* Publish the one DCP cursor format we implement. Readiness requires a
-     * live IOMFB client, open transaction admission, and a certain cursor
-     * epoch, so POST-only fallback never claims callbacks it cannot finish. */
+#if APPLE_DISPLAY_HARDWARE_CURSOR_ENABLED
+    /* Publish the one DCP cursor format only when its transport satisfies the
+     * independent legacy-pointer contract. */
     if (AppleDisplayLibraryHardwareCursorReady(&Adapter->Display)) {
         caps->MaxPointerWidth = ASI_DISP_CURSOR_MAX_WIDTH;
         caps->MaxPointerHeight = ASI_DISP_CURSOR_MAX_HEIGHT;
         caps->PointerCaps.Color = 1;
     }
+#endif
     caps->MaxOverlays = 1;
     caps->MaxOverlayPlanes = 1;
     caps->SupportNonVGA = TRUE; /* there is no VGA on this platform, ever */
@@ -3475,6 +3476,25 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
             direct_binding_physical_dedup_pages,
             DirectBindingPhysicalDedupPages);
 #undef AGXW_COPY_V130_U64
+#define AGXW_COPY_V131_U64(Field, Member)                                \
+        diagnostics.Field = (uint64_t)InterlockedCompareExchange64(      \
+            &Adapter->Member, 0, 0)
+        AGXW_COPY_V131_U64(
+            allocation_shadow_copy_in_candidate_pages,
+            AllocationShadowCopyInCandidatePages);
+        AGXW_COPY_V131_U64(
+            allocation_shadow_copy_in_unique_pages,
+            AllocationShadowCopyInUniquePages);
+        AGXW_COPY_V131_U64(
+            allocation_shadow_copy_in_same_sync_skips,
+            AllocationShadowCopyInSameSyncSkips);
+        AGXW_COPY_V131_U64(
+            allocation_shadow_copy_in_same_sync_skip_bytes,
+            AllocationShadowCopyInSameSyncSkipBytes);
+        AGXW_COPY_V131_U64(
+            allocation_shadow_copy_epochs,
+            AllocationShadowCopyEpochs);
+#undef AGXW_COPY_V131_U64
         /* v52: exact AGBP bitmap census and last CreateAllocation failure. */
         AgxwFillMemoryDiagnostics(Adapter, diagnosticsOutput);
         /* v51: adoption counters + the on-demand read of the latched

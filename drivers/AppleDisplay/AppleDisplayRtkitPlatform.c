@@ -18,6 +18,7 @@ typedef struct _APPLE_DISPLAY_RTKIT_ALLOCATION {
 
 typedef struct _APPLE_DISPLAY_PLATFORM_CURSOR_CONTEXT {
     PAPPLE_DISPLAY_RTKIT_PLATFORM Owner;
+    uint64_t Generation;
     BOOLEAN Visible;
     uint64_t Dva;
     uint32_t Width;
@@ -40,6 +41,8 @@ static APPLE_DISPLAY_PLATFORM_CURSOR_CONTEXT AppleDisplayPlatformCursor;
 static struct asi_disp_transaction_core AppleDisplayTransactions;
 static PAPPLE_DISPLAY_RTKIT_PLATFORM AppleDisplayTransactionOwner;
 static uint64_t AppleDisplayAcceptedCursorDva;
+static APPLE_DISPLAY_ACCEPTED_CURSOR AppleDisplayAcceptedCursor;
+static uint64_t AppleDisplayRejectedCursorGeneration;
 static uint32_t AppleDisplayCommandDoneToken;
 static NTSTATUS AppleDisplayCommandDoneStatus;
 static uint32_t AppleDisplayProbeTerminalToken;
@@ -2287,6 +2290,7 @@ struct AppleDisplaySwapSubmitContext {
     uint64_t DeviceAddress;
     uint64_t DiagnosticSerial;
     uint64_t AuxGeneration;
+    uint64_t CursorGeneration;
     uint32_t SwapId;
     uint32_t HostToken;
     uint32_t Stride;
@@ -2305,6 +2309,9 @@ struct AppleDisplaySwapSubmitContext {
 static struct AppleDisplaySwapSubmitContext AppleDisplaySwapSubmitCtx;
 
 static VOID AppleDisplayRtkitPlatformAcceptCursor(
+    PAPPLE_DISPLAY_RTKIT_PLATFORM Platform,
+    const struct AppleDisplaySwapSubmitContext *Context);
+static VOID AppleDisplayRtkitPlatformRejectCursor(
     PAPPLE_DISPLAY_RTKIT_PLATFORM Platform,
     const struct AppleDisplaySwapSubmitContext *Context);
 
@@ -2859,6 +2866,8 @@ static NTSTATUS AppleDisplayTransactionStartRequest(
     AppleDisplaySwapSubmitCtx.Config.backlight_power =
         ASI_DCPEP_BACKLIGHT_POWER_ON;
     Cursor = AppleDisplayPlatformCursorFor(Platform);
+    AppleDisplaySwapSubmitCtx.CursorGeneration =
+        Cursor != NULL ? Cursor->Generation : 0u;
     AppleDisplaySwapSubmitCtx.Config.cursor_visible =
         Cursor != NULL && Cursor->Visible != FALSE;
     AppleDisplaySwapSubmitCtx.Config.cursor_surface_id = 4u;
@@ -2978,7 +2987,7 @@ static VOID AppleDisplayTransactionAdvance(
             return;
         ActiveAuxGeneration = NextAuxGeneration;
         Accepted = FALSE;
-        AllowPendingAux = FALSE;
+        AllowPendingAux = TRUE;
     }
 }
 
@@ -3030,7 +3039,7 @@ static void AppleDisplaySwapStartFailed(
         return;
     }
     AppleDisplayTransactionAdvance(
-        Platform, AuxGeneration, FALSE, FALSE);
+        Platform, AuxGeneration, FALSE, TRUE);
 }
 
 static void AppleDisplaySwapStartDone(void *cookie, int status,
@@ -3245,8 +3254,9 @@ static void AppleDisplaySwapSubmitDone(void *cookie, int status,
         }
         AppleDisplayTransactionCommandDone(
             HostToken, STATUS_DEVICE_PROTOCOL_ERROR);
+        AppleDisplayRtkitPlatformRejectCursor(Platform, ctx);
         AppleDisplayTransactionAdvance(
-            Platform, AuxGeneration, FALSE, FALSE);
+            Platform, AuxGeneration, FALSE, TRUE);
         return;
     }
     (VOID)AppleDisplayDirectV3Increment64(
@@ -3259,8 +3269,9 @@ static void AppleDisplaySwapSubmitDone(void *cookie, int status,
             Outcome == ASI_DISP_SWAP_OUTCOME_ABANDONED) {
             AppleDisplayTransactionCommandDone(
                 HostToken, STATUS_DEVICE_PROTOCOL_ERROR);
+            AppleDisplayRtkitPlatformRejectCursor(Platform, ctx);
             AppleDisplayTransactionAdvance(
-                Platform, AuxGeneration, FALSE, FALSE);
+                Platform, AuxGeneration, FALSE, TRUE);
             return;
         }
         AppleDisplayTransactionCommandDone(
@@ -3344,6 +3355,9 @@ NTSTATUS AppleDisplayRtkitPlatformPrepare(
     RtlZeroMemory(&AppleDisplayIomfbMode, sizeof(AppleDisplayIomfbMode));
     AppleDisplayIomfbMode.Owner = Platform;
     AppleDisplayAcceptedCursorDva = 0u;
+    RtlZeroMemory(&AppleDisplayAcceptedCursor,
+                  sizeof(AppleDisplayAcceptedCursor));
+    AppleDisplayRejectedCursorGeneration = 0u;
     AppleDisplayCommandDoneToken = 0u;
     AppleDisplayCommandDoneStatus = STATUS_SUCCESS;
     AppleDisplayProbeTerminalToken = 0u;
@@ -3618,6 +3632,38 @@ static VOID AppleDisplayRtkitPlatformAcceptCursor(
     }
     AppleDisplayAcceptedCursorDva =
         Context->Config.cursor_visible ? Context->Config.cursor_iova : 0u;
+    RtlZeroMemory(&AppleDisplayAcceptedCursor,
+                  sizeof(AppleDisplayAcceptedCursor));
+    AppleDisplayAcceptedCursor.Valid = TRUE;
+    AppleDisplayAcceptedCursor.Generation = Context->CursorGeneration;
+    AppleDisplayAcceptedCursor.Visible =
+        Context->Config.cursor_visible ? TRUE : FALSE;
+    AppleDisplayAcceptedCursor.DeviceAddress =
+        AppleDisplayAcceptedCursor.Visible
+            ? Context->Config.cursor_iova
+            : 0u;
+    AppleDisplayAcceptedCursor.SrcX = Context->Config.cursor_src_x;
+    AppleDisplayAcceptedCursor.SrcY = Context->Config.cursor_src_y;
+    AppleDisplayAcceptedCursor.DstX = Context->Config.cursor_dst_x;
+    AppleDisplayAcceptedCursor.DstY = Context->Config.cursor_dst_y;
+    AppleDisplayAcceptedCursor.RectWidth =
+        Context->Config.cursor_rect_width;
+    AppleDisplayAcceptedCursor.RectHeight =
+        Context->Config.cursor_rect_height;
+    if (AppleDisplayRejectedCursorGeneration == Context->CursorGeneration)
+        AppleDisplayRejectedCursorGeneration = 0u;
+}
+
+static VOID AppleDisplayRtkitPlatformRejectCursor(
+    PAPPLE_DISPLAY_RTKIT_PLATFORM Platform,
+    const struct AppleDisplaySwapSubmitContext *Context)
+{
+    if (Platform == NULL || Context == NULL ||
+        AppleDisplayTransactionOwner != Platform ||
+        Context->CursorGeneration == 0u) {
+        return;
+    }
+    AppleDisplayRejectedCursorGeneration = Context->CursorGeneration;
 }
 
 static VOID AppleDisplayRtkitPlatformForgetCursor(
@@ -3626,6 +3672,9 @@ static VOID AppleDisplayRtkitPlatformForgetCursor(
     if (Platform == NULL || AppleDisplayTransactionOwner != Platform)
         return;
     AppleDisplayAcceptedCursorDva = 0u;
+    RtlZeroMemory(&AppleDisplayAcceptedCursor,
+                  sizeof(AppleDisplayAcceptedCursor));
+    AppleDisplayRejectedCursorGeneration = 0u;
     (VOID)asi_disp_transaction_release_cursor_ownership(
         &AppleDisplayTransactions);
     if (AppleDisplayPlatformCursor.Owner == Platform) {
@@ -3650,7 +3699,7 @@ static int AppleDisplayRtkitPlatformBuildSwapSubmit(
 static NTSTATUS AppleDisplayRtkitPlatformPublishSurfaceTransaction(
     PAPPLE_DISPLAY_RTKIT_PLATFORM Platform, uint64_t DeviceAddress,
     uint32_t Stride, uint32_t Width, uint32_t Height,
-    uint64_t SurfaceToken, BOOLEAN TrackTransaction,
+    uint64_t SurfaceToken, BOOLEAN TrackTransaction, BOOLEAN NoteAuxiliary,
     enum apple_display_transaction_origin Origin, uint32_t *OutSwapId)
 {
     NTSTATUS Status;
@@ -3692,8 +3741,17 @@ static NTSTATUS AppleDisplayRtkitPlatformPublishSurfaceTransaction(
             Origin == APPLE_DISPLAY_TRANSACTION_ORIGIN_BRIGHTNESS;
         AuxGeneration = 0u;
         if (Auxiliary) {
-            AuxGeneration = asi_disp_transaction_note_aux(
-                &AppleDisplayTransactions, (uint32_t)Origin);
+            AuxGeneration = NoteAuxiliary
+                                ? asi_disp_transaction_note_aux(
+                                      &AppleDisplayTransactions,
+                                      (uint32_t)Origin)
+                                : AppleDisplayTransactions
+                                      .pending_aux_generation;
+            if (AuxGeneration == 0u)
+                return STATUS_DEVICE_BUSY;
+            if (!NoteAuxiliary)
+                Request.origin =
+                    AppleDisplayTransactions.pending_aux_origin;
             Request.use_current_surface = 1u;
             if (AppleDisplayTransactions.command_active != 0u) {
                 CoreStatus = asi_disp_transaction_submit(
@@ -3740,7 +3798,7 @@ static NTSTATUS AppleDisplayRtkitPlatformPublishSurfaceTransaction(
                 Platform, &Request, AuxGeneration, FALSE);
             if (!NT_SUCCESS(Status)) {
                 AppleDisplayTransactionAdvance(
-                    Platform, AuxGeneration, FALSE, FALSE);
+                    Platform, AuxGeneration, FALSE, TRUE);
                 return Status;
             }
         }
@@ -3830,7 +3888,8 @@ NTSTATUS AppleDisplayRtkitPlatformPublishSurface(
      * v3 client. */
     return AppleDisplayRtkitPlatformPublishSurfaceTransaction(
         Platform, DeviceAddress, Stride, Width, Height, 0,
-        Platform->DcpepReady, APPLE_DISPLAY_TRANSACTION_ORIGIN_LEGACY,
+        Platform->DcpepReady, TRUE,
+        APPLE_DISPLAY_TRANSACTION_ORIGIN_LEGACY,
         &SwapId);
 }
 
@@ -3843,7 +3902,8 @@ NTSTATUS AppleDisplayRtkitPlatformPublishVisibilitySurface(
 
     return AppleDisplayRtkitPlatformPublishSurfaceTransaction(
         Platform, DeviceAddress, Stride, Width, Height, 0,
-        Platform->DcpepReady, APPLE_DISPLAY_TRANSACTION_ORIGIN_VISIBILITY,
+        Platform->DcpepReady, TRUE,
+        APPLE_DISPLAY_TRANSACTION_ORIGIN_VISIBILITY,
         &SwapId);
 }
 
@@ -3855,7 +3915,7 @@ NTSTATUS AppleDisplayRtkitPlatformPublishSurfaceV3(
 {
     return AppleDisplayRtkitPlatformPublishSurfaceTransaction(
         Platform, DeviceAddress, Stride, Width, Height, SurfaceToken,
-        TRUE, APPLE_DISPLAY_TRANSACTION_ORIGIN_V3, OutSwapId);
+        TRUE, TRUE, APPLE_DISPLAY_TRANSACTION_ORIGIN_V3, OutSwapId);
 }
 
 NTSTATUS AppleDisplayRtkitPlatformPublishProbeSurfaceV3(
@@ -3866,19 +3926,22 @@ NTSTATUS AppleDisplayRtkitPlatformPublishProbeSurfaceV3(
 {
     return AppleDisplayRtkitPlatformPublishSurfaceTransaction(
         Platform, DeviceAddress, Stride, Width, Height, SurfaceToken,
-        TRUE, APPLE_DISPLAY_TRANSACTION_ORIGIN_PROBE, OutSwapId);
+        TRUE, TRUE, APPLE_DISPLAY_TRANSACTION_ORIGIN_PROBE, OutSwapId);
 }
 
 NTSTATUS AppleDisplayRtkitPlatformPublishCursor(
     _Inout_ PAPPLE_DISPLAY_RTKIT_PLATFORM Platform,
+    _In_ uint64_t Generation,
     _In_ BOOLEAN Visible, _In_ uint64_t DeviceAddress,
     _In_ uint32_t Width, _In_ uint32_t Height, _In_ uint32_t Stride,
     _In_ uint32_t SrcX, _In_ uint32_t SrcY,
     _In_ uint32_t DstX, _In_ uint32_t DstY,
-    _In_ uint32_t RectWidth, _In_ uint32_t RectHeight)
+    _In_ uint32_t RectWidth, _In_ uint32_t RectHeight,
+    _Out_ PBOOLEAN Admitted)
 {
     PAPPLE_DISPLAY_PLATFORM_CURSOR_CONTEXT Cursor;
     BOOLEAN old_visible;
+    uint64_t old_generation;
     uint64_t old_dva;
     uint32_t old_width;
     uint32_t old_height;
@@ -3891,7 +3954,12 @@ NTSTATUS AppleDisplayRtkitPlatformPublishCursor(
     uint32_t old_rect_height;
     uint32_t swap_id;
     NTSTATUS status;
+    BOOLEAN command_active;
+    BOOLEAN reuse_pending;
 
+    if (Admitted == NULL || Generation == 0u)
+        return STATUS_INVALID_PARAMETER;
+    *Admitted = FALSE;
     if (Platform == NULL || !Platform->DcpepReady ||
         !Platform->IomfbClientOpen ||
         Platform->CurrentSurfaceDva == 0u) {
@@ -3925,6 +3993,8 @@ NTSTATUS AppleDisplayRtkitPlatformPublishCursor(
     }
 
     old_visible = Cursor->Visible;
+    old_generation = Cursor->Generation;
+    Cursor->Generation = Generation;
     old_dva = Cursor->Dva;
     old_width = Cursor->Width;
     old_height = Cursor->Height;
@@ -3947,12 +4017,16 @@ NTSTATUS AppleDisplayRtkitPlatformPublishCursor(
     Cursor->DstY = DstY;
     Cursor->RectWidth = RectWidth;
     Cursor->RectHeight = RectHeight;
+    command_active = AppleDisplayTransactions.command_active != 0u;
+    reuse_pending = old_generation == Generation && !command_active &&
+                    AppleDisplayTransactions.pending_aux_generation != 0u;
     status = AppleDisplayRtkitPlatformPublishSurfaceTransaction(
         Platform, Platform->CurrentSurfaceDva,
         Platform->CurrentSurfaceStride, Platform->CurrentSurfaceWidth,
         Platform->CurrentSurfaceHeight, Platform->CurrentSurfaceToken, TRUE,
-        APPLE_DISPLAY_TRANSACTION_ORIGIN_CURSOR, &swap_id);
+        !reuse_pending, APPLE_DISPLAY_TRANSACTION_ORIGIN_CURSOR, &swap_id);
     if (!NT_SUCCESS(status)) {
+        Cursor->Generation = old_generation;
         Cursor->Visible = old_visible;
         Cursor->Dva = old_dva;
         Cursor->Width = old_width;
@@ -3964,8 +4038,47 @@ NTSTATUS AppleDisplayRtkitPlatformPublishCursor(
         Cursor->DstY = old_dst_y;
         Cursor->RectWidth = old_rect_width;
         Cursor->RectHeight = old_rect_height;
+    } else {
+        /* A new token starts immediately, while an already-active command
+         * durably owns the one coalesced auxiliary generation. Token-table
+         * exhaustion with an idle command has neither guarantee and remains
+         * dirty in the AppleDisplay worker for a later retry. */
+        *Admitted = swap_id != 0u || command_active;
     }
     return status;
+}
+
+VOID AppleDisplayRtkitPlatformQueryCursorPublication(
+    _In_ PAPPLE_DISPLAY_RTKIT_PLATFORM Platform,
+    _In_ uint64_t DesiredGeneration,
+    _Out_ PAPPLE_DISPLAY_ACCEPTED_CURSOR Accepted,
+    _Out_ PBOOLEAN Pending,
+    _Out_ uint64_t *RejectedGeneration)
+{
+    PAPPLE_DISPLAY_PLATFORM_CURSOR_CONTEXT Cursor;
+
+    if (Accepted == NULL || Pending == NULL || RejectedGeneration == NULL)
+        return;
+    RtlZeroMemory(Accepted, sizeof(*Accepted));
+    *Pending = FALSE;
+    *RejectedGeneration = 0u;
+    if (Platform == NULL || AppleDisplayTransactionOwner != Platform)
+        return;
+    *Accepted = AppleDisplayAcceptedCursor;
+    *RejectedGeneration = AppleDisplayRejectedCursorGeneration;
+    if (DesiredGeneration == 0u)
+        return;
+    if (AppleDisplaySwapSubmitCtx.Platform == Platform &&
+        AppleDisplaySwapSubmitCtx.CursorGeneration == DesiredGeneration) {
+        *Pending = TRUE;
+        return;
+    }
+    Cursor = AppleDisplayPlatformCursorFor(Platform);
+    if (Cursor != NULL && Cursor->Generation == DesiredGeneration &&
+        AppleDisplayTransactions.command_active != 0u &&
+        AppleDisplayTransactions.pending_aux_generation != 0u) {
+        *Pending = TRUE;
+    }
 }
 
 NTSTATUS AppleDisplayRtkitPlatformApplyBrightness(
@@ -3985,7 +4098,7 @@ NTSTATUS AppleDisplayRtkitPlatformApplyBrightness(
         Platform, Platform->CurrentSurfaceDva,
         Platform->CurrentSurfaceStride, Platform->CurrentSurfaceWidth,
         Platform->CurrentSurfaceHeight, Platform->CurrentSurfaceToken, TRUE,
-        APPLE_DISPLAY_TRANSACTION_ORIGIN_BRIGHTNESS, &SwapId);
+        TRUE, APPLE_DISPLAY_TRANSACTION_ORIGIN_BRIGHTNESS, &SwapId);
 }
 
 BOOLEAN AppleDisplayRtkitPlatformSurfaceClaimed(
@@ -4710,7 +4823,8 @@ NTSTATUS AppleDisplayRtkitPlatformBoot(
             Platform, Platform->CurrentSurfaceDva,
             Platform->CurrentSurfaceStride, Platform->CurrentSurfaceWidth,
             Platform->CurrentSurfaceHeight, Platform->CurrentSurfaceToken,
-            TRUE, APPLE_DISPLAY_TRANSACTION_ORIGIN_LEGACY, &ModeSwapId);
+            TRUE, TRUE, APPLE_DISPLAY_TRANSACTION_ORIGIN_LEGACY,
+            &ModeSwapId);
         if (!NT_SUCCESS(Status))
             return Status;
     }

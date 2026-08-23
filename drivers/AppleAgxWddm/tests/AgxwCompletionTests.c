@@ -1293,6 +1293,10 @@ static void test_preempt_terminal_waits_for_exact_dpc_generation(void)
 
 static void test_dpc_mailbox_and_completion_demand(void)
 {
+    check(!agxw_scheduler_dpc_notify_required(19u, 19u) &&
+              agxw_scheduler_dpc_notify_required(20u, 19u) &&
+              agxw_scheduler_dpc_notify_required(0u, UINT32_MAX),
+          "service-only DPCs do not manufacture a scheduler notification");
     check(!agxw_scheduler_dpc_mailbox_has_demand(7u, 7u) &&
               agxw_scheduler_dpc_mailbox_has_demand(7u, 8u) &&
               agxw_scheduler_dpc_mailbox_has_demand(255u, 0u),

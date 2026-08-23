@@ -42,10 +42,10 @@ static void test_layout(void)
     check(sizeof(struct agxw_sync) == 16, "agxw_sync is 16 bytes");
     check(sizeof(struct agxw_submit_private) == 24, "submit_private is 24 bytes");
     check(sizeof(struct agxw_escape_header) == 24, "escape_header is 24 bytes");
-    check(sizeof(struct agxw_paging_diagnostics) == 12712,
-          "paging diagnostics v130 is 12712 bytes");
-    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 130,
-          "paging diagnostics version 130");
+    check(sizeof(struct agxw_paging_diagnostics) == 12752,
+          "paging diagnostics v131 is 12752 bytes");
+    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 131,
+          "paging diagnostics version 131");
     check(sizeof(struct agxw_visibility_event) == 24,
           "visibility event is 24 bytes");
     check(offsetof(struct agxw_paging_diagnostics,
@@ -193,6 +193,12 @@ static void test_layout(void)
     check(offsetof(struct agxw_paging_diagnostics,
                    direct_binding_physical_dedup_pages) == 12704,
           "direct-binding authority ends v130 at +12712");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   allocation_shadow_copy_in_candidate_pages) == 12712,
+          "shadow-copy epoch census appends v131 at +12712");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   allocation_shadow_copy_epochs) == 12744,
+          "shadow-copy epoch census ends v131 at +12752");
     check(AGXW_DISPLAY_DIRECT_V3_DIAGNOSTICS_BYTES == 488u,
           "AppleDisplay DV3D snapshot is 488 bytes");
     /* v108 appended the first-frame publication gate census. */
@@ -1282,6 +1288,9 @@ static void test_submit_private(void)
     check(agxw_submit_private_validate(
               &v3.header.base, (uint32_t)sizeof(v3)) == 0,
           "version 3 canonical complete CPU read set accepted");
+    check(agxw_submit_private_derived_sync_mode(&v3.header.base) ==
+              AGXW_SUBMIT_INPUT_SYNC_PUBLISH,
+          "version 3 derived ranges retain publication");
     v3.header.base.flags = 0u;
     check(agxw_submit_private_validate(
               &v3.header.base, (uint32_t)sizeof(v3)) == -1,
@@ -1323,6 +1332,9 @@ static void test_submit_private(void)
     check(agxw_submit_private_validate(
               &v4.header.base, (uint32_t)sizeof(v4)) == 0,
           "version 4 canonical D3D12 wait and signal accepted");
+    check(agxw_submit_private_derived_sync_mode(&v4.header.base) ==
+              AGXW_SUBMIT_INPUT_SYNC_PUBLISH,
+          "version 4 derived ranges retain publication");
     check(agxw_submit_private_read_range_count(&v4.header.base) == 2u,
           "version 4 exact read-range count is visible");
     check(agxw_submit_private_fence_dependencies(&v4.header.base) ==
@@ -1380,6 +1392,29 @@ static void test_submit_private(void)
     check(agxw_submit_private_validate(
               &v5.header.base, (uint32_t)sizeof(v5)) == 0,
           "version 5 independent canonical read and clean sets accepted");
+    check(agxw_submit_private_derived_sync_mode(&v5.header.base) ==
+              AGXW_SUBMIT_INPUT_SYNC_VALIDATE_ONLY,
+          "version 5 complete clean set makes derived ranges validate-only");
+    check(agxw_submit_derived_page_action(
+              AGXW_SUBMIT_INPUT_SYNC_VALIDATE_ONLY,
+              AGXW_SUBMIT_DIRECT_PROBE_MATCH) ==
+              AGXW_SUBMIT_INPUT_PAGE_VALIDATED,
+          "v5 exact direct binding skips duplicate publication");
+    check(agxw_submit_derived_page_action(
+              AGXW_SUBMIT_INPUT_SYNC_VALIDATE_ONLY,
+              AGXW_SUBMIT_DIRECT_PROBE_MISSING) ==
+              AGXW_SUBMIT_INPUT_PAGE_SHADOW_FALLBACK,
+          "v5 direct registry miss retains shadow-copy fallback");
+    check(agxw_submit_derived_page_action(
+              AGXW_SUBMIT_INPUT_SYNC_VALIDATE_ONLY,
+              AGXW_SUBMIT_DIRECT_PROBE_INVALID) ==
+              AGXW_SUBMIT_INPUT_PAGE_REJECT,
+          "v5 stale or conflicting direct binding fails closed");
+    check(agxw_submit_derived_page_action(
+              AGXW_SUBMIT_INPUT_SYNC_PUBLISH,
+              AGXW_SUBMIT_DIRECT_PROBE_MATCH) ==
+              AGXW_SUBMIT_INPUT_PAGE_PUBLISH,
+          "legacy direct binding retains full publication");
     check(agxw_submit_private_read_ranges(&v5.header.base) ==
               &v5.read_ranges[0] &&
           agxw_submit_private_clean_ranges(&v5.header.base) ==
@@ -1389,6 +1424,15 @@ static void test_submit_private(void)
     check(agxw_submit_private_validate(
               &v5.header.base, (uint32_t)sizeof(v5)) == -1,
           "version 5 missing complete clean set fails closed");
+    check(agxw_submit_private_derived_sync_mode(&v5.header.base) ==
+              AGXW_SUBMIT_INPUT_SYNC_PUBLISH,
+          "malformed version 5 retains conservative publication");
+    v5.header.base.flags = AGXW_SUBMIT_READ_SET_COMPLETE |
+                           AGXW_SUBMIT_CLEAN_SET_COMPLETE;
+    v5.header.base.flags |= UINT32_C(0x80000000);
+    check(agxw_submit_private_derived_sync_mode(&v5.header.base) ==
+              AGXW_SUBMIT_INPUT_SYNC_PUBLISH,
+          "unknown version 5 flags cannot select validate-only mode");
     v5.header.base.flags = AGXW_SUBMIT_READ_SET_COMPLETE |
                            AGXW_SUBMIT_CLEAN_SET_COMPLETE;
     v5.clean_ranges[1].gpu_va = v5.clean_ranges[0].gpu_va;
@@ -1408,6 +1452,9 @@ static void test_submit_private(void)
     check(agxw_submit_private_validate(
               &v5.header.base, (uint32_t)sizeof(v5) - 1u) == -1,
           "version 5 truncated clean vector rejected");
+    check(agxw_submit_private_derived_sync_mode(NULL) ==
+              AGXW_SUBMIT_INPUT_SYNC_PUBLISH,
+          "missing submit metadata retains conservative publication");
 }
 
 static void test_escape(void)

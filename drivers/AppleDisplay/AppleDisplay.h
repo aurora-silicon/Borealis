@@ -82,6 +82,11 @@
 #define APPLE_DISPLAY_VIDPN_SOURCE_ID     0u
 #define APPLE_DISPLAY_VIDPN_TARGET_ID     0u
 
+/* Pointer DDIs retain only cursor-local intent. A single paced PASSIVE worker
+ * folds the latest state into DCP's atomic overlay transaction, so pointer
+ * input never waits for or mutates the primary display transaction lane. */
+#define APPLE_DISPLAY_HARDWARE_CURSOR_ENABLED 1
+
 typedef struct _APPLE_DISPLAY_SCANOUT {
     LIST_ENTRY ListEntry;
     struct asi_disp_scanout_mapping Mapping;

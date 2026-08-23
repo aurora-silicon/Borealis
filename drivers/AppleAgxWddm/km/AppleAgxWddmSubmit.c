@@ -1906,6 +1906,7 @@ static NTSTATUS AgxwSubmitApplyShadowRangePolicyLocked(
     _In_ const struct agxw_dma_copy_source *Source,
     uint64_t GpuVa, uint64_t Length,
     enum agxw_submit_shadow_action Action,
+    enum agxw_submit_input_sync_mode SyncMode,
     BOOLEAN SkipUnmapped,
     _Inout_opt_ struct agxw_submit_shadow_perf *Perf,
     _Inout_opt_ PAGXW_DIRECT_FLUSH_RUN FlushRun)
@@ -1928,7 +1929,11 @@ static NTSTATUS AgxwSubmitApplyShadowRangePolicyLocked(
      * authenticate its allocation and CPU cache class. Handleless or stale
      * leaves fail closed. The adapter-global gather remains disabled. */
     if (Adapter == NULL || Source == NULL || Length == 0u ||
-        GpuVa > UINT64_MAX - Length)
+        GpuVa > UINT64_MAX - Length ||
+        (SyncMode != AGXW_SUBMIT_INPUT_SYNC_PUBLISH &&
+         SyncMode != AGXW_SUBMIT_INPUT_SYNC_VALIDATE_ONLY) ||
+        (SyncMode == AGXW_SUBMIT_INPUT_SYNC_VALIDATE_ONLY &&
+         Action != AGXW_SUBMIT_SHADOW_SYNC_TO_GPU))
         return STATUS_INVALID_PARAMETER;
     end = GpuVa + Length;
     if (GpuVa < AGXW_VM_USER_START || end > AGXW_VM_USER_END ||
@@ -1991,6 +1996,48 @@ static NTSTATUS AgxwSubmitApplyShadowRangePolicyLocked(
                 &Perf->backing_signature_a,
                 &Perf->backing_signature_b,
                 current ^ leaf, physical & ~page_mask);
+        }
+        /* A complete v5 clean vector already transferred ownership for every
+         * CPU-dirty input. Derived plan and executable passes must still prove
+         * that a leaf is the exact live direct binding before omitting its
+         * second publication. A registry miss is not such proof: shadow leaves
+         * are deliberately absent from the direct registry, so they retain the
+         * full allocation-shadow lookup and source-to-shadow fallback below.
+         * Stale and conflicting direct identities remain hard failures. */
+        if (SyncMode == AGXW_SUBMIT_INPUT_SYNC_VALIDATE_ONLY) {
+            enum agxw_direct_cache_class cache_class =
+                AGXW_DIRECT_CACHE_UNKNOWN;
+            enum agxw_submit_direct_probe_result direct_probe;
+            enum agxw_submit_input_page_action page_action;
+
+            status = AgxwDirectBindingClassifyLocked(
+                Adapter, Source->vm_id, current,
+                physical & ~page_mask, &cache_class);
+            direct_probe = NT_SUCCESS(status)
+                               ? AGXW_SUBMIT_DIRECT_PROBE_MATCH
+                               : status == STATUS_NOT_FOUND
+                                     ? AGXW_SUBMIT_DIRECT_PROBE_MISSING
+                                     : AGXW_SUBMIT_DIRECT_PROBE_INVALID;
+            page_action = agxw_submit_derived_page_action(
+                SyncMode, direct_probe);
+            if (page_action == AGXW_SUBMIT_INPUT_PAGE_VALIDATED) {
+                if (run_pages != 0u) {
+                    status = AgxwSyncAllocationShadowRunForGpuLocked(
+                        Adapter, run_owner, run_first, run_pages);
+                    run_owner = NULL;
+                    run_pages = 0u;
+                    if (!NT_SUCCESS(status))
+                        return status;
+                }
+                if (Perf != NULL)
+                    Perf->direct_pages++;
+                if (current > UINT64_MAX - NTASI_AGX_UAT_PAGE_SIZE)
+                    return STATUS_INTEGER_OVERFLOW;
+                current += NTASI_AGX_UAT_PAGE_SIZE;
+                continue;
+            }
+            if (page_action != AGXW_SUBMIT_INPUT_PAGE_SHADOW_FALLBACK)
+                return status;
         }
         if (Action == AGXW_SUBMIT_SHADOW_SYNC_TO_GPU) {
             AGXW_ALLOCATION *owner = NULL;
@@ -2121,11 +2168,30 @@ static NTSTATUS AgxwSubmitApplyShadowRangePolicyLocked(
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS AgxwSubmitApplyInputRangeLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ const struct agxw_dma_copy_source *Source,
+    uint64_t GpuVa, uint64_t Length,
+    enum agxw_submit_shadow_action Action,
+    enum agxw_submit_input_sync_mode SyncMode);
+
 static NTSTATUS AgxwSubmitApplyShadowRangeLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ const struct agxw_dma_copy_source *Source,
     uint64_t GpuVa, uint64_t Length,
     enum agxw_submit_shadow_action Action)
+{
+    return AgxwSubmitApplyInputRangeLocked(
+        Adapter, Source, GpuVa, Length, Action,
+        AGXW_SUBMIT_INPUT_SYNC_PUBLISH);
+}
+
+static NTSTATUS AgxwSubmitApplyInputRangeLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ const struct agxw_dma_copy_source *Source,
+    uint64_t GpuVa, uint64_t Length,
+    enum agxw_submit_shadow_action Action,
+    enum agxw_submit_input_sync_mode SyncMode)
 {
     AGXW_DIRECT_FLUSH_RUN local_flush_run;
     PAGXW_DIRECT_FLUSH_RUN flush_run;
@@ -2138,7 +2204,7 @@ static NTSTATUS AgxwSubmitApplyShadowRangeLocked(
     if (flush_run != NULL) {
         return AgxwSubmitApplyShadowRangePolicyLocked(
             Adapter, Source, GpuVa, Length, Action,
-            FALSE, NULL, flush_run);
+            SyncMode, FALSE, NULL, flush_run);
     }
     AgxwDirectFlushRunBeginAccounted(
         Adapter, &local_flush_run,
@@ -2146,7 +2212,7 @@ static NTSTATUS AgxwSubmitApplyShadowRangeLocked(
         AgxwDirectFlushAccountingNone);
     status = AgxwSubmitApplyShadowRangePolicyLocked(
         Adapter, Source, GpuVa, Length, Action,
-        FALSE, NULL, &local_flush_run);
+        SyncMode, FALSE, NULL, &local_flush_run);
     /* Finish on failure too. Nothing reaches firmware, but every page already
      * accepted by the synchronization phase keeps its promised publication. */
     flush_status = AgxwDirectFlushRunFinish(
@@ -2178,7 +2244,8 @@ static NTSTATUS AgxwSubmitApplyAdvisoryShadowRangeLocked(
     _Inout_opt_ PAGXW_DIRECT_FLUSH_RUN FlushRun)
 {
     return AgxwSubmitApplyShadowRangePolicyLocked(
-        Adapter, Source, GpuVa, Length, Action, TRUE, Perf, FlushRun);
+        Adapter, Source, GpuVa, Length, Action,
+        AGXW_SUBMIT_INPUT_SYNC_PUBLISH, TRUE, Perf, FlushRun);
 }
 
 /* Shadow-sync a range derived from the USC exec window.
@@ -2209,13 +2276,14 @@ static NTSTATUS AgxwSubmitApplyUscShadowRangeLocked(
     _In_ const struct agxw_dma_copy_source *Source,
     uint64_t GpuVa, uint64_t Length,
     enum agxw_submit_shadow_action Action,
+    enum agxw_submit_input_sync_mode SyncMode,
     _Out_ BOOLEAN *Skipped)
 {
     NTSTATUS status;
 
     *Skipped = FALSE;
-    status = AgxwSubmitApplyShadowRangeLocked(
-        Adapter, Source, GpuVa, Length, Action);
+    status = AgxwSubmitApplyInputRangeLocked(
+        Adapter, Source, GpuVa, Length, Action, SyncMode);
     if (status == STATUS_CONFLICTING_ADDRESSES) {
         if (AgxwDiagnosticsCountersEnabled(Adapter)) {
             (VOID)InterlockedIncrement(
@@ -2231,12 +2299,13 @@ static NTSTATUS AgxwSubmitApplyOptionalShadowRangeLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ const struct agxw_dma_copy_source *Source,
     uint64_t GpuVa, uint64_t Length,
-    enum agxw_submit_shadow_action Action)
+    enum agxw_submit_shadow_action Action,
+    enum agxw_submit_input_sync_mode SyncMode)
 {
     if (GpuVa == 0u)
         return STATUS_SUCCESS;
-    return AgxwSubmitApplyShadowRangeLocked(
-        Adapter, Source, GpuVa, Length, Action);
+    return AgxwSubmitApplyInputRangeLocked(
+        Adapter, Source, GpuVa, Length, Action, SyncMode);
 }
 
 static NTSTATUS AgxwSubmitApplyAttachmentSetLocked(
@@ -2244,6 +2313,7 @@ static NTSTATUS AgxwSubmitApplyAttachmentSetLocked(
     _In_ const struct agxw_dma_copy_source *Source,
     _In_ const struct ntasi_agx_submit_attachment_set *Set,
     enum agxw_submit_shadow_action Action,
+    enum agxw_submit_input_sync_mode SyncMode,
     uint32_t CommandIndex, uint32_t SetIndex,
     _Out_ LONG *FailureStage, _Out_ uint64_t *FailureVa)
 {
@@ -2261,23 +2331,26 @@ static NTSTATUS AgxwSubmitApplyAttachmentSetLocked(
         *FailureStage = (LONG)(1200u + CommandIndex * 100u +
                                SetIndex * 20u + index);
         *FailureVa = Set->items[index].address;
-        status = AgxwSubmitApplyShadowRangeLocked(
-            Adapter, Source, Set->items[index].address, length, Action);
+        status = AgxwSubmitApplyInputRangeLocked(
+            Adapter, Source, Set->items[index].address, length,
+            Action, SyncMode);
         if (!NT_SUCCESS(status))
             return status;
     }
     return STATUS_SUCCESS;
 }
 
-/* Synchronize only GPU inputs named by this parsed submit. Attachments remain
- * the authoritative complete BO set; the direct command fields below cover
+/* Walk every GPU input named by this parsed submit. Attachments remain the
+ * authoritative complete BO set; the direct command fields below cover
  * control streams and firmware-read tables even if userspace omitted a
- * redundant attachment record. */
+ * redundant attachment record. SyncMode publishes v3/v4 inputs. The complete
+ * v5 clean vector selects mapping and permission validation only. */
 static NTSTATUS AgxwSubmitSyncPlanForGpuLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ const struct agxw_dma_copy_source *Source,
     _In_ const AGXW_SUBMIT_CONTEXT_VIEW *View,
     _In_ const struct ntasi_agx_submit_plan *Plan,
+    enum agxw_submit_input_sync_mode SyncMode,
     _Out_ LONG *FailureStage, _Out_ uint64_t *FailureVa)
 {
     uint32_t index;
@@ -2293,7 +2366,8 @@ static NTSTATUS AgxwSubmitSyncPlanForGpuLocked(
         for (set_index = 0u; set_index < 2u; set_index++) {
             NTSTATUS status = AgxwSubmitApplyAttachmentSetLocked(
                 Adapter, Source, &command->attachments[set_index],
-                AGXW_SUBMIT_SHADOW_SYNC_TO_GPU, index, set_index,
+                AGXW_SUBMIT_SHADOW_SYNC_TO_GPU, SyncMode,
+                index, set_index,
                 FailureStage, FailureVa);
             if (!NT_SUCCESS(status))
                 return status;
@@ -2311,9 +2385,9 @@ static NTSTATUS AgxwSubmitSyncPlanForGpuLocked(
                             compute->cdm_ctrl_stream_base;
             *FailureStage = (LONG)(1300u + index * 100u + 1u);
             *FailureVa = compute->cdm_ctrl_stream_base;
-            status = AgxwSubmitApplyShadowRangeLocked(
+            status = AgxwSubmitApplyInputRangeLocked(
                 Adapter, Source, compute->cdm_ctrl_stream_base,
-                stream_length, AGXW_SUBMIT_SHADOW_SYNC_TO_GPU);
+                stream_length, AGXW_SUBMIT_SHADOW_SYNC_TO_GPU, SyncMode);
             if (!NT_SUCCESS(status))
                 return status;
             *FailureStage = (LONG)(1300u + index * 100u + 2u);
@@ -2321,7 +2395,7 @@ static NTSTATUS AgxwSubmitSyncPlanForGpuLocked(
             status = AgxwSubmitApplyOptionalShadowRangeLocked(
                 Adapter, Source, compute->sampler_heap,
                 NTASI_AGX_UAT_PAGE_SIZE,
-                AGXW_SUBMIT_SHADOW_SYNC_TO_GPU);
+                AGXW_SUBMIT_SHADOW_SYNC_TO_GPU, SyncMode);
             if (!NT_SUCCESS(status))
                 return status;
             *FailureStage = (LONG)(1300u + index * 100u + 3u);
@@ -2329,7 +2403,7 @@ static NTSTATUS AgxwSubmitSyncPlanForGpuLocked(
             status = AgxwSubmitApplyOptionalShadowRangeLocked(
                 Adapter, Source, compute->helper.data,
                 NTASI_AGX_UAT_PAGE_SIZE,
-                AGXW_SUBMIT_SHADOW_SYNC_TO_GPU);
+                AGXW_SUBMIT_SHADOW_SYNC_TO_GPU, SyncMode);
             if (!NT_SUCCESS(status))
                 return status;
             if (compute->helper.binary != 0u) {
@@ -2345,7 +2419,8 @@ static NTSTATUS AgxwSubmitSyncPlanForGpuLocked(
                 *FailureVa = helper;
                 status = AgxwSubmitApplyUscShadowRangeLocked(
                     Adapter, Source, helper, NTASI_AGX_UAT_PAGE_SIZE,
-                    AGXW_SUBMIT_SHADOW_SYNC_TO_GPU, &helper_skipped);
+                    AGXW_SUBMIT_SHADOW_SYNC_TO_GPU, SyncMode,
+                    &helper_skipped);
                 if (!NT_SUCCESS(status))
                     return status;
             }
@@ -2392,7 +2467,7 @@ static NTSTATUS AgxwSubmitSyncPlanForGpuLocked(
                     AgxwSubmitApplyOptionalShadowRangeLocked(
                         Adapter, Source, ranges[address_index].Address,
                         ranges[address_index].Length,
-                        AGXW_SUBMIT_SHADOW_SYNC_TO_GPU);
+                        AGXW_SUBMIT_SHADOW_SYNC_TO_GPU, SyncMode);
                 if (!NT_SUCCESS(status))
                     return status;
             }
@@ -2415,7 +2490,8 @@ static NTSTATUS AgxwSubmitSyncPlanForGpuLocked(
                 *FailureVa = usc;
                 status = AgxwSubmitApplyUscShadowRangeLocked(
                     Adapter, Source, usc, NTASI_AGX_UAT_PAGE_SIZE,
-                    AGXW_SUBMIT_SHADOW_SYNC_TO_GPU, &usc_skipped);
+                    AGXW_SUBMIT_SHADOW_SYNC_TO_GPU, SyncMode,
+                    &usc_skipped);
                 if (!NT_SUCCESS(status))
                     return status;
             }
@@ -2434,7 +2510,8 @@ static NTSTATUS AgxwSubmitSyncComputeExecutablesLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ const struct agxw_dma_copy_source *Source,
     _In_ const AGXW_SUBMIT_CONTEXT_VIEW *View,
-    _In_ const struct ntasi_agx_submit_plan *Plan)
+    _In_ const struct ntasi_agx_submit_plan *Plan,
+    enum agxw_submit_input_sync_mode SyncMode)
 {
     uint32_t index;
 
@@ -2463,7 +2540,7 @@ static NTSTATUS AgxwSubmitSyncComputeExecutablesLocked(
         pipeline = View->UscExecBase + cdm_words[1];
         status = AgxwSubmitApplyUscShadowRangeLocked(
             Adapter, Source, pipeline, sizeof(pipeline_words),
-            AGXW_SUBMIT_SHADOW_SYNC_TO_GPU, &skipped);
+            AGXW_SUBMIT_SHADOW_SYNC_TO_GPU, SyncMode, &skipped);
         if (!NT_SUCCESS(status))
             return status;
         if (skipped)
@@ -2480,7 +2557,7 @@ static NTSTATUS AgxwSubmitSyncComputeExecutablesLocked(
         code = View->UscExecBase + code_offset;
         status = AgxwSubmitApplyUscShadowRangeLocked(
             Adapter, Source, code, sizeof(code_words),
-            AGXW_SUBMIT_SHADOW_SYNC_TO_GPU, &skipped);
+            AGXW_SUBMIT_SHADOW_SYNC_TO_GPU, SyncMode, &skipped);
         if (!NT_SUCCESS(status))
             return status;
         if (skipped)
@@ -2509,15 +2586,16 @@ static NTSTATUS AgxwSubmitSyncComputeExecutablesLocked(
  * the CPU cache; the measured failure presented valid GPU mappings but 128
  * zero executable bytes and firmware consumed the fragment ring forever.
  *
- * Follow this fixed, bounded graph before publication.  Each range is reduced
- * by AgxwSubmitApplyShadowRangeLocked to exact native 16-KiB leaves, so the
- * direct path is only cache maintenance while a fragmented VidMm leaf still
- * receives its normal admitted fallback copy. */
+ * Follow this fixed, bounded graph before publication. Publish mode reduces
+ * each range to exact native 16-KiB leaves for cache maintenance or fallback
+ * copy. Validate-only mode still parses the graph and walks every resulting
+ * leaf, but the v5 clean vector remains its sole ownership publisher. */
 static NTSTATUS AgxwSubmitSyncOneRenderMetaPipelineLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ const struct agxw_dma_copy_source *Source,
     _In_ const AGXW_SUBMIT_CONTEXT_VIEW *View,
     uint32_t RawPipelineOffset, uint32_t PipelineIndex,
+    enum agxw_submit_input_sync_mode SyncMode,
     _Out_ uint32_t *FailureReason)
 {
     uint32_t pipeline_words[AGXW_RENDER_DIAG_BLOCK_WORDS];
@@ -2545,7 +2623,7 @@ static NTSTATUS AgxwSubmitSyncOneRenderMetaPipelineLocked(
     pipeline = View->UscExecBase + pipeline_offset;
     status = AgxwSubmitApplyUscShadowRangeLocked(
         Adapter, Source, pipeline, sizeof(pipeline_words),
-        AGXW_SUBMIT_SHADOW_SYNC_TO_GPU, &skipped);
+        AGXW_SUBMIT_SHADOW_SYNC_TO_GPU, SyncMode, &skipped);
     if (!NT_SUCCESS(status)) {
         *FailureReason = 1u;
         return status;
@@ -2577,7 +2655,7 @@ static NTSTATUS AgxwSubmitSyncOneRenderMetaPipelineLocked(
     code = View->UscExecBase + code_offset;
     status = AgxwSubmitApplyUscShadowRangeLocked(
         Adapter, Source, code, sizeof(code_words),
-        AGXW_SUBMIT_SHADOW_SYNC_TO_GPU, &skipped);
+        AGXW_SUBMIT_SHADOW_SYNC_TO_GPU, SyncMode, &skipped);
     if (!NT_SUCCESS(status)) {
         *FailureReason = 3u;
         return status;
@@ -2620,9 +2698,9 @@ static NTSTATUS AgxwSubmitSyncOneRenderMetaPipelineLocked(
     }
     descriptor_length =
         (uint64_t)descriptor_count * 6u * sizeof(uint32_t);
-    status = AgxwSubmitApplyShadowRangeLocked(
+    status = AgxwSubmitApplyInputRangeLocked(
         Adapter, Source, descriptor, descriptor_length,
-        AGXW_SUBMIT_SHADOW_SYNC_TO_GPU);
+        AGXW_SUBMIT_SHADOW_SYNC_TO_GPU, SyncMode);
     if (!NT_SUCCESS(status)) {
         *FailureReason = 5u;
         return status;
@@ -2635,6 +2713,7 @@ static NTSTATUS AgxwSubmitSyncRenderMetaExecutablesLocked(
     _In_ const struct agxw_dma_copy_source *Source,
     _In_ const AGXW_SUBMIT_CONTEXT_VIEW *View,
     _In_ const struct ntasi_agx_submit_plan *Plan,
+    enum agxw_submit_input_sync_mode SyncMode,
     _Out_opt_ LONG *FailureStage)
 {
     uint32_t command_index;
@@ -2657,7 +2736,7 @@ static NTSTATUS AgxwSubmitSyncRenderMetaExecutablesLocked(
         for (index = 0u; index < RTL_NUMBER_OF(offsets); index++) {
             uint32_t failure_reason = 0u;
             NTSTATUS status = AgxwSubmitSyncOneRenderMetaPipelineLocked(
-                Adapter, Source, View, offsets[index], index,
+                Adapter, Source, View, offsets[index], index, SyncMode,
                 &failure_reason);
 
             if (!NT_SUCCESS(status)) {
@@ -6318,8 +6397,10 @@ BOOLEAN AgxwSubmitFenceDependencyAbort(PAGXW_ADAPTER Adapter)
  * wait so paging can be detected and rebuilt, but cache ownership is published
  * only here, against the final live mappings.
  *
- * One direct-flush publisher spans the declared set, plan, and executable
- * ranges. It is finished on every exit before the caller can publish or kick
+ * One direct-flush publisher spans every range for v3/v4. For v5, the complete
+ * clean vector is the sole direct publisher and derived direct ranges validate
+ * only; a direct-registry miss retains the normal shadow lookup/copy fallback.
+ * The run is finished on every exit before the caller can publish or kick
  * firmware; a partially staged failure is therefore never silently dropped. */
 static NTSTATUS AgxwSubmitSyncAllInputsForGpuLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
@@ -6332,8 +6413,11 @@ static NTSTATUS AgxwSubmitSyncAllInputsForGpuLocked(
 {
     AGXW_DIRECT_FLUSH_RUN flush_run;
     LARGE_INTEGER source_start;
+    uint64_t shadow_epoch = 0u;
+    enum agxw_submit_input_sync_mode derived_sync_mode;
     NTSTATUS status;
     NTSTATUS flush_status;
+    NTSTATUS epoch_status;
 
     if (Adapter == NULL || Source == NULL || View == NULL ||
         Private == NULL || Plan == NULL || FailureStage == NULL ||
@@ -6341,8 +6425,16 @@ static NTSTATUS AgxwSubmitSyncAllInputsForGpuLocked(
         return STATUS_INVALID_PARAMETER;
     }
 
+    *FailureStage = 1000;
+    status = AgxwBeginAllocationShadowCopyEpochLocked(
+        Adapter, &shadow_epoch);
+    if (!NT_SUCCESS(status))
+        return status;
+
     AgxwDirectFlushRunBegin(Adapter, &flush_run, FALSE);
     Adapter->SubmitDirectFlushRun = &flush_run;
+    derived_sync_mode =
+        agxw_submit_private_derived_sync_mode(Private);
 
     *FailureStage = 1001;
     source_start = AgxwPerfCounterStart(Adapter);
@@ -6353,7 +6445,8 @@ static NTSTATUS AgxwSubmitSyncAllInputsForGpuLocked(
         *FailureStage = 1002;
         source_start = AgxwPerfCounterStart(Adapter);
         status = AgxwSubmitSyncPlanForGpuLocked(
-            Adapter, Source, View, Plan, FailureStage, FailureVa);
+            Adapter, Source, View, Plan, derived_sync_mode,
+            FailureStage, FailureVa);
         AgxwFinalSyncPerfStop(
             Adapter, AGXW_FINAL_SYNC_PERF_PLAN, source_start);
     }
@@ -6361,7 +6454,7 @@ static NTSTATUS AgxwSubmitSyncAllInputsForGpuLocked(
         *FailureStage = 1003;
         source_start = AgxwPerfCounterStart(Adapter);
         status = AgxwSubmitSyncComputeExecutablesLocked(
-            Adapter, Source, View, Plan);
+            Adapter, Source, View, Plan, derived_sync_mode);
         AgxwFinalSyncPerfStop(
             Adapter, AGXW_FINAL_SYNC_PERF_COMPUTE_EXECUTABLES,
             source_start);
@@ -6370,7 +6463,7 @@ static NTSTATUS AgxwSubmitSyncAllInputsForGpuLocked(
         *FailureStage = 1004;
         source_start = AgxwPerfCounterStart(Adapter);
         status = AgxwSubmitSyncRenderMetaExecutablesLocked(
-            Adapter, Source, View, Plan, FailureStage);
+            Adapter, Source, View, Plan, derived_sync_mode, FailureStage);
         AgxwFinalSyncPerfStop(
             Adapter, AGXW_FINAL_SYNC_PERF_RENDER_EXECUTABLES,
             source_start);
@@ -6381,9 +6474,15 @@ static NTSTATUS AgxwSubmitSyncAllInputsForGpuLocked(
     AgxwFinalSyncPerfStop(
         Adapter, AGXW_FINAL_SYNC_PERF_DIRECT_PUBLISH, source_start);
     Adapter->SubmitDirectFlushRun = NULL;
+    epoch_status = AgxwEndAllocationShadowCopyEpochLocked(
+        Adapter, shadow_epoch);
     if (NT_SUCCESS(status) && !NT_SUCCESS(flush_status)) {
         *FailureStage = 1005;
         status = flush_status;
+    }
+    if (NT_SUCCESS(status) && !NT_SUCCESS(epoch_status)) {
+        *FailureStage = 1006;
+        status = epoch_status;
     }
 
     AgxwSubmitDiagCapturePlanLocked(Adapter, Source, View, Plan);

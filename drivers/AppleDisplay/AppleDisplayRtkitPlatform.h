@@ -69,6 +69,22 @@ typedef VOID (*PAPPLE_DISPLAY_RTKIT_SWAP_EVENT_CALLBACK)(
 typedef VOID (*PAPPLE_DISPLAY_IOMFB_BREADCRUMB)(
     _In_opt_ PVOID Context, _In_ uint32_t Chain, _In_ uint32_t Step);
 
+/* Cursor state that has passed A408 acceptance.  The device layer uses this
+ * acknowledgement, rather than command admission, to retire its WDDM intent
+ * generation and to identify the mapped image that firmware now owns. */
+typedef struct _APPLE_DISPLAY_ACCEPTED_CURSOR {
+    uint64_t Generation;
+    uint64_t DeviceAddress;
+    uint32_t SrcX;
+    uint32_t SrcY;
+    uint32_t DstX;
+    uint32_t DstY;
+    uint32_t RectWidth;
+    uint32_t RectHeight;
+    BOOLEAN Valid;
+    BOOLEAN Visible;
+} APPLE_DISPLAY_ACCEPTED_CURSOR, *PAPPLE_DISPLAY_ACCEPTED_CURSOR;
+
 /* RTKit application endpoint 0x20, the DCP "system" AFK endpoint
  * (Linux SYSTEM_ENDPOINT, systemep.c; m1n1 DCP_SYSTEM_ENDPOINT,
  * src/dcp/system_ep.c:16). */
@@ -329,11 +345,23 @@ NTSTATUS AppleDisplayRtkitPlatformPublishProbeSurfaceV3(
  * previous cursor state remains the software truth. */
 NTSTATUS AppleDisplayRtkitPlatformPublishCursor(
     _Inout_ PAPPLE_DISPLAY_RTKIT_PLATFORM Platform,
+    _In_ uint64_t Generation,
     _In_ BOOLEAN Visible, _In_ uint64_t DeviceAddress,
     _In_ uint32_t Width, _In_ uint32_t Height, _In_ uint32_t Stride,
     _In_ uint32_t SrcX, _In_ uint32_t SrcY,
     _In_ uint32_t DstX, _In_ uint32_t DstY,
-    _In_ uint32_t RectWidth, _In_ uint32_t RectHeight);
+    _In_ uint32_t RectWidth, _In_ uint32_t RectHeight,
+    _Out_ PBOOLEAN Admitted);
+
+/* Snapshot acceptance and whether DesiredGeneration is still owned by an
+ * active/coalesced transaction.  The caller serializes this with the DCP
+ * runtime lock, so no additional platform lock is required. */
+VOID AppleDisplayRtkitPlatformQueryCursorPublication(
+    _In_ PAPPLE_DISPLAY_RTKIT_PLATFORM Platform,
+    _In_ uint64_t DesiredGeneration,
+    _Out_ PAPPLE_DISPLAY_ACCEPTED_CURSOR Accepted,
+    _Out_ PBOOLEAN Pending,
+    _Out_ uint64_t *RejectedGeneration);
 
 /* PASSIVE_LEVEL normally, or APC_LEVEL under the caller's serialization fast
  * mutex. Brightness is part of A408, so this republishes the currently

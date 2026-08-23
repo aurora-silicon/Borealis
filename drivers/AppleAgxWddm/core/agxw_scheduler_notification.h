@@ -99,6 +99,16 @@ static inline bool agxw_scheduler_dpc_generation_reached(
     return (int32_t)(acknowledged - target) >= 0;
 }
 
+/* A DxgkCbQueueDpc callback is also the adapter's ISR-to-PASSIVE service
+ * carrier, but only a callback paired with DxgkCbNotifyInterrupt may notify
+ * dxgkrnl.  Keep that second obligation as an exact request/ack generation;
+ * coalescing several scheduler notifications into one DPC is intentional. */
+static inline bool agxw_scheduler_dpc_notify_required(
+    uint32_t requested, uint32_t acknowledged)
+{
+    return requested != acknowledged;
+}
+
 /* The raw mailbox producer publishes its ring tail before it increments the
  * scheduler-DPC generation.  A DPC which snapshots that generation first may
  * therefore service the mailbox only on actual ring demand: a producer is

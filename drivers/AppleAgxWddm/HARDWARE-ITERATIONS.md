@@ -2838,3 +2838,58 @@ inside the A407 completion and no longer passes the phase counter.
   `1776EBE3158F55135D40BB3AD5EFAE976EE242D47D23C009A1FC420D62C8E975`;
   DXVK DXGI
   `BC3D8C20838E082B909928BDCE87970AC079A1D8FFA88941666798AA26B2EC32`.
+
+## 0.1.815 -- combined submit fast paths reject first real render
+
+- Date: 2026-08-23.
+- Target: J414s, native 120 Hz, diagnostics level 2, ABI v131/12752. The
+  signed package was installed as the sole ranked `oem348.inf`, version
+  `0.1.815.0`, by disabling the live GPU node for deployment and enabling it
+  for the next boot. Windows completed a one-shot shutdown followed by a
+  physical VDM reset and cold `internal-storage --gpu-initdata` boot.
+- This iteration combined the Honeykrisp WC-first clean-vector publisher,
+  validation-only v5 derived-input synchronization, same-submit shadow-copy
+  deduplication, exact-range global heap publication, real-size materializer
+  clearing, scheduler notification demand gating, and the isolated hardware
+  cursor transaction path. Normal and ASan/UBSan host suites, strict ARM64
+  `/O2 /W4 /WX`, packed-store code generation, queue/TDR/linked-stack,
+  catalog, signature, and package gates passed.
+- Hardware result: negative. LogonUI never produced an advancing frame. The
+  first 47 SubmitCommand DDI entries were CDD/scheduler fast-path packets; the
+  first real render was entry 48, fence 49. It failed synchronously at submit
+  publication stage 25 with `STATUS_DEVICE_CONFIGURATION_ERROR`
+  (`0xc0000182`), and every later render failed at the same boundary. No failed
+  submission reached queue arm or transport (`SUBMIT_TRANSPORT attempts=0`).
+- Root cause is exact and belongs to the new global exact-range cleaner. The
+  global AGX command heaps reserve objects at 0x80-byte alignment, including a
+  fragment microsequence at block base + 0x80 after the 0x40-byte internal
+  barrier. `AgxwQueueFlushSubmissionTransactionLocked` passed that valid
+  object to `agxw_native_page_span`, whose aligned-span contract rejects any
+  allocation DVA not aligned to the 0x4000-byte native page. The cleaner's
+  comment promised outward rounding, but its helper rejected the shared
+  leading page and stage 25 propagated the configuration error.
+- Display and DCP were downstream and internally exact: V3 presents,
+  callbacks, A407/A408/D589 completions, and the nonzero CDD primary all
+  advanced while the same last frame was repeatedly scanned out. Cursor-origin
+  DCP starts remained zero; the cursor rewrite is excluded as the no-LogonUI
+  root cause. The completion worker's later `STATUS_DEVICE_NOT_READY` was its
+  ordinary no-published-work/queue default after render admission stopped, not
+  the initiating failure.
+- The retained correction is to cover every 16-KiB native page intersected by
+  an arbitrarily 0x80-aligned global object: floor the block-relative start,
+  ceil the validated exclusive end, and let the existing flush run deduplicate
+  shared boundary pages. The strict aligned helper remains in use for VM heaps.
+- Package SHA-256: KMD
+  `7A332364E5284CF2BD76DCF0C05A8DA7D4E90BBEE0397A1AB2BCA6835CF2015F`;
+  INF
+  `D49E5B620D0A06BECF616227E1E62F3DCB1E5B218413C782099D2610AAC65E68`;
+  CAT
+  `7E876133000037DE2253747415775BA230EB1085CC55D934E5963E42BF000899`;
+  Honeykrisp
+  `8D463F5F8603FE5B1AE7E0001452612883631361316F72FC92672B4A99849F15`;
+  Triton
+  `2BF551115F2A971836FC0F74D7D76A89B3FB4F1B3105869526C2D55486A49A87`;
+  DXVK D3D11
+  `A9BC56C2A83F50E42CC5D35152048CF10E625BA9D5CF6B152526EAB1A9387DAA`;
+  DXVK DXGI
+  `4C450251EB5575E683474573A11EB9E4AA607EC4D106A8BC30EC42BE743E2DF4`.

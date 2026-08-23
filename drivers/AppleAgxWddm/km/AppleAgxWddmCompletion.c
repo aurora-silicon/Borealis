@@ -502,7 +502,8 @@ static VOID AgxwCompletionSchedulerDpcRetry(
     _In_opt_ PVOID SystemArgument2);
 
 static BOOLEAN AgxwCompletionQueueDpcInternal(
-    PAGXW_ADAPTER Adapter, BOOLEAN PublishRequest, BOOLEAN BindPreempt)
+    PAGXW_ADAPTER Adapter, BOOLEAN PublishRequest, BOOLEAN PublishNotify,
+    BOOLEAN BindPreempt)
 {
     BOOLEAN queued;
     LONG request_generation = 0;
@@ -523,6 +524,15 @@ static BOOLEAN AgxwCompletionQueueDpcInternal(
      * or the producer queues the next callback after Active becomes zero. */
     if (PublishRequest) {
         (void)InterlockedIncrement(&Adapter->SchedulerDpcRequestCount);
+        /* Publish the dxgkrnl obligation before the callback generation.  A
+         * DPC which observes the new callback request must also observe its
+         * matching NotifyDpc demand; a DPC which misses it is forced to rerun
+         * when the request generation advances below. */
+        if (PublishNotify) {
+            (void)InterlockedIncrement(
+                &Adapter->SchedulerNotifyRequestGeneration);
+            KeMemoryBarrier();
+        }
         request_generation = InterlockedIncrement(
             &Adapter->SchedulerDpcRequestGeneration);
         /* Only the call made by the owner after PREEMPTED publication may
@@ -603,18 +613,24 @@ static BOOLEAN AgxwCompletionQueueDpcInternal(
 _Use_decl_annotations_
 BOOLEAN AgxwCompletionQueueDpc(PAGXW_ADAPTER Adapter)
 {
-    return AgxwCompletionQueueDpcInternal(Adapter, TRUE, FALSE);
+    return AgxwCompletionQueueDpcInternal(Adapter, TRUE, TRUE, FALSE);
+}
+
+_Use_decl_annotations_
+BOOLEAN AgxwCompletionQueueServiceDpc(PAGXW_ADAPTER Adapter)
+{
+    return AgxwCompletionQueueDpcInternal(Adapter, TRUE, FALSE, FALSE);
 }
 
 static BOOLEAN AgxwCompletionQueuePreemptDpc(PAGXW_ADAPTER Adapter)
 {
-    return AgxwCompletionQueueDpcInternal(Adapter, TRUE, TRUE);
+    return AgxwCompletionQueueDpcInternal(Adapter, TRUE, TRUE, TRUE);
 }
 
 _Use_decl_annotations_
 BOOLEAN AgxwCompletionRetryDpc(PAGXW_ADAPTER Adapter)
 {
-    return AgxwCompletionQueueDpcInternal(Adapter, FALSE, FALSE);
+    return AgxwCompletionQueueDpcInternal(Adapter, FALSE, FALSE, FALSE);
 }
 
 static VOID AgxwCompletionSchedulerDpcRetry(
