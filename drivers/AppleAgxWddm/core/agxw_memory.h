@@ -74,6 +74,18 @@ int agxw_native_page_span(
     uint64_t *first_page,
     uint64_t *page_count);
 
+/* Resolve an arbitrarily aligned suballocation to every native page it
+ * intersects. The containing block remains native-page aligned; the returned
+ * span deliberately includes shared leading and trailing pages. */
+int agxw_native_page_cover(
+    uint64_t block_dva,
+    uint64_t block_size,
+    uint64_t allocation_dva,
+    uint64_t allocation_size,
+    uint64_t page_size,
+    uint64_t *first_page,
+    uint64_t *page_count);
+
 enum agxw_shadow_backing_ownership {
     AGXW_SHADOW_BACKING_INACTIVE = 0,
     AGXW_SHADOW_BACKING_PREPARED = 1,

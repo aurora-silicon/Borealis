@@ -49,6 +49,31 @@ static void test_native_page_span(void)
           "native span rejects a range past the block end");
 }
 
+static void test_native_page_cover(void)
+{
+    uint64_t first = UINT64_MAX;
+    uint64_t count = UINT64_MAX;
+
+    check(agxw_native_page_cover(
+              UINT64_C(0x100000000), UINT64_C(0x100000),
+              UINT64_C(0x100000080), UINT64_C(0x270),
+              AGXW_PAGE_SIZE, &first, &count) == AGXW_MEMORY_OK &&
+              first == 0u && count == 1u,
+          "native cover includes a shared leading command-heap page");
+    check(agxw_native_page_cover(
+              UINT64_C(0x100000000), UINT64_C(0x100000),
+              UINT64_C(0x100003f80), UINT64_C(0x100),
+              AGXW_PAGE_SIZE, &first, &count) == AGXW_MEMORY_OK &&
+              first == 0u && count == 2u,
+          "native cover includes both pages crossed by an unaligned object");
+    check(agxw_native_page_cover(
+              UINT64_C(0x100000000), UINT64_C(0x100000),
+              UINT64_C(0x1000ffff0), UINT64_C(0x11),
+              AGXW_PAGE_SIZE, &first, &count) == AGXW_MEMORY_INVALID &&
+              first == 0u && count == 0u,
+          "native cover rejects a command-heap object past block end");
+}
+
 static void test_shadow_copy_epoch(void)
 {
     uint8_t reset = UINT8_MAX;
@@ -495,6 +520,7 @@ static void test_malformed_requests(void)
 int main(void)
 {
     test_native_page_span();
+    test_native_page_cover();
     test_shadow_copy_epoch();
     test_vulkan_bo();
     test_allocation_policy();

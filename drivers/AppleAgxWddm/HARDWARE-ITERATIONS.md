@@ -2893,3 +2893,51 @@ inside the A407 completion and no longer passes the phase counter.
   `A9BC56C2A83F50E42CC5D35152048CF10E625BA9D5CF6B152526EAB1A9387DAA`;
   DXVK DXGI
   `4C450251EB5575E683474573A11EB9E4AA607EC4D106A8BC30EC42BE743E2DF4`.
+
+## 0.1.816 -- unaligned global-heap page cover restores rendering
+
+- Date: 2026-08-23.
+- Target: J414s, native 120 Hz, diagnostics level 2, ABI v131/12752. The
+  signed package was installed live as the sole ranked `oem350.inf`, version
+  `0.1.816.0`, after stopping the GPU node. The next-boot enable flag was
+  written and flushed, Windows received one bounded shutdown request, and its
+  shutdown wedge was replaced by the physical VDM reset and cold
+  `internal-storage --gpu-initdata` boot. No no-GPU boot occurred.
+- The exact-range global publisher now uses a distinct native-page cover for
+  0x80-aligned command-heap objects. It floors the validated block-relative
+  start and ceils the exclusive end, so shared leading/trailing 16-KiB pages
+  are cleaned and deduplicated. The strict aligned-span helper remains
+  unchanged for VM heaps. Semantic tests cover block+0x80 objects contained in
+  one page and crossing two pages. Full WDDM normal and ASan/UBSan suites,
+  AppleDisplay normal and sanitizer suites, strict ARM64 `/O2 /W4 /WX`,
+  packed-store code generation, queue/TDR/linked-stack, catalog, signature,
+  and package verification passed.
+- Hardware result: positive for the stage-25 correction. The desktop reached
+  responsive DWM and Explorer at native 120 Hz. The bounded capture reached
+  2,193/2,193 successful SubmitCommand entries, 2,132 real submit
+  synchronizations, and fence 2,194 with zero DDI failures, zero firmware-down,
+  zero mailbox/queue poison, and successful transport commitment. DCP had
+  exact A407/A408/D589 completion accounting and scanout presentation continued
+  without abandonment. The deterministic entry-48 `0xc0000182` failure from
+  0.1.815 is eliminated.
+- Performance remains incomplete. The capture averaged about 2.79 ms in final
+  synchronization and cleaned roughly 1,606 direct native pages per submit.
+  Only 11 allocation-shadow pages were actually copied across all 2,132
+  synchronized submits, so submit shadow copying is no longer the dominant
+  bandwidth cost. The remaining priority is direct-page publication plus
+  repeated retention/translation work, followed by the full-primary fallback
+  traffic tracked separately from submit synchronization.
+- Package SHA-256: KMD
+  `8D75D49557EBFFD81B8677BC443AA38BFC346B94561D02F06D5E2B992E0C167B`;
+  INF
+  `F61B53B0E893AE9895C999B7F06FB19B0E3AE8F5511F144A44DA985CF3C9FF3B`;
+  CAT
+  `3AFF47C0CF9153BE073B209D66F5675B133E06615DFD1BF81EE280B04BD9A15C`;
+  Honeykrisp
+  `94F64DE61D88CC3615EBDF936DE56353FE5358274A4F43A75870AE65515557D8`;
+  Triton
+  `FEAED2D6B342356EE491D0FD7A03EC0B082AB8C5044373184587AAF1014D9274`;
+  DXVK D3D11
+  `88AEC3B8BFFC3EC12C97A26D7E7D408480FF6F21FA3221A6116052EE29B8DBE3`;
+  DXVK DXGI
+  `AAE0B493281BC65AAA511798039605EDEBF5805E2B4C12A112ACFE4C46DB5EA4`.

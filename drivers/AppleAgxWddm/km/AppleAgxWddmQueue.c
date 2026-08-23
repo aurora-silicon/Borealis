@@ -1623,7 +1623,7 @@ static NTSTATUS AgxwQueueFlushSubmissionTransactionLocked(
         block = &Adapter->QueueBackendState->Blocks[
             allocation->heap_class][allocation->allocation.block];
         if (!block->Mapped || block->Backing.CpuAddress == NULL ||
-            agxw_native_page_span(
+            agxw_native_page_cover(
                 block->Dva, block->Backing.Size,
                 allocation->allocation.dva,
                 allocation->allocation.real_size,

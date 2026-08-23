@@ -45,6 +45,40 @@ int agxw_native_page_span(
     return AGXW_MEMORY_OK;
 }
 
+int agxw_native_page_cover(
+    uint64_t block_dva,
+    uint64_t block_size,
+    uint64_t allocation_dva,
+    uint64_t allocation_size,
+    uint64_t page_size,
+    uint64_t *first_page,
+    uint64_t *page_count)
+{
+    uint64_t end_offset;
+    uint64_t end_page;
+    uint64_t offset;
+
+    if (first_page == NULL || page_count == NULL)
+        return AGXW_MEMORY_INVALID;
+    *first_page = 0u;
+    *page_count = 0u;
+    if (page_size == 0u || (page_size & (page_size - 1u)) != 0u ||
+        (block_dva & (page_size - 1u)) != 0u ||
+        (block_size & (page_size - 1u)) != 0u ||
+        allocation_size == 0u || allocation_dva < block_dva)
+        return AGXW_MEMORY_INVALID;
+    offset = allocation_dva - block_dva;
+    if (offset >= block_size || allocation_size > block_size - offset)
+        return AGXW_MEMORY_INVALID;
+    end_offset = offset + allocation_size;
+    end_page = end_offset / page_size;
+    if ((end_offset & (page_size - 1u)) != 0u)
+        end_page++;
+    *first_page = offset / page_size;
+    *page_count = end_page - *first_page;
+    return *page_count != 0u ? AGXW_MEMORY_OK : AGXW_MEMORY_INVALID;
+}
+
 int agxw_shadow_backing_transition(
     uint8_t *state, enum agxw_shadow_backing_event event)
 {
