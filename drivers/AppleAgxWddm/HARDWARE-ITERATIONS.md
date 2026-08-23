@@ -2780,3 +2780,61 @@ inside the A407 completion and no longer passes the phase counter.
   `D47C160D38A7FA531221DFC3815CBCD6562571B5CFA8DBDA115ABC70973BC5E3`;
   DXVK DXGI
   `6A0366D59DC3AE9937930367B6DDB9F6598C30B2B93DFF2ECA8DB871295E439A`.
+
+## 0.1.814 -- cache-qualified direct publication; cursor hang unchanged
+
+- Date: 2026-08-23.
+- Target: J414s, native 120 Hz, diagnostics level 1, ABI v130/12712. The
+  signed package was installed as the sole ranked `oem350.inf`, version
+  `0.1.814.0`, by disabling the live node for deployment and enabling it for
+  the next boot. Windows completed a one-shot shutdown, followed by a physical
+  VDM reset and cold `internal-storage --gpu-initdata` boot.
+- Paging now maintains a generation-qualified direct-binding registry keyed by
+  VM/root, GPU VA, mapping generation, source PFN, and CPU cache class. Final
+  synchronization uses that provenance to publish proven WC pages with store
+  ordering instead of data-cache cleaning, while WB, stale, aliased, or unknown
+  pages retain the conservative clean path. Normal and ASan/UBSan host suites,
+  strict ARM64 `/O2 /W4 /WX`, packed-store code generation, queue/TDR/linked-
+  stack, catalog, signature, and package gates passed.
+- Hardware result: the optimization is correct but not yet a major performance
+  win. Across 654,056 registry lookups there were zero missing, stale, or
+  conflicting bindings and zero publication failures. Only 45,155 lookups
+  (6.9%) were WC; 608,901 (93.1%) remained WB. WC publication ran on all 463
+  synchronized submissions and physical-page deduplication removed 66,403 of
+  653,585 direct candidates.
+- The measured workload averaged 2.983 ms per `SubmitCommand`, 1.734 ms in
+  final synchronization, 0.917 ms in direct read flushing, and 0.254 ms in
+  direct-page publication. The provenance registry stays enabled by default,
+  but the dominant optimization target is now the false/conservative WB
+  population and its whole-range publication, not the proven WC path.
+- Stability result: negative. After initially stable desktop use, physical
+  cursor motion reproduced the freeze. All 463 submissions completed, the
+  timeout fence census was empty, no accepted or publishing work remained, all
+  nine preemptions retired, and scheduler-DPC generations matched
+  `28205/28205`. `ResetFromTimeout` entered only 690,411 ticks, or 28.767 ms,
+  after the latest valid GPU completion, then recovery failed at stage 21 with
+  `0xc0000483` and poisoned the adapter.
+- Cursor traffic is now the controlled trigger, while the DCP transport itself
+  remained internally exact: 1,067 cursor-origin and 312 primary-origin
+  transactions contributed to 1,384 matched A407/A408/D589 operations with
+  zero push, reply, token, length, overlap, or event-queue failures. This is
+  consistent with the hardware-cursor path violating WDDM's independence
+  requirement by synchronously sharing the global DCP transaction path, not
+  with an AGX submission or preemption failure. The next gate removes hardware
+  cursor advertisement so Windows uses its software cursor, without removing
+  the retained WC optimization.
+- Preserved evidence: `build/gputriage/registry-814-hang/`.
+- Package SHA-256: KMD
+  `B4BCAECFB6560F2D77A8861FE84B514B84F8FB38DCDE7A51BF76B157B64FE139`;
+  INF
+  `630AA9761A6F94EC932849275A21B60C065AEA18B2AB7EAC23898BC3A60B05F5`;
+  CAT
+  `F7453852A30E08AB15C93B62489883CC03A565DAE912EBF8BF9637323E52D340`;
+  Honeykrisp
+  `FBD2403306296B63D1A8EB26AA80CC4D68AAF23A2442A414E19DB6454E15FF11`;
+  Triton
+  `2C82E9F0A904AD7B21C77B2690B7274C565B0DAA2E14393A7BAD482B68D9AAE1`;
+  DXVK D3D11
+  `1776EBE3158F55135D40BB3AD5EFAE976EE242D47D23C009A1FC420D62C8E975`;
+  DXVK DXGI
+  `BC3D8C20838E082B909928BDCE87970AC079A1D8FFA88941666798AA26B2EC32`.

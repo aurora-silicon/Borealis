@@ -3648,8 +3648,8 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x59618 for the v127 allocation CPU-cache-class census;
  * -> 0x596f0 for the v128 auxiliary RX geometry and census;
  * -> 0x59f38 for the v129 preemption timeline;
- * -> 0x59fa0 for the v130 direct-binding registry and counters. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x59fa0u,
+ * -> 0x59fb0 for the v130 direct-binding registry and counters. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x59fb0u,
                "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     (FIELD_OFFSET(AGXW_ADAPTER, PreemptAdmissionRundown) & 7u) == 0u,
