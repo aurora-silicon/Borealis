@@ -7,6 +7,19 @@ become performance claims.
 
 ## Current measured budget
 
+The short 0.1.820 hardware baseline proves WC-first is the correct next
+architecture. Across 24 compositor submits, declared synchronization fell to
+0.974 ms, final synchronization to 1.291 ms, and total SubmitCommand CPU time
+to 2.975 ms. WB cleaning fell to 1,099.5 pages per submit. The sample is not a
+matched Steam A/B and therefore does not replace the 0.1.819 reference below.
+
+0.1.820 also exposed one exact prerequisite before load testing: making the
+command staging BO WC causes its early DMA gather to use the legacy broadcast
+publisher before the final v5 run attaches the producer-release proof. Every
+submit therefore recorded one local and one broadcast publication. 0.1.821
+must bind the existing v5 proof to that early gather and restore broadcast
+publication to zero without changing legacy or foreign behavior.
+
 The latest healthy pre-failure 0.1.819 Steam/cursor capture recorded 1,580
 SubmitCommand calls, 1,571 final synchronizations, and 1,517 exact presents and
 scanout completions. Total submit CPU time was 3.915 ms per call; final
@@ -49,6 +62,10 @@ completion drain passes, 4,618 of them empty, for only 1,571 real submissions.
 
 ## Active hardware iteration
 
+- [ ] Publish the WC command-staging gather with the validated v5
+  `HOST_WRITES_RELEASED` proof. The 0.1.820 baseline recorded exactly one local
+  and one broadcast WC publication per submit; 0.1.821 must retain WC-first
+  while returning broadcast publication to zero.
 - [ ] Replace the repeated declared direct-page census and whole-page clean
   with allocation dirty epochs and exact dirty ranges. Unchanged WB pages must
   not be visited or cleaned again; unknown foreign writers stay conservative.

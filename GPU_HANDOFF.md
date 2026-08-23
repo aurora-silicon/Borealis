@@ -1,4 +1,4 @@
-# GPU handoff - AppleAgxWddm, as of 0.1.819.0 (2026-08-23)
+# GPU handoff - AppleAgxWddm, as of 0.1.820.0 (2026-08-23)
 
 Target: J414s (M2 Pro MacBook Pro), profile `internal-storage`, driver
 `AppleAgxWddm` on `ACPI\NTAS0024`. Unified GPU + display miniport, WDDM 2.1.
@@ -7,7 +7,33 @@ Everything below is measured on hardware unless it says otherwise. Tick values
 are the ARM generic timer at **24 MHz**, so 1 tick = 41.67 ns. Every number in
 this file has been converted for you.
 
-### Current operator state: WC broadcast gone; declared-page cleaning dominates
+### Current operator state: WC-first works, but command staging restored one IPI
+
+0.1.820.0 is the sole ranked `oem351.inf`. It makes ordinary Windows Vulkan
+memory write-combined by default, keeps explicit `HOST_CACHED` and shared or
+external executable memory write-back, and makes private command staging WC.
+The first live 24-submit delta confirms the policy is active: direct WB pages
+fell to 1,099.5 per submit, declared synchronization to 0.974 ms, final
+synchronization to 1.291 ms, and total SubmitCommand CPU time to 2.975 ms.
+This is a short compositor sample, not the final Steam A/B, but the cache-class
+direction is decisive.
+
+Do not stress 0.1.820. It also exposed an exact contract gap: each submit
+incremented both WC publication counters once. The early command-buffer gather
+runs before KMD attaches the validated v5 producer-release proof, so the new WC
+staging BO takes the legacy all-processor path; the later complete v5 sync uses
+the correct local path. Preserve WC-first, but extend the existing v5 proof to
+that exact early command-buffer publication in 0.1.821. Legacy, foreign, and
+non-submit synchronization must keep the conservative fallback.
+
+Evidence is `build/gputriage/820-before.txt`,
+`build/gputriage/820-idle2.txt`, and `build/gputriage/820-idle-delta.txt`.
+The packaged KMD SHA-256 is
+`B8222E8B58FD0077890424A1CA9E21F6D51C010B446B8668A89D11A98395463B`;
+the packaged Honeykrisp SHA-256 is
+`621B4365E6D68CC2FA297C253B6B1B6253DDE570F044329E2E19D60E69FD99A2`.
+
+### 0.1.819: negotiated submit publication removed broadcast IPIs
 
 0.1.819.0 is the sole ranked `oem352.inf`. Honeykrisp v5 now completes its
 producer work, executes an ARM64 system memory barrier, and sets the negotiated

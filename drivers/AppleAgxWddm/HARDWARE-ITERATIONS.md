@@ -3195,3 +3195,55 @@ inside the A407 completion and no longer passes the phase counter.
   `0CB9B9CCF2E9CA51B8AA1297E0D65A1C3AC4870BB49711BEA64EE58A191E076F`;
   DXVK DXGI
   `F781C858A916D98833E753E25441CDCB401143C533709B2E455F51734C832342`.
+
+## 0.1.820 -- WC-first allocations reduce cleaning but expose staging IPI
+
+- Date: 2026-08-23.
+- Target: J414s, native fixed 120 Hz, diagnostics level 2, ABI v133/12840.
+  The package was deployed live with the 0.1.819 GPU disabled, then the guest
+  received a one-shot shutdown, physical reset, and cold GPU-enabled
+  `internal-storage --gpu-initdata` boot. No no-GPU boot occurred. The boot
+  selected sole-ranked `oem351.inf`, version `0.1.820.0`, and reached a
+  responsive desktop with 197 exact GPU completions in the final baseline.
+- Change: Windows Honeykrisp now exposes ordinary coherent/device-local memory
+  as WC before the explicit `HOST_CACHED` WB type, matching Asahi's default
+  GEM cache policy. Private executable and command-staging allocations also
+  become WC; shared and externally visible executable allocations remain WB.
+  Mesa source is `16c64076c9a5e72dd668d69ed46f0e5f823d2d80`.
+- Verification before deployment: 9,695 normal and 9,695 ASan/UBSan checks,
+  both scanout suites, ARM64/x64 D3DKMT ABI gates, strict ARM64 KMD build,
+  packed-store, stack, link, package completeness, catalog coverage,
+  signatures, and shipped-artifact verification passed.
+- Cache-policy result: positive. In a live 24-submit compositor delta, direct
+  WB classification fell to 26,389 pages, or 1,099.5 pages per submit, while
+  WC classification advanced by 9,528 pages. Declared synchronization was
+  0.974 ms/submit, including 0.709 ms of WB cleaning; final synchronization
+  was 1.291 ms and total SubmitCommand CPU time was 2.975 ms. This short sample
+  is not workload-matched to 0.1.819, so it is a functional direction check,
+  not a final speedup claim.
+- Publication result: negative and exact. The same 24 submits advanced local
+  WC publication by 24 and broadcast publication by 24. WC command staging is
+  gathered before KMD installs the submit-wide v5 flush run, so that early
+  gather cannot see `HOST_WRITES_RELEASED` and invokes `KeIpiGenericCall`.
+  The final complete v5 synchronization sees the proof and publishes locally.
+  Stress was intentionally withheld because one all-core rendezvous per submit
+  violates the stability gate. The next iteration must extend the already
+  validated v5 producer-release proof to this exact early DMA-buffer gather;
+  WC-first remains the default.
+- Preserved evidence: `build/gputriage/820-before.txt`,
+  `build/gputriage/820-idle2.txt`, and
+  `build/gputriage/820-idle-delta.txt`.
+- Package SHA-256: KMD
+  `B8222E8B58FD0077890424A1CA9E21F6D51C010B446B8668A89D11A98395463B`;
+  INF
+  `B39ED16CCB2BD8957E509A0DD1AA220E49705F41D51659B2F379CF2E109E856E`;
+  CAT
+  `34F551EDA75950510F9859B328B936471EBFD8F725A0102BF7C1943AA8F0636B`;
+  Honeykrisp
+  `621B4365E6D68CC2FA297C253B6B1B6253DDE570F044329E2E19D60E69FD99A2`;
+  Triton
+  `35C1BD3DA893D42AD3340154B88B0E5B5E17F449BB647E5FEF761CC82366F411`;
+  DXVK D3D11
+  `E99CBCCEF4D99BA0F9FCCE9825FBE22FD6FB0CAA607EFA787D802FB7CAE7CE37`;
+  DXVK DXGI
+  `A43BFEDB8E36ED253B7493C0E1DEFAE34828D9D75244EF815F18BD753ABB1971`.
