@@ -473,7 +473,7 @@ int agxw_submit_private_validate(const struct agxw_submit_private *submit,
           (submit->flags & AGXW_SUBMIT_READ_SET_COMPLETE) == 0 ||
           (submit->flags & AGXW_SUBMIT_CLEAN_SET_COMPLETE) != 0)) ||
         (submit->version == AGXW_SUBMIT_PRIVATE_VERSION_V5 &&
-         ((submit->flags & ~AGXW_SUBMIT_FLAGS_ALL) != 0 ||
+         ((submit->flags & ~AGXW_SUBMIT_V5_FLAGS_ALL) != 0 ||
           (submit->flags & (AGXW_SUBMIT_READ_SET_COMPLETE |
                             AGXW_SUBMIT_CLEAN_SET_COMPLETE)) !=
               (AGXW_SUBMIT_READ_SET_COMPLETE |
@@ -655,11 +655,25 @@ agxw_submit_private_derived_sync_mode(
     if (submit != NULL &&
         submit->version == AGXW_SUBMIT_PRIVATE_VERSION_V5 &&
         submit->struct_size == sizeof(struct agxw_submit_private_v5) &&
-        (submit->flags & ~AGXW_SUBMIT_FLAGS_ALL) == 0u &&
+        (submit->flags & ~AGXW_SUBMIT_V5_FLAGS_ALL) == 0u &&
         (submit->flags & complete) == complete) {
         return AGXW_SUBMIT_INPUT_SYNC_VALIDATE_ONLY;
     }
     return AGXW_SUBMIT_INPUT_SYNC_PUBLISH;
+}
+
+int agxw_submit_private_host_writes_released(
+    const struct agxw_submit_private *submit)
+{
+    const uint32_t required = AGXW_SUBMIT_READ_SET_COMPLETE |
+                              AGXW_SUBMIT_CLEAN_SET_COMPLETE |
+                              AGXW_SUBMIT_HOST_WRITES_RELEASED;
+
+    return submit != NULL &&
+           submit->version == AGXW_SUBMIT_PRIVATE_VERSION_V5 &&
+           submit->struct_size == sizeof(struct agxw_submit_private_v5) &&
+           (submit->flags & ~AGXW_SUBMIT_V5_FLAGS_ALL) == 0u &&
+           (submit->flags & required) == required;
 }
 
 enum agxw_submit_input_page_action

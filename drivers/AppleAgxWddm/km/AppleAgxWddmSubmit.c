@@ -6574,6 +6574,8 @@ static NTSTATUS AgxwSubmitSyncAllInputsForGpuLocked(
         return status;
 
     AgxwDirectFlushRunBegin(Adapter, &flush_run, FALSE);
+    flush_run.HostWritesReleased =
+        agxw_submit_private_host_writes_released(Private) ? TRUE : FALSE;
     Adapter->SubmitDirectFlushRun = &flush_run;
     derived_sync_mode =
         agxw_submit_private_derived_sync_mode(Private);

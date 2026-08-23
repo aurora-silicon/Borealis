@@ -2649,6 +2649,12 @@ paging_diagnostics:
                    diagnostics.submit_resolution_cache_bypass_pages,
                    diagnostics.submit_resolution_cache_epoch_restarts);
         }
+        if (diagnostics.version >= 133u) {
+            printf("WC_PUBLICATION local=%" PRIu64
+                   " broadcast=%" PRIu64 "\n",
+                   diagnostics.direct_binding_wc_local_publications,
+                   diagnostics.direct_binding_wc_broadcast_publications);
+        }
         printf("CREATE_ALLOC_ENTRY_REASON 0x%02" PRIx32
                " (1=null_args 2=stopping 4=not_started 8=no_hardware"
                " 16=no_firmware 32=no_uat 64=no_pool 128=bad_flags)\n",

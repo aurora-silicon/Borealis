@@ -42,10 +42,10 @@ static void test_layout(void)
     check(sizeof(struct agxw_sync) == 16, "agxw_sync is 16 bytes");
     check(sizeof(struct agxw_submit_private) == 24, "submit_private is 24 bytes");
     check(sizeof(struct agxw_escape_header) == 24, "escape_header is 24 bytes");
-    check(sizeof(struct agxw_paging_diagnostics) == 12824,
-          "paging diagnostics v132 is 12824 bytes");
-    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 132,
-          "paging diagnostics version 132");
+    check(sizeof(struct agxw_paging_diagnostics) == 12840,
+          "paging diagnostics v133 is 12840 bytes");
+    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 133,
+          "paging diagnostics version 133");
     check(sizeof(struct agxw_visibility_event) == 24,
           "visibility event is 24 bytes");
     check(offsetof(struct agxw_paging_diagnostics,
@@ -205,6 +205,12 @@ static void test_layout(void)
     check(offsetof(struct agxw_paging_diagnostics,
                    submit_resolution_cache_epoch_restarts) == 12816,
           "submit resolution telemetry ends v132 at +12824");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   direct_binding_wc_local_publications) == 12824,
+          "WC publication path census appends v133 at +12824");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   direct_binding_wc_broadcast_publications) == 12832,
+          "WC publication path census ends v133 at +12840");
     check(AGXW_DISPLAY_DIRECT_V3_DIAGNOSTICS_BYTES == 488u,
           "AppleDisplay DV3D snapshot is 488 bytes");
     /* v108 appended the first-frame publication gate census. */
@@ -1398,6 +1404,13 @@ static void test_submit_private(void)
     check(agxw_submit_private_validate(
               &v5.header.base, (uint32_t)sizeof(v5)) == 0,
           "version 5 independent canonical read and clean sets accepted");
+    check(!agxw_submit_private_host_writes_released(&v5.header.base),
+          "version 5 without a producer barrier keeps broadcast publication");
+    v5.header.base.flags |= AGXW_SUBMIT_HOST_WRITES_RELEASED;
+    check(agxw_submit_private_validate(
+              &v5.header.base, (uint32_t)sizeof(v5)) == 0 &&
+          agxw_submit_private_host_writes_released(&v5.header.base),
+          "version 5 accepts an exact producer release proof");
     check(agxw_submit_private_derived_sync_mode(&v5.header.base) ==
               AGXW_SUBMIT_INPUT_SYNC_VALIDATE_ONLY,
           "version 5 complete clean set makes derived ranges validate-only");

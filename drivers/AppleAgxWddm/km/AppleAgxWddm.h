@@ -3474,6 +3474,10 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG64 SubmitResolutionCacheBypassPages;
     volatile LONG64 SubmitResolutionCacheEpochRestarts;
 
+    /* Append-only v133 WC producer-release proof census. */
+    volatile LONG64 DirectBindingWcLocalPublications;
+    volatile LONG64 DirectBindingWcBroadcastPublications;
+
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Take the firmware down and record where. Use INSTEAD OF assigning
@@ -3686,8 +3690,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x59fb0 for the v130 direct-binding registry and counters;
  * -> 0x59fb8 for the v131 scheduler-notification obligation;
  * -> 0x59fe8 for the v132 submit-scoped shadow-copy epoch and counters;
- * -> 0x5a040 for the v133 submit-resolution scratch and counters. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5a040u,
+ * -> 0x5a040 for the submit-resolution scratch and counters;
+ * -> 0x5a050 for the v133 WC publication-path counters. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5a050u,
                "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     (FIELD_OFFSET(AGXW_ADAPTER, PreemptAdmissionRundown) & 7u) == 0u,
@@ -4208,6 +4213,7 @@ typedef struct _AGXW_DIRECT_FLUSH_RUN {
     BOOLEAN Usable;
     BOOLEAN CensusEnabled;
     BOOLEAN CensusPublished;
+    BOOLEAN HostWritesReleased;
     UCHAR Accounting;
 } AGXW_DIRECT_FLUSH_RUN, *PAGXW_DIRECT_FLUSH_RUN;
 

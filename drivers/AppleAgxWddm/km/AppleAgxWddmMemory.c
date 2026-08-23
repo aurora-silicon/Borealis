@@ -5560,6 +5560,7 @@ VOID AgxwDirectFlushRunBeginAccounted(
         Accounting == AgxwDirectFlushAccountingReadSet &&
         AgxwDiagnosticsCountersEnabled(Adapter);
     Run->CensusPublished = FALSE;
+    Run->HostWritesReleased = FALSE;
     Run->Accounting = (UCHAR)Accounting;
     Run->Usable = Adapter != NULL &&
                   Adapter->SubmitDirectFlushMdl != NULL &&
@@ -5835,10 +5836,21 @@ NTSTATUS AgxwDirectFlushRunFinish(
         status = AgxwDirectFlushRunPublishLocked(Adapter, Run);
     }
     if (Run->WriteCombinedPages != 0u) {
-        /* WC has no dirty WB cache lines to clean. Publish every CPU's pending
-         * write-combine buffer once for the complete synchronization phase. */
-        (VOID)KeIpiGenericCall(
-            AgxwDirectFlushDrainWriteCombinedIpi, 0u);
+        if (Run->HostWritesReleased) {
+            /* The v5 producer barrier joined every legal host writer before
+             * submission. Match Asahi with one local publication barrier. */
+            KeFlushWriteBuffer();
+            KeMemoryBarrier();
+            if (AgxwDiagnosticsCountersEnabled(Adapter))
+                (VOID)InterlockedIncrement64(
+                    &Adapter->DirectBindingWcLocalPublications);
+        } else {
+            (VOID)KeIpiGenericCall(
+                AgxwDirectFlushDrainWriteCombinedIpi, 0u);
+            if (AgxwDiagnosticsCountersEnabled(Adapter))
+                (VOID)InterlockedIncrement64(
+                    &Adapter->DirectBindingWcBroadcastPublications);
+        }
         if (AgxwDiagnosticsCountersEnabled(Adapter)) {
             (VOID)InterlockedIncrement64(
                 &Adapter->DirectBindingWcPublicationCalls);

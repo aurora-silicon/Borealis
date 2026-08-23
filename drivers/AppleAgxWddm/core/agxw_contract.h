@@ -153,7 +153,7 @@ _Static_assert(sizeof(struct agxw_adapter_identity) == 48, "sizeof adapter_ident
  * public paging failure actionable without logging or registry I/O from the
  * paging callback. */
 #define AGXW_PAGING_DIAGNOSTICS_MAGIC   0x44504741u /* 'AGPD' */
-#define AGXW_PAGING_DIAGNOSTICS_VERSION 132u
+#define AGXW_PAGING_DIAGNOSTICS_VERSION 133u
 
 /* v96: small crash-resilient event rings for the first desktop frames.  A
  * compositor can fill several full-screen buffers before its first flip is
@@ -2763,6 +2763,11 @@ struct agxw_paging_diagnostics {
     uint64_t submit_ownership_cache_overflows;
     uint64_t submit_resolution_cache_bypass_pages;
     uint64_t submit_resolution_cache_epoch_restarts;
+
+    /* v133: which WC publication contract the KMD used. The local path is
+     * legal only for a v5 submit carrying the producer release proof. */
+    uint64_t direct_binding_wc_local_publications;
+    uint64_t direct_binding_wc_broadcast_publications;
 };
 
 /* Why AgxwCreateAllocation refused at stage AGXW_CREATE_ALLOCATION_FAILURE_ENTRY
@@ -2784,7 +2789,13 @@ struct agxw_paging_diagnostics {
 #define AGXW_SUBMIT_WALK_SITE_RETAIN_WRITE   2u
 #define AGXW_SUBMIT_WALK_SITE_RETAIN_READ    3u
 
-_Static_assert(sizeof(struct agxw_paging_diagnostics) == 12824,
+_Static_assert(offsetof(struct agxw_paging_diagnostics,
+                        direct_binding_wc_local_publications) == 12824,
+               "paging_diagnostics.wc_local_publications");
+_Static_assert(offsetof(struct agxw_paging_diagnostics,
+                        direct_binding_wc_broadcast_publications) == 12832,
+               "paging_diagnostics.wc_broadcast_publications");
+_Static_assert(sizeof(struct agxw_paging_diagnostics) == 12840,
                "sizeof paging_diagnostics");
 
 /* Why an AGXW_ALLOC_ADOPT_EXISTING CreateAllocation was refused (v51
@@ -3319,9 +3330,14 @@ _Static_assert(sizeof(struct agxw_sync) == 16, "sizeof agxw_sync");
 #define AGXW_SUBMIT_WRITE_SET_COMPLETE 0x00000001u
 #define AGXW_SUBMIT_READ_SET_COMPLETE  0x00000002u
 #define AGXW_SUBMIT_CLEAN_SET_COMPLETE 0x00000004u
+/* Version 5 producers set this only after a full host barrier orders every
+ * legal CPU writer before D3DKMTSubmitCommand. */
+#define AGXW_SUBMIT_HOST_WRITES_RELEASED 0x00000008u
 #define AGXW_SUBMIT_FLAGS_ALL \
     (AGXW_SUBMIT_WRITE_SET_COMPLETE | AGXW_SUBMIT_READ_SET_COMPLETE | \
      AGXW_SUBMIT_CLEAN_SET_COMPLETE)
+#define AGXW_SUBMIT_V5_FLAGS_ALL \
+    (AGXW_SUBMIT_FLAGS_ALL | AGXW_SUBMIT_HOST_WRITES_RELEASED)
 
 /* A version-3 submit names a bounded, canonical superset of every CPU-writable
  * GPU range which firmware may read.  Publishing mapped BOs whole is legal and
@@ -3639,6 +3655,9 @@ enum agxw_submit_input_page_action {
 
 enum agxw_submit_input_sync_mode
 agxw_submit_private_derived_sync_mode(
+    const struct agxw_submit_private *submit);
+
+int agxw_submit_private_host_writes_released(
     const struct agxw_submit_private *submit);
 
 enum agxw_submit_input_page_action
