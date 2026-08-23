@@ -4,8 +4,7 @@
  *
  * The production helpers use WDDM mode-set interfaces that are unavailable in
  * a host build.  This fixture mirrors their iterator protocol behind a small
- * fake interface.  check-vidpn-cofunc-contract.py separately ties the protocol
- * to AppleDisplay.c, while these tests lock the fixed-point and cleanup rules.
+ * fake interface and exercises the fixed-point and cleanup rules.
  */
 
 #include <stdbool.h>

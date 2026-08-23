@@ -135,14 +135,16 @@ static void test_g14x_wrap_write_advance_rollback(void)
               &expected_length) == NTASI_AGX_OK && expected_length == 0x30u,
           "independently pack expected G14X message");
 
+    store_u32le(fixture.state + NTASI_AGX_CHANSTATE_RPTR, 0x43u);
     check(ntasi_agx_channel_publish_write(
               &ntasi_agx_ver_g14x, &publication, &fixture.live,
               &transaction) ==
               NTASI_AGX_CHANNEL_PUBLISH_OK,
-          "write exact message without publishing pointer");
+          "write accepts firmware consumer progress after prepare");
     check(memcmp(fixture.ring + offset, expected, 0x30u) == 0 &&
               load_u32le(fixture.state + NTASI_AGX_CHANSTATE_WPTR) == 0xffu,
           "write changes only selected ring entry");
+    store_u32le(fixture.state + NTASI_AGX_CHANSTATE_RPTR, 0x44u);
     check(ntasi_agx_channel_publish_advance(
               &ntasi_agx_ver_g14x, &publication, &fixture.live,
               &transaction) ==
@@ -211,13 +213,14 @@ static void test_g14_wide_message_and_written_rollback(void)
               load_u32le(fixture.ring + offset + 0x0cu) == publication.head &&
               load_u32le(fixture.ring + offset + 0x14u) == 0u,
           "wide message uses exact existing packer layout");
+    store_u32le(fixture.state + NTASI_AGX_CHANSTATE_RPTR, 0x81u);
     check(ntasi_agx_channel_publish_rollback(
               &ntasi_agx_ver_g14_13_2, &publication, &fixture.live,
               &transaction) ==
               NTASI_AGX_CHANNEL_PUBLISH_OK &&
               memcmp(fixture.ring + offset, before, sizeof(before)) == 0 &&
               load_u32le(fixture.state + NTASI_AGX_CHANSTATE_WPTR) == 7u,
-          "written-only rollback restores entry and leaves pointer");
+          "written rollback accepts firmware consumer progress");
     check(ntasi_agx_channel_publish_abort(&transaction) ==
               NTASI_AGX_CHANNEL_PUBLISH_OK,
           "abort prepared transaction after rollback");
@@ -352,15 +355,9 @@ static void test_stale_images_and_backing_are_atomic(void)
     check(ntasi_agx_channel_publish_advance(
               &ntasi_agx_ver_g14x, &publication, &fixture.live,
               &transaction) ==
-              NTASI_AGX_CHANNEL_PUBLISH_ERR_STALE &&
-              load_u32le(fixture.state + NTASI_AGX_CHANSTATE_WPTR) == 9u,
-          "changed firmware rptr prevents pointer publication");
-    store_u32le(fixture.state + NTASI_AGX_CHANSTATE_RPTR, 100u);
-    check(ntasi_agx_channel_publish_advance(
-              &ntasi_agx_ver_g14x, &publication, &fixture.live,
-              &transaction) ==
-              NTASI_AGX_CHANNEL_PUBLISH_OK,
-          "advance after restoring rptr");
+              NTASI_AGX_CHANNEL_PUBLISH_OK &&
+              load_u32le(fixture.state + NTASI_AGX_CHANSTATE_WPTR) == 10u,
+          "firmware consumer progress permits pointer publication");
     fixture.ring[offset] ^= 1u;
     foreign = fixture.ring[offset];
     check(ntasi_agx_channel_publish_rollback(
@@ -379,11 +376,19 @@ static void test_stale_images_and_backing_are_atomic(void)
               load_u32le(fixture.state + NTASI_AGX_CHANSTATE_WPTR) == 11u,
           "foreign published pointer prevents rollback");
     store_u32le(fixture.state + NTASI_AGX_CHANSTATE_WPTR, 10u);
+    store_u32le(fixture.state + NTASI_AGX_CHANSTATE_RPTR, 10u);
+    check(ntasi_agx_channel_publish_rollback(
+              &ntasi_agx_ver_g14x, &publication, &fixture.live,
+              &transaction) ==
+              NTASI_AGX_CHANNEL_PUBLISH_ERR_STALE &&
+              load_u32le(fixture.state + NTASI_AGX_CHANSTATE_WPTR) == 10u,
+          "firmware crossing the prior producer prevents rollback");
+    store_u32le(fixture.state + NTASI_AGX_CHANSTATE_RPTR, 101u);
     check(ntasi_agx_channel_publish_rollback(
               &ntasi_agx_ver_g14x, &publication, &fixture.live,
               &transaction) ==
               NTASI_AGX_CHANNEL_PUBLISH_OK,
-          "rollback succeeds only after exact image restored");
+          "rollback accepts bounded firmware consumer progress");
     fixture_free(&fixture);
 }
 

@@ -1810,9 +1810,10 @@ typedef struct _AGXW_ADAPTER {
     struct agxw_completion_transaction CompletionTransaction;
     volatile LONG CompletionPoisoned;
     volatile LONG AcceptedSubmissionCount;
-    /* Covers the DeviceLock-held gap from first reversible queue reservation
-     * through durable owner publication or complete rollback. Preempt cannot
-     * report idle while this count is nonzero. */
+    /* Covers the executing DeviceLock-held gap from first reversible queue
+     * reservation to its single exit after publication or rollback handling.
+     * Persistent ledgers, not this counter, retain any surviving queue record.
+     * Preempt cannot report idle while the publishing stack remains active. */
     volatile LONG SubmissionPublicationInFlight;
     volatile LONG LastCompletedFence;
     volatile LONG CompletionNotificationDrainOwner;

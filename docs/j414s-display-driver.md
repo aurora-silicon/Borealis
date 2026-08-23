@@ -556,8 +556,8 @@ reach problem 43 — the code means Windows started a driver on an existing
 devnode and the driver reported failure. Problem 43 was itself proof that
 `NTAS0070` was published and bound. What was missing was only the *provenance
 copy* in this repository, now at
-`integration/hardware/m2-pro/display/DISP.asl` and pinned against the driver's
-resource inventory by `tests/test_j414s_display_ssdt_contract.py`.
+`integration/hardware/m2-pro/display/DISP.asl`; its resource inventory matches
+the driver's fixed J414s platform contract.
 
 | Path | Cited for | Status |
 |---|---|---|

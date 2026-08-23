@@ -5,6 +5,55 @@ on hardware. Each entry identifies the tested artifact, the bounded test, and
 the observed result. A failed experiment remains here when the next version
 supersedes its implementation.
 
+## 0.1.806.0 - publication fix built; default 120 policy rejects startup
+
+- Date: 2026-08-23
+- Target: J414s, 3024x1964, explicit 60 Hz control and default 120 Hz candidate
+- Package state: sole ranked package `oem350.inf`, version `0.1.806.0`
+- KMD SHA-256:
+  `4DF8EBAD3A5E8F3CF37AE2A24EE43B4DDFCB3977601AFDD34E818BE45261D2AB`
+- Honeykrisp SHA-256:
+  `AD9835132D3DD10A049870457489BB62D34AC1CEFE6243262C53F5EA85D45CDE`
+- GPU change: accept only cyclic forward firmware consumer-`rptr` progress
+  through the pre-publication `wptr`, preventing a legitimate concurrent drain
+  from becoming stage-31 STALE plus failed rollback. Retire the transient
+  DeviceLock-held publication counter on every SubmitCommand exit; durable
+  queue and completion ledgers retain accepted work.
+- Display change: retain the selectable fixed-120 implementation, require an
+  open IOMFB client before selecting/advertising 120, default the package gate
+  on, and retain explicit zero as the 60 Hz hardware bisect.
+- Test cleanup: removed 45 whole source-shape test files, 44 source-only methods
+  from mixed tests, and 20 dead runner calls. This deleted 8,658 lines without
+  deleting compiled behavioral, sanitizer, parser, ABI, or PowerShell execution
+  tests; all retained suites passed.
+- Verification before deployment: full WDDM, AppleDisplay, and command-stream
+  normal plus sanitizer suites; strict ARM64 `/O2 /W4 /WX`; packed-u64
+  code-generation, queue-create/TDR/linked-kernel stack gates; package,
+  catalog, signature, and shipped-artifact checks passed.
+- 120-default result: negative on two physical-reset boots. StartDevice stopped
+  at DART-adopt/takeover with `STATUS_IO_TIMEOUT`, leaving
+  `CM_PROB_FAILED_POST_START`. The exact second record shows DCPEP `SetShmem`
+  transmitted to DVA `0x10010008000`, zero endpoint messages for 515.553 ms,
+  `ASI_DCP_DCPEP_RUNTIME_ERR_TIMEOUT`, and then iBoot AFK handshake timeout.
+  Timing count was zero and IOMFB did not open, so the timing selector itself
+  had not executed.
+- Same-binary 60 control: after setting only `EnableFixed120Hz=0` and physically
+  resetting, the driver reached `CM_PROB_NONE`; DCPEP received `InitComplete`
+  in 47.799 ms, IOMFB opened, DWM/Explorer remained responsive, 154 GPU
+  submissions completed, and scanout reached 145/145 with no TDR or new dump.
+  Restoring the value to one and physically resetting reproduced the endpoint
+  silence.
+- Verdict: reject 0.1.806 as the default configuration and do not claim the
+  publication fixes load-qualified. The fixed-rate flag has no source read
+  before either timeout; the actionable Asahi mismatch is that Linux/m1n1
+  starts SYSTEM endpoint `0x20` before DCPEP `0x37`, while Windows starts and
+  waits on `0x37` before starting `0x20`. Preserve all changes, correct that
+  ordering, and test the unchanged 60 path plus the post-IOMFB 120 path
+  independently in 0.1.807. The 120 A408 path already sets Asahi's three
+  non-zero constant VRR timestamps; it is not a timing-only switch.
+- Preserved evidence: `build/gputriage/806-start-fail/`,
+  `build/gputriage/806-60-control/`, and `build/gputriage/806-120-repro/`.
+
 ## 0.1.805.0 - allocation-granular read retention accepted; publication preempt wedges
 
 - Date: 2026-08-23

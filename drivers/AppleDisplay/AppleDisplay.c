@@ -480,7 +480,6 @@ static BOOLEAN AppleDisplayParameterEnabled(
      * never have worked. That is the expensive kind of wrong: setting the
      * documented key, booting, and seeing no DCP activity looks exactly like
      * "the DCP path is broken" rather than "the knob was never read".
-     * tests/test_apple_display_takeover_gate.py pins the locations together.
      */
     if (Device == NULL || Device->PhysicalDeviceObject == NULL ||
         Name == NULL) {
@@ -524,13 +523,6 @@ static BOOLEAN AppleDisplayDcpTakeoverEnabled(
     _In_ PAPPLE_DISPLAY_DEVICE Device)
 {
     return AppleDisplayParameterEnabled(Device, L"EnableDcpTakeover");
-}
-
-static BOOLEAN AppleDisplayFixed120Enabled(
-    _In_ PAPPLE_DISPLAY_DEVICE Device)
-{
-    /* Experimental milestone gate: missing and zero are deliberately false. */
-    return AppleDisplayParameterEnabled(Device, L"EnableFixed120Hz");
 }
 
 /* Independent fail-closed release gate.  DCP takeover can therefore be
@@ -583,6 +575,16 @@ static BOOLEAN AppleDisplayParameterDisabled(
     }
     ZwClose(Key);
     return Disabled;
+}
+
+static BOOLEAN AppleDisplayFixed120Enabled(
+    _In_ PAPPLE_DISPLAY_DEVICE Device)
+{
+    /* 120 Hz is the production IOMFB rate.  An explicit zero keeps the 60 Hz
+     * fallback available for a hardware bisect.  Missing or malformed values
+     * must not turn an upgraded package back into 60 Hz merely because SetupAPI
+     * retained an older device software key. */
+    return !AppleDisplayParameterDisabled(Device, L"EnableFixed120Hz");
 }
 
 static BOOLEAN AppleDisplayBrightnessV1Enabled(
@@ -2136,13 +2138,14 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
                    "unavailable; POST-only scanout remains active\n");
     }
 
-    /* The firmware EDID must remain byte-exact at 60 Hz, but WDDM can publish
-     * a distinct driver-origin mode. Claim 120 only after the default-off
-     * release gate, DCP takeover, dcpep, and exact 120.0 16.16 selection all
-     * agree; every lesser rung truthfully remains at proven fixed 60 Hz. */
+    /* The firmware EDID remains byte-exact at 60 Hz.  WDDM publishes the
+     * driver-origin 120 Hz mode only after IOMFB first_client_open succeeds.
+     * That client session is what lets A408 carry Asahi's required non-zero
+     * timestamps and D589 retire the swap.  A live dcpep transport alone is
+     * insufficient and must stay on the 60 Hz fallback. */
     if (asi_disp_j414s_select_fixed_refresh(
             TakeoverActive != FALSE,
-            TakeoverActive && Device->DcpPlatform.Rtkit.DcpepReady,
+            TakeoverActive && Device->DcpPlatform.Rtkit.IomfbClientOpen,
             Fixed120Enabled != FALSE,
             Device->DcpPlatform.Rtkit.SelectedTimingFps16_16,
             &RefreshHz) != ASI_DISP_OK) {
@@ -6290,7 +6293,8 @@ static NTSTATUS AppleDisplaySetPowerState(_In_ const PVOID MiniportDeviceContext
             ResumeSelectedFps =
                 Device->DcpPlatform.Rtkit.SelectedTimingFps16_16;
             if (asi_disp_j414s_select_fixed_refresh(
-                    TRUE, Device->DcpPlatform.Rtkit.DcpepReady != FALSE,
+                    TRUE,
+                    Device->DcpPlatform.Rtkit.IomfbClientOpen != FALSE,
                     Device->ActiveFixed120Enabled != FALSE,
                     ResumeSelectedFps, &ResolvedRefreshHz) != ASI_DISP_OK ||
                 ResolvedRefreshHz != Device->ActiveRefreshHz ||
@@ -6364,7 +6368,8 @@ static NTSTATUS AppleDisplaySetPowerState(_In_ const PVOID MiniportDeviceContext
             ResumeSelectedFps =
                 Device->DcpPlatform.Rtkit.SelectedTimingFps16_16;
             if (asi_disp_j414s_select_fixed_refresh(
-                    TRUE, Device->DcpPlatform.Rtkit.DcpepReady != FALSE,
+                    TRUE,
+                    Device->DcpPlatform.Rtkit.IomfbClientOpen != FALSE,
                     Device->ActiveFixed120Enabled != FALSE,
                     ResumeSelectedFps, &ResolvedRefreshHz) != ASI_DISP_OK ||
                 ResolvedRefreshHz != Device->ActiveRefreshHz ||

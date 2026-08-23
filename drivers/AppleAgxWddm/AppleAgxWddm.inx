@@ -1310,10 +1310,9 @@ Provider    = %ProviderString%
 ; and publishes append-only v26 scanout counters. DCP takeover is enabled for
 ; this production full-WDDM package; POST-only copying remains a distinct
 ; diagnostic mode when takeover is explicitly disabled.
-; 0.1.232.0 implements an exact 120 Hz driver-origin target/monitor mode, gated
-; off by default until DCP takeover sustains a stable 60 Hz GPU desktop. Once
-; enabled, DCP takeover, dcpep, and firmware's selected 120.0 16.16 timing must
-; all agree. 60 Hz remains the default/POST/no-dcpep path and the EDID remains
+; 0.1.232.0 implements an exact 120 Hz driver-origin target/monitor mode. DCP
+; takeover, IOMFB first_client_open, and firmware's selected 120.0 16.16 timing
+; must all agree. 60 Hz remains the POST/no-IOMFB fallback and the EDID remains
 ; byte-identical. CRTC cadence now uses the mode-derived 100-ns period on a
 ; high-resolution executive timer; resume rate changes fail closed and v27
 ; diagnostics retain selection, timer, callback, and resume-verdict evidence.
@@ -1966,6 +1965,16 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
+; 0.1.806 treats the AGX TX-channel rptr as firmware-owned: publication accepts
+; only cyclic forward consumer progress through the prior host wptr, while
+; still rejecting regression or consumption of the newly staged entry. This
+; prevents a legitimate concurrent drain from becoming stage-31 STALE and a
+; failed rollback. The transient DeviceLock-held publication counter now also
+; retires on every DDI exit; durable queue/completion ledgers own any surviving
+; record, so preempt/TDR cannot wait forever on a vanished submit stack.
+; The unified display path now makes the firmware-selected 120 Hz timing the
+; default only after IOMFB first_client_open succeeds. Explicit
+; EnableFixed120Hz=0 keeps the 60 Hz hardware-bisect fallback.
 ; 0.1.805 retains each distinct shadow allocation once for a complete declared
 ; submit-read vector, instead of retaining every native page separately. Exact
 ; VM-generation/vector cache hits also skip the UAT read walk. Page-table
@@ -3391,7 +3400,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/23/2026,0.1.805.0
+DriverVer   = 08/23/2026,0.1.806.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
@@ -3587,10 +3596,11 @@ HKR, Parameters, EnableDcpTakeover, %REG_DWORD%, 1
 ; its power-on level even though Windows had accepted the interface and was
 ; happily echoing new percentages back through WMI.
 HKR, Parameters, EnableBrightnessV1, %REG_DWORD%, 1
-; Keep the new fixed-rate path at the stable 60 Hz milestone while the DCP
-; transport and sustained GPU desktop are qualified independently. Set to 1
-; only for an explicit 120 Hz A/B; missing and zero both fail closed to 60.
-HKR, Parameters, EnableFixed120Hz, %REG_DWORD%, 0
+; ProMotion is the production rate once IOMFB first_client_open succeeds.
+; Explicit zero keeps the proven 60 Hz path available for a hardware bisect.
+; The driver also treats a missing value as enabled so an upgrade cannot stay
+; at 60 Hz merely because SetupAPI retained an older device software key.
+HKR, Parameters, EnableFixed120Hz, %REG_DWORD%, 1
 ; DCP client mode. 0 = IBOOT (default): drive the panel entirely through the
 ; DCP "iboot" EPIC endpoint 0x23 (SET_SURFACE/SET_MODE/SET_POWER), completion by
 ; the synchronous SET_SURFACE ack (APPLE_DISPLAY_COMPLETION_IBOOT_SYNC). This is

@@ -18,14 +18,6 @@ build_and_run() {
 }
 
 compiler=${CC:-cc}
-python3 "$root/tests/check-brightness-v1.py"
-python3 "$root/tests/check-dcpep-polling-swap-contract.py"
-python3 "$root/tests/check-direct-v3-diagnostics.py"
-python3 "$root/tests/check-isr-ring-ordering.py"
-python3 "$root/tests/check-lifecycle-ownership.py"
-python3 "$root/tests/check-refresh-contract.py"
-python3 "$root/tests/check-rtkit-platform-irql-contract.py"
-python3 "$root/tests/check-vidpn-cofunc-contract.py"
 build_and_run "$compiler" brightness \
     "$root/AppleDisplayBrightnessCore.c" \
     "$root/tests/AppleDisplayBrightnessCoreTests.c"

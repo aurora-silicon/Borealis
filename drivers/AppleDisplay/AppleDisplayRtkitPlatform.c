@@ -3973,7 +3973,7 @@ static NTSTATUS AppleDisplayIbootGetSelectedMode(
         return STATUS_DEVICE_PROTOCOL_ERROR;
     }
     if (Timing) {
-        uint32_t TargetFps = Platform->DcpepReady &&
+        uint32_t TargetFps = Platform->IomfbClientOpen &&
                                      Platform->Fixed120Enabled
                                  ? asi_dcp_target_fps_16_16(
                                        Platform->SurfaceWidth,

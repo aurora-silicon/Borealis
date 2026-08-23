@@ -103,10 +103,10 @@ struct ntasi_agx_channel_publish_transaction {
  *         its non-rollback firmware-publication boundary.
  * abort: relinquishes a prepared transaction without touching backing.
  *
- * Every mutating operation first revalidates the complete expected image,
- * including rptr/wptr, backing CPU/DVA identity, sizes, version, channel,
- * and packed message.  These functions perform no cache maintenance, memory
- * barrier, MMIO, RTKit send, or doorbell operation.
+ * Every mutating operation first revalidates host wptr, bounded forward
+ * firmware-rptr progress, backing CPU/DVA identity, sizes, version, channel,
+ * and the packed message.  These functions perform no cache maintenance,
+ * memory barrier, MMIO, RTKit send, or doorbell operation.
  */
 int ntasi_agx_channel_publish_prepare(
     const struct ntasi_agx_ver *version,

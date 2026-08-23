@@ -78,17 +78,22 @@ static void test_fixed_refresh_selection(void)
               true, false, false, ASI_DISP_J414S_FALLBACK_FPS_16_16,
               &refresh) == ASI_DISP_OK &&
               refresh == ASI_DISP_J414S_FALLBACK_REFRESH_HZ,
-          "DCP without dcpep stays fixed 60 Hz");
+          "DCP without IOMFB stays fixed 60 Hz");
+    check(asi_disp_j414s_select_fixed_refresh(
+              true, false, true, ASI_DISP_J414S_FALLBACK_FPS_16_16,
+              &refresh) == ASI_DISP_OK &&
+              refresh == ASI_DISP_J414S_FALLBACK_REFRESH_HZ,
+          "120 gate without IOMFB stays fixed 60 Hz");
     check(asi_disp_j414s_select_fixed_refresh(
               true, true, false, ASI_DISP_J414S_FALLBACK_FPS_16_16,
               &refresh) == ASI_DISP_OK &&
               refresh == ASI_DISP_J414S_FALLBACK_REFRESH_HZ,
-          "default-disabled 120 gate keeps exact DCP 60 Hz");
+          "explicitly disabled 120 gate keeps exact DCP 60 Hz");
     check(asi_disp_j414s_select_fixed_refresh(
               true, true, true, ASI_DISP_J414S_NATIVE_FPS_16_16,
               &refresh) == ASI_DISP_OK &&
               refresh == ASI_DISP_J414S_REFRESH_HZ,
-          "enabled gate plus DCP/dcpep exact timing selects 120 Hz");
+          "enabled gate plus IOMFB exact timing selects 120 Hz");
     check(asi_disp_j414s_select_fixed_refresh(
               true, true, true, ASI_DISP_J414S_FALLBACK_FPS_16_16,
               &refresh) == ASI_DISP_ERR_RANGE,

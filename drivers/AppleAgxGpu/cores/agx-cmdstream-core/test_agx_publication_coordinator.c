@@ -34,6 +34,8 @@ struct platform_log {
     enum ntasi_agx_publication_boundary items[64];
     uint32_t count;
     uint32_t fail_call;
+    uint32_t progress_call;
+    struct fixture *progress_fixture;
     bool failed;
 };
 
@@ -81,6 +83,21 @@ static int boundary(void *context,
           "platform receives exact active pipe mask");
     check(log->count < 64u, "platform log capacity");
     log->items[log->count++] = item;
+    if (log->progress_fixture != NULL &&
+        log->count == log->progress_call) {
+        uint32_t pipe;
+
+        for (pipe = 0u; pipe < NTASI_AGX_QUEUE_PIPE_COUNT; pipe++) {
+            uint8_t *state = log->progress_fixture->channel_state[pipe];
+
+            if (state != NULL) {
+                uint32_t rptr = load_u32(
+                    state + NTASI_AGX_CHANSTATE_RPTR);
+
+                store_u32(state + NTASI_AGX_CHANSTATE_RPTR, rptr + 1u);
+            }
+        }
+    }
     if (!log->failed && log->fail_call != 0 &&
         log->count == log->fail_call) {
         log->failed = true;
@@ -359,6 +376,52 @@ static void test_failure_rolls_back_before_doorbell(void)
         fixture_free(&fixture);
         free(transaction);
     }
+}
+
+static void test_firmware_consumer_progress_is_not_stale(void)
+{
+    struct ntasi_agx_publication_coordinator_transaction *transaction =
+        malloc(sizeof(*transaction));
+    struct ntasi_agx_publication_platform platform;
+    struct fixture fixture;
+    struct platform_log log = {0};
+
+    check(transaction != NULL, "allocate consumer-progress coordinator");
+    fixture_init(&fixture);
+    /* Call six is the release barrier after channel entries are written and
+     * before their wptrs advance. Firmware can retire older messages in this
+     * window while publication is still reversible. */
+    log.progress_call = 6u;
+    log.progress_fixture = &fixture;
+    platform.context = &log;
+    platform.boundary = boundary;
+    check(ntasi_agx_publication_coordinator_prepare(
+              &ntasi_agx_ver_g14x, &fixture.shadow, &fixture.rings,
+              fixture.publications, fixture.channels, &fixture.owner,
+              transaction) == NTASI_AGX_PUBLICATION_COORDINATOR_OK &&
+              ntasi_agx_publication_coordinator_stage(
+                  &ntasi_agx_ver_g14x, &fixture.shadow, &fixture.rings,
+                  fixture.publications, fixture.channels, &fixture.owner,
+                  &platform, transaction) ==
+                  NTASI_AGX_PUBLICATION_COORDINATOR_OK,
+          "firmware rptr progress during staging is not stale");
+    store_u32(fixture.channel_state[0] + NTASI_AGX_CHANSTATE_RPTR,
+              load_u32(fixture.channel_state[0] +
+                       NTASI_AGX_CHANSTATE_RPTR) + 1u);
+    store_u32(fixture.channel_state[2] + NTASI_AGX_CHANSTATE_RPTR,
+              load_u32(fixture.channel_state[2] +
+                       NTASI_AGX_CHANSTATE_RPTR) + 1u);
+    check(ntasi_agx_publication_coordinator_rollback(
+              &ntasi_agx_ver_g14x, &fixture.shadow, &fixture.rings,
+              fixture.publications, fixture.channels, &fixture.owner,
+              &platform, transaction) ==
+                  NTASI_AGX_PUBLICATION_COORDINATOR_OK &&
+              ntasi_agx_publication_coordinator_abort(
+                  &fixture.owner, transaction) ==
+                  NTASI_AGX_PUBLICATION_COORDINATOR_OK,
+          "firmware rptr progress during rollback stays reversible");
+    fixture_free(&fixture);
+    free(transaction);
 }
 
 static void test_owner_and_channel_staleness(void)
@@ -651,6 +714,7 @@ int main(void)
 {
     test_stage_and_exact_rollback();
     test_failure_rolls_back_before_doorbell();
+    test_firmware_consumer_progress_is_not_stale();
     test_owner_and_channel_staleness();
     test_rollback_is_retryable();
     test_irreversible_transport_consumes_without_rollback();

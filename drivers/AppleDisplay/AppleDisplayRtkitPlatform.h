@@ -248,8 +248,8 @@ typedef struct _APPLE_DISPLAY_RTKIT_PLATFORM {
      * InitComplete.  Optional-path failures are retained even though iBoot
      * takeover continues at 60 Hz. */
     NTSTATUS DcpepInitStatus;
-    /* Explicit device-parameter opt-in. Missing/false keeps takeover at the
-     * stable fixed 60 Hz milestone even when dcpep is ready. */
+    /* Default-on device policy. Explicit zero keeps takeover at fixed 60 Hz;
+     * 120 still requires a live IOMFB client session. */
     BOOLEAN Fixed120Enabled;
     BOOLEAN Hpd;
     BOOLEAN SurfaceConfigured;

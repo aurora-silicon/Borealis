@@ -220,7 +220,7 @@ int asi_disp_timing_j414s_fixed(uint32_t refresh_hz,
 }
 
 int asi_disp_j414s_select_fixed_refresh(bool takeover_active,
-                                         bool dcpep_ready,
+                                         bool iomfb_ready,
                                          bool fixed_120_enabled,
                                          uint32_t selected_fps_16_16,
                                          uint32_t *refresh_hz)
@@ -233,7 +233,7 @@ int asi_disp_j414s_select_fixed_refresh(bool takeover_active,
         *refresh_hz = ASI_DISP_J414S_FALLBACK_REFRESH_HZ;
         return ASI_DISP_OK;
     }
-    expected_fps = dcpep_ready && fixed_120_enabled
+    expected_fps = iomfb_ready && fixed_120_enabled
                        ? ASI_DISP_J414S_NATIVE_FPS_16_16
                        : ASI_DISP_J414S_FALLBACK_FPS_16_16;
     /* Tolerance, not equality: the firmware's own rate carries a fractional

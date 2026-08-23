@@ -60,8 +60,8 @@
 
 /* J414s' fixed-rate modes.  The firmware-compatible EDID and POST-only path
  * remain 60 Hz.  The native ProMotion mode is legal only after DCP takeover
- * has selected the exact 120 Hz timing and dcpep is available to carry the
- * timestamped A408/D589 transaction. */
+ * has selected the exact 120 Hz timing and IOMFB first_client_open has created
+ * the client session that carries timestamped A408/D589 transactions. */
 #define ASI_DISP_J414S_FALLBACK_REFRESH_HZ 60u
 #define ASI_DISP_J414S_REFRESH_HZ 120u
 #define ASI_DISP_J414S_FALLBACK_FPS_16_16 \
@@ -175,12 +175,14 @@ int asi_disp_timing_j414s_native(struct asi_disp_timing *out);
 int asi_disp_timing_j414s_fixed(uint32_t refresh_hz,
                                  struct asi_disp_timing *out);
 
-/* Choose the WDDM-visible fixed rate from measured DCP state and the explicit
- * opt-in gate. POST-only is 60 Hz. A takeover must prove the exact selected
- * firmware rate: 60 while the 120 gate is off (or dcpep is unavailable), 120
- * only when both gate and dcpep are present. Any mismatch fails closed. */
+/* Choose the WDDM-visible fixed rate from measured DCP state and the release
+ * gate. POST-only is 60 Hz. A takeover must prove the exact selected firmware
+ * rate: 60 while the 120 gate is off or IOMFB is unavailable, 120 only when
+ * both gate and the IOMFB client session are present. The distinction matters:
+ * dcpep transport readiness alone cannot carry timestamped A408 swaps or D589
+ * completions. Any mismatch fails closed. */
 int asi_disp_j414s_select_fixed_refresh(bool takeover_active,
-                                         bool dcpep_ready,
+                                         bool iomfb_ready,
                                          bool fixed_120_enabled,
                                          uint32_t selected_fps_16_16,
                                          uint32_t *refresh_hz);

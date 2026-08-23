@@ -7421,11 +7421,12 @@ unlock:
             status = STATUS_SUCCESS;
         }
     }
-    if (publication_in_flight &&
-        ((queue_published && owner_published) ||
-         (!visibility_irreversible && backing == NULL &&
-          !owner_registered && transaction != NULL &&
-          transaction->state == AGXW_SUBMIT_TRANSACTION_EMPTY))) {
+    /* This counter owns only the executing DeviceLock-held publication
+     * section, never a retained queue record. Persistent ledgers (and their
+     * fail-stop policy) retain any state an incomplete rollback leaves behind;
+     * keeping this transient owner raised after its stack and scratch are gone
+     * deadlocks both the queued preempt wake and TDR abandonment. */
+    if (publication_in_flight) {
         if (AgxwCompletionPublicationRelease(adapter) < 0) {
             (void)InterlockedExchange(
                 &adapter->SubmissionPublicationInFlight, 0);

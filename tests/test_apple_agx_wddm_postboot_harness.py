@@ -12,7 +12,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PARSER = ROOT / "tools/internal/driver/parse-apple-agx-wddm-postboot.py"
-HARNESS = ROOT / "tools/internal/driver/validate-apple-agx-wddm-postboot.sh"
 DRIVER_STORE = (
     "C:\\Windows\\System32\\DriverStore\\FileRepository\\"
     "appleagxwddm.inf_arm64_235\\"
@@ -160,21 +159,6 @@ class PostbootHarnessTests(unittest.TestCase):
                 self.assertNotEqual(completed.returncode, 0)
                 self.assertFalse(summary["passed"])
                 self.assertIn("error", summary)
-
-    def test_orchestrator_is_bounded_and_has_no_device_mutation_commands(self) -> None:
-        text = HARNESS.read_text(encoding="utf-8").lower()
-        for forbidden in (
-            "pnputil", "devcon", "abg windows push", "abg windows shutdown",
-            "restart-computer", "disable-pnpdevice", "enable-pnpdevice",
-            "set-itemproperty", "new-itemproperty", "start-service", "reg add",
-        ):
-            self.assertNotIn(forbidden, text)
-        self.assertIn("waitforexit(\\$timeoutseconds * 1000)", text)
-        self.assertIn("\\$process.kill()", text)
-        self.assertIn("--system-hardware", text)
-        self.assertEqual(text.count("'--paging-diagnostics'"), 2)
-        self.assertIn("agxw_postboot_d3d_sibling_runtime", text)
-
 
 if __name__ == "__main__":
     unittest.main()

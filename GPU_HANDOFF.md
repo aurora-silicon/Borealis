@@ -1,4 +1,4 @@
-# GPU handoff - AppleAgxWddm, as of 0.1.805.0 (2026-08-23)
+# GPU handoff - AppleAgxWddm, as of 0.1.806.0 (2026-08-23)
 
 Target: J414s (M2 Pro MacBook Pro), profile `internal-storage`, driver
 `AppleAgxWddm` on `ACPI\NTAS0024`. Unified GPU + display miniport, WDDM 2.1.
@@ -7,7 +7,55 @@ Everything below is measured on hardware unless it says otherwise. Tick values
 are the ARM generic timer at **24 MHz**, so 1 tick = 41.67 ns. Every number in
 this file has been converted for you.
 
-### Current operator state: read-retention fast path accepted; preempt/publication race remains
+### Current operator state: publication fixes built; 120 Hz default blocks DCP startup
+
+0.1.806.0 is installed as the sole ranked `oem350.inf`. It keeps 0.1.805's
+allocation-granular read-retention fast path and fixes both halves of the
+publication/preempt failure. AGX TX-channel `rptr` is firmware-owned, so
+publication validation now accepts only cyclic forward consumer progress
+through the prior host `wptr`; regression and consumption of the newly staged
+entry still fail closed. The transient DeviceLock-held publication counter now
+retires on every SubmitCommand exit. Durable queue/completion ledgers, rather
+than a vanished CPU stack, retain accepted work. The source-only Python tests
+were also deleted: 8,658 lines of source-shape assertions and their runner
+hooks are gone, while compiled behavior, sanitizer, parser, and ABI suites
+still pass.
+
+The unified display work also carries a default-on fixed-120 policy, gated on
+IOMFB `first_client_open`, with explicit `EnableFixed120Hz=0` as the 60 Hz
+hardware bisect. Hardware rejected that default before the timing selector ran.
+Two physical-reset boots with the value at one failed StartDevice at iBoot AFK
+handshake. The second exact record sent DCPEP `SetShmem` at DVA
+`0x10010008000`, then received zero endpoint messages for 515.553 ms; DCPEP
+returned `ASI_DCP_DCPEP_RUNTIME_ERR_TIMEOUT`, iBoot AFK also timed out, and the
+adapter ended `CM_PROB_FAILED_POST_START`. Timing count remained zero and
+IOMFB never opened, so no 120 Hz mode-selection code executed.
+
+The same signed 0.1.806 binary with only `EnableFixed120Hz=0` cold-booted to
+`CM_PROB_NONE`. DCPEP received `InitComplete` in 47.799 ms, IOMFB opened,
+DWM/Explorer stayed responsive, 154 GPU submissions completed, and scanout
+reached 145/145 with no TDR or new dump. Re-enabling the value and physically
+resetting reproduced the endpoint silence. The registry correlation is not a
+valid source-level cause: the stored policy boolean is first read only after
+both failed handshakes. The concrete Asahi divergence is endpoint order.
+Linux calls `systemep_init()` before `iomfb_start_rtkit()`, and m1n1 starts
+endpoint `0x20` before `0x37`; Windows starts DCPEP `0x37`, waits for
+`InitComplete`, and only then starts SYSTEM `0x20`. Fix that ordering in
+0.1.807, keep the 120 implementation, and validate 60 plus 120 separately.
+The existing A408 packer already carries Asahi's actual J414s fixed-120 trick:
+the chosen 120 timing is marked VRR and all three swap timestamps are set to a
+non-zero constant. This is not merely a pixel-timing switch. The publication
+fixes remain built but are not yet load-qualified because the default
+configuration never reached the GPU submit path.
+
+The 0.1.806 KMD SHA-256 is
+`4DF8EBAD3A5E8F3CF37AE2A24EE43B4DDFCB3977601AFDD34E818BE45261D2AB`;
+the packaged Honeykrisp SHA-256 is
+`AD9835132D3DD10A049870457489BB62D34AC1CEFE6243262C53F5EA85D45CDE`.
+Evidence is under `build/gputriage/806-start-fail/`,
+`build/gputriage/806-60-control/`, and `build/gputriage/806-120-repro/`.
+
+### 0.1.805: read-retention fast path accepted; preempt/publication race remains
 
 0.1.805.0 is installed as the sole ranked `oem348.inf`. It keeps one mapping
 lifetime reference per distinct shadow allocation for an exact complete

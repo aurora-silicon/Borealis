@@ -289,14 +289,30 @@ static int validate_live_identity(
 static int validate_image(
     const struct ntasi_agx_pipe_channel_live *live,
     const struct ntasi_agx_channel_publish_transaction *transaction,
+    const struct ntasi_agx_ring *geometry,
     const uint8_t *message, uint32_t wptr)
 {
     uint32_t rptr = load_u32le(
         live->state.data + NTASI_AGX_CHANSTATE_RPTR);
     uint32_t live_wptr = load_u32le(
         live->state.data + NTASI_AGX_CHANSTATE_WPTR);
+    uint32_t consumed;
+    uint32_t available;
 
-    if (rptr != transaction->before_rptr || live_wptr != wptr ||
+    if (geometry == NULL || rptr >= geometry->count)
+        return NTASI_AGX_CHANNEL_PUBLISH_ERR_STALE;
+    /* rptr belongs to firmware and may consume older messages while the host
+     * flushes queue/channel backing.  Accept that one-way progress up to the
+     * host's prior wptr; crossing it would mean firmware consumed the staged,
+     * not-yet-doorbelled message and rollback is no longer safe. */
+    consumed = rptr >= transaction->before_rptr
+                   ? rptr - transaction->before_rptr
+                   : geometry->count - transaction->before_rptr + rptr;
+    available = transaction->before_wptr >= transaction->before_rptr
+                    ? transaction->before_wptr - transaction->before_rptr
+                    : geometry->count - transaction->before_rptr +
+                          transaction->before_wptr;
+    if (consumed > available || live_wptr != wptr ||
         memcmp(live->ring.data + (size_t)transaction->entry_offset,
                message, transaction->message_size) != 0)
         return NTASI_AGX_CHANNEL_PUBLISH_ERR_STALE;
@@ -319,7 +335,8 @@ int ntasi_agx_channel_publish_write(
     rc = validate_live_identity(live, transaction, &geometry);
     if (rc != NTASI_AGX_CHANNEL_PUBLISH_OK)
         return rc;
-    rc = validate_image(live, transaction, transaction->before_message,
+    rc = validate_image(live, transaction, &geometry,
+                        transaction->before_message,
                         transaction->before_wptr);
     if (rc != NTASI_AGX_CHANNEL_PUBLISH_OK)
         return rc;
@@ -345,7 +362,8 @@ int ntasi_agx_channel_publish_advance(
     rc = validate_live_identity(live, transaction, &geometry);
     if (rc != NTASI_AGX_CHANNEL_PUBLISH_OK)
         return rc;
-    rc = validate_image(live, transaction, transaction->after_message,
+    rc = validate_image(live, transaction, &geometry,
+                        transaction->after_message,
                         transaction->before_wptr);
     if (rc != NTASI_AGX_CHANNEL_PUBLISH_OK)
         return rc;
@@ -381,7 +399,8 @@ int ntasi_agx_channel_publish_rollback(
         return rc;
     expected_wptr = state == NTASI_AGX_CHANNEL_PUBLISH_ADVANCED ?
                         transaction->after_wptr : transaction->before_wptr;
-    rc = validate_image(live, transaction, transaction->after_message,
+    rc = validate_image(live, transaction, &geometry,
+                        transaction->after_message,
                         expected_wptr);
     if (rc != NTASI_AGX_CHANNEL_PUBLISH_OK)
         return rc;
