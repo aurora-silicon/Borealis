@@ -96,6 +96,10 @@ build_and_run agxw-memory \
     "$root/core/agxw_memory.c" \
     "$root/tests/AgxwMemoryTests.c"
 
+build_and_run agxw-direct-binding \
+    "$root/core/agxw_direct_binding.c" \
+    "$root/tests/AgxwDirectBindingTests.c"
+
 build_and_run agxw-bo-backing \
     -I "$root/../AppleAgxGpu/cores/agx-bo-backing-core" \
     "$root/../AppleAgxGpu/cores/agx-bo-backing-core/agx_bo_backing.c" \
@@ -349,6 +353,14 @@ if command -v clang >/dev/null 2>&1; then
         "$root/tests/AgxwMemoryTests.c" \
         -o "$out/agxw-memory-sanitize"
     "$out/agxw-memory-sanitize"
+
+    clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
+        -fsanitize=address,undefined -fno-omit-frame-pointer \
+        -I "$root/core" \
+        "$root/core/agxw_direct_binding.c" \
+        "$root/tests/AgxwDirectBindingTests.c" \
+        -o "$out/agxw-direct-binding-sanitize"
+    "$out/agxw-direct-binding-sanitize"
 
     clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
         -fsanitize=address,undefined -fno-omit-frame-pointer \
