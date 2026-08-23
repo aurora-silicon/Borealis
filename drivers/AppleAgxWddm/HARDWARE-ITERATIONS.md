@@ -2927,6 +2927,16 @@ inside the A407 completion and no longer passes the phase counter.
   bandwidth cost. The remaining priority is direct-page publication plus
   repeated retention/translation work, followed by the full-primary fallback
   traffic tracked separately from submit synchronization.
+- Extended stability result: negative. With Steam foregrounded while a game
+  downloaded, cursor motion became visibly less smooth under the modest GPU
+  load. Sustained physical cursor motion then reproduced the whole-desktop
+  hang and the guest stopped answering SSH and ICMP. A physical reset was
+  issued before the hypervisor CPU-state capture, so this occurrence does not
+  have a trustworthy terminal stack or live paging record and must not be
+  assigned to a specific lock or worker from post-reset counters. Windows did
+  not persist a new bugcheck for this occurrence. The hardware-cursor path is
+  therefore still rejected as stable even though the 0.1.816 submit path and
+  its bounded rendering gate passed.
 - Package SHA-256: KMD
   `8D75D49557EBFFD81B8677BC443AA38BFC346B94561D02F06D5E2B992E0C167B`;
   INF
