@@ -366,7 +366,6 @@ static BOOLEAN NtasiProcessorLocalReady(PNTASI_AIC_CONTEXT Context,
 static NTSTATUS NtasiWaitForBspHandoff(PNTASI_AIC_CONTEXT Context);
 static BOOLEAN NtasiBeginFastIpiTransport(ULONG Cpu, ULONG RawEvent);
 static BOOLEAN NtasiCommitFastIpiTransport(ULONG Cpu, ULONG RawEvent);
-static BOOLEAN NtasiFinishFastIpiTransport(ULONG Cpu, ULONG RawEvent);
 static BOOLEAN NtasiPopPendingIpiClass(PNTASI_AIC_CONTEXT Context, ULONG Cpu,
                                         PULONG IpiClass);
 static BOOLEAN NtasiPopPendingLocalRequest(PNTASI_AIC_CONTEXT Context,
@@ -2189,11 +2188,14 @@ static VOID NtasiMaybeArmFiqPassthrough(ULONG Cpu)
 }
 
 /*
- * Fast-IPI transport ownership is separate from the Windows IPI class mask.
+ * Fast-IPI transport ownership is separate from the Windows active EVENT set.
  * m1n1 puts a seven-bit generation (and the carrier-origin bit) in the AIC2
- * EVENT die field. Keep that exact raw token until the matching EOI. This
- * prevents a processor-local timer/PMU EOI, or a stale/replayed IPI token,
- * from acknowledging a different transport generation.
+ * EVENT die field. The transport owns that generation only until the HAL has
+ * accepted it and published the matching Windows active token. Commit at that
+ * boundary, before dispatch. This matches Apple's physical Fast-IPI contract
+ * and allows a later, higher-priority Windows IPI to interrupt a lower class
+ * whose controller EOI has not run yet. The exact raw EVENT remains in
+ * Context->Active until Windows EOIs it, independently of m1n1's wake edge.
  */
 #define NTASI_AIC_IPI_TRANSPORT_NONE      0
 #define NTASI_AIC_IPI_TRANSPORT_INFLIGHT  1
@@ -2287,23 +2289,6 @@ static BOOLEAN NtasiBeginFastIpiTransport(ULONG Cpu, ULONG RawEvent)
     return NtasiIpiTransportControlRaw(Control) == RawEvent;
 }
 
-static BOOLEAN NtasiOwnsFastIpiTransport(ULONG Cpu, ULONG RawEvent)
-{
-    ULONGLONG Control;
-    ULONG State;
-
-    if (Cpu >= NTASI_AIC_MAX_CPUS ||
-        ((RawEvent >> 16) & UINT32_C(0xff)) !=
-            NTASI_AIC_EVENT_TYPE_IPI) {
-        return FALSE;
-    }
-    Control = NtasiIpiTransportControlLoad(Cpu);
-    State = NtasiIpiTransportControlState(Control);
-    return NtasiIpiTransportControlRaw(Control) == RawEvent &&
-           (State == NTASI_AIC_IPI_TRANSPORT_INFLIGHT ||
-            State == NTASI_AIC_IPI_TRANSPORT_COMMITTING);
-}
-
 static BOOLEAN NtasiCommitFastIpiTransport(ULONG Cpu, ULONG RawEvent)
 {
     ULONGLONG Control;
@@ -2346,31 +2331,6 @@ static BOOLEAN NtasiCommitFastIpiTransport(ULONG Cpu, ULONG RawEvent)
                &gNtasiIpiTransportControl[Cpu],
                0,
                (LONGLONG)Expected) == Expected;
-}
-
-static BOOLEAN NtasiFinishFastIpiTransport(ULONG Cpu, ULONG RawEvent)
-{
-    ULONGLONG Control;
-    ULONG State;
-
-    if (Cpu >= NTASI_AIC_MAX_CPUS ||
-        ((RawEvent >> 16) & UINT32_C(0xff)) !=
-            NTASI_AIC_EVENT_TYPE_IPI) {
-        return FALSE;
-    }
-    Control = NtasiIpiTransportControlLoad(Cpu);
-    State = NtasiIpiTransportControlState(Control);
-    if (NtasiIpiTransportControlRaw(Control) != RawEvent) {
-        return FALSE;
-    }
-    if (State == NTASI_AIC_IPI_TRANSPORT_INFLIGHT) {
-        return NtasiCommitFastIpiTransport(Cpu, RawEvent);
-    }
-    if (State == NTASI_AIC_IPI_TRANSPORT_COMMITTING) {
-        /* The committing owner will publish NONE after its write. */
-        return TRUE;
-    }
-    return FALSE;
 }
 
 /*
@@ -5038,11 +4998,19 @@ AppleAicAcceptAndGetSource(PVOID InternalData, PLONG Line, PULONG Flags)
                                InterruptBeginSpurious);
             return InterruptBeginSpurious;
         }
+        if (!NtasiBeginFastIpiTransport(Cpu, Raw)) {
+            /* A different generation cannot share the one transport owner. */
+            Context->LastAcceptFatalReason = NTASI_ACCEPT_FATAL_IPI_BEGIN;
+            NTASI_AIC_DIAG_INC(gNtasiAicAcceptFatalCount);
+            NTASI_AIC_DIAG_SET(gNtasiAicAcceptLastResult,
+                               InterruptBeginFatalError);
+            return InterruptBeginFatalError;
+        }
         /*
          * A retried m1n1 transport wake must replay the class that Windows
          * has already accepted.  Do not pop PendingIpiMask here: a same-class
          * send that arrived after the first accept is a distinct NT request
-         * and must remain pending until the current transaction commits.
+         * and must remain pending for a later transport generation.
          */
         if (NtasiHasActiveFastIpiToken(Context, Cpu, Depth, Raw)) {
             NTASI_AIC_DIAG_INC(gNtasiAicIpiReplayCount);
@@ -5050,15 +5018,14 @@ AppleAicAcceptAndGetSource(PVOID InternalData, PLONG Line, PULONG Flags)
              * m1n1 re-emits the same generation when its EOI deadline
              * expires. The matching IPI token can sit below a nested hardware
              * interrupt, so search the whole bounded live set rather than
-             * only its newest token. This is not a second Windows IPI: returning a line here
-             * would make Windows EOI the same raw token twice and leave one
-             * active slot unretirable.  More importantly, acknowledging the
-             * replay here would let m1n1 issue a newer generation while the
-             * original Windows token is still active.  Keep the matching
-             * transport INFLIGHT and let only that token's controller EOI
-             * perform the one physical acknowledge.
+             * only its newest token. This is not a second Windows IPI:
+             * returning a line here would make Windows EOI the same raw token
+             * twice and leave one active slot unretirable. Commit the old wake
+             * now. Its Windows active token remains authoritative, while m1n1
+             * can immediately expose a newer IPI class instead of waiting for
+             * a controller EOI that may itself depend on that newer IPI.
              */
-            if (!NtasiOwnsFastIpiTransport(Cpu, Raw)) {
+            if (!NtasiCommitFastIpiTransport(Cpu, Raw)) {
                 Context->LastAcceptFatalReason = NTASI_ACCEPT_FATAL_IPI_BEGIN;
                 NTASI_AIC_DIAG_INC(gNtasiAicAcceptFatalCount);
                 NTASI_AIC_DIAG_SET(gNtasiAicAcceptLastResult,
@@ -5070,15 +5037,6 @@ AppleAicAcceptAndGetSource(PVOID InternalData, PLONG Line, PULONG Flags)
                                InterruptBeginSpurious);
             return InterruptBeginSpurious;
         }
-        if (!NtasiBeginFastIpiTransport(Cpu, Raw)) {
-            /* A different generation cannot own the one transport already
-             * represented by this CPU's active IPI token. */
-            Context->LastAcceptFatalReason = NTASI_ACCEPT_FATAL_IPI_BEGIN;
-            NTASI_AIC_DIAG_INC(gNtasiAicAcceptFatalCount);
-            NTASI_AIC_DIAG_SET(gNtasiAicAcceptLastResult,
-                               InterruptBeginFatalError);
-            return InterruptBeginFatalError;
-        }
         PoppedClass = FALSE;
         /*
          * A Windows IPI is rendezvous-critical and runs above ordinary device
@@ -5086,8 +5044,9 @@ AppleAicAcceptAndGetSource(PVOID InternalData, PLONG Line, PULONG Flags)
          * line first: the device's KINTERRUPT lock may be held by a processor
          * already waiting in KeIpiGenericCall, which leaves this CPU spinning
          * below the pending IPI and ends in IPI_WATCHDOG_TIMEOUT.  Consume the
-         * class before any lower-priority software-owned work; EOI will ring
-         * again for the retained local/forward queues.
+         * class before any lower-priority software-owned work. Accept-time
+         * transport commit exposes a coexisting wake immediately; EOI rearm
+         * remains the backstop for retained local/forward queues.
          */
         if (Result.ipi_carrier) {
             /*
@@ -5109,8 +5068,8 @@ AppleAicAcceptAndGetSource(PVOID InternalData, PLONG Line, PULONG Flags)
             /*
              * The Apple Fast-IPI is transport only.  Dispatch the exact
              * processor-local timer/PMU line Windows requested and remember
-             * it in the active token so a retried transport generation is
-             * idempotent until EOI commits it.
+             * it in the active token so a retried transport generation stays
+             * idempotent after the wake itself has been committed.
              */
             *Active = (struct ntasi_aic_native_active_event){
                 .raw_event = Raw,
@@ -5118,6 +5077,25 @@ AppleAicAcceptAndGetSource(PVOID InternalData, PLONG Line, PULONG Flags)
                 .valid = true,
             };
             Context->ActiveDepth[Cpu] = Depth + 1;
+            KeMemoryBarrier();
+            if (!NtasiCommitFastIpiTransport(Cpu, Raw)) {
+                Context->ActiveDepth[Cpu] = Depth;
+                *Active = (struct ntasi_aic_native_active_event){0};
+                InterlockedOr(
+                    &Context->PendingLocalRequestMask[Cpu],
+                    (LONG)(UINT32_C(1) <<
+                           (RequestedLine - NTASI_AIC_LINE_TIMER_PHYS)));
+                Context->LastAcceptFatalReason =
+                    NTASI_ACCEPT_FATAL_IPI_BEGIN;
+                NTASI_AIC_DIAG_INC(gNtasiAicAcceptFatalCount);
+                NTASI_AIC_DIAG_SET(gNtasiAicAcceptLastResult,
+                                   InterruptBeginFatalError);
+                Context->LastAcceptFatalActiveRaw =
+                    Depth > 0
+                        ? Context->Active[Cpu][Depth - 1].raw_event
+                        : 0;
+                return InterruptBeginFatalError;
+            }
             if ((ULONG)(Depth + 1) > Context->MaxActiveDepth) {
                 Context->MaxActiveDepth = (ULONG)(Depth + 1);
             }
@@ -5222,7 +5200,30 @@ AppleAicAcceptAndGetSource(PVOID InternalData, PLONG Line, PULONG Flags)
                 Depth > 0 ? Context->Active[Cpu][Depth - 1].raw_event : 0;
             return InterruptBeginFatalError;
         }
+        /*
+         * The Fast-IPI edge has completed its job once the exact token and
+         * class are in the active set. A later class must be able to preempt
+         * this one before Windows calls controller EOI, just as Asahi clears
+         * IPI_SR before running its software IPI mux. Keep the Windows token
+         * active, but release m1n1's one-deep transport generation now.
+         */
         Context->ActiveDepth[Cpu] = Depth + 1;
+        KeMemoryBarrier();
+        if (!NtasiCommitFastIpiTransport(Cpu, Raw)) {
+            Context->ActiveDepth[Cpu] = Depth;
+            *Active = (struct ntasi_aic_native_active_event){0};
+            if (PoppedClass) {
+                InterlockedOr(&Context->PendingIpiMask[Cpu],
+                              (LONG)(UINT32_C(1) << IpiClass));
+            }
+            Context->LastAcceptFatalReason = NTASI_ACCEPT_FATAL_IPI_BEGIN;
+            NTASI_AIC_DIAG_INC(gNtasiAicAcceptFatalCount);
+            NTASI_AIC_DIAG_SET(gNtasiAicAcceptLastResult,
+                               InterruptBeginFatalError);
+            Context->LastAcceptFatalActiveRaw =
+                Depth > 0 ? Context->Active[Cpu][Depth - 1].raw_event : 0;
+            return InterruptBeginFatalError;
+        }
         if ((ULONG)(Depth + 1) > Context->MaxActiveDepth) {
             Context->MaxActiveDepth = (ULONG)(Depth + 1);
         }
@@ -5516,18 +5517,12 @@ static VOID AppleAicEndOfInterrupt(PVOID InternalData, ULONG RawEvent)
         NTASI_AIC_DIAG_INC(gNtasiAicEoiOutOfOrderCount);
     }
     /*
-     * Fast IPI delivery is a transaction with m1n1.  Accept moved one class
-     * out of PendingIpiMask into this per-CPU Active slot; EOI is the only
-     * point at which it is safe to acknowledge IPI_SR_EL1 and let m1n1 retire
-     * the transport wake.  This leaves a new same-class bit published after
-     * accept intact for the next transaction.
+     * Accept already retired the Fast-IPI wake after publishing this exact
+     * Windows active token. EOI owns only the Windows token lifetime. Keeping
+     * those lifetimes separate permits priority-correct nested IPI delivery.
      */
     if (((RawEvent >> 16) & UINT32_C(0xff)) ==
             NTASI_AIC_EVENT_TYPE_IPI) {
-        if (!NtasiFinishFastIpiTransport(Cpu, RawEvent)) {
-            NTASI_AIC_DIAG_INC(gNtasiAicEoiCompleteErrorCount);
-            return;
-        }
         NtasiRemoveActiveEvent(Context, Cpu, Depth, MatchIndex);
         NTASI_AIC_DIAG_INC(gNtasiAicIpiEoiCount);
         NTASI_AIC_DIAG_INC(gNtasiAicEoiSuccessCount);

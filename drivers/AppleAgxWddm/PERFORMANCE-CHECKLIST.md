@@ -147,11 +147,13 @@ completion drain passes, 4,618 of them empty, for only 1,571 real submissions.
   cursor gate passed.
 - [x] Keep the native hardware cursor. Its bounded/coalesced DCP path passed
   6,001 moves under Steam with 2,197 exact presents and no hang.
-- [ ] Retire Fast-IPI transport wake ownership at interrupt acceptance while
+- [x] Retire Fast-IPI transport wake ownership at interrupt acceptance while
   retaining exact Windows token ownership until EOI. The 0.1.825 loaded-cursor
   stop is `0x1DB`: CPU 1 entered `KeBugCheck2` while every peer froze through
-  `KiIpiProcessRequests`. Hardware-gate the Asahi-style accept-time wake
-  acknowledgement before using sustained cursor load as a submit benchmark.
+  `KiIpiProcessRequests`. The 0.1.826 Asahi-style accept-time wake
+  acknowledgement passed at least 5,641 hardware-cursor moves over 71.6 seconds
+  with Steam loaded. SSH, DWM, Explorer, Steam, and all 2,115 GPU kicks stayed
+  live; no `0x1DB`, `0x101`, TDR, fault, poison, or display mismatch occurred.
 
 ## Remaining bottlenecks, in order
 

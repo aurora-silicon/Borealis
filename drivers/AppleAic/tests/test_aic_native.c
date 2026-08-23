@@ -230,6 +230,7 @@ static void test_transactional_ipi_active_lifetime(void)
     const uint32_t stale_generation = raw_ipi | (UINT32_C(2) << 24);
     struct ntasi_aic_native_layout layout = {0};
     struct ntasi_aic_native_active_event active = {0};
+    struct ntasi_aic_native_active_event nested = {0};
     struct ntasi_aic_native_begin_result result = {0};
     uint32_t ipi_class = UINT32_MAX;
 
@@ -240,7 +241,7 @@ static void test_transactional_ipi_active_lifetime(void)
     assert(result.ipi_carrier);
     assert(!active.valid);
 
-    /* First accept owns class 2 until its matching EOI commits it. */
+    /* First accept owns the Windows token until its matching EOI. */
     assert(ntasi_aic_native_begin_ipi_event(&active, raw_ipi, 2) ==
            NTASI_AIC_NATIVE_OK);
     assert(active.valid);
@@ -248,6 +249,19 @@ static void test_transactional_ipi_active_lifetime(void)
                                               &ipi_class) ==
            NTASI_AIC_NATIVE_OK);
     assert(ipi_class == 2);
+
+    /*
+     * Releasing the Fast-IPI wake at accept permits a distinct generation to
+     * carry a higher class while the first Windows token remains active.
+     */
+    assert(ntasi_aic_native_begin_ipi_event(&nested, stale_generation, 5) ==
+           NTASI_AIC_NATIVE_OK);
+    assert(ntasi_aic_native_active_ipi_class(&nested, stale_generation,
+                                              &ipi_class) ==
+           NTASI_AIC_NATIVE_OK);
+    assert(ipi_class == 5);
+    assert(ntasi_aic_native_active_ipi_class(&active, raw_ipi, &ipi_class) ==
+           NTASI_AIC_NATIVE_OK);
 
     /* A transport retry is an observation of the same active class, not a pop. */
     assert(ntasi_aic_native_begin_ipi_event(&active, raw_ipi, 2) ==
@@ -266,6 +280,9 @@ static void test_transactional_ipi_active_lifetime(void)
     assert(ntasi_aic_native_complete_ipi_event(&active, stale_generation) ==
            NTASI_AIC_NATIVE_ERR_ACTIVE);
     assert(active.valid);
+    assert(ntasi_aic_native_complete_ipi_event(&nested, stale_generation) ==
+           NTASI_AIC_NATIVE_OK);
+    assert(!nested.valid);
     assert(ntasi_aic_native_complete_ipi_event(&active, raw_ipi) ==
            NTASI_AIC_NATIVE_OK);
     assert(!active.valid);

@@ -1,4 +1,4 @@
-# GPU handoff - AppleAgxWddm, as of 0.1.825.0 (2026-08-23)
+# GPU handoff - AppleAgxWddm, as of 0.1.826.0 (2026-08-23)
 
 Target: J414s (M2 Pro MacBook Pro), profile `internal-storage`, driver
 `AppleAgxWddm` on `ACPI\NTAS0024`. Unified GPU + display miniport, WDDM 2.1.
@@ -7,9 +7,44 @@ Everything below is measured on hardware unless it says otherwise. Tick values
 are the ARM generic timer at **24 MHz**, so 1 tick = 41.67 ns. Every number in
 this file has been converted for you.
 
-### Current operator state: 0.1.825 exact-vector certificate had zero live hits
+### Current operator state: 0.1.826 fixes Fast-IPI wake serialization
 
-0.1.825.0 is the sole ranked `oem352.inf` at `CM_PROB_NONE` on the native
+0.1.826.0 is the sole ranked GPU `oem80.inf`; AIC HAL `oem354.inf`, version
+`1.0.0.7` dated 2026-08-23, is the sole ranked interrupt-controller package.
+The GPU is at `CM_PROB_NONE` on native fixed 120 Hz. The installed HAL DLL
+SHA-256 is
+`D2C84552AF43CEDA2C2021CAD99B605F9F5AF8CD5B0C1F573CD0F6AA8F87668B`,
+which exactly matches the locally built accept-time transport candidate.
+
+The 0.1.825 cursor/load stop was `0x1DB`, not a GPU TDR. The one-deep m1n1
+Fast-IPI transport retained an old generation until Windows controller EOI;
+that suppressed a newer deliverable IPI. The 250 ms retry replayed only the old
+token, leaving less than 50 ms before Windows' exact 300 ms watchdog. 0.1.826
+publishes the exact Windows active token, executes a barrier, and commits the
+m1n1 transport wake in Accept before returning the line. Windows token
+ownership remains live until exact EOI. This matches Asahi's physical-latch
+acknowledgement before its software IPI mux and permits a higher-priority IPI
+to arrive while an older Windows token is active.
+
+The exact former trigger passed. With Steam loaded, the hardware-cursor task
+executed at least 5,641 moves over 71.6 seconds before deliberate termination
+inside the two-minute test ceiling. SSH, DWM, Explorer, Steam, and the devnode
+remained responsive. The final record contained 2,115 completed GPU kicks and
+2,069 presents/exact scanout completions, with zero `0x1DB`, `0x101`, TDR,
+fault, poison, kick failure, display mismatch, or outstanding fence.
+
+The measured 30-second stress interval averaged 2.556 ms per SubmitCommand and
+1.749 ms per final synchronization across 3,594.0 direct pages per real
+submit. This is not a submit optimization iteration. The whole-vector WC
+certificate still produced only four hits and 1,028 hit pages across 334
+lookups. Continue with per-range certification; then hardware-test the refined
+single-flight scheduler-DPC gate independently.
+
+Evidence is under `build/gputriage/826/`.
+
+### 0.1.825: exact-vector certificate had zero live hits
+
+0.1.825.0 was tested as sole-ranked `oem352.inf` at `CM_PROB_NONE` on the native
 fixed-120 path. Its diagnostics contract is v135/13112. The version adds an
 eight-way persistent WC census certificate keyed by an entire exact v5 clean
 vector and all relevant VM/UAT/process/binding/cache-conflict epochs. Every hit

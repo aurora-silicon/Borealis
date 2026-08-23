@@ -83,8 +83,8 @@ class FastIpiArbitrationModel:
         return None
 
 
-class FastIpiRetryTransactionModel:
-    """Model m1n1 generation ownership through the Windows controller EOI."""
+class FastIpiAcceptCommitModel:
+    """Model Fast-IPI wake ownership separately from Windows active tokens."""
 
     def __init__(self):
         self.generation = 0
@@ -92,7 +92,7 @@ class FastIpiRetryTransactionModel:
         self.retry_armed = False
         self.hv_inflight = None
         self.hal_transport = None
-        self.hal_active = None
+        self.hal_active = []
         self.physical_commits = 0
 
     def publish(self):
@@ -113,31 +113,37 @@ class FastIpiRetryTransactionModel:
         self.hv_inflight = self.generation
         return self.hv_inflight
 
-    def _commit_transport(self, keep_active):
-        assert self.hv_inflight == self.hal_transport
+    def _commit_transport(self, raw):
+        if self.hv_inflight != raw or self.hal_transport != raw:
+            return False
         self.hv_inflight = None
+        self.hal_transport = None
         self.retry_armed = False
         self.physical_commits += 1
-        if not keep_active:
-            self.hal_transport = None
+        return True
 
-    def accept(self, raw, regress_early_replay_commit=False):
-        if self.hal_active == raw:
-            if self.hal_transport != raw:
-                return "fatal"
-            if regress_early_replay_commit:
-                self._commit_transport(keep_active=True)
-            return "spurious"
-        if self.hal_transport is not None:
+    def accept(self, raw, commit_on_accept):
+        if self.hal_transport is None:
+            self.hal_transport = raw
+        elif self.hal_transport != raw:
             return "fatal"
-        self.hal_transport = raw
-        self.hal_active = raw
+        if raw in self.hal_active:
+            if commit_on_accept and not self._commit_transport(raw):
+                return "fatal"
+            return "spurious"
+        self.hal_active.append(raw)
+        if commit_on_accept and not self._commit_transport(raw):
+            self.hal_active.remove(raw)
+            return "fatal"
         return "line"
 
-    def eoi(self):
-        assert self.hal_active == self.hal_transport
-        self._commit_transport(keep_active=False)
-        self.hal_active = None
+    def eoi(self, raw, commit_on_eoi=False):
+        if raw not in self.hal_active:
+            return False
+        if commit_on_eoi and not self._commit_transport(raw):
+            return False
+        self.hal_active.remove(raw)
+        return True
 
 
 class ActiveTokenSetModel:
@@ -466,26 +472,15 @@ class AicHalHardwareContractTests(unittest.TestCase):
         self.assertNotIn("NtasiReconcileMaskWindow", self.source)
         self.assertNotIn("READ_REGISTER_ULONG", self.set_priority)
 
-    def test_fast_ipi_is_active_until_controller_eoi(self):
-        retry = self.accept.index("NtasiHasActiveFastIpiToken")
-        pop = self.accept.index("NtasiPopPendingIpiClass", retry)
-        local_pop = self.accept.index("NtasiPopPendingLocalRequest", pop)
-        begin = self.accept.index("ntasi_aic_native_begin_ipi_event", local_pop)
-        self.assertLess(retry, pop)
-        self.assertLess(pop, local_pop)
-        self.assertLess(pop, begin)
-        self.assertIn("NTASI_AIC_EVENT_TYPE_IPI", self.eoi)
-        self.assertIn("NtasiRemoveActiveEvent", self.eoi)
-        self.assertIn("NtasiFinishFastIpiTransport", self.eoi)
-        self.assertIn("NtasiRearmPendingWork(Context, Cpu)", self.eoi)
-        self.assertIn(
-            "InterlockedCompareExchange(&Context->PendingIpiMask[Cpu]",
-            self.rearm_pending,
-        )
-        self.assertIn(
-            "&Context->PendingLocalRequestMask[Cpu]",
-            self.rearm_pending,
-        )
+    def test_accept_commit_keeps_windows_token_active(self):
+        model = FastIpiAcceptCommitModel()
+        model.publish()
+        first = model.begin_event()
+        self.assertEqual(model.accept(first, commit_on_accept=True), "line")
+        self.assertIsNone(model.hv_inflight)
+        self.assertEqual(model.hal_active, [first])
+        self.assertTrue(model.eoi(first))
+        self.assertEqual(model.hal_active, [])
 
     def test_retry_finds_an_ipi_below_a_nested_hardware_token(self):
         raw_ipi = 0x01020004
@@ -493,60 +488,53 @@ class AicHalHardwareContractTests(unittest.TestCase):
         self.assertTrue(has_active_ipi_token(stack, raw_ipi))
         self.assertFalse(has_active_ipi_token(stack, raw_ipi + 1))
 
-        helper_start = self.source.index("\nNtasiHasActiveFastIpiToken(")
-        helper_end = self.source.index(
-            "\nstatic BOOLEAN NtasiBeginFastIpiTransport", helper_start
-        )
-        helper = self.source[helper_start:helper_end]
-        self.assertIn("for (Index = 0; Index < Depth; ++Index)", helper)
-        self.assertIn("Active->raw_event == RawEvent", helper)
-        self.assertIn(
-            "NtasiHasActiveFastIpiToken(Context, Cpu, Depth, Raw)",
-            self.accept,
-        )
-        self.assertNotIn(
-            "Context->Active[Cpu][Depth - 1].raw_event == Raw",
-            self.accept,
-        )
-
-    def test_retry_cannot_commit_beneath_the_original_windows_eoi(self):
-        regressed = FastIpiRetryTransactionModel()
+    def test_eoi_serialization_blocks_a_new_ipi_past_watchdog_budget(self):
+        regressed = FastIpiAcceptCommitModel()
         regressed.publish()
         first = regressed.begin_event()
-        self.assertEqual(regressed.accept(first), "line")
+        self.assertEqual(
+            regressed.accept(first, commit_on_accept=False), "line"
+        )
         regressed.publish()
+        self.assertIsNone(regressed.begin_event())
         regressed.arm_retry()
         self.assertEqual(
-            regressed.accept(
-                regressed.begin_event(), regress_early_replay_commit=True
-            ),
+            regressed.accept(regressed.begin_event(), commit_on_accept=False),
             "spurious",
         )
-        second = regressed.begin_event()
-        self.assertEqual(regressed.accept(second), "fatal")
+        self.assertIsNone(regressed.begin_event())
+        self.assertEqual(regressed.physical_commits, 0)
 
-        fixed = FastIpiRetryTransactionModel()
+    def test_accept_commit_allows_priority_nested_generations(self):
+        fixed = FastIpiAcceptCommitModel()
         fixed.publish()
         first = fixed.begin_event()
-        self.assertEqual(fixed.accept(first), "line")
+        self.assertEqual(fixed.accept(first, commit_on_accept=True), "line")
         fixed.publish()
-        fixed.arm_retry()
-        self.assertEqual(fixed.accept(fixed.begin_event()), "spurious")
-        self.assertIsNone(fixed.begin_event())
-        self.assertEqual(fixed.physical_commits, 0)
-        fixed.eoi()
-        self.assertEqual(fixed.physical_commits, 1)
         second = fixed.begin_event()
         self.assertNotEqual(second, first)
-        self.assertEqual(fixed.accept(second), "line")
+        self.assertEqual(fixed.accept(second, commit_on_accept=True), "line")
+        self.assertEqual(fixed.hal_active, [first, second])
+        self.assertEqual(fixed.physical_commits, 2)
+        self.assertTrue(fixed.eoi(first))
+        self.assertEqual(fixed.hal_active, [second])
+        self.assertTrue(fixed.eoi(second))
 
-        replay_start = self.accept.index(
-            "if (NtasiHasActiveFastIpiToken(Context, Cpu, Depth, Raw))"
+    def test_retry_repairs_an_old_uncommitted_transport(self):
+        model = FastIpiAcceptCommitModel()
+        model.publish()
+        first = model.begin_event()
+        self.assertEqual(model.accept(first, commit_on_accept=False), "line")
+        model.publish()
+        model.arm_retry()
+        self.assertEqual(
+            model.accept(model.begin_event(), commit_on_accept=True),
+            "spurious",
         )
-        replay_end = self.accept.index("PoppedClass = FALSE", replay_start)
-        replay = self.accept[replay_start:replay_end]
-        self.assertIn("NtasiOwnsFastIpiTransport(Cpu, Raw)", replay)
-        self.assertNotIn("NtasiCommitFastIpiTransport", replay)
+        second = model.begin_event()
+        self.assertNotEqual(second, first)
+        self.assertEqual(model.accept(second, commit_on_accept=True), "line")
+        self.assertEqual(model.hal_active, [first, second])
 
     def test_nested_interrupts_use_a_bounded_exact_token_set(self):
         header = (
@@ -776,19 +764,15 @@ class AicHalHardwareContractTests(unittest.TestCase):
         self.assertIn("NtasiReleaseHardwareLine(ForwardedIrq)", path)
         self.assertIn("NtasiProgramLineAdmission", path)
 
-    def test_fast_ipi_commit_is_raw_token_and_type_aware(self):
-        commit_start = self.source.rindex(
-            "static BOOLEAN NtasiCommitFastIpiTransport"
-        )
-        commit_end = self.source.index(
-            "static BOOLEAN NtasiFinishFastIpiTransport", commit_start
-        )
-        commit = self.source[commit_start:commit_end]
-        self.assertIn("NTASI_AIC_EVENT_TYPE_IPI", commit)
-        self.assertIn("NtasiIpiTransportControlRaw(Control) != RawEvent", commit)
-        self.assertIn("InterlockedCompareExchange64", commit)
-        self.assertNotIn("KeepActive", commit)
-        self.assertNotIn("NTASI_AIC_IPI_TRANSPORT_COMMITTED", self.source)
+    def test_fast_ipi_commit_rejects_the_wrong_generation(self):
+        model = FastIpiAcceptCommitModel()
+        model.publish()
+        raw = model.begin_event()
+        model.hal_transport = raw
+        self.assertFalse(model._commit_transport(raw + 1))
+        self.assertEqual(model.hv_inflight, raw)
+        self.assertEqual(model.hal_transport, raw)
+        self.assertEqual(model.physical_commits, 0)
 
     def test_native_aic_transaction_diagnostics_are_silent_and_token_aware(self):
         self.assertIn("gNtasiAicEoiMismatchCount", self.source)

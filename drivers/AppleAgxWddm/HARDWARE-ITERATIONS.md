@@ -3539,3 +3539,64 @@ inside the A407 completion and no longer passes the phase counter.
   `5982E3D30C8978CC2BD554D9E2141999591007A8AC64BD8E8A20C211B865BE5C`;
   DXVK DXGI
   `8A982F6E7233D45E148107EB82F07476EA6D02D144276FFF1F5257C921627612`.
+
+## 0.1.826 -- Fast-IPI transport wake retires at acceptance
+
+- Date: 2026-08-23.
+- Target: J414s, native fixed 120 Hz, diagnostics level 2, ABI v135/13112.
+  The AIC HAL package and versioned GPU package were installed live, followed
+  by a one-shot shutdown, physical reset, and cold GPU-enabled
+  `internal-storage --gpu-initdata` boot. No no-GPU boot or hot devnode restart
+  occurred. The boot selected sole-ranked AIC `oem354.inf`, version `1.0.0.7`
+  dated 2026-08-23, and GPU `oem80.inf`, version `0.1.826.0`. The GPU reached
+  `CM_PROB_NONE` at native 120 Hz.
+- Root cause: the m1n1 Fast-IPI transport is one-deep. The HAL retained its
+  transport generation until Windows controller EOI, so an older active token
+  could suppress a newer deliverable IPI. A 250 ms retry replayed only the old
+  token, leaving less than 50 ms before Windows' exact 300 ms IPI watchdog.
+  The scheduler-lock stack was the victim, not the cause.
+- Change: after publishing the exact Windows active token and a memory barrier,
+  Accept commits the m1n1 transport wake before returning the line. The exact
+  Windows token remains active until its matching EOI. Replays are idempotent;
+  a failed commit restores any popped IPI/local request and fails closed. This
+  matches Asahi's ordering, which acknowledges the physical Fast-IPI latch
+  before running its software IPI mux.
+- Verification before deployment: AppleAic strict normal and ASan/UBSan host
+  suites passed, 33/33 HAL hardware contract tests passed against the built
+  artifact, and default, diagnostics, and QEMU-doorbell ARM64 variants passed.
+  The installed HAL DLL SHA-256 matched the locally built candidate exactly.
+- Hardware result: positive for the exact former trigger. With Steam loaded,
+  the interactive hardware-cursor task executed at least 5,641 moves over
+  71.6 seconds before the harness was deliberately stopped inside the
+  two-minute limit. SSH, DWM, Explorer, Steam, and the GPU devnode remained
+  responsive. No `0x1DB`, `0x101`, or other bugcheck occurred.
+- GPU correctness result: the first measured 30-second stress interval
+  completed 334 hardware kicks, 301 presents, and 300 exact scanout
+  completions. The final record contained 2,115 completed kicks and 2,069
+  presents/exact completions. TDR attempts, GPU faults, poison, kick timeout or
+  failure, display mismatch, and outstanding fences were zero.
+- Performance observation: this version intentionally changes interrupt
+  transport, not submit memory work. The 30-second stress interval averaged
+  2.556 ms per SubmitCommand and 1.749 ms per final synchronization while
+  visiting 3,594.0 direct pages per real submit. The whole-vector WC
+  certificate remained low-yield: four hits and 1,028 hit pages against 334
+  lookups. Per-range certification remains the next memory iteration.
+- Preserved evidence: `build/gputriage/826/initial.txt`,
+  `build/gputriage/826/stress-before.txt`,
+  `build/gputriage/826/stress-after.txt`,
+  `build/gputriage/826/stress-delta.txt`,
+  `build/gputriage/826/final.txt`,
+  `build/gputriage/826/final-health.txt`, and
+  `build/gputriage/826/cursor-log.txt`.
+- Package SHA-256: AIC HAL DLL
+  `D2C84552AF43CEDA2C2021CAD99B605F9F5AF8CD5B0C1F573CD0F6AA8F87668B`;
+  AIC HAL INF
+  `FA465BB0BD10A1B58CB6548D84E65766C98A4871F6F7F70BC41AAE2C32A7A469`;
+  AIC HAL CAT
+  `8808E13261DD8B2847B45C50F63A936E8C8AEFC496EF10C9F7D9E2F170DCC051`;
+  GPU KMD
+  `0A526B661B248A4197634E059EDED08CF4992665667231AF21BA9B935CD9CF2F`;
+  GPU INF
+  `1BA0917D4CA258C01F2DA115708F64B2B3D4BCE280B74B821595CB11B7791845`;
+  GPU CAT
+  `3C8BFBB6EDB2ECBA7A18F9A32280104652D41296C15BFB6E1D5564349BC996CC`.

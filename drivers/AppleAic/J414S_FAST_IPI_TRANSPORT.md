@@ -32,12 +32,19 @@ including an explicit global request within one cluster.
 
 ## Windows/m1n1 ownership
 
-The HAL owns the Windows request and EOI boundary. It writes the Apple RR
-register for the target, and writes `IPI_SR_EL1` only when Windows EOIs the
-accepted IPI. m1n1 traps the guest RR write, publishes the target tag before
-issuing the physical Fast IPI, acknowledges the target FIQ, and turns a
-guest-tagged arrival into the native-AIC synthetic type-4 EVENT. The HAL's
-EOI write commits that transaction in m1n1.
+The HAL owns two separate lifetimes. It writes the Apple RR register for the
+target. m1n1 traps that write, publishes the target tag before issuing the
+physical Fast IPI, acknowledges the target FIQ, and turns a guest-tagged
+arrival into the native-AIC synthetic type-4 EVENT. After publishing the exact
+EVENT token in the per-CPU Windows active set, the HAL writes `IPI_SR_EL1` to
+retire the m1n1 wake before it returns the Windows line. The token remains
+active until the matching Windows controller EOI.
+
+This ordering matches the native Asahi irqchip: it acknowledges the physical
+Fast-IPI latch before processing the software IPI mux. Holding the m1n1 wake
+until Windows EOI instead serializes every later class behind the active class.
+That can block the reschedule IPI needed to let the active handler finish and
+exhaust Windows' 300 ms IPI-watchdog budget.
 
 Therefore this is hardware-backed per-CPU wake/transport, but it is not yet a
 zero-EL2 Windows interrupt path: `HCR_EL2.FMO` remains set because raw Fast-IPI
@@ -60,7 +67,7 @@ The resident m1n1 ELF places `pcpu` at image offset `0xf9300`, with stride
 `guest_ipi_send_count`, `guest_ipi_tag_take_count`,
 `guest_ipi_event_emit_count`, and `guest_ipi_commit_count`:
 
-| CPU | MPIDR | sends | FIQ tags | EVENT emits | EOI commits |
+| CPU | MPIDR | sends | FIQ tags | EVENT emits | transport commits |
 | ---: | ---: | ---: | ---: | ---: | ---: |
 | 0 | `0x00000` | 33703 | 33691 | 33679 | 33680 |
 | 1 | `0x00001` | 32934 | 32925 | 32909 | 32909 |
@@ -76,8 +83,9 @@ The resident m1n1 ELF places `pcpu` at image offset `0xf9300`, with stride
 CPU7 is not present on this ten-core topology. Every present CPU has a
 nonzero target-specific hardware-send count and corresponding target-side
 FIQ/EVENT/EOI activity. Small counter differences are expected at the sample
-boundary and represent in-flight/retried transactions, not a reason to make
-the transport edge-triggered or to discard EOI state.
+boundary and represent in-flight/retried transactions. The transport wake and
+the Windows active token remain separate state; only the latter survives to
+controller EOI.
 
 ## Decision
 
