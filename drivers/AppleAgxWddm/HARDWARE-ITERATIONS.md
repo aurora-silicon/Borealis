@@ -2581,3 +2581,53 @@ inside the A407 completion and no longer passes the phase counter.
   the driver's visible work ledgers have already drained. Capture the missing
   scheduler packet/progress identity at the reset boundary, then resume the
   submission-only cache-ownership and idle-efficiency work.
+
+## 0.1.810 -- cumulative Honeykrisp fast paths restore most submit performance
+
+- Date: 2026-08-23.
+- Target: J414s, diagnostics level 2, ABI v127/12472. The signed package was
+  deployed onto the stopped live GPU node, installed as the sole ranked
+  `oem350.inf`, then enabled for the next boot. Windows completed the one-shot
+  shutdown in one second, followed by a physical VDM reset and cold
+  `internal-storage --gpu-initdata` boot. The hardware gate stopped at the
+  first panel freeze, within two minutes of desktop entry.
+- 0.1.810 restores native D3DKMT timelines (`53dc7f7255a`) and lazy
+  driver-owned Honeykrisp image-plane mapping (`4ca9d22d13f`) on top of
+  0.1.809's exact dirty/conservative worksets. These are previously accepted
+  optimizations that the 0.1.809 Honeykrisp branch had accidentally forked
+  before. The package also includes the already-staged Triton/DXVK bundle.
+- Performance result: positive. Across 153 completed submissions, total
+  SubmitCommand CPU time was 1.697 ms/submit, final synchronization was
+  0.935 ms/submit, and direct read-cache publication was 0.764 ms/submit.
+  Final synchronization considered 210,175 16-KiB candidates, 21.46 MiB per
+  submit, including 11,707 duplicates. Against 0.1.809, this is 84.3% less
+  candidate traffic, 74.5% lower total submit cost, 82.7% lower final-sync
+  cost, and 82.1% lower read-publication cost. The restored optimizations
+  remain enabled by default.
+- Stability result: negative. The panel froze while the operator continuously
+  moved the hardware cursor after desktop entry. This does not identify a
+  cursor transaction failure: all 334 cursor-origin DCP transactions retired,
+  DCP depth was zero, all 494 A407/A408/D589 transactions matched, and there
+  were zero push, reply, token, length, overlap, or event-queue errors.
+- The same empty-ledger TDR recurred. All 153 accepted hardware submissions
+  completed; six of six preempts retired; outstanding/notifying fence census
+  was zero; no GPU fault was reported; and scheduler-DPC generations matched
+  7972/7972. Recovery again failed at stage 21 with `0xc0000483`, firmware-down
+  reached five, and the mailbox was poisoned. DWM then faulted once in
+  `udwm.dll` with `0xc00001ad` and restarted.
+- Cursor motion remains a plausible amplifier rather than the corrupting
+  operation. The shared WDDM DPC currently queues mailbox work after display
+  and cursor completions even without a mailbox reason. The failed boot
+  recorded 7,972 scheduler-DPC generations and 13,154 mailbox drains for only
+  153 GPU submissions. Reason-gate that work before another cursor-heavy gate.
+- Package SHA-256: KMD
+  `6EAEAAC3BE0208F69F22304B843B7F8B77F6D64447364A9323C0E079E5DF8A29`;
+  Honeykrisp
+  `9BA2BF0B8A002DCC0D58BE25D21715652F550898CEFD0457449E14B16894855C`;
+  Triton
+  `743AD4AFF56B349B1B24CC0CA8CF8B287A11BF86AE8D5881DFD670C73BB91244`;
+  DXVK D3D11
+  `DF446872928D43F774806621147EA4E3C25A59462FC0472AF45A1B0943692DFB`;
+  DXVK DXGI
+  `DA7206EB4A0155A6A9637934AB71DE8993D92C975E9363D52985DEF17D404D1C`.
+  Evidence is under `build/gputriage/cumulative-hk-810/`.

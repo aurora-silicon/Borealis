@@ -1,4 +1,4 @@
-# GPU handoff - AppleAgxWddm, as of 0.1.808.0 (2026-08-23)
+# GPU handoff - AppleAgxWddm, as of 0.1.810.0 (2026-08-23)
 
 Target: J414s (M2 Pro MacBook Pro), profile `internal-storage`, driver
 `AppleAgxWddm` on `ACPI\NTAS0024`. Unified GPU + display miniport, WDDM 2.1.
@@ -7,7 +7,51 @@ Everything below is measured on hardware unless it says otherwise. Tick values
 are the ARM generic timer at **24 MHz**, so 1 tick = 41.67 ns. Every number in
 this file has been converted for you.
 
-### Current operator state: one-second DCPEP allowance ruled out latency
+### Current operator state: submit regression repaired; empty-ledger TDR remains
+
+0.1.810.0 is the sole ranked `oem350.inf`. It restores the two previously
+hardware-proven Honeykrisp optimizations that were accidentally absent from
+the 0.1.809 branch: native D3DKMT timelines and lazy driver-owned image-plane
+mapping. They are cumulative with 0.1.809's exact dirty/conservative worksets.
+The package also carries the already-staged Triton/DXVK bundle; KMD behavior is
+otherwise unchanged apart from the mandatory version bump.
+
+The regression repair is a large measured win. Before the logon TDR, 153
+submits averaged 1.697 ms total, 0.935 ms final synchronization, and 0.764 ms
+direct read-cache publication. Final synchronization considered 210,175
+16-KiB candidates, or 21.46 MiB per submit, with 11,707 duplicates. Relative
+to 0.1.809, candidate traffic fell 84.3%, total SubmitCommand CPU time 74.5%,
+final synchronization 82.7%, and read-cache publication 82.1%. Keep native
+timelines, lazy image mapping, and exact worksets enabled by default.
+
+Stability remains negative. The operator moved the new hardware cursor from
+desktop entry until the panel froze. All 334 cursor DCP transactions completed
+exactly: DCP transaction depth returned to zero, A407/A408/D589 counts matched,
+and there were no reply, token, overlap, length, or event-queue errors. The
+cursor protocol is therefore not the direct failure. The same empty-ledger TDR
+recurred: all 153 hardware submissions completed, all six preempts retired,
+the fence census was empty, no GPU fault was reported, and scheduler-DPC
+generations matched. Recovery again stopped at stage 21 with
+`STATUS_DEVICE_HARDWARE_ERROR`, poisoned the firmware, and DWM faulted in
+`udwm.dll` with `0xc00001ad`.
+
+The strongest next stability/performance lead is DPC amplification. Every
+required vblank, display-terminal, and cursor completion enters the shared
+WDDM DPC, which unconditionally queues mailbox work and can drain the GPU
+completion ring even when the DPC had no mailbox reason. In this failed boot,
+153 submits produced 7,972 scheduler-DPC generations and 13,154 mailbox
+drains; cursor motion can amplify the unrelated work without corrupting DCP.
+Reason-gate mailbox/completion servicing while preserving the cursor path,
+then hardware-gate it. After stability, continue with cache-class-qualified WC
+publication; 0.935 ms final sync and 21.46 MiB per submit are still too high.
+
+The KMD SHA-256 is
+`6EAEAAC3BE0208F69F22304B843B7F8B77F6D64447364A9323C0E079E5DF8A29`;
+the packaged Honeykrisp SHA-256 is
+`9BA2BF0B8A002DCC0D58BE25D21715652F550898CEFD0457449E14B16894855C`.
+Evidence is under `build/gputriage/cumulative-hk-810/`.
+
+### 0.1.808: one-second DCPEP allowance ruled out latency
 
 0.1.808.0 is installed as the sole ranked `oem350.inf`. It retains 0.1.807's
 Asahi endpoint order and dirty-epoch containment and changes only the DCPEP
