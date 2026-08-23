@@ -3302,3 +3302,72 @@ inside the A407 completion and no longer passes the phase counter.
   `3DCCC1369A35EEB2FC2222C5E8AEFCFC45ED572653703C416A895DDE1866EB24`;
   DXVK DXGI
   `952023D7B2B9D97ED57913A3343417ED44B90A7B44397099EE06E06556796658`.
+
+## 0.1.822 -- DeviceLock-epoch VA resolution cache
+
+- Date: 2026-08-23.
+- Target: J414s, native fixed 120 Hz, diagnostics level 2, ABI v134/13016.
+  The signed package was installed live with 0.1.821 disabled, followed by a
+  one-shot shutdown, physical reset, and cold GPU-enabled
+  `internal-storage --gpu-initdata` boot. No no-GPU boot or hot devnode restart
+  occurred. The boot selected sole-ranked `oem353.inf`, version `0.1.822.0`.
+- Change: replace the saturated physical shadow-owner cache with an 8,192-slot
+  GPU-VA translation cache. Double hashing is bounded at 16 probes and a 70%
+  insertion cap; exhaustion takes the exact path. The key includes UAT state
+  identity, mapping generation, TTBAT, VM slot, and aligned 16-KiB VA. Entries
+  retain only raw OK/unmapped walk results and lazily proven direct cache class.
+  Allocation lifetime stays in the authoritative shadow registry. One shared
+  upper UAT cache and VA cache feed retention, declared, plan, compute, and
+  render consumers during one uninterrupted `DeviceLock` hold. Every lock drop
+  ends the epoch and every consumer reapplies its own permissions.
+- Verification before deployment: the full normal and ASan/UBSan host suites
+  passed, including 457 contract and 11,501 cache behavior checks. Independent
+  review found no release blocker. Strict ARM64 compile, packed-store, queue,
+  TDR and linked-stack gates, package completeness, catalog coverage,
+  signatures, and shipped-artifact verification passed.
+- Correctness and stability result: positive for the bounded 89-second Steam
+  plus 6,000-move gate. All 2,134 real kicks completed. The display produced
+  2,099 presents and 2,099 exact scanout completions. Local WC publication
+  advanced 4,272 times and broadcast remained zero. Submit failures, TDR
+  attempts, GPU faults, poison, stale/conflicting bindings, kick failures,
+  DCP overlap/token/drop errors, display resets, and outstanding/notifying
+  fences were zero. DWM, Explorer, Steam, SSH, and the devnode were responsive
+  after the capture.
+- Cache result: correct but low-yield. Epoch starts and ends both advanced
+  4,232; maximum probe length was 16 and occupancy stopped at the 5,734-entry
+  cap. Translation hits were 821,993 against 11,660,238 misses (6.59%). Direct
+  class hits were 69,206 across 8,468,854 requests (0.82%). All equations held:
+  exact walks equaled misses plus bypasses and exact classifications equaled
+  class misses plus bypasses. There were no stale epochs. The rejected old
+  physical-owner counters no longer advanced.
+- Performance result: positive but modest. Across 2,138 SubmitCommand calls,
+  total CPU averaged 3.106 ms versus 3.122 ms in 0.1.821. Final sync averaged
+  2.429 ms versus 2.327 ms, but this bracket visited 2,287.2 direct candidates
+  per submit, 15.5% more than 0.1.821; normalized final cost fell from 1.175 to
+  1.062 us/candidate. Present rate rose from 16.9 to 23.5/s, though the brackets
+  are not frame-exact. Backing retention fell from 0.508 to 0.427 ms, plan
+  validation from 0.435 to 0.406 ms, direct publication from 0.169 to 0.128 ms,
+  and materialization from 0.136 to 0.099 ms. Declared synchronization was
+  1.879 ms, including 1.122 ms cleaning 2,267 WB pages per submit.
+- Root cause of the small win: a miss currently probes once during lookup and
+  repeats the same chain during publication. The bracket paid 17,183,818
+  lookup probes and 16,015,795 publication probes. The next iteration must
+  return a stamped empty-slot token from lookup so exact-walk publication is
+  O(1); retain 0.1.822 and build on it rather than restoring the useless owner
+  cache.
+- Preserved evidence: `build/gputriage/822-before.txt`,
+  `build/gputriage/822-after.txt`, and `build/gputriage/822-delta.txt`.
+- Package SHA-256: KMD
+  `533DF5A2F135E912AEAF7BD662DAD14AC95B742EFFC9EA2F894936F2CC891482`;
+  INF
+  `5F004D1E804EC61D4C6AA15322A7FBEB96D3B5DEA9EE23CA51713DBA5FF0E411`;
+  CAT
+  `0342E28B5EE6DD74BC123824E111DE1CE70997B5A7B728E0CFB6A6EAB2CDFF03`;
+  Honeykrisp
+  `9F77CC36DCCEFD214890D57759BF5FE3F1C089CF7AC583E699A1BBABC6605B21`;
+  Triton
+  `43DF1F462AAC70B557D4067D5069A1991DFCF25512378046E3E85B3302AE8C9F`;
+  DXVK D3D11
+  `81FAD4B82D13E2D93DE722C988F86ED1047E8A029A0DA008D4D3C094CD2B75F6`;
+  DXVK DXGI
+  `97B017A5F3AACFB6EBE235677663A7F2BF0D0A38C24F06F9BF82120D5E289EE0`.

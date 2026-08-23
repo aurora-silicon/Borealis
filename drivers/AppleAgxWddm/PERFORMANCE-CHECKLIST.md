@@ -15,6 +15,17 @@ It visited 1,980.5 and cleaned 1,952.5 unique 16-KiB pages per submit, or
 30.5 MiB. Plan validation cost 0.435 ms, backing retention 0.508 ms,
 materialization 0.136 ms, and publication 0.119 ms.
 
+0.1.822 retained the same correctness contract while replacing the rejected
+physical-owner cache with a bounded `DeviceLock`-epoch VA/leaf/class cache. Its
+89-second Steam plus cursor bracket completed 2,134 real submits and 2,099
+exact presents. Total CPU was 3.106 ms/SubmitCommand. Final sync was 2.429 ms,
+but this bracket visited 2,287 direct candidates per submit, 15.5% more than
+0.1.821; normalized final cost improved from 1.175 to 1.062 us/candidate.
+Retention was 0.427 ms, plan validation 0.406 ms, direct publication 0.128 ms,
+materialization 0.099 ms, and WB cleaning 1.122 ms. Translation and class hit
+rates were only 6.59% and 0.82%, and cache misses redundantly repeated their
+probe chain during publication. Remove that duplicate miss-side probe next.
+
 WC-first and command-staging publication are now both proven. The bracket
 recorded 3,053 local WC publications and zero broadcasts. Against the similar
 0.1.819 capture, total submit CPU time fell 20.3%, final sync 29.9%, declared
@@ -75,6 +86,8 @@ completion drain passes, 4,618 of them empty, for only 1,571 real submissions.
   retain WB for explicit `HOST_CACHED` and shared/external executable memory.
 - [x] Apply the v5 producer-release proof to the early WC command-buffer
   gather without changing its accounting or weakening legacy fallbacks.
+- [x] Replace the saturated physical-owner hash with a bounded GPU-VA/leaf and
+  direct-class cache scoped to one uninterrupted `DeviceLock` epoch.
 - [x] Use native IOMFB and the firmware VRR timing contract for fixed 120 Hz.
 
 ## Active hardware iteration
@@ -86,9 +99,12 @@ completion drain passes, 4,618 of them empty, for only 1,571 real submissions.
 - [ ] Replace the repeated declared direct-page census and whole-page clean
   with allocation dirty epochs and exact dirty ranges. Unchanged WB pages must
   not be visited or cleaned again; unknown foreign writers stay conservative.
-- [ ] Remove the low-hit shadow-owner hash from the submit hot path. Its 0.1.817
+- [x] Remove the low-hit shadow-owner hash from the submit hot path. Its 0.1.817
   hardware census recorded 6,935 hits against 2,480,837 misses and cannot repay
   hashing every lookup.
+- [ ] Return the empty VA-cache slot from a miss lookup and publish the exact
+  walk through that stamped token in O(1). Preserve the 16-probe ceiling,
+  70% load cap, exact slow path, and all v134 counter equations.
 - [ ] Root-cause the independent processor-8 `0x101` clock watchdog preserved
   in `build/gputriage/irqstall-20260823-083135/`. The 0.1.819 KMD broadcast
   counter was zero, so do not restore per-submit IPIs.
@@ -101,9 +117,10 @@ completion drain passes, 4,618 of them empty, for only 1,571 real submissions.
 - [ ] Make the complete v5 clean set carry reusable dirty epochs/ranges, then
   validate epochs instead of re-walking roughly 3,500 direct pages every
   submit. Preserve exact conservative handling for imported/shared memory.
-- [ ] Share one mapping-generation-qualified ownership/UAT resolution table
+- [x] Share one mapping-generation-qualified ownership/UAT resolution table
   among declared, plan, executable, read-retention, and write-retention
-  consumers. Preserve each consumer's failure policy and active reference.
+  consumers. 0.1.822 preserves each consumer's policy, but low hit rates and
+  duplicate miss-side publication probing leave more work to remove.
 - [ ] Convert KMD's second v5 attachment/executable walk to validation-only
   when Honeykrisp supplies a complete, generation-qualified plan. The current
   plan pass is 0.338 ms per submit.

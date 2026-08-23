@@ -1,4 +1,4 @@
-# GPU handoff - AppleAgxWddm, as of 0.1.821.0 (2026-08-23)
+# GPU handoff - AppleAgxWddm, as of 0.1.822.0 (2026-08-23)
 
 Target: J414s (M2 Pro MacBook Pro), profile `internal-storage`, driver
 `AppleAgxWddm` on `ACPI\NTAS0024`. Unified GPU + display miniport, WDDM 2.1.
@@ -7,37 +7,46 @@ Everything below is measured on hardware unless it says otherwise. Tick values
 are the ARM generic timer at **24 MHz**, so 1 tick = 41.67 ns. Every number in
 this file has been converted for you.
 
-### Current operator state: WC-first is stable; repeated resolution dominates
+### Current operator state: 0.1.822 is stable; miss publication is redundant
 
-0.1.821.0 is the sole ranked `oem352.inf`. It preserves 0.1.820's WC-first
-allocation policy and extends the validated v5 producer-release proof to the
-early command-buffer gather. The 85-second Steam plus 6,000-move hardware
-bracket recorded 1,523 real submissions, 3,053 local WC publications, and zero
-broadcasts. All 1,523 kicks completed; 1,433 presents matched 1,433 exact
-scanout completions. DWM, Explorer, Steam, and the devnode remained responsive.
+0.1.822.0 is the sole ranked `oem353.inf`. It replaces the saturated physical
+shadow-owner cache with an 8,192-entry, 16-probe GPU-VA cache whose lifetime is
+one uninterrupted `DeviceLock` hold. Entries are qualified by the exact UAT
+identity, mapping generation, TTBAT, VM slot, and 16-KiB VA. They retain the raw
+leaf and optionally a proven direct WB/WC class; every consumer still applies
+its own permissions and unmapped-page policy. A lock drop ends the epoch.
 
-The loaded bracket averaged 3.122 ms per SubmitCommand and 2.327 ms per final
-synchronization. Declared synchronization was 1.696 ms, including 1.202 ms of
-WB cleaning; it cleaned 1,952.5 16-KiB pages or 30.5 MiB per submit. Against
-the similar 0.1.819 Steam/cursor capture, total CPU time fell 20.3%, final sync
-29.9%, declared sync 39.7%, and cleaned pages 44.3%. The workload is not a
-frame-exact A/B, but the cache-class and publication counters prove the change.
-
-The next largest safe target is repeated translation and classification. This
-capture performed 6,328,319 direct-binding lookups and 4,176,698 submit UAT
-cache hits across 1,523 submits while declared, plan, executable, and retention
-consumers revisited the same GPU VAs. Build one `DeviceLock`-scoped cache keyed
-by VM identity, page-table generation, TTBAT, and 16-KiB GPU VA; cache the live
-leaf and lazily validated direct cache class. Drop it at every lock release.
-
+The 89-second Steam plus 6,000-move hardware bracket completed 2,134 real
+submissions, 2,099 presents, and 2,099 exact scanout completions. All kicks
+completed. Local WC publication advanced 4,272 times and broadcast publication
+remained zero. DWM, Explorer, Steam, SSH, and the devnode remained responsive.
 There were zero submit failures, TDR attempts, GPU faults, poison sites,
-stale/conflicting direct bindings, kick failures, DCP overlaps, token errors,
-or Windows display-reset events. Evidence is `build/gputriage/821-before.txt`,
-`build/gputriage/821-after.txt`, and `build/gputriage/821-delta.txt`.
+stale/conflicting bindings, kick failures, DCP overlaps, token errors, or
+display-reset events.
+
+The performance result is positive but smaller than required. Total submit CPU
+fell from the 0.1.821 reference's 3.122 to 3.106 ms. This bracket did 15.5% more
+direct-page work per submit, so final sync rose from 2.327 to 2.429 ms; normalized
+final cost fell from 1.175 to 1.062 us per candidate. The measured present rate
+rose from 16.9 to 23.5/s, although the brackets are not frame-exact. Backing
+retention fell from 0.508 to 0.427 ms, plan validation from 0.435 to 0.406 ms,
+direct publication from 0.169 to 0.128 ms, and materialization from 0.136 to
+0.099 ms. Declared synchronization was 1.879 ms and WB cleaning 1.122 ms across
+2,267 WB pages per submit.
+
+The cache itself hit only 6.59% of translation requests and 0.82% of class
+requests. Each miss currently probes once for lookup and then walks the same
+chain again to publish, totaling 17.18 million lookup probes plus 16.02 million
+publication probes in this bracket. The immediate next fix is to return the
+empty slot as a stamped insertion token so a successful exact walk publishes in
+O(1). Keep bounded fallback, the 70% load cap, and the exact lock lifetime.
+
+Evidence is `build/gputriage/822-before.txt`,
+`build/gputriage/822-after.txt`, and `build/gputriage/822-delta.txt`.
 The packaged KMD SHA-256 is
-`662085B23ECB519599DB0BD43929B24F152D906536688141779FAD3FE3FC154C`;
+`533DF5A2F135E912AEAF7BD662DAD14AC95B742EFFC9EA2F894936F2CC891482`;
 the packaged Honeykrisp SHA-256 is
-`4077DC016F220B4739040BD1C930AC2E199284412D00AA9B38AB342BA97D99BD`.
+`9F77CC36DCCEFD214890D57759BF5FE3F1C089CF7AC583E699A1BBABC6605B21`.
 
 ### 0.1.820: WC-first works, but command staging restored one IPI
 
