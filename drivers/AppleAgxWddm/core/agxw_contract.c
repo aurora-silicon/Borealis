@@ -14,6 +14,8 @@
 
 #include "agxw_contract.h"
 
+#include <string.h>
+
 int agxw_perf_elapsed(uint64_t start, uint64_t end, uint64_t *out_ticks)
 {
     if (out_ticks == NULL || end < start)
@@ -688,6 +690,106 @@ agxw_submit_derived_page_action(
     if (direct_probe == AGXW_SUBMIT_DIRECT_PROBE_MISSING)
         return AGXW_SUBMIT_INPUT_PAGE_SHADOW_FALLBACK;
     return AGXW_SUBMIT_INPUT_PAGE_REJECT;
+}
+
+int agxw_submit_clean_set_proof_arm(
+    struct agxw_submit_clean_set_proof *proof,
+    const struct agxw_submit_private *submit,
+    uintptr_t vm_identity, uint64_t mapping_generation,
+    uint64_t ttbat_physical, uint32_t vm_id, int all_pages_mapped)
+{
+    uint32_t range_count;
+
+    if (proof == NULL)
+        return -1;
+    memset(proof, 0, sizeof(*proof));
+    if (!all_pages_mapped ||
+        !agxw_submit_private_host_writes_released(submit) ||
+        vm_identity == 0u || mapping_generation == 0u ||
+        ttbat_physical == 0u || vm_id == 0u)
+        return -1;
+    range_count = agxw_submit_private_clean_range_count(submit);
+    if (range_count > AGXW_MAX_READ_RANGES_PER_SUBMIT ||
+        (range_count != 0u &&
+         agxw_submit_private_clean_ranges(submit) == NULL))
+        return -1;
+    proof->submit = submit;
+    proof->vm_identity = vm_identity;
+    proof->mapping_generation = mapping_generation;
+    proof->ttbat_physical = ttbat_physical;
+    proof->vm_id = vm_id;
+    proof->armed = 1u;
+    return 0;
+}
+
+int agxw_submit_clean_set_proof_covers(
+    const struct agxw_submit_clean_set_proof *proof,
+    const struct agxw_submit_private *submit,
+    uintptr_t vm_identity, uint64_t mapping_generation,
+    uint64_t ttbat_physical, uint32_t vm_id,
+    uint64_t gpu_va, uint64_t length)
+{
+    const struct agxw_submit_read_range *ranges;
+    uint64_t covered_end;
+    uint64_t end;
+    uint32_t count;
+    uint32_t low;
+    uint32_t high;
+
+    if (proof == NULL || proof->armed != 1u || proof->submit != submit ||
+        proof->vm_identity != vm_identity ||
+        proof->mapping_generation != mapping_generation ||
+        proof->ttbat_physical != ttbat_physical || proof->vm_id != vm_id ||
+        !agxw_submit_private_host_writes_released(submit) || length == 0u ||
+        gpu_va > UINT64_MAX - length)
+        return 0;
+    end = gpu_va + length;
+    /* Plan-derived descriptor and executable ranges need not be 16-KiB
+     * aligned. Match the KMD page walk's window check without imposing bind
+     * granularity on these byte ranges. */
+    if (gpu_va < AGXW_VM_USER_START || end > AGXW_VM_USER_END ||
+        (gpu_va < AGXW_VM_KERNEL_CARVEOUT_BASE +
+                      AGXW_VM_KERNEL_CARVEOUT_SIZE &&
+         AGXW_VM_KERNEL_CARVEOUT_BASE < end))
+        return 0;
+    count = agxw_submit_private_clean_range_count(submit);
+    ranges = agxw_submit_private_clean_ranges(submit);
+    if (count == 0u || count > AGXW_MAX_READ_RANGES_PER_SUBMIT ||
+        ranges == NULL)
+        return 0;
+
+    /* Validation made this vector sorted and non-overlapping. Find the final
+     * range whose base does not exceed gpu_va. Contiguous ranges may jointly
+     * cover one derived input, so extend the proof until the first gap. */
+    low = 0u;
+    high = count;
+    while (low < high) {
+        uint32_t middle = low + (high - low) / 2u;
+
+        if (ranges[middle].gpu_va <= gpu_va)
+            low = middle + 1u;
+        else
+            high = middle;
+    }
+    if (low == 0u)
+        return 0;
+    low--;
+    if (ranges[low].length == 0u ||
+        ranges[low].gpu_va > UINT64_MAX - ranges[low].length)
+        return 0;
+    covered_end = ranges[low].gpu_va + ranges[low].length;
+    if (gpu_va < ranges[low].gpu_va || gpu_va >= covered_end)
+        return 0;
+    while (covered_end < end && ++low < count) {
+        uint64_t next_end;
+
+        if (ranges[low].gpu_va != covered_end || ranges[low].length == 0u ||
+            ranges[low].gpu_va > UINT64_MAX - ranges[low].length)
+            return 0;
+        next_end = ranges[low].gpu_va + ranges[low].length;
+        covered_end = next_end;
+    }
+    return end <= covered_end;
 }
 
 int agxw_escape_validate(const struct agxw_escape_header *escape,

@@ -1547,6 +1547,95 @@ static void test_escape(void)
           "GET_TIME with a GET_PARAMS-sized payload rejected");
 }
 
+static void test_clean_set_proof(void)
+{
+    struct {
+        struct agxw_submit_private_v5 header;
+        struct agxw_submit_read_range read_ranges[2];
+        struct agxw_submit_read_range clean_ranges[3];
+    } packet, other;
+    struct agxw_submit_clean_set_proof proof;
+    const uintptr_t vm = (uintptr_t)UINT64_C(0x12345000);
+    const uint64_t generation = UINT64_C(0x55);
+    const uint64_t ttbat = UINT64_C(0x90000000);
+
+    memset(&packet, 0, sizeof(packet));
+    packet.header.base.version = AGXW_SUBMIT_PRIVATE_VERSION_V5;
+    packet.header.base.struct_size = (uint32_t)sizeof(packet.header);
+    packet.header.base.flags = AGXW_SUBMIT_READ_SET_COMPLETE |
+                               AGXW_SUBMIT_CLEAN_SET_COMPLETE |
+                               AGXW_SUBMIT_HOST_WRITES_RELEASED;
+    packet.header.read_range_count = 2u;
+    packet.header.clean_range_count = 3u;
+    packet.read_ranges[0].gpu_va = UINT64_C(0x1500000000);
+    packet.read_ranges[0].length = UINT64_C(0x10000);
+    packet.read_ranges[1].gpu_va = UINT64_C(0x1500020000);
+    packet.read_ranges[1].length = UINT64_C(0x20000);
+    packet.clean_ranges[0].gpu_va = UINT64_C(0x1500004000);
+    packet.clean_ranges[0].length = UINT64_C(0x4000);
+    packet.clean_ranges[1].gpu_va = UINT64_C(0x1500008000);
+    packet.clean_ranges[1].length = UINT64_C(0x4000);
+    packet.clean_ranges[2].gpu_va = UINT64_C(0x1500028000);
+    packet.clean_ranges[2].length = UINT64_C(0x4000);
+    check(agxw_submit_private_validate(
+              &packet.header.base, (uint32_t)sizeof(packet)) == 0,
+          "clean-set proof fixture is valid strict v5 metadata");
+    check(agxw_submit_clean_set_proof_arm(
+              &proof, &packet.header.base, vm, generation, ttbat, 3u, 1) == 0 &&
+              proof.armed == 1u,
+          "a synchronized strict v5 vector arms its VM-epoch proof");
+    check(agxw_submit_clean_set_proof_covers(
+              &proof, &packet.header.base, vm, generation, ttbat, 3u,
+              UINT64_C(0x1500004000), UINT64_C(0x4000)) == 1,
+          "proof covers an exact clean range");
+    check(agxw_submit_clean_set_proof_covers(
+              &proof, &packet.header.base, vm, generation, ttbat, 3u,
+              UINT64_C(0x1500005000), UINT64_C(0x6000)) == 1,
+          "proof joins contiguous clean ranges without a page walk");
+    check(agxw_submit_clean_set_proof_covers(
+              &proof, &packet.header.base, vm, generation, ttbat, 3u,
+              UINT64_C(0x1500000000), UINT64_C(0x4000)) == 0,
+          "read-only bytes outside the clean vector take exact fallback");
+    check(agxw_submit_clean_set_proof_covers(
+              &proof, &packet.header.base, vm, generation, ttbat, 3u,
+              UINT64_C(0x1500008000), UINT64_C(0x20000)) == 0,
+          "a range crossing a clean-set gap takes exact fallback");
+    check(agxw_submit_clean_set_proof_covers(
+              &proof, &packet.header.base, vm, generation + 1u, ttbat, 3u,
+              UINT64_C(0x1500004000), UINT64_C(0x1000)) == 0 &&
+          agxw_submit_clean_set_proof_covers(
+              &proof, &packet.header.base, vm + 1u, generation, ttbat, 3u,
+              UINT64_C(0x1500004000), UINT64_C(0x1000)) == 0 &&
+          agxw_submit_clean_set_proof_covers(
+              &proof, &packet.header.base, vm, generation, ttbat + 0x4000u, 3u,
+              UINT64_C(0x1500004000), UINT64_C(0x1000)) == 0 &&
+          agxw_submit_clean_set_proof_covers(
+              &proof, &packet.header.base, vm, generation, ttbat, 4u,
+              UINT64_C(0x1500004000), UINT64_C(0x1000)) == 0,
+          "every VM-epoch key mismatch takes exact fallback");
+    memcpy(&other, &packet, sizeof(other));
+    check(agxw_submit_clean_set_proof_covers(
+              &proof, &other.header.base, vm, generation, ttbat, 3u,
+              UINT64_C(0x1500004000), UINT64_C(0x1000)) == 0,
+          "proof cannot validate a different submit packet");
+
+    packet.header.base.flags &= ~AGXW_SUBMIT_HOST_WRITES_RELEASED;
+    check(agxw_submit_clean_set_proof_covers(
+              &proof, &packet.header.base, vm, generation, ttbat, 3u,
+              UINT64_C(0x1500004000), UINT64_C(0x1000)) == 0,
+          "revoked producer release takes exact fallback");
+    check(agxw_submit_clean_set_proof_arm(
+              &proof, &packet.header.base, vm, generation, ttbat, 3u, 1) == -1 &&
+              proof.armed == 0u,
+          "a missing producer release clears an earlier proof");
+
+    packet.header.base.flags |= AGXW_SUBMIT_HOST_WRITES_RELEASED;
+    check(agxw_submit_clean_set_proof_arm(
+              &proof, &packet.header.base, vm, generation, ttbat, 3u, 0) == -1 &&
+              proof.armed == 0u,
+          "one unmapped clean page prevents proof arming");
+}
+
 static void test_page_conversion(void)
 {
     uint64_t index = 0;
@@ -1768,6 +1857,7 @@ int main(void)
     test_umd_registration();
     test_context_private();
     test_submit_private();
+    test_clean_set_proof();
     test_escape();
     test_page_conversion();
     test_perf_attribution();

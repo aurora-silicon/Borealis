@@ -3738,3 +3738,37 @@ inside the A407 completion and no longer passes the phase counter.
   `50562A77EAFDF8F2A4C8E4708A65912555B10ABB01648813C8C8B769D7FA2A3C`;
   CAT
   `3D620B13C252D82623D037E394596FC99E61B0341CF0929C37BC53C1B7EA3519`.
+
+## 0.1.829 -- complete v5 clean set removes the redundant derived-page walk
+
+- Date: 2026-08-23.
+- Change: after the complete v5 clean vector succeeds with no unmapped page,
+  arm a stack-only proof keyed by the exact submit packet, VM identity, mapping
+  generation, TTBR physical address, and VM ID. Plan attachments and executable
+  ranges wholly covered by that vector use bounded containment validation
+  instead of repeating UAT permission, direct-binding, shadow-copy, and
+  publication work. Any stale epoch, incomplete producer release, unmapped
+  page, range gap, legacy packet, malformed range, or identity mismatch takes
+  the unchanged exact page path.
+- Verification before deployment: normal and ASan/UBSan host suites, strict
+  ARM64 `/W4 /WX`, packed-store, queue/TDR, and linked-stack gates passed. The
+  maximum linked stack chain remained `0x1c80`. The signed package was installed
+  live as the sole `0.1.829.0` GPU package with ConfigFlags zero, followed by a
+  one-shot shutdown and cold GPU-enabled boot.
+- Hardware result: blocked before a valid GPU performance bracket. The exact
+  c245 HAL loaded, but Windows stalled during driver loading in a cache-sweep
+  IPI rendezvous before SSH or the desktop became reachable. Held-state proof
+  identified duplicate same-class Windows IPI admission above an otherwise
+  fully committed physical Fast-IPI transport. This is a platform interrupt
+  failure; no GPU fault, TDR, or correctness failure was observed, but no
+  0.1.829 submit timing is claimed. Keep the fail-closed optimization and rerun
+  the same package after the isolated HAL admission fix.
+- Expected performance effect: the 0.1.828 profile spent 0.626 ms/submit in the
+  repeated plan walk. Covered v5 derived ranges should remove most of that
+  work, but this remains an estimate until the blocked hardware gate is rerun.
+- Package SHA-256: KMD
+  `9881716BAD6F83047DAC894AAD110011E3B3323939E002E871E27FB449AF02D6`;
+  INF
+  `4FC1FEAAF4B26A714B9C58D2C8C617DB661798619D4D768F3DFEDBC16BEB1F60`;
+  CAT
+  `04666AFF808607836C43EA482A234C986B1993ECEAE2B84F200119291D4B5C09`.

@@ -3703,6 +3703,19 @@ enum agxw_submit_input_page_action {
     AGXW_SUBMIT_INPUT_PAGE_REJECT = 3,
 };
 
+/* Stack-only proof that the KMD synchronized a complete v5 clean vector in
+ * one locked VM mutation epoch. This is not wire ABI. Derived ranges covered
+ * by the vector have already passed the exact UAT permission, direct-binding
+ * and shadow-copy checks, so they do not need a second page walk. */
+struct agxw_submit_clean_set_proof {
+    const struct agxw_submit_private *submit;
+    uintptr_t vm_identity;
+    uint64_t mapping_generation;
+    uint64_t ttbat_physical;
+    uint32_t vm_id;
+    uint32_t armed;
+};
+
 enum agxw_submit_input_sync_mode
 agxw_submit_private_derived_sync_mode(
     const struct agxw_submit_private *submit);
@@ -3714,6 +3727,19 @@ enum agxw_submit_input_page_action
 agxw_submit_derived_page_action(
     enum agxw_submit_input_sync_mode sync_mode,
     enum agxw_submit_direct_probe_result direct_probe);
+
+int agxw_submit_clean_set_proof_arm(
+    struct agxw_submit_clean_set_proof *proof,
+    const struct agxw_submit_private *submit,
+    uintptr_t vm_identity, uint64_t mapping_generation,
+    uint64_t ttbat_physical, uint32_t vm_id, int all_pages_mapped);
+
+int agxw_submit_clean_set_proof_covers(
+    const struct agxw_submit_clean_set_proof *proof,
+    const struct agxw_submit_private *submit,
+    uintptr_t vm_identity, uint64_t mapping_generation,
+    uint64_t ttbat_physical, uint32_t vm_id,
+    uint64_t gpu_va, uint64_t length);
 
 static inline const struct agxw_submit_read_range *
 agxw_submit_private_read_ranges(const struct agxw_submit_private *submit)
