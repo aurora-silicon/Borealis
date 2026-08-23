@@ -53,6 +53,18 @@ struct agxw_allocation_plan {
     uint8_t adopt_content;
 };
 
+/* Resolve an allocation wholly contained in one backing block to the exact
+ * native pages that cover it. Both DVAs and the block size must be native-page
+ * aligned, so the returned span cannot include a preceding allocation. */
+int agxw_native_page_span(
+    uint64_t block_dva,
+    uint64_t block_size,
+    uint64_t allocation_dva,
+    uint64_t allocation_size,
+    uint64_t page_size,
+    uint64_t *first_page,
+    uint64_t *page_count);
+
 /*
  * Validate one complete CreateAllocation request and produce the WDDM-neutral
  * output policy for its single allocation.

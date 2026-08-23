@@ -2365,6 +2365,22 @@ paging_diagnostics:
                    diagnostics.materialize_global_clear_bytes,
                    diagnostics.materialize_vm_clear_bytes);
         }
+        if (diagnostics.version >= 124u) {
+            printf("VM_PUBLICATION shared=%" PRIu64 "/%" PRIu64
+                   "/%" PRIu64
+                   " private=%" PRIu64 "/%" PRIu64 "/%" PRIu64
+                   "/%" PRIu64 "/%" PRIu64 "/%" PRIu64
+                   " (calls/bytes/pages; calls/ticks/bytes/pages/runs/fallback)\n",
+                   diagnostics.vm_shared_publish_calls,
+                   diagnostics.vm_shared_publish_bytes,
+                   diagnostics.vm_shared_publish_pages,
+                   diagnostics.vm_private_clean_calls,
+                   diagnostics.vm_private_clean_ticks,
+                   diagnostics.vm_private_clean_bytes,
+                   diagnostics.vm_private_clean_pages,
+                   diagnostics.vm_private_clean_runs,
+                   diagnostics.vm_private_clean_fallback_pages);
+        }
         printf("CREATE_ALLOC_ENTRY_REASON 0x%02" PRIx32
                " (1=null_args 2=stopping 4=not_started 8=no_hardware"
                " 16=no_firmware 32=no_uat 64=no_pool 128=bad_flags)\n",

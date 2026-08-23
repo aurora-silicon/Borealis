@@ -3230,6 +3230,33 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
         AGXW_COPY_ATTRIBUTION_U64(
             materialize_vm_clear_bytes,
             MaterializeVmClearBytes);
+        AGXW_COPY_ATTRIBUTION_U64(
+            vm_shared_publish_calls,
+            VmSharedPublishCalls);
+        AGXW_COPY_ATTRIBUTION_U64(
+            vm_shared_publish_bytes,
+            VmSharedPublishBytes);
+        AGXW_COPY_ATTRIBUTION_U64(
+            vm_shared_publish_pages,
+            VmSharedPublishPages);
+        AGXW_COPY_ATTRIBUTION_U64(
+            vm_private_clean_calls,
+            VmPrivateCleanCalls);
+        AGXW_COPY_ATTRIBUTION_U64(
+            vm_private_clean_ticks,
+            VmPrivateCleanTicks);
+        AGXW_COPY_ATTRIBUTION_U64(
+            vm_private_clean_bytes,
+            VmPrivateCleanBytes);
+        AGXW_COPY_ATTRIBUTION_U64(
+            vm_private_clean_pages,
+            VmPrivateCleanPages);
+        AGXW_COPY_ATTRIBUTION_U64(
+            vm_private_clean_runs,
+            VmPrivateCleanRuns);
+        AGXW_COPY_ATTRIBUTION_U64(
+            vm_private_clean_fallback_pages,
+            VmPrivateCleanFallbackPages);
 #undef AGXW_COPY_ATTRIBUTION_U64
         /* v52: exact AGBP bitmap census and last CreateAllocation failure. */
         AgxwFillMemoryDiagnostics(Adapter, diagnosticsOutput);

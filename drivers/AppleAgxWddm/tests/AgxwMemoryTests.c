@@ -18,6 +18,37 @@ static void check(int condition, const char *what)
     }
 }
 
+static void test_native_page_span(void)
+{
+    uint64_t first = UINT64_MAX;
+    uint64_t count = UINT64_MAX;
+
+    check(agxw_native_page_span(
+              UINT64_C(0x100000000), UINT64_C(0x80000),
+              UINT64_C(0x100008000), UINT64_C(0x10080),
+              AGXW_PAGE_SIZE, &first, &count) == AGXW_MEMORY_OK &&
+              first == 2u && count == 5u,
+          "native span rounds only the selected allocation tail");
+    check(agxw_native_page_span(
+              UINT64_C(0x100000000), UINT64_C(0x80000),
+              UINT64_C(0x100078000), UINT64_C(0x8000),
+              AGXW_PAGE_SIZE, &first, &count) == AGXW_MEMORY_OK &&
+              first == 30u && count == 2u,
+          "native span reaches the exact block end");
+    check(agxw_native_page_span(
+              UINT64_C(0x100000000), UINT64_C(0x80000),
+              UINT64_C(0x100007fff), UINT64_C(0x4000),
+              AGXW_PAGE_SIZE, &first, &count) == AGXW_MEMORY_INVALID &&
+              first == 0u && count == 0u,
+          "native span rejects an allocation sharing its leading page");
+    check(agxw_native_page_span(
+              UINT64_C(0x100000000), UINT64_C(0x80000),
+              UINT64_C(0x100078000), UINT64_C(0x8001),
+              AGXW_PAGE_SIZE, &first, &count) == AGXW_MEMORY_INVALID &&
+              first == 0u && count == 0u,
+          "native span rejects a range past the block end");
+}
+
 static struct agxw_alloc_private make_allocation(uint64_t size, uint32_t flags)
 {
     struct agxw_alloc_private allocation;
@@ -267,6 +298,7 @@ static void test_malformed_requests(void)
 
 int main(void)
 {
+    test_native_page_span();
     test_vulkan_bo();
     test_allocation_policy();
     test_resource_ownership();

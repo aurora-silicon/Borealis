@@ -1272,7 +1272,8 @@ static BOOLEAN AgxwBackingPoolElasticReleaseLocked(
 _Use_decl_annotations_
 NTSTATUS AgxwBackingPoolAllocateKernelLocked(
     PAGXW_ADAPTER Adapter, SIZE_T Size,
-    MEMORY_CACHING_TYPE CacheType, PAGXW_KERNEL_ALLOCATION Allocation)
+    MEMORY_CACHING_TYPE CacheType, BOOLEAN AllowCachedSpill,
+    PAGXW_KERNEL_ALLOCATION Allocation)
 {
     SIZE_T native_pages;
     SIZE_T windows_pages;
@@ -1319,7 +1320,7 @@ NTSTATUS AgxwBackingPoolAllocateKernelLocked(
     RtlZeroMemory(
         physical_pages, native_pages * sizeof(*physical_pages));
     status = AgxwBackingPoolLeaseLocked(
-        Adapter, (ULONG)native_pages, CacheType, TRUE,
+        Adapter, (ULONG)native_pages, CacheType, AllowCachedSpill,
         &first_page, &cpu_address);
     if (NT_SUCCESS(status)) {
         physical_base = Adapter->BackingPoolHeader.data_base +
@@ -1598,7 +1599,7 @@ NTSTATUS AgxwBackingPoolAllocateKernel(
         return STATUS_INVALID_PARAMETER;
     AgxwMemoryLock(Adapter);
     status = AgxwBackingPoolAllocateKernelLocked(
-        Adapter, Size, CacheType, Allocation);
+        Adapter, Size, CacheType, TRUE, Allocation);
     AgxwMemoryUnlock(Adapter);
     return status;
 }
@@ -5090,13 +5091,35 @@ VOID AgxwDirectFlushRunBegin(
     PAGXW_ADAPTER Adapter, PAGXW_DIRECT_FLUSH_RUN Run,
     BOOLEAN DeviceWritesMemory)
 {
+    AgxwDirectFlushRunBeginAccounted(
+        Adapter, Run, DeviceWritesMemory,
+        AgxwDirectFlushAccountingReadSet);
+}
+
+VOID AgxwDirectFlushRunBeginAccounted(
+    PAGXW_ADAPTER Adapter, PAGXW_DIRECT_FLUSH_RUN Run,
+    BOOLEAN DeviceWritesMemory, AGXW_DIRECT_FLUSH_ACCOUNTING Accounting)
+{
     if (Run == NULL)
         return;
     Run->PageCount = 0u;
     Run->DeviceWritesMemory = DeviceWritesMemory;
+    Run->Accounting = (UCHAR)Accounting;
     Run->Usable = Adapter != NULL &&
                   Adapter->SubmitDirectFlushMdl != NULL &&
                   Adapter->SubmitDirectFlushPageCapacity != 0u;
+}
+
+static VOID AgxwDirectFlushRunNoteFallback(
+    PAGXW_ADAPTER Adapter, PAGXW_DIRECT_FLUSH_RUN Run)
+{
+    if (Run->Accounting == AgxwDirectFlushAccountingReadSet) {
+        (VOID)InterlockedIncrement64(
+            &Adapter->SubmitPerfReadSetFlushFallbackPages);
+    } else if (Run->Accounting == AgxwDirectFlushAccountingVmPrivate) {
+        (VOID)InterlockedIncrement64(
+            &Adapter->VmPrivateCleanFallbackPages);
+    }
 }
 
 static NTSTATUS AgxwDirectFlushRunPublishLocked(
@@ -5114,7 +5137,8 @@ static NTSTATUS AgxwDirectFlushRunPublishLocked(
         return STATUS_INVALID_DEVICE_STATE;
     /* One QPC pair per RUN, not per page: at 512 pages a run this is about
      * 24 samples per submit, which does not perturb the thing it measures. */
-    measure = AgxwDiagnosticsCountersEnabled(Adapter);
+    measure = AgxwDiagnosticsCountersEnabled(Adapter) &&
+              Run->Accounting == AgxwDirectFlushAccountingReadSet;
     start.QuadPart = measure ? KeQueryPerformanceCounter(NULL).QuadPart : 0;
 
     /* The PFN array was filled in place by AgxwDirectFlushRunAdd.
@@ -5145,9 +5169,14 @@ static NTSTATUS AgxwDirectFlushRunPublishLocked(
                 end.QuadPart - start.QuadPart);
         }
     }
-    (VOID)InterlockedIncrement64(&Adapter->SubmitPerfReadSetFlushRuns);
-    (VOID)InterlockedExchangeAdd64(
-        &Adapter->SubmitPerfReadSetFlushPages, (LONG64)Run->PageCount);
+    if (Run->Accounting == AgxwDirectFlushAccountingReadSet) {
+        (VOID)InterlockedIncrement64(&Adapter->SubmitPerfReadSetFlushRuns);
+        (VOID)InterlockedExchangeAdd64(
+            &Adapter->SubmitPerfReadSetFlushPages,
+            (LONG64)Run->PageCount);
+    } else if (Run->Accounting == AgxwDirectFlushAccountingVmPrivate) {
+        (VOID)InterlockedIncrement64(&Adapter->VmPrivateCleanRuns);
+    }
     Run->PageCount = 0u;
     return STATUS_SUCCESS;
 }
@@ -5184,8 +5213,7 @@ static NTSTATUS AgxwDirectFlushRunPublishFallbackLocked(
             if (pfns[first + subpage] != pfns[first] + subpage)
                 return STATUS_DATA_ERROR;
         }
-        (VOID)InterlockedIncrement64(
-            &Adapter->SubmitPerfReadSetFlushFallbackPages);
+        AgxwDirectFlushRunNoteFallback(Adapter, Run);
         status = AgxwFlushDirectPhysicalForDeviceLocked(
             Adapter, physical, Run->DeviceWritesMemory);
         if (!NT_SUCCESS(status))
@@ -5207,8 +5235,7 @@ NTSTATUS AgxwDirectFlushRunAdd(
     if (Adapter == NULL || Run == NULL)
         return STATUS_INVALID_PARAMETER;
     if (!Run->Usable) {
-        (VOID)InterlockedIncrement64(
-            &Adapter->SubmitPerfReadSetFlushFallbackPages);
+        AgxwDirectFlushRunNoteFallback(Adapter, Run);
         return AgxwFlushDirectPhysicalForDeviceLocked(
             Adapter, PhysicalAddress & ~page_mask,
             Run->DeviceWritesMemory);
@@ -5223,8 +5250,7 @@ NTSTATUS AgxwDirectFlushRunAdd(
             status = AgxwDirectFlushRunPublishFallbackLocked(Adapter, Run);
             if (!NT_SUCCESS(status))
                 return status;
-            (VOID)InterlockedIncrement64(
-                &Adapter->SubmitPerfReadSetFlushFallbackPages);
+            AgxwDirectFlushRunNoteFallback(Adapter, Run);
             return AgxwFlushDirectPhysicalForDeviceLocked(
                 Adapter, PhysicalAddress & ~page_mask,
                 Run->DeviceWritesMemory);
@@ -5233,8 +5259,7 @@ NTSTATUS AgxwDirectFlushRunAdd(
     pfns = MmGetMdlPfnArray(Adapter->SubmitDirectFlushMdl);
     if (pfns == NULL) {
         Run->Usable = FALSE;
-        (VOID)InterlockedIncrement64(
-            &Adapter->SubmitPerfReadSetFlushFallbackPages);
+        AgxwDirectFlushRunNoteFallback(Adapter, Run);
         return AgxwFlushDirectPhysicalForDeviceLocked(
             Adapter, PhysicalAddress & ~page_mask,
             Run->DeviceWritesMemory);

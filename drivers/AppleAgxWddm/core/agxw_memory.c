@@ -12,6 +12,39 @@ static void agxw_allocation_plan_zero(struct agxw_allocation_plan *plan)
     }
 }
 
+int agxw_native_page_span(
+    uint64_t block_dva,
+    uint64_t block_size,
+    uint64_t allocation_dva,
+    uint64_t allocation_size,
+    uint64_t page_size,
+    uint64_t *first_page,
+    uint64_t *page_count)
+{
+    uint64_t offset;
+    uint64_t pages;
+
+    if (first_page == NULL || page_count == NULL)
+        return AGXW_MEMORY_INVALID;
+    *first_page = 0u;
+    *page_count = 0u;
+    if (page_size == 0u || (page_size & (page_size - 1u)) != 0u ||
+        (block_dva & (page_size - 1u)) != 0u ||
+        (block_size & (page_size - 1u)) != 0u ||
+        (allocation_dva & (page_size - 1u)) != 0u ||
+        allocation_size == 0u || allocation_dva < block_dva)
+        return AGXW_MEMORY_INVALID;
+    offset = allocation_dva - block_dva;
+    if (offset > block_size || allocation_size > block_size - offset)
+        return AGXW_MEMORY_INVALID;
+    pages = 1u + (allocation_size - 1u) / page_size;
+    if (offset / page_size > block_size / page_size - pages)
+        return AGXW_MEMORY_INVALID;
+    *first_page = offset / page_size;
+    *page_count = pages;
+    return AGXW_MEMORY_OK;
+}
+
 int agxw_create_allocation_plan(
     const struct agxw_resource_private *resource,
     uint32_t resource_blob_size,

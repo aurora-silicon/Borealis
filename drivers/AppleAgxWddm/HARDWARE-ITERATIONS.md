@@ -5,6 +5,55 @@ on hardware. Each entry identifies the tested artifact, the bounded test, and
 the observed result. A failed experiment remains here when the next version
 supersedes its implementation.
 
+## 0.1.796.1 - performance accepted; boot rejected on open preemption admission
+
+- Date: 2026-08-22
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole ranked package `oem306.inf`; driver `0.1.796.1` loaded
+  with `CM_PROB_NONE` and the visible name `Apple M2 Pro GPU`
+- KMD SHA-256:
+  `AFCECBABCA4AA6BC3A90C9AE6101441A86CB586B4B3E265FDB7AE77E01871CC7`
+- Honeykrisp UMD SHA-256:
+  `F7B284D1685DF1D48BDDD72854B995B46CCC539ED1DD7A71AC60C0090ED7CE49`
+- Change: WDDM VM backing now uses a stable write-back CPU mapping. AttrIdx2
+  shared allocations publish through the coherent GPU/FW domain with one
+  release barrier. AttrIdx0 private allocations retain exact native-page
+  cleaning. Cached VM leases cannot spill into the noncached pool alias.
+- Verification before deployment: the complete normal and ASan/UBSan host
+  suites, ARM64 `/O2 /W4 /WX`, packed-store and linked-stack audits, package
+  completeness, catalog coverage, and signing passed. Diagnostics v124 and
+  the 11,968-byte record matched on hardware.
+- Performance result before the failure: 47 real submissions averaged 8.080
+  ms total, 2.747 ms backing/retention, 4.979 ms final synchronization, and
+  0.112 ms materialization. Against the 0.1.795 warm bracket, materialization
+  fell from 17.118 ms to 0.112 ms per call, a 99.34% reduction. Shared VM
+  publication covered 176,324,608 bytes and 10,762 native pages without a
+  cache clean. Ten private transactions cleaned exactly 1,556,480 bytes over
+  95 pages in ten runs with zero fallback.
+- Failure: the interactive desktop session existed, but the panel retained a
+  LogonUI frame. The adapter had already entered one failed TDR recovery.
+  dxgkrnl issued three preempts while one submission was admitted. None could
+  be acknowledged immediately. All three notifications and all AGX pipe work
+  eventually completed, but only after the scheduler deadline. Reset then
+  failed at ASC restart stage 21 with `0xc0000483`, latched completion and
+  mailbox poison, and recorded five firmware-down sites. DWM faulted in
+  `udwm.dll`; Explorer faulted in `dxvk_d3d11.dll` and restarted.
+- Display exclusion: 88 of 88 presents received exact completions, no flip was
+  pending, and no display token mismatch occurred. The stale LogonUI image was
+  the consequence of the poisoned render adapter and compositor crash, not a
+  scanout completion failure.
+- Root cause: 0.1.792 closed the measured terminal-publication lost wakes, but
+  the full admission-closed preemption transaction was still isolated on
+  `codex/gpu-preempt-admission` and was not in this package. A preempt could
+  therefore race an admitted submission and wait for an unbounded global
+  drain instead of establishing an exact scheduler boundary.
+- Verdict: retain the cached/coherent VM publication optimization. Reject this
+  boot for stability. Integrate the full admission-closed transaction, stage
+  post-boundary submissions, bind PREEMPTED to its exact DPC generation, and
+  reopen admission only after dxgkrnl consumes that terminal.
+- Preserved evidence: `build/gputriage/cached-vm-796/boot1/` and
+  `build/gputriage/logs-20260822-210129-796-logon-stale/`.
+
 ## 0.1.795 - accepted attribution: uncached VM clear is 99.3% of materialization
 
 - Date: 2026-08-22

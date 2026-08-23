@@ -291,7 +291,16 @@ static NTSTATUS AgxwQueuePagesAllocate(
     PAGXW_KERNEL_ALLOCATION Allocation)
 {
     return AgxwBackingPoolAllocateKernelLocked(
-        Adapter, Size, Cached ? MmCached : MmNonCached, Allocation);
+        Adapter, Size, Cached ? MmCached : MmNonCached,
+        TRUE, Allocation);
+}
+
+static NTSTATUS AgxwQueueVmPagesAllocate(
+    PAGXW_ADAPTER Adapter, SIZE_T Size,
+    PAGXW_KERNEL_ALLOCATION Allocation)
+{
+    return AgxwBackingPoolAllocateKernelLocked(
+        Adapter, Size, MmCached, FALSE, Allocation);
 }
 
 static const struct ntasi_agx_uat_prot *AgxwQueueVmHeapProtection(
@@ -315,6 +324,12 @@ static const struct ntasi_agx_uat_prot *AgxwQueueVmHeapProtection(
     default:
         return NULL;
     }
+}
+
+static BOOLEAN AgxwQueueVmHeapCpuCached(uint8_t Access)
+{
+    return Access == NTASI_AGX_VM_HEAP_ACCESS_GPU_SHARED_RW ||
+           Access == NTASI_AGX_VM_HEAP_ACCESS_GPU_FW_PRIVATE_RW;
 }
 
 static NTSTATUS AgxwQueueVmHeapStatus(int Result)
@@ -863,13 +878,14 @@ static NTSTATUS AgxwQueueVmHeapProvisionLocked(
         block = &Runtime->Blocks[request.heap_class][request.block_index];
         protection = AgxwQueueVmHeapProtection(request.access);
         if (block->Mapped || block->Backing.Mdl != NULL ||
-            protection == NULL) {
+            protection == NULL ||
+            !AgxwQueueVmHeapCpuCached(request.access)) {
             status = STATUS_DEVICE_CONFIGURATION_ERROR;
             break;
         }
-        status = AgxwQueuePagesAllocate(
+        status = AgxwQueueVmPagesAllocate(
             Runtime->Device->Adapter,
-            (SIZE_T)request.size, request.cached ? TRUE : FALSE,
+            (SIZE_T)request.size,
             &block->Backing);
         if (!NT_SUCCESS(status))
             break;
@@ -964,32 +980,154 @@ static NTSTATUS AgxwQueueVmHeapResolveLocked(
     return STATUS_SUCCESS;
 }
 
-static VOID AgxwQueueVmHeapFlushTransactionLocked(
+static NTSTATUS AgxwQueueVmHeapFlushTransactionLocked(
     _In_ PAGXW_QUEUE_VM_HEAP_RUNTIME Runtime,
     _In_ const struct ntasi_agx_vm_heap_transaction *Transaction)
 {
-    BOOLEAN flushed[NTASI_AGX_VM_HEAP_CLASS_COUNT]
-                   [NTASI_AGX_HEAP_MAX_BLOCKS];
+    AGXW_DIRECT_FLUSH_RUN private_run;
+    LARGE_INTEGER private_start;
+    uint64_t shared_bytes = 0u;
+    uint64_t shared_pages = 0u;
+    uint64_t private_bytes = 0u;
+    uint64_t private_pages = 0u;
+    BOOLEAN measure;
+    NTSTATUS status = STATUS_SUCCESS;
+    NTSTATUS finish_status;
     uint32_t index;
 
-    RtlZeroMemory(flushed, sizeof(flushed));
+    if (Runtime == NULL || Runtime->Adapter == NULL || Transaction == NULL ||
+        Transaction->allocation_count > NTASI_AGX_VM_HEAP_MAX_ALLOCATIONS ||
+        (Transaction->state != NTASI_AGX_VM_HEAP_TX_OPEN &&
+         Transaction->state != NTASI_AGX_VM_HEAP_TX_PUBLISHED))
+        return STATUS_INVALID_PARAMETER;
+    measure = AgxwDiagnosticsCountersEnabled(Runtime->Adapter);
+    private_start.QuadPart = 0;
+    AgxwDirectFlushRunBeginAccounted(
+        Runtime->Adapter, &private_run, FALSE,
+        measure ? AgxwDirectFlushAccountingVmPrivate :
+                  AgxwDirectFlushAccountingNone);
     for (index = 0u; index < Transaction->allocation_count; index++) {
         const struct ntasi_agx_vm_heap_transaction_allocation *allocation =
             &Transaction->allocations[index];
         PAGXW_QUEUE_VM_HEAP_BLOCK block;
+        uint64_t first_page;
+        uint64_t page_count;
+        uint64_t allocation_bytes;
+        uint64_t page;
 
         if (allocation->heap_class >= NTASI_AGX_VM_HEAP_CLASS_COUNT ||
+            allocation->reserved != 0u ||
+            allocation->allocation.token.reserved != 0u ||
             allocation->allocation.block >= NTASI_AGX_HEAP_MAX_BLOCKS ||
-            flushed[allocation->heap_class][allocation->allocation.block])
-            continue;
+            allocation->allocation.real_size == 0u ||
+            allocation->allocation.real_size > allocation->allocation.size ||
+            (allocation->allocation.dva &
+                 (NTASI_AGX_VM_HEAP_MIN_ALIGNMENT - 1u)) != 0u ||
+            (allocation->allocation.size &
+                 (NTASI_AGX_VM_HEAP_MIN_ALIGNMENT - 1u)) != 0u) {
+            status = STATUS_DEVICE_CONFIGURATION_ERROR;
+            break;
+        }
         block = &Runtime->Blocks[allocation->heap_class]
                                 [allocation->allocation.block];
-        if (block->Backing.Mdl != NULL &&
-            block->Backing.CacheType == MmCached)
-            KeFlushIoBuffers(block->Backing.Mdl, FALSE, TRUE);
-        flushed[allocation->heap_class][allocation->allocation.block] = TRUE;
+        if (!block->Mapped || block->Backing.CpuAddress == NULL ||
+            block->Backing.Mdl == NULL ||
+            block->Backing.PhysicalPages == NULL ||
+            block->Backing.CacheType != MmCached ||
+            block->Backing.PageCount == 0u ||
+            block->Backing.PageCount >
+                UINT64_MAX / NTASI_AGX_BO_UAT_PAGE_SIZE ||
+            block->Backing.Size !=
+                block->Backing.PageCount * NTASI_AGX_BO_UAT_PAGE_SIZE ||
+            agxw_native_page_span(
+                block->Dva, block->Backing.Size,
+                allocation->allocation.dva,
+                allocation->allocation.real_size,
+                NTASI_AGX_BO_UAT_PAGE_SIZE,
+                &first_page, &page_count) != AGXW_MEMORY_OK ||
+            first_page > block->Backing.PageCount ||
+            page_count > block->Backing.PageCount - first_page) {
+            status = STATUS_DEVICE_CONFIGURATION_ERROR;
+            break;
+        }
+        allocation_bytes = page_count * NTASI_AGX_BO_UAT_PAGE_SIZE;
+        if (allocation->heap_class == NTASI_AGX_VM_HEAP_GPU_SHARED) {
+            if (UINT64_MAX - shared_bytes < allocation_bytes ||
+                UINT64_MAX - shared_pages < page_count) {
+                status = STATUS_INTEGER_OVERFLOW;
+                break;
+            }
+            shared_bytes += allocation_bytes;
+            shared_pages += page_count;
+            continue;
+        }
+        if (allocation->heap_class != NTASI_AGX_VM_HEAP_GPU_FW_PRIVATE) {
+            status = STATUS_DEVICE_CONFIGURATION_ERROR;
+            break;
+        }
+        if (private_start.QuadPart == 0 && measure)
+            private_start = KeQueryPerformanceCounter(NULL);
+        for (page = 0u; page < page_count; page++) {
+            uint64_t physical =
+                block->Backing.PhysicalPages[first_page + page];
+
+            if (physical == 0u || physical >= (UINT64_C(1) << 48) ||
+                (physical & (NTASI_AGX_BO_UAT_PAGE_SIZE - 1u)) != 0u) {
+                status = STATUS_DEVICE_CONFIGURATION_ERROR;
+                break;
+            }
+            status = AgxwDirectFlushRunAdd(
+                Runtime->Adapter, &private_run,
+                physical);
+            if (!NT_SUCCESS(status))
+                break;
+        }
+        if (!NT_SUCCESS(status))
+            break;
+        if (UINT64_MAX - private_bytes < allocation_bytes ||
+            UINT64_MAX - private_pages < page_count) {
+            status = STATUS_INTEGER_OVERFLOW;
+            break;
+        }
+        private_bytes += allocation_bytes;
+        private_pages += page_count;
     }
+    finish_status = AgxwDirectFlushRunFinish(
+        Runtime->Adapter, &private_run);
+    if (NT_SUCCESS(status) && !NT_SUCCESS(finish_status))
+        status = finish_status;
     KeMemoryBarrier();
+    if (measure) {
+        if (shared_pages != 0u) {
+            (VOID)InterlockedIncrement64(
+                &Runtime->Adapter->VmSharedPublishCalls);
+            (VOID)InterlockedExchangeAdd64(
+                &Runtime->Adapter->VmSharedPublishBytes,
+                (LONG64)shared_bytes);
+            (VOID)InterlockedExchangeAdd64(
+                &Runtime->Adapter->VmSharedPublishPages,
+                (LONG64)shared_pages);
+        }
+        if (private_pages != 0u) {
+            LARGE_INTEGER private_end = KeQueryPerformanceCounter(NULL);
+
+            (VOID)InterlockedIncrement64(
+                &Runtime->Adapter->VmPrivateCleanCalls);
+            (VOID)InterlockedExchangeAdd64(
+                &Runtime->Adapter->VmPrivateCleanBytes,
+                (LONG64)private_bytes);
+            (VOID)InterlockedExchangeAdd64(
+                &Runtime->Adapter->VmPrivateCleanPages,
+                (LONG64)private_pages);
+            if (private_start.QuadPart != 0 &&
+                private_end.QuadPart >= private_start.QuadPart) {
+                (VOID)InterlockedExchangeAdd64(
+                    &Runtime->Adapter->VmPrivateCleanTicks,
+                    private_end.QuadPart - private_start.QuadPart);
+            }
+        }
+    }
+    return status;
 }
 
 static NTSTATUS AgxwQueueBufferVmPrepareLocked(
@@ -1495,7 +1633,6 @@ static NTSTATUS AgxwQueueEnsureTvbLocked(
         status = STATUS_DEVICE_CONFIGURATION_ERROR;
         goto fail;
     }
-
     status = AgxwQueueVmHeapResolveLocked(
         Runtime->BufferVmRuntime,
         &Runtime->BufferVmTransaction.allocations[0], &page_list_cpu);
@@ -1530,8 +1667,10 @@ static NTSTATUS AgxwQueueEnsureTvbLocked(
     buffers.block_control.data = control.cpu;
     buffers.block_control.size = control.size;
 
-    AgxwQueueVmHeapFlushTransactionLocked(
+    status = AgxwQueueVmHeapFlushTransactionLocked(
         Runtime->BufferVmRuntime, transaction);
+    if (!NT_SUCCESS(status))
+        goto fail;
     if (ntasi_agx_vm_heap_transaction_publish(
             &Runtime->BufferVmRuntime->Set, transaction) !=
         NTASI_AGX_VM_HEAP_OK) {
@@ -1551,8 +1690,10 @@ static NTSTATUS AgxwQueueEnsureTvbLocked(
     status = AgxwQueueBufferGrowthStatus(result);
     if (!NT_SUCCESS(status))
         goto fail;
-    AgxwQueueVmHeapFlushTransactionLocked(
+    status = AgxwQueueVmHeapFlushTransactionLocked(
         Runtime->BufferVmRuntime, &Runtime->BufferVmTransaction);
+    if (!NT_SUCCESS(status))
+        goto fail;
     result = ntasi_agx_buffer_growth_write_counters(
         &Runtime->BufferGrowth, &plan, &buffers, idle ? true : false);
     status = AgxwQueueBufferGrowthStatus(result);
@@ -1732,8 +1873,7 @@ static NTSTATUS AgxwQueueReplayRetainedGrowthLocked(
             allocation->allocation.real_size > block->Backing.Size - offset)
             return STATUS_INVALID_DEVICE_STATE;
         RtlZeroMemory(cpu, (SIZE_T)allocation->allocation.real_size);
-        if (block->Backing.CacheType == MmCached)
-            KeFlushIoBuffers(block->Backing.Mdl, FALSE, TRUE);
+        KeMemoryBarrier();
         result = ntasi_agx_buffer_growth_prepare(
             &Runtime->BufferGrowth, target_blocks, &plan);
         if (result != NTASI_AGX_BUFFER_GROWTH_OK)
@@ -1743,8 +1883,10 @@ static NTSTATUS AgxwQueueReplayRetainedGrowthLocked(
             allocation->allocation.dva, &buffers);
         if (result != NTASI_AGX_BUFFER_GROWTH_OK)
             return AgxwQueueBufferGrowthStatus(result);
-        AgxwQueueVmHeapFlushTransactionLocked(
+        status = AgxwQueueVmHeapFlushTransactionLocked(
             Runtime->BufferVmRuntime, &Runtime->BufferVmTransaction);
+        if (!NT_SUCCESS(status))
+            return status;
         result = ntasi_agx_buffer_growth_write_counters(
             &Runtime->BufferGrowth, &plan, &buffers, true);
         if (result != NTASI_AGX_BUFFER_GROWTH_OK)
@@ -2104,8 +2246,12 @@ static int32_t AgxwQueueCreate(
         goto abort;
     }
     AgxwQueueFlushTransactionLocked(adapter, &runtime->Transaction);
-    AgxwQueueVmHeapFlushTransactionLocked(
+    status = AgxwQueueVmHeapFlushTransactionLocked(
         vm_runtime, &runtime->BufferVmTransaction);
+    if (!NT_SUCCESS(status)) {
+        failure_step = 16u;
+        goto abort;
+    }
     if (ntasi_agx_vm_heap_transaction_publish(
             &vm_runtime->Set, &runtime->BufferVmTransaction) !=
         NTASI_AGX_VM_HEAP_OK) {
@@ -3077,8 +3223,10 @@ NTSTATUS AgxwQueueRebuildRetainedFirmwareEpochLocked(
             goto out;
         }
         AgxwQueueFlushTransactionLocked(Adapter, &runtime->Transaction);
-        AgxwQueueVmHeapFlushTransactionLocked(
+        status = AgxwQueueVmHeapFlushTransactionLocked(
             runtime->BufferVmRuntime, &runtime->BufferVmTransaction);
+        if (!NT_SUCCESS(status))
+            goto out;
         status = AgxwQueueReplayRetainedGrowthLocked(Adapter, runtime);
         if (!NT_SUCCESS(status))
             goto out;
@@ -6426,33 +6574,6 @@ static NTSTATUS AgxwQueueSubmitTpcDisposeLocked(
     return STATUS_SUCCESS;
 }
 
-static VOID AgxwQueueSubmitVmFlushLocked(_In_ PAGXW_SUBMIT_BACKING Backing)
-{
-    BOOLEAN flushed[NTASI_AGX_VM_HEAP_CLASS_COUNT]
-                   [NTASI_AGX_HEAP_MAX_BLOCKS];
-    uint32_t index;
-
-    RtlZeroMemory(flushed, sizeof(flushed));
-    for (index = 0u; index < Backing->VmTransaction.allocation_count;
-         index++) {
-        const struct ntasi_agx_vm_heap_transaction_allocation *allocation =
-            &Backing->VmTransaction.allocations[index];
-        PAGXW_QUEUE_VM_HEAP_BLOCK block;
-
-        if (allocation->heap_class >= NTASI_AGX_VM_HEAP_CLASS_COUNT ||
-            allocation->allocation.block >= NTASI_AGX_HEAP_MAX_BLOCKS ||
-            flushed[allocation->heap_class][allocation->allocation.block])
-            continue;
-        block = &Backing->VmRuntime->Blocks[allocation->heap_class]
-                                           [allocation->allocation.block];
-        if (block->Backing.Mdl != NULL &&
-            block->Backing.CacheType == MmCached)
-            KeFlushIoBuffers(block->Backing.Mdl, FALSE, TRUE);
-        flushed[allocation->heap_class][allocation->allocation.block] = TRUE;
-    }
-    KeMemoryBarrier();
-}
-
 static BOOLEAN AgxwQueueSubmitBackingRetainOrphanLocked(
     _Inout_ PAGXW_ADAPTER Adapter, _Inout_ PAGXW_SUBMIT_BACKING Backing)
 {
@@ -6537,6 +6658,8 @@ _Use_decl_annotations_
 NTSTATUS AgxwQueueSubmitBackingPublishLocked(
     PAGXW_ADAPTER Adapter, PAGXW_SUBMIT_BACKING Backing)
 {
+    NTSTATUS status;
+
     if (Adapter == NULL || Backing == NULL ||
         !Backing->GlobalOpen || !Backing->VmOpen ||
         Backing->GlobalPublished || Backing->VmPublished ||
@@ -6544,10 +6667,16 @@ NTSTATUS AgxwQueueSubmitBackingPublishLocked(
         (Backing->SceneMask == 0u && Backing->TpcPrepared))
         return STATUS_INVALID_PARAMETER;
     AgxwQueueFlushTransactionLocked(Adapter, &Backing->GlobalTransaction);
-    AgxwQueueSubmitVmFlushLocked(Backing);
-    if (Backing->TpcVmOpen)
-        AgxwQueueVmHeapFlushTransactionLocked(
+    status = AgxwQueueVmHeapFlushTransactionLocked(
+        Backing->VmRuntime, &Backing->VmTransaction);
+    if (!NT_SUCCESS(status))
+        return status;
+    if (Backing->TpcVmOpen) {
+        status = AgxwQueueVmHeapFlushTransactionLocked(
             Backing->VmRuntime, &Backing->TpcVmTransaction);
+        if (!NT_SUCCESS(status))
+            return status;
+    }
     if (ntasi_agx_vm_heap_transaction_publish(
             &Backing->VmRuntime->Set, &Backing->VmTransaction) !=
         NTASI_AGX_VM_HEAP_OK) {

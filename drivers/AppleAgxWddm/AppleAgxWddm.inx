@@ -1966,6 +1966,13 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
+; 0.1.796 gives WDDM VM-shared backing the same split cache policy Asahi uses
+; on Apple silicon: a stable write-back CPU mapping and coherent GPU/FW
+; AttrIdx2 mapping. Shared publication now needs only the ordered release
+; barrier; firmware-private AttrIdx0 allocations keep exact native-page cache
+; cleaning. Cached VM leases cannot spill into the noncached pool alias.
+; Diagnostics v124 proves shared barrier-only bytes and exact private clean
+; pages without charging them to the declared read set.
 ; 0.1.795 diagnostics v123 splits the remaining materialization cost into
 ; topology validation, deterministic dry run, global clear, VM clear, write
 ; run and optional deep-capture tail. It also counts the exact bytes cleared in
@@ -3335,7 +3342,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/22/2026,0.1.795.0
+DriverVer   = 08/22/2026,0.1.796.1
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

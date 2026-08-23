@@ -3352,6 +3352,17 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG64 MaterializeGlobalClearBytes;
     volatile LONG64 MaterializeVmClearBytes;
 
+    /* Append-only v124 VM publication coherency attribution. */
+    volatile LONG64 VmSharedPublishCalls;
+    volatile LONG64 VmSharedPublishBytes;
+    volatile LONG64 VmSharedPublishPages;
+    volatile LONG64 VmPrivateCleanCalls;
+    volatile LONG64 VmPrivateCleanTicks;
+    volatile LONG64 VmPrivateCleanBytes;
+    volatile LONG64 VmPrivateCleanPages;
+    volatile LONG64 VmPrivateCleanRuns;
+    volatile LONG64 VmPrivateCleanFallbackPages;
+
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Take the firmware down and record where. Use INSTEAD OF assigning
@@ -3510,8 +3521,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x58e00 for the v121 final-completion preempt handoff proof;
  * -> 0x58e20 for the v121 PASSIVE scheduler-worker transaction;
  * -> 0x58f10 for the v122 submit/completion timing attribution;
- * -> 0x58f68 for the v123 materializer attribution. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x58f68u,
+ * -> 0x58f68 for the v123 materializer attribution;
+ * -> 0x58fb0 for the v124 VM coherency attribution. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x58fb0u,
                 "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, CreateAllocationFailureCount) == 0x57338u,
@@ -3943,6 +3955,7 @@ NTSTATUS AgxwBackingPoolAllocateKernelLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     SIZE_T Size,
     MEMORY_CACHING_TYPE CacheType,
+    BOOLEAN AllowCachedSpill,
     _Out_ PAGXW_KERNEL_ALLOCATION Allocation);
 VOID AgxwBackingPoolReleaseKernelLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
@@ -3998,11 +4011,22 @@ typedef struct _AGXW_DIRECT_FLUSH_RUN {
     ULONG PageCount;
     BOOLEAN DeviceWritesMemory;
     BOOLEAN Usable;
+    UCHAR Accounting;
 } AGXW_DIRECT_FLUSH_RUN, *PAGXW_DIRECT_FLUSH_RUN;
+
+typedef enum _AGXW_DIRECT_FLUSH_ACCOUNTING {
+    AgxwDirectFlushAccountingReadSet = 0,
+    AgxwDirectFlushAccountingVmPrivate = 1,
+    AgxwDirectFlushAccountingNone = 2
+} AGXW_DIRECT_FLUSH_ACCOUNTING;
 
 VOID AgxwDirectFlushRunBegin(
     _In_opt_ PAGXW_ADAPTER Adapter, _Out_ PAGXW_DIRECT_FLUSH_RUN Run,
     _In_ BOOLEAN DeviceWritesMemory);
+VOID AgxwDirectFlushRunBeginAccounted(
+    _In_opt_ PAGXW_ADAPTER Adapter, _Out_ PAGXW_DIRECT_FLUSH_RUN Run,
+    _In_ BOOLEAN DeviceWritesMemory,
+    _In_ AGXW_DIRECT_FLUSH_ACCOUNTING Accounting);
 _Must_inspect_result_
 NTSTATUS AgxwDirectFlushRunAdd(
     _Inout_ PAGXW_ADAPTER Adapter, _Inout_ PAGXW_DIRECT_FLUSH_RUN Run,

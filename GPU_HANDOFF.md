@@ -1,4 +1,4 @@
-# GPU handoff - AppleAgxWddm, as of 0.1.795 (2026-08-22)
+# GPU handoff - AppleAgxWddm, as of 0.1.796.1 (2026-08-22)
 
 Target: J414s (M2 Pro MacBook Pro), profile `internal-storage`, driver
 `AppleAgxWddm` on `ACPI\NTAS0024`. Unified GPU + display miniport, WDDM 2.1.
@@ -7,7 +7,39 @@ Everything below is measured on hardware unless it says otherwise. Tick values
 are the ARM generic timer at **24 MHz**, so 1 tick = 41.67 ns. Every number in
 this file has been converted for you.
 
-### Current operator state: 0.1.795 proves uncached VM clear dominates
+### Current operator state: keep the 0.1.796 VM gain; close preemption admission
+
+0.1.796.1 is installed as the sole ranked `oem306.inf` package with
+`CM_PROB_NONE` and the visible name `Apple M2 Pro GPU`. Its KMD SHA-256 is
+`AFCECBABCA4AA6BC3A90C9AE6101441A86CB586B4B3E265FDB7AE77E01871CC7`.
+The cached/coherent VM policy achieved its target before the boot failed: 47
+submissions averaged 8.080 ms total and only 0.112 ms in materialization,
+versus 17.118 ms materialization in the 0.1.795 warm bracket. AttrIdx2 shared
+publication covered 176,324,608 bytes with a release barrier and no cache
+clean. AttrIdx0 private publication cleaned exactly 95 native pages with zero
+fallback. Keep this implementation.
+
+The boot is not a stability acceptance. Windows created the interactive
+desktop session, but the panel retained a LogonUI frame after the render
+adapter was poisoned. Three preempts arrived while one submission was
+admitted. None completed immediately; all notifications and all AGX pipe work
+eventually drained, but TDR had already started. Reset failed at ASC restart
+stage 21 with `0xc0000483`, `FIRMWARE_DOWN` reached five, DWM faulted in
+`udwm.dll`, and Explorer faulted in `dxvk_d3d11.dll`. The display path completed
+88 of 88 flips exactly with no pending or mismatched token, excluding scanout
+as the first failure.
+
+The integration gap is exact. 0.1.792 merged the scheduler-terminal tail fix,
+but the full admission-closed preemption implementation remained only on
+commit `8c65f23f` in `codex/gpu-preempt-admission`. The next build must combine
+that transaction with diagnostics v124 and the cached VM policy. Preemption
+must atomically close submission admission, drain only pre-boundary owners,
+hold post-boundary callbacks, bind PREEMPTED to an exact post-notification DPC
+generation, and reopen only after dxgkrnl consumes the terminal. Evidence is
+under `build/gputriage/cached-vm-796/boot1/` and
+`build/gputriage/logs-20260822-210129-796-logon-stale/`.
+
+### 0.1.795 proved uncached VM clear dominated
 
 0.1.795 is installed as the sole ranked `oem306.inf` package. Its visible name
 is `Apple M2 Pro GPU`; its KMD SHA-256 is
