@@ -1,4 +1,4 @@
-# GPU handoff - AppleAgxWddm, as of 0.1.823.0 (2026-08-23)
+# GPU handoff - AppleAgxWddm, as of 0.1.824.0 (2026-08-23)
 
 Target: J414s (M2 Pro MacBook Pro), profile `internal-storage`, driver
 `AppleAgxWddm` on `ACPI\NTAS0024`. Unified GPU + display miniport, WDDM 2.1.
@@ -7,7 +7,43 @@ Everything below is measured on hardware unless it says otherwise. Tick values
 are the ARM generic timer at **24 MHz**, so 1 tick = 41.67 ns. Every number in
 this file has been converted for you.
 
-### Current operator state: 0.1.823 removed miss re-probing; timer rescue blocks the gate
+### Current operator state: 0.1.824 removed DXVK's forced WB upload policy
+
+0.1.824.0 is the sole ranked `oem354.inf` and is live at `CM_PROB_NONE` on the
+native fixed-120 path. Honeykrisp still exposes explicit `HOST_CACHED` memory,
+but pinned DXVK no longer rewrites ordinary coherent tiler allocation masks to
+require that type. Ordinary persistently mapped upload pools therefore retain
+Honeykrisp's Asahi-compatible WC-first ordering; explicit cached/readback and
+all non-Honeykrisp tilers are unchanged.
+
+The matched Steam interval completed 456 SubmitCommand calls, 450 real final
+synchronizations, and 430 exact presents. Total submit CPU was 2.518 ms/call,
+down 18.9% from 0.1.822's 3.106 ms reference. WB cleaning fell from 2,267 pages
+and 1.122 ms per submit to 15.24 pages and 0.0110 ms: 99.3% fewer WB pages and
+99.0% less WB-clean CPU. The interval classified 1,553.9 WC pages per submit,
+used local publication only, and recorded zero broadcast WC publication,
+submit failure, TDR, GPU fault, poison, kick failure, or compositor fault.
+
+The timer-reflector one-shot rescue also passed the formerly fatal load gate.
+Steam remained open while two bounded interactive tasks moved the hardware
+cursor 6,001 times in total. The gate completed 2,259 more submissions and
+2,197 exact presents/scanout completions; DWM, Explorer, Steam, SSH, and the
+GPU devnode remained live. A first 6,000-step task hit its 40-second task limit
+after 3,001 moves because Windows' sleep granularity made it slower than its
+nominal 24 seconds; the remaining 3,000-step task completed, so this is a test
+harness timeout rather than a driver failure.
+
+The cursor gate exposes the next dominant bottleneck. Final synchronization
+visited 4,270 direct pages per submit and cost 2.400 ms even though only 7.24
+WB pages per submit needed cleaning. The remaining work is overwhelmingly the
+repeated WC physical census/classification, not cache maintenance. The same
+gate also generated 20.24 scheduler-DPC generations and 2.95 empty completion
+drains per submit. Land a persistent DeviceLock-qualified WC binding
+certificate next, then demand-gate false mailbox/completion work.
+
+Evidence is under `build/gputriage/824/`.
+
+### 0.1.823: O(1) miss publication, hardware gate blocked by platform timer
 
 0.1.823.0 is the sole ranked `oem352.inf`. A VA-cache miss now carries a
 DeviceLock-epoch-stamped empty-slot reservation through the exact UAT walk, so

@@ -7,7 +7,25 @@ become performance claims.
 
 ## Current measured budget
 
-The bounded 0.1.821 Steam plus cursor bracket is the current reference. Across
+0.1.824 is the new matched Steam reference. Across 456 SubmitCommand calls,
+450 real final synchronizations, and 430 exact presents, total submit CPU was
+2.518 ms/call and final synchronization was 0.625 ms/submit. WB cleaning was
+only 0.0110 ms across 15.24 pages per submit, versus 1.122 ms and 2,267 pages
+in 0.1.822. This is a 99.0% WB-clean CPU reduction and a 99.3% WB-page
+reduction. The driver used local WC publication only and recorded zero submit
+failure, TDR, GPU fault, poison, kick failure, broadcast publication, or
+compositor fault.
+
+The subsequent 6,001-move Steam/hardware-cursor gate remained stable for 2,259
+additional submits and 2,197 exact presents. It also identifies the next large
+cost without ambiguity: final synchronization visited 4,270 direct pages per
+submit and cost 2.400 ms while cleaning only 7.24 WB pages. Repeated physical
+census/classification of already-known WC bindings now dominates. Scheduler
+admission also remained excessive at 20.24 DPC generations and 2.95 empty
+completion drains per submit.
+
+The bounded 0.1.821 Steam plus cursor bracket is the older WC-first reference.
+Across
 1,530 SubmitCommand calls and 1,523 real final synchronizations, total submit
 CPU time was 3.122 ms/call and final synchronization was 2.327 ms/submit.
 Declared synchronization was 1.696 ms, including 1.202 ms of WB cleaning.
@@ -89,6 +107,10 @@ completion drain passes, 4,618 of them empty, for only 1,571 real submissions.
 - [x] Replace the saturated physical-owner hash with a bounded GPU-VA/leaf and
   direct-class cache scoped to one uninterrupted `DeviceLock` epoch.
 - [x] Use native IOMFB and the firmware VRR timing contract for fixed 120 Hz.
+- [x] Stop DXVK from forcing Honeykrisp's ordinary coherent tiler/upload pools
+  to explicit `HOST_CACHED`. Preserve explicit cached/readback allocations and
+  all non-Honeykrisp tiler policy. The 0.1.824 Steam gate reduced WB-clean CPU
+  99.0% and WB pages 99.3% versus 0.1.822.
 
 ## Active hardware iteration
 
@@ -107,20 +129,21 @@ completion drain passes, 4,618 of them empty, for only 1,571 real submissions.
   70% load cap, exact slow path, and all v134 counter equations. The 0.1.823
   boot record saw 1,076,218 misses and 791,939 publishes with zero publication
   probes or publication-probe exhaustions.
-- [ ] Fix the independent `0x101` clock watchdog preserved first on processor
+- [x] Fix the independent `0x101` clock watchdog preserved first on processor
   8 in `build/gputriage/irqstall-20260823-083135/` and again on processor 1 in
-  `build/gputriage/823-hang/`. The KMD broadcast counter is zero, so do not
-  restore per-submit IPIs; the held stacks implicate lost clock-interrupt
-  delivery rather than the submit cache.
-- [ ] Keep the native hardware cursor. Its DCP transactions and hit-testing are
-  correct, but Steam plus sustained cursor traffic still triggers the system
-  clock-watchdog failure and therefore has not passed the stability gate.
+  `build/gputriage/823-hang/`. The per-generation asserted self-heal now
+  rescues once after 50 ms, early enough for the measured watchdog, without
+  restoring the former 20 Hz repost stream. The 0.1.824 Steam plus 6,001-move
+  cursor gate passed.
+- [x] Keep the native hardware cursor. Its bounded/coalesced DCP path passed
+  6,001 moves under Steam with 2,197 exact presents and no hang.
 
 ## Remaining bottlenecks, in order
 
-- [ ] Make the complete v5 clean set carry reusable dirty epochs/ranges, then
-  validate epochs instead of re-walking roughly 3,500 direct pages every
-  submit. Preserve exact conservative handling for imported/shared memory.
+- [ ] Persist a DeviceLock-qualified WC binding certificate, then validate its
+  binding/UAT/map/PFN/cache/lifetime epochs instead of re-walking 4,270 direct
+  pages per cursor-loaded submit. Preserve exact conservative handling for
+  imported/shared/raw memory and invalidate on every ownership change.
 - [x] Share one mapping-generation-qualified ownership/UAT resolution table
   among declared, plan, executable, read-retention, and write-retention
   consumers. 0.1.822 preserves each consumer's policy, but low hit rates and

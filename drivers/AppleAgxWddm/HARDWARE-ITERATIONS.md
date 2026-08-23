@@ -3412,3 +3412,62 @@ inside the A407 completion and no longer passes the phase counter.
   `C94D26D7372A2C1117FABA80B3B50D03259257D6E3FE823B3357C4CD5E727A07`;
   CAT
   `1186F1E1AB5E0CDB7ABAF5AD989A1DC3B214DF8FA97AD5AFBD3C84A9BC421E7D`.
+
+## 0.1.824 -- DXVK retains Honeykrisp WC-first upload memory
+
+- Date: 2026-08-23.
+- Target: J414s, native fixed 120 Hz, diagnostics level 2, ABI v134/13016.
+  The signed package was installed live with 0.1.823 disabled, followed by a
+  one-shot shutdown, physical reset, and cold GPU-enabled
+  `internal-storage --gpu-initdata` boot. No no-GPU boot or hot devnode restart
+  occurred. The boot selected sole-ranked `oem354.inf`, version `0.1.824.0`,
+  and the devnode reached `CM_PROB_NONE`.
+- Change: pinned DXVK no longer sets `preferCachedMemory` for Honeykrisp merely
+  because Honeykrisp is a tiler. The allocator therefore stops rewriting
+  ordinary coherent upload-pool masks to require `HOST_CACHED`, retaining
+  Honeykrisp's Asahi-compatible WC-first memory order. Explicit
+  `HOST_CACHED`/readback allocations, render-pass tiler behavior, and all
+  non-Honeykrisp devices are unchanged. The exact upstream-source patch is
+  retained as `gpu/dxvk-port/patches/0012-honeykrisp-write-combined-uploads.patch`.
+- Verification before deployment: the official pinned DXVK ARM64 build,
+  imports/exports/PE gates, complete Aurora UMD rebuild, full normal and
+  ASan/UBSan driver suites, strict ARM64/package/catalog/signature gates all
+  passed.
+- Performance result: positive. A matched Steam interval completed 456
+  SubmitCommand calls, 450 final synchronizations, and 430 exact presents.
+  Total submit CPU was 2.518 ms/call, down 18.9% from 0.1.822's 3.106 ms.
+  WB cleaning fell from 2,267 pages and 1.122 ms per submit to 15.24 pages and
+  0.0110 ms, reductions of 99.3% and 99.0%. The interval classified 1,553.9 WC
+  pages per submit and used zero broadcast WC publication.
+- Stability result: positive for the former failure trigger. With Steam open,
+  interactive tasks moved the hardware cursor 6,001 times and produced 2,259
+  additional submits plus 2,197 exact presents/scanout completions. DWM,
+  Explorer, Steam, SSH, and the devnode remained live. There were zero submit
+  failures, TDR attempts, GPU faults, poison sites, kick failures, display
+  completion mismatches, or compositor faults. The first task reached its
+  40-second harness limit after 3,001 moves; a second 3,000-move task completed,
+  making the combined count exact without exceeding the two-minute gate.
+- Remaining measured cost: the cursor interval visited 4,270 direct pages per
+  submit and spent 2.400 ms in final synchronization while cleaning only 7.24
+  WB pages. It also generated 20.24 scheduler-DPC generations and 2.95 empty
+  completion drains per submit. Repeated WC census/classification is the next
+  submit target; false interrupt/work admission remains the next idle target.
+- Preserved evidence: `build/gputriage/824/before.txt`,
+  `build/gputriage/824/steam-after.txt`, `build/gputriage/824/steam-delta.txt`,
+  `build/gputriage/824/cursor-after.txt`,
+  `build/gputriage/824/cursor-delta.txt`, and health/status records beside
+  them.
+- Package SHA-256: KMD
+  `04E91EAB6640C6BD88F265C11DDE0B32BD3FF722914EC9C1589DF0C2A1250759`;
+  INF
+  `66008BC5F7BE142EA1D78950871D51BBA077FDA281DAC34743960C74667D1EC7`;
+  CAT
+  `E0BA3449FE6CA02518F5EC0FCEF4FF1306E12DE72C064E3C6152EB3EAB0DD070`;
+  Triton
+  `54C52BD22B50AC704CF0D55DEF2EA75C9F85296D3E8A57B710BE2B3B060A3EF7`;
+  DXVK D3D11
+  `9FB1BB10897F046ED34E560C86FF2AA83B2D0F4699B4465B12AE5C2F24F0285A`;
+  DXVK DXGI
+  `238479C7FEE0B1DE4B343016E7C40551CC9F99CA67FC4416FC0328BB9CCB5487`;
+  Honeykrisp
+  `380CFE5D09F707E13F8C2C1894ADBDD0DF1BB5B2C2D47D1DC37C7E559843E5B5`.

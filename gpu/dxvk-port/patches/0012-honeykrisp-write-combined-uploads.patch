@@ -1,0 +1,46 @@
+From 336d1c08426d7b964b79bf95f3eb1fc729368dc6 Mon Sep 17 00:00:00 2001
+From: DjDeveloperr <hey@djdev.me>
+Date: Sun, 23 Aug 2026 10:20:40 -0400
+Subject: [PATCH] dxvk: keep Honeykrisp uploads write-combined
+
+Honeykrisp is a tiler, but its ordinary mapped memory is deliberately
+write-combined. Do not let the tiler performance hint redirect coherent upload
+pools to HOST_CACHED. Explicit HOST_CACHED requests still select cached memory,
+and all render-pass tiler behavior remains enabled.
+---
+ src/dxvk/dxvk_device.cpp | 11 +++++++++--
+ 1 file changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/src/dxvk/dxvk_device.cpp b/src/dxvk/dxvk_device.cpp
+index 146f2a671..b3db07cfb 100644
+--- a/src/dxvk/dxvk_device.cpp
++++ b/src/dxvk/dxvk_device.cpp
+@@ -717,9 +717,12 @@ namespace dxvk {
+
+     // On tilers we need to respect render passes some more. Most of
+     // these drivers probably can't run DXVK anyway, but might as well
++    const bool honeykrisp =
++      m_adapter->matchesDriver(VK_DRIVER_ID_MESA_HONEYKRISP);
++
+     bool tilerMode = m_adapter->matchesDriver(VK_DRIVER_ID_MESA_TURNIP)
+                   || m_adapter->matchesDriver(VK_DRIVER_ID_QUALCOMM_PROPRIETARY)
+-                  || m_adapter->matchesDriver(VK_DRIVER_ID_MESA_HONEYKRISP)
++                  || honeykrisp
+                   || m_adapter->matchesDriver(VK_DRIVER_ID_MOLTENVK)
+                   || m_adapter->matchesDriver(VK_DRIVER_ID_MESA_PANVK)
+                   || m_adapter->matchesDriver(VK_DRIVER_ID_ARM_PROPRIETARY)
+@@ -730,7 +733,11 @@ namespace dxvk {
+
+     applyTristate(tilerMode, m_options.tilerMode);
+     hints.preferRenderPassOps = tilerMode;
+-    hints.preferCachedMemory = tilerMode;
++
++    // Honeykrisp exposes write-combined memory as the ordinary mapped type.
++    // Keep explicit HOST_CACHED requests cached, but do not redirect every
++    // coherent upload allocation to that type merely because AGX is a tiler.
++    hints.preferCachedMemory = tilerMode && !honeykrisp;
+
+     // Compute-based mip generation has some potential for performance
+     // regressions or driver issues. Just enable it on Nvidia and RADV
+--
+2.50.1
