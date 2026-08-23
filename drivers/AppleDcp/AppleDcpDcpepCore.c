@@ -541,10 +541,12 @@ int asi_dcpep_swap_submit_v13_5_validate(
             config->cursor_surface_id == config->surface_id ||
             config->cursor_iova == 0u ||
             config->cursor_width == 0u || config->cursor_height == 0u ||
-            config->cursor_width > 64u || config->cursor_height > 64u ||
+            config->cursor_width > ASI_DCPEP_CURSOR_SURFACE_MAX_WIDTH ||
+            config->cursor_height > ASI_DCPEP_CURSOR_SURFACE_MAX_HEIGHT ||
             config->cursor_stride != config->cursor_width * 4u ||
-            config->cursor_rect_width == 0u ||
-            config->cursor_rect_height == 0u ||
+            config->cursor_stride % ASI_DCPEP_BLEND_PITCH_ALIGNMENT != 0u ||
+            config->cursor_rect_width < ASI_DCPEP_BLEND_MIN_WIDTH ||
+            config->cursor_rect_height < ASI_DCPEP_BLEND_MIN_HEIGHT ||
             config->cursor_src_x >= config->cursor_width ||
             config->cursor_src_y >= config->cursor_height ||
             config->cursor_rect_width >

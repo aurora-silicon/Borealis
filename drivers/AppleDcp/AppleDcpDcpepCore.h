@@ -421,6 +421,16 @@ int asi_dcpep_cb_parse(const uint8_t *chan_buf, size_t chan_buf_len, uint32_t of
 /* zpos 0 -> MAX_BLEND_SURFACES - 0. */
 #define ASI_DCPEP_SWAP_PRIMARY_SLOT ASI_DCPEP_SWAP_MAX_BLEND_SURFACES
 
+/* Asahi's apple_plane_atomic_check rejects smaller blended destinations
+ * because DCP can crash on them, and rejects pitches not aligned to 64 bytes.
+ * The WDDM cursor uses a padded 128x128 linear surface so edge clipping still
+ * submits at least a 32x32 plane. */
+#define ASI_DCPEP_BLEND_MIN_WIDTH 32u
+#define ASI_DCPEP_BLEND_MIN_HEIGHT 32u
+#define ASI_DCPEP_BLEND_PITCH_ALIGNMENT 64u
+#define ASI_DCPEP_CURSOR_SURFACE_MAX_WIDTH 128u
+#define ASI_DCPEP_CURSOR_SURFACE_MAX_HEIGHT 128u
+
 struct asi_dcpep_swap_submit_v13_5 {
     uint32_t swap_id;
     uint32_t surface_id;

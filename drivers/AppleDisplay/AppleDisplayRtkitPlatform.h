@@ -419,9 +419,39 @@ NTSTATUS AppleDisplayRtkitPlatformRelease(
  * crash-forensics ABI, so widening it breaks the held-TDR decoder.  This is
  * diagnostic-only, one adapter per machine, so file-scope storage is enough. */
 /* Last takeover step started (1 timing-select, 3 swap-epoch, 4 color-select,
- * 5 SET_MODE, 6 swap-start, 7 SET_SURFACE). Names the command DCP stopped
- * answering when takeover returns STATUS_IO_TIMEOUT. */
+ * 5 SET_MODE/A412, 6 native primary A407/A408, 7 SET_SURFACE). Names the
+ * command DCP stopped answering when takeover returns STATUS_IO_TIMEOUT. */
 uint32_t AppleDisplayRtkitTakeoverStepRead(void);
+
+struct apple_display_iomfb_mode_diagnostics {
+    int32_t catalog_status;
+    uint32_t catalog_callbacks;
+    uint32_t catalog_received;
+    uint32_t catalog_complete;
+    uint32_t modes_seen;
+    uint32_t modes_rejected;
+    uint32_t hz60_timing_id;
+    uint32_t hz60_color_id;
+    uint32_t hz60_fps_16_16;
+    uint32_t hz60_use_timestamps;
+    uint32_t hz120_timing_id;
+    uint32_t hz120_color_id;
+    uint32_t hz120_fps_16_16;
+    uint32_t hz120_use_timestamps;
+    uint32_t selected_timing_id;
+    uint32_t selected_color_id;
+    uint32_t selected_fps_16_16;
+    uint32_t selected_use_timestamps;
+    uint32_t a412_attempted;
+    int32_t a412_core_status;
+    NTSTATUS a412_status;
+    uint32_t a412_firmware_result;
+    uint32_t a412_elapsed_ms;
+};
+
+void AppleDisplayRtkitIomfbModeDiagnosticsRead(
+    _In_ PAPPLE_DISPLAY_RTKIT_PLATFORM Platform,
+    _Out_ struct apple_display_iomfb_mode_diagnostics *Diagnostics);
 
 void AppleDisplayRtkitTimingProbeRead(uint32_t *HighestFps16_16,
                                       uint32_t *HighestWidth,

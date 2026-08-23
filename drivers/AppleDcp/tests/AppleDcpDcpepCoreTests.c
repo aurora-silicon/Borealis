@@ -836,15 +836,15 @@ static void test_j414s_swap_payload(void)
     config.cursor_visible = true;
     config.cursor_surface_id = 4u;
     config.cursor_iova = UINT64_C(0x22344000);
-    config.cursor_width = 32u;
-    config.cursor_height = 24u;
-    config.cursor_stride = 128u;
-    config.cursor_src_x = 3u;
-    config.cursor_src_y = 4u;
+    config.cursor_width = 128u;
+    config.cursor_height = 128u;
+    config.cursor_stride = 512u;
+    config.cursor_src_x = 32u;
+    config.cursor_src_y = 32u;
     config.cursor_dst_x = 0u;
     config.cursor_dst_y = 0u;
-    config.cursor_rect_width = 29u;
-    config.cursor_rect_height = 20u;
+    config.cursor_rect_width = 32u;
+    config.cursor_rect_height = 32u;
     check(asi_dcpep_swap_submit_v13_5_pack(&config, payload) == ASI_DCPEP_OK,
           "A408 primary plus cursor packs");
     check(test_get_u32le(payload + 0x104u) ==
@@ -855,10 +855,10 @@ static void test_j414s_swap_payload(void)
                          4u * (ASI_DCPEP_SWAP_PRIMARY_SLOT - 1u)) == 4u,
           "cursor surface id lands in zpos-1 slot");
     check(test_get_u32le(payload + 0x64u +
-                         0x10u * (ASI_DCPEP_SWAP_PRIMARY_SLOT - 1u)) == 3u &&
+                             0x10u * (ASI_DCPEP_SWAP_PRIMARY_SLOT - 1u)) == 32u &&
               test_get_u32le(payload + 0x64u +
                              0x10u * (ASI_DCPEP_SWAP_PRIMARY_SLOT - 1u) +
-                             4u) == 4u &&
+                             4u) == 32u &&
               test_get_u32le(payload + 0xC4u +
                              0x10u * (ASI_DCPEP_SWAP_PRIMARY_SLOT - 1u)) ==
                   0u,
@@ -868,6 +868,18 @@ static void test_j414s_swap_payload(void)
                          8u * (ASI_DCPEP_SWAP_PRIMARY_SLOT - 1u)) ==
               UINT64_C(0x22344000),
           "cursor IOVA lands in zpos-1 slot");
+    config.cursor_rect_width = 31u;
+    check(asi_dcpep_swap_submit_v13_5_validate(&config) ==
+              ASI_DCPEP_ERR_RANGE,
+          "cursor destination below Asahi's 32-pixel floor is rejected");
+    config.cursor_rect_width = 32u;
+    config.cursor_width = 40u;
+    config.cursor_stride = 160u;
+    check(asi_dcpep_swap_submit_v13_5_validate(&config) ==
+              ASI_DCPEP_ERR_RANGE,
+          "cursor pitch not aligned to 64 bytes is rejected");
+    config.cursor_width = 128u;
+    config.cursor_stride = 512u;
     config.cursor_dst_x = 3024u;
     check(asi_dcpep_swap_submit_v13_5_validate(&config) ==
               ASI_DCPEP_ERR_RANGE,

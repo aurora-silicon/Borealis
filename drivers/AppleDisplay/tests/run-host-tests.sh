@@ -24,6 +24,9 @@ build_and_run "$compiler" brightness \
 build_and_run "$compiler" cursor \
     "$root/AppleDisplayCursorCore.c" \
     "$root/tests/AppleDisplayCursorCoreTests.c"
+build_and_run "$compiler" iomfb-mode \
+    "$root/AppleDisplayIomfbModeCore.c" \
+    "$root/tests/AppleDisplayIomfbModeCoreTests.c"
 build_and_run "$compiler" gpu-interface \
     "$root/tests/AppleDisplayGpuInterfaceTests.c"
 build_and_run "$compiler" direct-v3-diagnostics \
@@ -71,6 +74,10 @@ if command -v clang >/dev/null 2>&1; then
     build_and_run clang cursor-sanitize \
         "$root/AppleDisplayCursorCore.c" \
         "$root/tests/AppleDisplayCursorCoreTests.c" \
+        -fsanitize=address,undefined
+    build_and_run clang iomfb-mode-sanitize \
+        "$root/AppleDisplayIomfbModeCore.c" \
+        "$root/tests/AppleDisplayIomfbModeCoreTests.c" \
         -fsanitize=address,undefined
     build_and_run clang gpu-interface-sanitize \
         "$root/tests/AppleDisplayGpuInterfaceTests.c" \

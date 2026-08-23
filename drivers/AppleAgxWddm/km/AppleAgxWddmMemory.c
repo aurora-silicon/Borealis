@@ -2306,7 +2306,7 @@ static NTSTATUS AgxwMemoryFallbackRecordsProvision(
     }
     RtlZeroMemory(block->AliasMdlStorage, alias_mdl_size);
     if (!TransactionReserve) {
-        block->PoolCacheType = Owner->Plan.cached
+        block->PoolCacheType = Owner->Plan.shadow_cached
                                    ? MmCached : MmNonCached;
         RtlZeroMemory(block->BackingMdlStorage, backing_mdl_size);
         RtlZeroMemory(
@@ -2504,7 +2504,7 @@ static NTSTATUS AgxwMemoryFallbackPrepareSparseBackingLocked(
         return STATUS_INVALID_DEVICE_STATE;
     RtlZeroMemory(mdl, block->AliasMdlStride);
     status = AgxwBackingPoolLeaseLocked(
-        Adapter, 1u, Record->Allocation->Plan.cached != 0u
+        Adapter, 1u, Record->Allocation->Plan.shadow_cached != 0u
                          ? MmCached : MmNonCached,
         TRUE, &first_page, &cpu_address);
     if (!NT_SUCCESS(status)) {
@@ -2515,7 +2515,7 @@ static NTSTATUS AgxwMemoryFallbackPrepareSparseBackingLocked(
     if (first_page >= Adapter->BackingPoolPageCount || cpu_address == NULL) {
         AgxwBackingPoolReleaseLocked(
             Adapter, first_page, 1u,
-            Record->Allocation->Plan.cached != 0u
+            Record->Allocation->Plan.shadow_cached != 0u
                 ? MmCached : MmNonCached);
         *physical_slot = 0u;
         RtlZeroMemory(mdl, block->AliasMdlStride);
@@ -2527,7 +2527,7 @@ static NTSTATUS AgxwMemoryFallbackPrepareSparseBackingLocked(
         (physical & (NTASI_AGX_BO_UAT_PAGE_SIZE - 1u)) != 0u) {
         AgxwBackingPoolReleaseLocked(
             Adapter, first_page, 1u,
-            Record->Allocation->Plan.cached != 0u
+            Record->Allocation->Plan.shadow_cached != 0u
                 ? MmCached : MmNonCached);
         *physical_slot = 0u;
         RtlZeroMemory(mdl, block->AliasMdlStride);
@@ -3493,7 +3493,7 @@ static NTSTATUS AgxwPrepareOneAllocationShadowPageLocked(
     if (active_backing->CpuAddress == NULL) {
         status = AgxwMemoryShadowBackingAllocate(
             (SIZE_T)NTASI_AGX_BO_UAT_PAGE_SIZE,
-            Allocation->Plan.cached != 0u, &prepared_backing);
+            Allocation->Plan.shadow_cached != 0u, &prepared_backing);
         if (!NT_SUCCESS(status)) {
             (VOID)InterlockedExchange(&Adapter->PagingFailureDetail, 184);
             return status;
@@ -11978,6 +11978,24 @@ static NTSTATUS AgxwCreateAllocationImpl(
                                    : D3DDDI_ALLOCATIONPRIORITY_NORMAL;
     info->hAllocation = allocation;
 
+    if (AgxwDiagnosticsCountersEnabled(adapter)) {
+        if (plan.cached != 0u) {
+            (VOID)InterlockedIncrement64(
+                &adapter->CreateAllocationCachedCount);
+            if (plan.sparse_shadow != 0u) {
+                (VOID)InterlockedIncrement64(
+                    &adapter->CreateAllocationSparseCachedCount);
+            }
+        } else {
+            (VOID)InterlockedIncrement64(
+                &adapter->CreateAllocationWriteCombinedCount);
+            if (plan.sparse_shadow != 0u) {
+                (VOID)InterlockedIncrement64(
+                    &adapter->CreateAllocationSparseWriteCombinedCount);
+            }
+        }
+    }
+
     /* v92 scanout-candidate census: classify this committed allocation so a
      * single boot shows whether DWM's full-screen composition surfaces are
      * reaching the kmd SHAREABLE (the export fix landed, DirectFlip becomes
@@ -12940,6 +12958,18 @@ VOID AgxwFillMemoryDiagnostics(
     Diagnostics->create_allocation_failure_cache_class =
         (uint32_t)InterlockedCompareExchange(
             &Adapter->CreateAllocationFailureCacheClass, 0, 0);
+    Diagnostics->create_allocation_cached_count =
+        (uint64_t)InterlockedCompareExchange64(
+            &Adapter->CreateAllocationCachedCount, 0, 0);
+    Diagnostics->create_allocation_write_combined_count =
+        (uint64_t)InterlockedCompareExchange64(
+            &Adapter->CreateAllocationWriteCombinedCount, 0, 0);
+    Diagnostics->create_allocation_sparse_cached_count =
+        (uint64_t)InterlockedCompareExchange64(
+            &Adapter->CreateAllocationSparseCachedCount, 0, 0);
+    Diagnostics->create_allocation_sparse_write_combined_count =
+        (uint64_t)InterlockedCompareExchange64(
+            &Adapter->CreateAllocationSparseWriteCombinedCount, 0, 0);
     AgxwMemoryUnlock(Adapter);
 }
 

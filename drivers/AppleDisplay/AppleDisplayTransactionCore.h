@@ -124,6 +124,12 @@ int asi_disp_transaction_token_set_cursors(
     struct asi_disp_transaction_core *core, uint32_t host_token,
     uint64_t previous_cursor_token, uint64_t next_cursor_token);
 
+/* An acknowledged panel-off or physical DCP stop retires every cursor image
+ * without proving that render-owned primary surfaces are releasable. Drop only
+ * the cursor fields and preserve each token's surface lifetime. */
+uint32_t asi_disp_transaction_release_cursor_ownership(
+    struct asi_disp_transaction_core *core);
+
 /* Exact terminal ownership transfer. A successful take removes the binding so
  * duplicate or unknown firmware events cannot retire a later Windows present. */
 int asi_disp_transaction_token_take(

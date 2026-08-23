@@ -1,7 +1,9 @@
 /* SPDX-License-Identifier: MIT */
 #include "AppleDisplayRtkitPlatform.h"
+#include "AppleDisplayCursorCore.h"
 #include "AppleDisplayDcpResourceCore.h"
 #include "AppleDisplayIsrCore.h"
+#include "AppleDisplayIomfbModeCore.h"
 #include "AppleDisplayModeCore.h"
 #include "AppleDisplayTransactionCore.h"
 
@@ -42,6 +44,26 @@ static uint32_t AppleDisplayCommandDoneToken;
 static NTSTATUS AppleDisplayCommandDoneStatus;
 static uint32_t AppleDisplayProbeTerminalToken;
 static enum asi_disp_swap_outcome AppleDisplayProbeTerminalOutcome;
+
+typedef struct _APPLE_DISPLAY_IOMFB_MODE_CONTEXT {
+    PAPPLE_DISPLAY_RTKIT_PLATFORM Owner;
+    struct asi_dcp_iomfb_timing_catalog Catalog;
+    int32_t CatalogStatus;
+    uint32_t CatalogCallbacks;
+    BOOLEAN CatalogReceived;
+    BOOLEAN Selected;
+    struct asi_dcp_iomfb_timing_mode SelectedMode;
+    BOOLEAN A412Attempted;
+    int32_t A412CoreStatus;
+    NTSTATUS A412Status;
+    uint32_t A412FirmwareResult;
+    uint32_t A412ElapsedMs;
+} APPLE_DISPLAY_IOMFB_MODE_CONTEXT;
+
+/* The adapter embeds APPLE_DISPLAY_RTKIT_PLATFORM in a pinned crash ABI.
+ * Keep mode-catalog and A412 diagnostics here, like the timing probe and
+ * cursor state.  This machine has one integrated DCP and one platform owner. */
+static APPLE_DISPLAY_IOMFB_MODE_CONTEXT AppleDisplayIomfbMode;
 C_ASSERT(ASI_DISP_TRANSACTION_TOKEN_CAPACITY == ASI_DISP_SWAP_MAX_TRACKED);
 C_ASSERT(ASI_DISP_TRANSACTION_QUEUE_CAPACITY + 1u ==
          ASI_DISP_TRANSACTION_TOKEN_CAPACITY);
@@ -52,6 +74,8 @@ static BOOLEAN AppleDisplayRtkitPlatformNotifyMappedSwap(
 static VOID AppleDisplayTransactionCloseAdmissions(
     PAPPLE_DISPLAY_RTKIT_PLATFORM Platform,
     enum asi_disp_swap_abandon_reason Reason);
+static NTSTATUS AppleDisplayTransactionDrainPendingCommand(
+    PAPPLE_DISPLAY_RTKIT_PLATFORM Platform);
 
 static PAPPLE_DISPLAY_PLATFORM_CURSOR_CONTEXT
 AppleDisplayPlatformCursorFor(_In_ PAPPLE_DISPLAY_RTKIT_PLATFORM Platform)
@@ -59,6 +83,13 @@ AppleDisplayPlatformCursorFor(_In_ PAPPLE_DISPLAY_RTKIT_PLATFORM Platform)
     return AppleDisplayPlatformCursor.Owner == Platform
                ? &AppleDisplayPlatformCursor
                : NULL;
+}
+
+static APPLE_DISPLAY_IOMFB_MODE_CONTEXT *
+AppleDisplayIomfbModeFor(_In_ PAPPLE_DISPLAY_RTKIT_PLATFORM Platform)
+{
+    return AppleDisplayIomfbMode.Owner == Platform ? &AppleDisplayIomfbMode
+                                                   : NULL;
 }
 
 static BOOLEAN AppleDisplayRangeValid(SIZE_T Length, uint32_t Offset,
@@ -1561,8 +1592,8 @@ static NTSTATUS AppleDisplayIomfbClientBringUp(
          *   1. Settle: answer whatever DCP is still sending (bounded) so
          *      the firmware is not abandoned mid-transaction and its late
          *      words cannot poison the iboot boot that follows.
-         *   2. IomfbBringUpFailed: the boot-time A407 and every other
-         *      optional dcpep call this boot would make are skipped.  If
+         *   2. IomfbBringUpFailed: every later optional dcpep call this boot
+         *      would make is skipped.  If
          *      the failure was a deadline abandonment the runtime is
          *      already refusing calls on its own (channel_dirty): a late
          *      ACK of the abandoned packet must never complete a newer
@@ -1582,6 +1613,94 @@ static NTSTATUS AppleDisplayIomfbClientBringUp(
      * client active so ongoing callbacks (get_time, hotplug) still reach it. */
     Platform->IomfbClientOpen = TRUE;
     return STATUS_SUCCESS;
+}
+
+static NTSTATUS AppleDisplayIomfbSetNativeMode(
+    PAPPLE_DISPLAY_RTKIT_PLATFORM Platform, BOOLEAN Fixed120Requested)
+{
+    APPLE_DISPLAY_IOMFB_MODE_CONTEXT *ModeContext;
+    struct asi_dcp_iomfb_timing_mode Selected;
+    uint64_t SavedDeadline;
+    uint64_t StartUs;
+    uint64_t EndUs;
+    uint64_t ElapsedMs;
+    uint32_t SavedQuiet;
+    uint32_t FirmwareResult = 0u;
+    BOOLEAN SavedSpin;
+    int CoreStatus;
+    NTSTATUS Status;
+
+    if (Platform == NULL || !Platform->IomfbClientOpen)
+        return STATUS_INVALID_DEVICE_STATE;
+    ModeContext = AppleDisplayIomfbModeFor(Platform);
+    if (ModeContext == NULL)
+        return STATUS_INVALID_DEVICE_STATE;
+    if (!ModeContext->CatalogReceived) {
+        ModeContext->A412CoreStatus =
+            ASI_DISP_IOMFB_MODE_ERR_NOT_FOUND;
+        ModeContext->A412Status = STATUS_GRAPHICS_MODE_NOT_PINNED;
+        return STATUS_GRAPHICS_MODE_NOT_PINNED;
+    }
+    RtlZeroMemory(&Selected, sizeof(Selected));
+    CoreStatus = asi_disp_iomfb_mode_select(
+        &ModeContext->Catalog, Fixed120Requested != FALSE,
+        Platform->SurfaceWidth, Platform->SurfaceHeight, &Selected);
+    ModeContext->A412CoreStatus = CoreStatus;
+    if (CoreStatus != ASI_DISP_IOMFB_MODE_OK) {
+        ModeContext->A412Status = STATUS_GRAPHICS_MODE_NOT_PINNED;
+        return ModeContext->A412Status;
+    }
+
+    ModeContext->Selected = TRUE;
+    ModeContext->SelectedMode = Selected;
+    Platform->SelectedTimingFps16_16 = Selected.precise_sync_rate;
+    /* A412 is a modeset, not a retirement boundary.  Finish any A407/A408
+     * command owner before entering it.  The caller's serialized runtime
+     * lock prevents a cursor or primary transaction from entering until the
+     * modeset returns. */
+    Status = AppleDisplayTransactionDrainPendingCommand(Platform);
+    if (!NT_SUCCESS(Status)) {
+        ModeContext->A412Status = Status;
+        return Status;
+    }
+    ModeContext->A412Attempted = TRUE;
+    SavedQuiet = Platform->Dcpep.call_quiet_poll_limit;
+    SavedDeadline = Platform->Dcpep.call_deadline_us;
+    SavedSpin = Platform->DcpepPumpSpin;
+    StartUs = AppleDisplayDcpepNowUs(Platform);
+    Platform->Dcpep.call_quiet_poll_limit =
+        APPLE_DISPLAY_IOMFB_OPEN_QUIET_POLLS;
+    Platform->Dcpep.call_deadline_us =
+        StartUs + ASI_DISP_IOMFB_MODESET_DEADLINE_US;
+    Platform->DcpepPumpSpin = FALSE;
+    CoreStatus = asi_dcp_iomfb_client_set_digital_out_mode(
+        &Platform->Iomfb, Selected.color_mode_id, Selected.timing_mode_id,
+        &FirmwareResult);
+    EndUs = AppleDisplayDcpepNowUs(Platform);
+    Platform->DcpepPumpSpin = SavedSpin;
+    Platform->Dcpep.call_deadline_us = SavedDeadline;
+    Platform->Dcpep.call_quiet_poll_limit = SavedQuiet;
+    ModeContext->A412CoreStatus = CoreStatus;
+    ModeContext->A412FirmwareResult = FirmwareResult;
+    ElapsedMs = EndUs > StartUs ? (EndUs - StartUs) / 1000u : 0u;
+    ModeContext->A412ElapsedMs =
+        ElapsedMs > UINT32_MAX ? UINT32_MAX : (uint32_t)ElapsedMs;
+    if (CoreStatus == ASI_DCP_IOMFB_OK) {
+        ModeContext->A412Status = STATUS_SUCCESS;
+        DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_INFO_LEVEL,
+                   "AppleDisplay: IOMFB A412 timing=%lu color=%lu "
+                   "fps16_16=%08lx timestamps=%u result=%08lx elapsed=%lu "
+                   "ms\n",
+                   Selected.timing_mode_id, Selected.color_mode_id,
+                   Selected.precise_sync_rate,
+                   Selected.use_swap_timestamps != 0u,
+                   FirmwareResult, ModeContext->A412ElapsedMs);
+        return STATUS_SUCCESS;
+    }
+    ModeContext->A412Status = Platform->Dcpep.channel_dirty != 0u
+                                  ? STATUS_IO_TIMEOUT
+                                  : STATUS_DEVICE_PROTOCOL_ERROR;
+    return ModeContext->A412Status;
 }
 
 static NTSTATUS AppleDisplayIomfbClientTeardown(
@@ -1985,6 +2104,10 @@ static int AppleDisplayDcpepCallback(void *Opaque, const char Tag[4],
      * not model -- which we decline, so the runtime still acks with zeros.
      */
     if (Platform->IomfbClientActive) {
+        struct asi_dcp_iomfb_property_result PropertyResult;
+        APPLE_DISPLAY_IOMFB_MODE_CONTEXT *ModeContext;
+        int CallbackStatus;
+
         /* D593 enable_backlight_message_ap_gated: DCP's brightness state
          * desynchronizes across power changes; Asahi answers by marking
          * brightness dirty so the next swap re-carries it
@@ -1997,12 +2120,22 @@ static int AppleDisplayDcpepCallback(void *Opaque, const char Tag[4],
                 &AppleDisplayTransactions,
                 APPLE_DISPLAY_TRANSACTION_ORIGIN_BRIGHTNESS);
         }
-        return asi_dcp_iomfb_client_callback(&Platform->Iomfb, Tag, Input,
-                                             InputLength, Output,
-                                             OutputLength) ==
-                       ASI_DCP_IOMFB_OK
-                   ? 0
-                   : -1;
+        RtlZeroMemory(&PropertyResult, sizeof(PropertyResult));
+        CallbackStatus = asi_dcp_iomfb_client_callback_result(
+            &Platform->Iomfb, Tag, Input, InputLength, Output, OutputLength,
+            &PropertyResult);
+        if (PropertyResult.has_timing_catalog != 0u) {
+            ModeContext = AppleDisplayIomfbModeFor(Platform);
+            if (ModeContext != NULL) {
+                ModeContext->CatalogCallbacks++;
+                ModeContext->CatalogStatus = PropertyResult.timing_status;
+                if (PropertyResult.timing_status == ASI_DCP_IOMFB_OK) {
+                    ModeContext->Catalog = PropertyResult.timing_catalog;
+                    ModeContext->CatalogReceived = TRUE;
+                }
+            }
+        }
+        return CallbackStatus == ASI_DCP_IOMFB_OK ? 0 : -1;
     }
     UNREFERENCED_PARAMETER(Output);
     UNREFERENCED_PARAMETER(OutputLength);
@@ -2706,9 +2839,16 @@ static NTSTATUS AppleDisplayTransactionStartRequest(
     AppleDisplaySwapSubmitCtx.Config.width = Request.width;
     AppleDisplaySwapSubmitCtx.Config.height = Request.height;
     AppleDisplaySwapSubmitCtx.Config.stride = Request.stride;
-    AppleDisplaySwapSubmitCtx.Config.use_timestamps =
-        asi_dcpep_j414s_uses_timestamps(
-            Request.width, Request.height, EffectiveRefreshHz);
+    {
+        APPLE_DISPLAY_IOMFB_MODE_CONTEXT *ModeContext =
+            AppleDisplayIomfbModeFor(Platform);
+
+        AppleDisplaySwapSubmitCtx.Config.use_timestamps =
+            ModeContext != NULL && ModeContext->Selected
+                ? ModeContext->SelectedMode.use_swap_timestamps != 0u
+                : asi_dcpep_j414s_uses_timestamps(
+                      Request.width, Request.height, EffectiveRefreshHz);
+    }
     AppleDisplaySwapSubmitCtx.Config.timestamp =
         AppleDisplaySwapSubmitCtx.Config.use_timestamps
             ? (uint64_t)EffectiveRefreshHz
@@ -3141,37 +3281,6 @@ static void AppleDisplaySwapSubmitDone(void *cookie, int status,
         Platform, AuxGeneration, TRUE, TRUE);
 }
 
-static NTSTATUS AppleDisplayDcpepSwapStart(
-    PAPPLE_DISPLAY_RTKIT_PLATFORM Platform, uint32_t *OutSwapId)
-{
-    uint8_t Request[ASI_DCPEP_SWAP_START_V13_5_INPUT_SIZE];
-    uint8_t Response[ASI_DCPEP_SWAP_START_V13_5_OUTPUT_SIZE];
-    uint32_t Ret;
-    int CoreStatus;
-
-    uint32_t SwapId;
-
-    if (OutSwapId == NULL ||
-        asi_dcpep_swap_start_v13_5_pack(0, Request) != ASI_DCPEP_OK) {
-        return STATUS_DEVICE_PROTOCOL_ERROR;
-    }
-    CoreStatus = asi_dcp_dcpep_runtime_call(
-        &Platform->Dcpep, "A407", Request, sizeof(Request), sizeof(Response),
-        Response, sizeof(Response));
-    if (CoreStatus != ASI_DCP_DCPEP_RUNTIME_OK ||
-        asi_dcpep_swap_start_v13_5_response_parse(
-            Response, sizeof(Response), &SwapId, &Ret) !=
-            ASI_DCPEP_OK ||
-        Ret != 0) {
-        return CoreStatus == ASI_DCP_DCPEP_RUNTIME_ERR_TIMEOUT
-                   ? STATUS_IO_TIMEOUT
-                   : STATUS_DEVICE_PROTOCOL_ERROR;
-    }
-    Platform->SwapId = SwapId;
-    *OutSwapId = SwapId;
-    return STATUS_SUCCESS;
-}
-
 static NTSTATUS AppleDisplayPumpAfk(
     PAPPLE_DISPLAY_RTKIT_PLATFORM Platform,
     enum ntasi_afk_runtime_state Target)
@@ -3213,6 +3322,10 @@ NTSTATUS AppleDisplayRtkitPlatformPrepare(
         AppleDisplayTransactionOwner != Platform) {
         return STATUS_DEVICE_BUSY;
     }
+    if (AppleDisplayIomfbMode.Owner != NULL &&
+        AppleDisplayIomfbMode.Owner != Platform) {
+        return STATUS_DEVICE_BUSY;
+    }
     if (AppleDisplayTransactionOwner == Platform &&
         (AppleDisplayTransactions.command_active != 0u ||
          asi_disp_transaction_queue_count(&AppleDisplayTransactions) != 0u ||
@@ -3228,6 +3341,8 @@ NTSTATUS AppleDisplayRtkitPlatformPrepare(
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
     AppleDisplayTransactionOwner = Platform;
+    RtlZeroMemory(&AppleDisplayIomfbMode, sizeof(AppleDisplayIomfbMode));
+    AppleDisplayIomfbMode.Owner = Platform;
     AppleDisplayAcceptedCursorDva = 0u;
     AppleDisplayCommandDoneToken = 0u;
     AppleDisplayCommandDoneStatus = STATUS_SUCCESS;
@@ -3289,6 +3404,9 @@ NTSTATUS AppleDisplayRtkitPlatformPrepare(
 
 PrepareFailed:
     RtlZeroMemory(Platform, sizeof(*Platform));
+    if (AppleDisplayIomfbMode.Owner == Platform)
+        RtlZeroMemory(&AppleDisplayIomfbMode,
+                      sizeof(AppleDisplayIomfbMode));
     if (AppleDisplayTransactionOwner == Platform) {
         (VOID)asi_disp_transaction_init(&AppleDisplayTransactions);
         AppleDisplayAcceptedCursorDva = 0u;
@@ -3502,6 +3620,20 @@ static VOID AppleDisplayRtkitPlatformAcceptCursor(
         Context->Config.cursor_visible ? Context->Config.cursor_iova : 0u;
 }
 
+static VOID AppleDisplayRtkitPlatformForgetCursor(
+    PAPPLE_DISPLAY_RTKIT_PLATFORM Platform)
+{
+    if (Platform == NULL || AppleDisplayTransactionOwner != Platform)
+        return;
+    AppleDisplayAcceptedCursorDva = 0u;
+    (VOID)asi_disp_transaction_release_cursor_ownership(
+        &AppleDisplayTransactions);
+    if (AppleDisplayPlatformCursor.Owner == Platform) {
+        RtlZeroMemory(&AppleDisplayPlatformCursor,
+                      sizeof(AppleDisplayPlatformCursor));
+    }
+}
+
 static int AppleDisplayRtkitPlatformBuildSwapSubmit(
     void *Opaque, uint8_t *Input, uint32_t InputLength)
 {
@@ -3583,8 +3715,17 @@ static NTSTATUS AppleDisplayRtkitPlatformPublishSurfaceTransaction(
             &AppleDisplayTransactions, Request.host_token,
             Request.surface_token, Request.origin,
             Request.report_completion != 0u);
-        if (CoreStatus != ASI_DISP_TRANSACTION_OK)
+        if (CoreStatus != ASI_DISP_TRANSACTION_OK) {
+            /* Eight delayed D589 owners can fill the lifetime table while
+             * the command channel itself is idle. Auxiliary state is still
+             * safe to accept: note_aux above keeps it dirty and the next
+             * primary A408 reads the current cursor/brightness state. */
+            if (Auxiliary &&
+                CoreStatus == ASI_DISP_TRANSACTION_ERR_FULL) {
+                return STATUS_SUCCESS;
+            }
             return STATUS_DEVICE_BUSY;
+        }
         CoreStatus = asi_disp_transaction_submit(
             &AppleDisplayTransactions, &Request, Auxiliary != FALSE,
             &SubmitResult);
@@ -3758,8 +3899,18 @@ NTSTATUS AppleDisplayRtkitPlatformPublishCursor(
     }
     if (Visible &&
         (DeviceAddress == 0u || Width == 0u || Height == 0u ||
-         Width > 64u || Height > 64u || Stride != Width * 4u ||
-         RectWidth == 0u || RectHeight == 0u)) {
+         Width > ASI_DCPEP_CURSOR_SURFACE_MAX_WIDTH ||
+         Height > ASI_DCPEP_CURSOR_SURFACE_MAX_HEIGHT ||
+         Stride != Width * 4u ||
+         Stride % ASI_DCPEP_BLEND_PITCH_ALIGNMENT != 0u ||
+         RectWidth < ASI_DCPEP_BLEND_MIN_WIDTH ||
+         RectHeight < ASI_DCPEP_BLEND_MIN_HEIGHT ||
+         SrcX >= Width || SrcY >= Height ||
+         RectWidth > Width - SrcX || RectHeight > Height - SrcY ||
+         DstX >= Platform->CurrentSurfaceWidth ||
+         DstY >= Platform->CurrentSurfaceHeight ||
+         RectWidth > Platform->CurrentSurfaceWidth - DstX ||
+         RectHeight > Platform->CurrentSurfaceHeight - DstY)) {
         return STATUS_INVALID_PARAMETER;
     }
 
@@ -3852,20 +4003,35 @@ BOOLEAN AppleDisplayRtkitPlatformCursorClaimed(
     _In_ PAPPLE_DISPLAY_RTKIT_PLATFORM Platform,
     _In_ uint64_t CursorDeviceAddress)
 {
+    uint64_t CommandAddress = 0u;
+    uint64_t DesiredAddress = 0u;
+    BOOLEAN TransactionClaimed;
+
     if (Platform == NULL || CursorDeviceAddress == 0u ||
         AppleDisplayTransactionOwner != Platform) {
         return FALSE;
     }
-    if (asi_disp_swap_presents_closed(&Platform->Swap) ||
-        AppleDisplayAcceptedCursorDva == CursorDeviceAddress) {
-        return TRUE;
+    /* A coalesced cursor update has no DCP id yet, but the next A408 will read
+     * this desired image. Keep it immutable until a newer desired state
+     * replaces it or firmware accepts it. */
+    if (AppleDisplayPlatformCursor.Owner == Platform &&
+        AppleDisplayPlatformCursor.Visible != FALSE) {
+        DesiredAddress = AppleDisplayPlatformCursor.Dva;
     }
     if (AppleDisplaySwapSubmitCtx.Platform == Platform &&
-        AppleDisplaySwapSubmitCtx.Config.cursor_iova == CursorDeviceAddress) {
-        return TRUE;
+        AppleDisplaySwapSubmitCtx.Config.cursor_visible) {
+        CommandAddress = AppleDisplaySwapSubmitCtx.Config.cursor_iova;
     }
-    return asi_disp_transaction_cursor_claimed(
-               &AppleDisplayTransactions, CursorDeviceAddress)
+    TransactionClaimed = asi_disp_transaction_cursor_claimed(
+                             &AppleDisplayTransactions,
+                             CursorDeviceAddress)
+               ? TRUE
+               : FALSE;
+    return asi_disp_cursor_address_claimed(
+               CursorDeviceAddress,
+               asi_disp_swap_presents_closed(&Platform->Swap),
+               AppleDisplayAcceptedCursorDva, CommandAddress,
+               DesiredAddress, TransactionClaimed != FALSE)
                ? TRUE
                : FALSE;
 }
@@ -3899,6 +4065,54 @@ uint32_t
 AppleDisplayRtkitTakeoverStepRead(void)
 {
    return g_takeover_step;
+}
+
+void AppleDisplayRtkitIomfbModeDiagnosticsRead(
+    PAPPLE_DISPLAY_RTKIT_PLATFORM Platform,
+    struct apple_display_iomfb_mode_diagnostics *Diagnostics)
+{
+    APPLE_DISPLAY_IOMFB_MODE_CONTEXT *ModeContext;
+
+    if (Diagnostics == NULL)
+        return;
+    RtlZeroMemory(Diagnostics, sizeof(*Diagnostics));
+    ModeContext = AppleDisplayIomfbModeFor(Platform);
+    if (ModeContext == NULL)
+        return;
+    Diagnostics->catalog_status = ModeContext->CatalogStatus;
+    Diagnostics->catalog_callbacks = ModeContext->CatalogCallbacks;
+    Diagnostics->catalog_received = ModeContext->CatalogReceived != FALSE;
+    Diagnostics->catalog_complete = ModeContext->Catalog.complete != 0u;
+    Diagnostics->modes_seen = ModeContext->Catalog.modes_seen;
+    Diagnostics->modes_rejected = ModeContext->Catalog.modes_rejected;
+    Diagnostics->hz60_timing_id = ModeContext->Catalog.hz60.timing_mode_id;
+    Diagnostics->hz60_color_id = ModeContext->Catalog.hz60.color_mode_id;
+    Diagnostics->hz60_fps_16_16 =
+        ModeContext->Catalog.hz60.precise_sync_rate;
+    Diagnostics->hz60_use_timestamps =
+        ModeContext->Catalog.hz60.use_swap_timestamps != 0u;
+    Diagnostics->hz120_timing_id =
+        ModeContext->Catalog.hz120.timing_mode_id;
+    Diagnostics->hz120_color_id = ModeContext->Catalog.hz120.color_mode_id;
+    Diagnostics->hz120_fps_16_16 =
+        ModeContext->Catalog.hz120.precise_sync_rate;
+    Diagnostics->hz120_use_timestamps =
+        ModeContext->Catalog.hz120.use_swap_timestamps != 0u;
+    if (ModeContext->Selected) {
+        Diagnostics->selected_timing_id =
+            ModeContext->SelectedMode.timing_mode_id;
+        Diagnostics->selected_color_id =
+            ModeContext->SelectedMode.color_mode_id;
+        Diagnostics->selected_fps_16_16 =
+            ModeContext->SelectedMode.precise_sync_rate;
+        Diagnostics->selected_use_timestamps =
+            ModeContext->SelectedMode.use_swap_timestamps != 0u;
+    }
+    Diagnostics->a412_attempted = ModeContext->A412Attempted != FALSE;
+    Diagnostics->a412_core_status = ModeContext->A412CoreStatus;
+    Diagnostics->a412_status = ModeContext->A412Status;
+    Diagnostics->a412_firmware_result = ModeContext->A412FirmwareResult;
+    Diagnostics->a412_elapsed_ms = ModeContext->A412ElapsedMs;
 }
 
 void AppleDisplayRtkitTimingProbeRead(uint32_t *HighestFps16_16,
@@ -4143,11 +4357,7 @@ NTSTATUS AppleDisplayRtkitPlatformSetPanelPower(
         Platform->SurfacePublished = FALSE;
         Platform->InheritedScanoutRetained = FALSE;
         Platform->BrightnessUpdatePending = TRUE;
-        if (AppleDisplayTransactionOwner == Platform)
-            AppleDisplayAcceptedCursorDva = 0u;
-        if (AppleDisplayPlatformCursor.Owner == Platform)
-            RtlZeroMemory(&AppleDisplayPlatformCursor,
-                          sizeof(AppleDisplayPlatformCursor));
+        AppleDisplayRtkitPlatformForgetCursor(Platform);
     }
     if (Power) {
         LARGE_INTEGER Delay;
@@ -4203,6 +4413,11 @@ NTSTATUS AppleDisplayRtkitPlatformBoot(
     Platform->IbootReady = FALSE;
     Platform->SelectedTimingFps16_16 = 0;
     Platform->Fixed120Enabled = FALSE;
+    if (AppleDisplayIomfbMode.Owner == Platform) {
+        RtlZeroMemory(&AppleDisplayIomfbMode,
+                      sizeof(AppleDisplayIomfbMode));
+        AppleDisplayIomfbMode.Owner = Platform;
+    }
     Platform->DcpepReady = FALSE;
     Platform->DcpepInitStatus = STATUS_NOT_SUPPORTED;
     /* A retried boot must not inherit a prior attempt's client state; the
@@ -4414,8 +4629,15 @@ NTSTATUS AppleDisplayRtkitPlatformBoot(
         Fixed120Requested && Platform->IomfbClientOpen;
     Platform->BootStage = APPLE_DISPLAY_DCP_BOOT_TIMING;
     g_takeover_step = 1u;
-    Status = AppleDisplayIbootGetSelectedMode(
-        Platform, TRUE, Platform->TimingCount, Timing, sizeof(Timing));
+    if (Platform->IomfbClientOpen) {
+        Platform->BootStage = APPLE_DISPLAY_DCP_BOOT_SET_MODE;
+        g_takeover_step = 5u;
+        Status = AppleDisplayIomfbSetNativeMode(
+            Platform, Platform->Fixed120Enabled);
+    } else {
+        Status = AppleDisplayIbootGetSelectedMode(
+            Platform, TRUE, Platform->TimingCount, Timing, sizeof(Timing));
+    }
     if (!NT_SUCCESS(Status)) {
         return Status;
     }
@@ -4439,30 +4661,17 @@ NTSTATUS AppleDisplayRtkitPlatformBoot(
      * for this epoch. A SET_SURFACE reply proves command processing, not the
      * physical scanout lifetime boundary. */
     asi_disp_swap_set_completion_source(&Platform->Swap, false);
-    Platform->BootStage = APPLE_DISPLAY_DCP_BOOT_COLOR;
-    g_takeover_step = 4u;
-    Status = AppleDisplayIbootGetSelectedMode(
-        Platform, FALSE, Platform->ColorCount, Color, sizeof(Color));
-    if (!NT_SUCCESS(Status)) {
-        return Status;
-    }
-    Platform->BootStage = APPLE_DISPLAY_DCP_BOOT_SET_MODE;
-    g_takeover_step = 5u;
-    Status = AppleDisplayIbootSetMode(Platform, Timing, Color);
-    if (!NT_SUCCESS(Status)) {
-        return Status;
-    }
-    /* The boot-time A407 is skipped after a failed IOMFB bring-up: the
-     * runtime may be refusing calls (channel_dirty) and failing THIS boot
-     * over an optional dcpep transaction would demote the machine from a
-     * working iboot panel to POST-only scanout. */
-#if AGXW_ENABLE_IOMFB_CLIENT
-    if (Platform->DcpepReady && !Platform->IomfbBringUpFailed) {
-#else
-    if (Platform->DcpepReady) {
-#endif
-        g_takeover_step = 6u;
-        Status = AppleDisplayDcpepSwapStart(Platform, &Platform->SwapId);
+    if (!Platform->IomfbClientOpen) {
+        Platform->BootStage = APPLE_DISPLAY_DCP_BOOT_COLOR;
+        g_takeover_step = 4u;
+        Status = AppleDisplayIbootGetSelectedMode(
+            Platform, FALSE, Platform->ColorCount, Color, sizeof(Color));
+        if (!NT_SUCCESS(Status)) {
+            return Status;
+        }
+        Platform->BootStage = APPLE_DISPLAY_DCP_BOOT_SET_MODE;
+        g_takeover_step = 5u;
+        Status = AppleDisplayIbootSetMode(Platform, Timing, Color);
         if (!NT_SUCCESS(Status)) {
             return Status;
         }
@@ -4487,8 +4696,25 @@ NTSTATUS AppleDisplayRtkitPlatformBoot(
     Platform->CurrentSurfaceWidth = Platform->SurfaceWidth;
     Platform->CurrentSurfaceHeight = Platform->SurfaceHeight;
     Platform->SurfacePublished = TRUE;
-    Platform->Hpd = Hpd ? TRUE : FALSE;
     Platform->IbootReady = TRUE;
+    /* Complete the Asahi modeset sequence with one full A407/A408 primary
+     * publication.  The old boot path sent A407 by itself and left DCP with
+     * an open swap that no A408 ever completed.  This transaction waits only
+     * for the A408 command result; the later probe still establishes whether
+     * D589 is a usable retirement source. */
+    if (Platform->IomfbClientOpen) {
+        uint32_t ModeSwapId;
+
+        g_takeover_step = 6u;
+        Status = AppleDisplayRtkitPlatformPublishSurfaceTransaction(
+            Platform, Platform->CurrentSurfaceDva,
+            Platform->CurrentSurfaceStride, Platform->CurrentSurfaceWidth,
+            Platform->CurrentSurfaceHeight, Platform->CurrentSurfaceToken,
+            TRUE, APPLE_DISPLAY_TRANSACTION_ORIGIN_LEGACY, &ModeSwapId);
+        if (!NT_SUCCESS(Status))
+            return Status;
+    }
+    Platform->Hpd = Hpd ? TRUE : FALSE;
     Platform->BootStage = APPLE_DISPLAY_DCP_BOOT_READY;
     return STATUS_SUCCESS;
 }
@@ -4679,6 +4905,10 @@ static NTSTATUS AppleDisplayRtkitPlatformQuiesceInternal(
     if (CoreStatus != ASI_DCP_RTKIT_TRANSPORT_OK) {
         return STATUS_DEVICE_BUSY;
     }
+    /* Physical RTKit stop ends every DCP cursor reference even if later DART
+     * or AFK cleanup needs a retry. Never carry accepted or desired cursor
+     * state into a new firmware epoch. */
+    AppleDisplayRtkitPlatformForgetCursor(Platform);
     if (KeepInheritedScanout) {
         /* The stopped DCP and the exact inherited-only proof jointly replace
          * a panel-off acknowledgement. External scanout retirement is safe,
@@ -4807,6 +5037,9 @@ NTSTATUS AppleDisplayRtkitPlatformRelease(
         if (AppleDisplayPlatformCursor.Owner == Platform)
             RtlZeroMemory(&AppleDisplayPlatformCursor,
                           sizeof(AppleDisplayPlatformCursor));
+        if (AppleDisplayIomfbMode.Owner == Platform)
+            RtlZeroMemory(&AppleDisplayIomfbMode,
+                          sizeof(AppleDisplayIomfbMode));
         RtlZeroMemory(Platform, sizeof(*Platform));
         if (AppleDisplayTransactionOwner == Platform) {
             (VOID)asi_disp_transaction_init(&AppleDisplayTransactions);
@@ -4831,6 +5064,9 @@ NTSTATUS AppleDisplayRtkitPlatformRelease(
         AppleDisplayTransactionOwner = NULL;
         AppleDisplayTransactionClearActiveContext();
     }
+    if (AppleDisplayIomfbMode.Owner == Platform)
+        RtlZeroMemory(&AppleDisplayIomfbMode,
+                      sizeof(AppleDisplayIomfbMode));
     RtlZeroMemory(Platform, sizeof(*Platform));
     return STATUS_SUCCESS;
 }

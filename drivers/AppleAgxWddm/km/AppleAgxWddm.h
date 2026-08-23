@@ -3383,6 +3383,12 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG64 ReadRetentionCacheInvalidations;
     volatile LONG64 ReadRetentionCacheValidationRetries;
 
+    /* Append-only v127 allocation CPU-cache-class census. */
+    volatile LONG64 CreateAllocationCachedCount;
+    volatile LONG64 CreateAllocationWriteCombinedCount;
+    volatile LONG64 CreateAllocationSparseCachedCount;
+    volatile LONG64 CreateAllocationSparseWriteCombinedCount;
+
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Take the firmware down and record where. Use INSTEAD OF assigning
@@ -3588,8 +3594,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x59410 for the append-only preemption admission epoch FIFO,
  *    held-submit list, transaction state and counters;
  * -> 0x59590 for the v125 submit substage counters and direct-page table;
- * -> 0x595f8 for the v126 VM read-snapshot reuse counters. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x595f8u,
+ * -> 0x595f8 for the v126 VM read-snapshot reuse counters;
+ * -> 0x59618 for the v127 allocation CPU-cache-class census. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x59618u,
                "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     (FIELD_OFFSET(AGXW_ADAPTER, PreemptAdmissionRundown) & 7u) == 0u,

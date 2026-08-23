@@ -1984,6 +1984,13 @@ Provider    = %ProviderString%
 ; 0.1.808 gives DCPEP InitComplete Asahi's one-second application-endpoint
 ; allowance. 0.1.807 proved correct ordering and dirty-epoch containment but
 ; still received no endpoint-0x37 word inside the former 500-ms deadline.
+; 0.1.809 replaces per-submit Honeykrisp BO-table dirty scans with exact
+; duplicate-free dirty and conservative worksets. Native IOMFB TimingElements
+; now selects the exact 60/120 catalog mode and completes A412 before the
+; primary A407/A408 transaction. A preallocated 11-surface DCP cursor path
+; exposes stable WDDM color-pointer caps only after the D589 lifetime probe.
+; Ordinary VidMm sources deliberately remain cached until direct PFN cache
+; identity and a legal WC publication boundary are implemented together.
 ; 0.1.805 retains each distinct shadow allocation once for a complete declared
 ; submit-read vector, instead of retaining every native page separately. Exact
 ; VM-generation/vector cache hits also skip the UAT read walk. Page-table
@@ -3409,7 +3416,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/23/2026,0.1.808.0
+DriverVer   = 08/23/2026,0.1.809.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

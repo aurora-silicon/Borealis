@@ -37,7 +37,10 @@ struct agxw_allocation_plan {
     uint32_t preferred_segment;
     uint32_t supported_segment_set;
     uint8_t cpu_visible;
+    /* CPU mapping class of the VidMm allocation. */
     uint8_t cached;
+    /* CPU mapping class of driver-owned representational backing. */
+    uint8_t shadow_cached;
     uint8_t disable_large_page_mapping;
     uint8_t vm_private;
     uint8_t shareable;

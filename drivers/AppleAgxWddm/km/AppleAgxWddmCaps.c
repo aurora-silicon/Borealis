@@ -167,9 +167,14 @@ static NTSTATUS AgxwQueryDriverCaps(PAGXW_ADAPTER Adapter,
     /* --- engine topology: one node, 3D and compute (CONTRACT.md SS5.3) --- */
     caps->GpuEngineTopology.NbAsymetricProcessingNodes = AGXW_NODE_COUNT;
 
-    /* The hardware-cursor implementation is not part of this diagnostic
-     * iteration. Keep pointer caps zero so dxgkrnl retains the software
-     * cursor until the complete DCP cursor transaction is integrated. */
+    /* Publish the one DCP cursor format we implement. Readiness requires a
+     * live IOMFB client, open transaction admission, and a certain cursor
+     * epoch, so POST-only fallback never claims callbacks it cannot finish. */
+    if (AppleDisplayLibraryHardwareCursorReady(&Adapter->Display)) {
+        caps->MaxPointerWidth = ASI_DISP_CURSOR_MAX_WIDTH;
+        caps->MaxPointerHeight = ASI_DISP_CURSOR_MAX_HEIGHT;
+        caps->PointerCaps.Color = 1;
+    }
     caps->MaxOverlays = 1;
     caps->MaxOverlayPlanes = 1;
     caps->SupportNonVGA = TRUE; /* there is no VGA on this platform, ever */

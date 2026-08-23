@@ -67,6 +67,7 @@ enum asi_dcp_iomfb_status {
     ASI_DCP_IOMFB_ERR_STATE = -221,
     ASI_DCP_IOMFB_ERR_CALL = -222,
     ASI_DCP_IOMFB_ERR_UNSUPPORTED = -223,
+    ASI_DCP_IOMFB_ERR_PROPERTY = -224,
 };
 
 /* ---- Firmware version gate ----
@@ -94,6 +95,7 @@ enum asi_dcp_iomfb_method {
     ASI_DCP_IOMFB_VI_SET_TEMPERATURE_HINT,     /* A374 / A358 */
     ASI_DCP_IOMFB_START_SIGNAL,                /* A401 */
     ASI_DCP_IOMFB_IS_MAIN_DISPLAY,             /* A411 */
+    ASI_DCP_IOMFB_SET_DIGITAL_OUT_MODE,        /* A412 */
     ASI_DCP_IOMFB_GET_COLOR_REMAP_MODE,        /* A426 */
     ASI_DCP_IOMFB_CREATE_DEFAULT_FB,           /* A445 / A443 */
     ASI_DCP_IOMFB_VIDEO_POWER_SAVINGS,         /* A449 / A447 */
@@ -105,6 +107,56 @@ enum asi_dcp_iomfb_method {
     ASI_DCP_IOMFB_SET_POWER_STATE,             /* A472 / A468 */
     ASI_DCP_IOMFB_IS_KEEP_ON_SCREEN,           /* A473 / A469 */
     ASI_DCP_IOMFB_METHOD_COUNT,
+};
+
+/*
+ * The internal J414s panel's native modes as described by DCP's
+ * TimingElements property.  Rates are 16.16 fixed point.  The parser keeps
+ * the DCP timing and nested SDR/RGB color IDs together because A412 needs the
+ * pair from the same TimingElement.
+ */
+struct asi_dcp_iomfb_timing_mode {
+    uint32_t timing_mode_id;
+    uint32_t color_mode_id;
+    uint64_t timing_score;
+    uint64_t color_score;
+    uint32_t h_active;
+    uint32_t h_total;
+    uint32_t h_front_porch;
+    uint32_t h_sync_width;
+    uint32_t v_active;
+    uint32_t v_total;
+    uint32_t v_front_porch;
+    uint32_t v_sync_width;
+    uint32_t precise_sync_rate;
+    uint32_t min_vrr;
+    uint32_t max_vrr;
+    uint8_t use_swap_timestamps;
+    uint8_t valid;
+};
+
+struct asi_dcp_iomfb_timing_catalog {
+    struct asi_dcp_iomfb_timing_mode hz60;
+    struct asi_dcp_iomfb_timing_mode hz120;
+    uint32_t modes_seen;
+    uint32_t modes_rejected;
+    uint8_t complete;
+};
+
+/*
+ * Parse one complete DCP TimingElements blob.  The function allocates no
+ * memory and writes result only after the property syntax has parsed.  A
+ * successful parse may still return complete == 0 when the catalog lacks a
+ * validated J414s 60 or 120 Hz entry.
+ */
+int asi_dcp_iomfb_parse_timing_elements(
+    const uint8_t *data, size_t data_len,
+    struct asi_dcp_iomfb_timing_catalog *result);
+
+struct asi_dcp_iomfb_property_result {
+    struct asi_dcp_iomfb_timing_catalog timing_catalog;
+    int32_t timing_status;
+    uint8_t has_timing_catalog;
 };
 
 /*
@@ -418,6 +470,15 @@ int asi_dcp_iomfb_client_callback(struct asi_dcp_iomfb_client *client,
                                   uint32_t input_len, uint8_t *output,
                                   uint32_t output_len);
 
+/* The result form is identical except that a D128 TimingElements callback
+ * writes the parsed catalog before freeing the transfer buffer.  It allocates
+ * nothing and leaves the client layout unchanged, which matters because the
+ * unified miniport embeds this struct in its crash-snapshot-pinned adapter. */
+int asi_dcp_iomfb_client_callback_result(
+    struct asi_dcp_iomfb_client *client, const char tag[4],
+    const uint8_t *input, uint32_t input_len, uint8_t *output,
+    uint32_t output_len, struct asi_dcp_iomfb_property_result *property_result);
+
 /*
  * Run the client-open chain (A401 .. A411).  Storm callbacks arrive through
  * asi_dcp_iomfb_client_callback while the A401 call is outstanding.  Returns
@@ -427,6 +488,15 @@ int asi_dcp_iomfb_client_callback(struct asi_dcp_iomfb_client *client,
  * the caller keeps its non-dcpep display path untouched.
  */
 int asi_dcp_iomfb_client_open(struct asi_dcp_iomfb_client *client);
+
+/* Pure A412 request packing, followed by the client helper that dispatches
+ * it through ops.call.  Deadline selection belongs to that platform op. */
+int asi_dcp_iomfb_pack_set_digital_out_mode(uint32_t color_mode_id,
+                                            uint32_t timing_mode_id,
+                                            uint8_t request[8]);
+int asi_dcp_iomfb_client_set_digital_out_mode(
+    struct asi_dcp_iomfb_client *client, uint32_t color_mode_id,
+    uint32_t timing_mode_id, uint32_t *firmware_result);
 
 /*
  * Release every resource the storm allocated (memdescs, register mappings,

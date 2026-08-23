@@ -2526,3 +2526,47 @@ stack buffer is freed before the ACK lands.
 `SWAP_PHASE submit=0/0/0` is instrumentation, not a stall: the A408 push now runs
 inside the A407 completion and no longer passes the phase counter.
 `completions=97 completed=97` is the proof it runs.
+
+## 0.1.809 -- native 120 Hz succeeds; lost preempt notification wedges AGX
+
+- Date: 2026-08-23.
+- Target: J414s, diagnostics level 2, ABI v127/12472. The signed package was
+  live-deployed, followed by one forced shutdown and a cold
+  `internal-storage --gpu-initdata` boot. The hardware gate was stopped after
+  the panel froze; the machine and SSH remained responsive.
+- Native IOMFB mode discovery and application succeeded. D128 returned a
+  complete six-mode catalog containing exact 3024x1964 modes: timing id 3 at
+  60 Hz and timing id 2 at 120 Hz. The fixed-120 policy selected id 2 with
+  timestamps enabled. A412 completed in 1176 ms with core, NTSTATUS, and
+  firmware result all zero. The active WDDM mode was 3024x1964 and the driver
+  reported 120000 mHz. DCP transport remained exact: A407/A408/D589 were
+  548/548/548 with no push, reply, length, token, or overlap failures.
+- Hardware cursor result: passed. The operator reported cursor motion as very
+  smooth on the panel before the GPU wedge, confirming that pointer movement
+  was using the native DCP cursor path rather than waiting on compositor
+  presents.
+- The display freeze was not a 120 Hz or scanout failure. Before TDR, 163 of
+  164 presents completed exactly and the final pending flip was generation
+  0xa4 after completed generation 0xa3. Firmware completion progress matched
+  on every pipe, there was no GPU fault, and the TDR fence census found zero
+  outstanding scheduler fences.
+- The failure is the preemption-notification path. Dxgkrnl issued four preempt
+  commands. Deferred acknowledgement succeeded four times, but the completion
+  tail recorded only three events and three publications with one notification
+  still pending (`PREEMPT_TAIL ... pending=1`). TDR then physically stopped the
+  ASC. In-place recovery never observed firmware halt after 100000 polls; the
+  retained full restart reached stage 21 (`ASC_RESTART_FIRMWARE`) and failed
+  `STATUS_DEVICE_HARDWARE_ERROR`. The adapter was intentionally wedged instead
+  of bugchecking Windows: `FIRMWARE_DOWN count=5`, `mailbox_poisoned=1`, and
+  ISR gate mask `0xd4`.
+- The submit work before the wedge still establishes the remaining performance
+  target. Across 171 submits the driver spent 6.644 ms/submit total, including
+  5.394 ms/submit in final synchronization and 4.265 ms/submit in read-cache
+  publication. It cleaned 1,498,661 16-KiB candidates (22.87 GiB total,
+  136.94 MiB/submit), of which 91,369 pages were duplicates. The new
+  Honeykrisp dirty/conservative BO workset is built and active, but KMD cache
+  publication remains the dominant cost.
+- Result: negative. Native 120 Hz and the mode transaction are proven, but the
+  iteration is not stable because a lost preemption acknowledgement wedges the
+  GPU. Fix the notification handoff first, then resume the submission-only
+  cache-ownership and idle-efficiency work.

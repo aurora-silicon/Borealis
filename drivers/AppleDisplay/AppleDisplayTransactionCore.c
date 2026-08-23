@@ -201,6 +201,27 @@ int asi_disp_transaction_token_set_cursors(
     return ASI_DISP_TRANSACTION_ERR_NOT_FOUND;
 }
 
+uint32_t asi_disp_transaction_release_cursor_ownership(
+    struct asi_disp_transaction_core *core)
+{
+    uint32_t released = 0u;
+    uint32_t i;
+
+    if (core == NULL)
+        return 0u;
+    for (i = 0u; i < ASI_DISP_TRANSACTION_TOKEN_CAPACITY; i++) {
+        if (core->tokens[i].used == 0u ||
+            (core->tokens[i].previous_cursor_token == 0u &&
+             core->tokens[i].next_cursor_token == 0u)) {
+            continue;
+        }
+        core->tokens[i].previous_cursor_token = 0u;
+        core->tokens[i].next_cursor_token = 0u;
+        released++;
+    }
+    return released;
+}
+
 int asi_disp_transaction_token_take(
     struct asi_disp_transaction_core *core, uint32_t dcp_id,
     struct asi_disp_transaction_token_owner *owner)

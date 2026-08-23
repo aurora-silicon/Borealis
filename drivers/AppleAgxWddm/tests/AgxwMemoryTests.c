@@ -100,7 +100,10 @@ static void test_vulkan_bo(void)
     check(p.supported_segment_set == AGXW_APERTURE_SEGMENT_SET,
           "read/write segment mask names the aperture");
     check(p.cpu_visible == 1, "ordinary BO is CPU-visible");
-    check(p.cached == 1, "ordinary BO defaults to cached backing");
+    check(p.cached == 1,
+          "ordinary BO stays cached until direct PFN cache class is proven");
+    check(p.shadow_cached == 1,
+          "ordinary BO keeps representational fallback in cached storage");
     check(p.disable_large_page_mapping == 0,
           "64 KiB allocation-page mapping remains enabled");
     check(p.vm_private == 0 && p.shareable == 0,
@@ -129,6 +132,8 @@ static void test_allocation_policy(void)
     check(plan(NULL, 0, 0, &allocation, &p) == AGXW_MEMORY_OK,
           "writeback VM-private BO is accepted");
     check(p.cached == 1, "WRITEBACK becomes a cached allocation");
+    check(p.shadow_cached == 1,
+          "writeback BO uses cached representational fallback");
     check(p.vm_private == 1, "VM_PRIVATE is retained in the plan");
     check(p.sparse_shadow == 1,
           "ordinary VM-private BO defers physical shadow backing");
@@ -137,6 +142,15 @@ static void test_allocation_policy(void)
     check(plan(NULL, 0, 0, &allocation, &p) == AGXW_MEMORY_OK,
           "GPU-only BO is accepted");
     check(p.cpu_visible == 0, "NO_CPU_MAP suppresses CPU-visible allocation flag");
+    check(p.cached == 1,
+          "ordinary NO_CPU_MAP stays cached until direct PFN class is proven");
+
+    allocation = make_allocation(
+        AGXW_PAGE_SIZE, AGXW_ALLOC_VM_PRIVATE);
+    check(plan(NULL, 0, 0, &allocation, &p) == AGXW_MEMORY_OK,
+          "non-WRITEBACK VM-private BO is accepted behind the WC gate");
+    check(p.cached == 1 && p.shadow_cached == 1 && p.sparse_shadow == 1,
+          "ordinary source and sparse fallback stay cached behind WC gate");
 
     allocation = make_allocation(AGXW_PAGE_SIZE, 0);
     allocation.align_log2 = 0;
@@ -174,6 +188,12 @@ static void test_sparse_shadow_policy(void)
     check(plan(NULL, 0, 0, &allocation, &p) == AGXW_MEMORY_OK &&
               p.sparse_shadow == 0,
           "non-VM-private allocation keeps eager fallback backing");
+
+    allocation = make_allocation(AGXW_PAGE_SIZE, 0);
+    check(plan(NULL, 0, 0, &allocation, &p) == AGXW_MEMORY_OK &&
+              p.cached == 1 && p.shadow_cached == 1 &&
+              p.sparse_shadow == 0,
+          "eager ordinary source and fallback stay cached behind WC gate");
 
     allocation = make_allocation(
         AGXW_PAGE_SIZE, AGXW_ALLOC_WRITEBACK | AGXW_ALLOC_SHAREABLE);
@@ -322,8 +342,8 @@ static void test_resource_ownership(void)
           "shareable primary allocation is accepted");
     check(p.primary == 1 && p.shareable == 1 && p.cpu_visible == 1,
           "primary identity and CPU-visible ownership are retained");
-    check(p.cached == 1,
-          "primary uses cached backing (the KMD output still clears Cached)");
+    check(p.cached == 1 && p.shadow_cached == 1,
+          "primary source and noncanonical fallback stay cached behind WC gate");
 
     allocation.flags |= AGXW_ALLOC_WRITEBACK;
     check(plan(&resource, sizeof(resource), 1, &allocation, &p) ==
@@ -362,7 +382,8 @@ static void test_scanout_donor_adoption(void)
           "scanout donor allocation is accepted");
     check(p.scanout_donor == 1 && p.adopt_content == 0,
           "donor identity is carried into the plan");
-    check(p.cached == 0 && p.shareable == 1 && p.primary == 0,
+    check(p.cached == 0 && p.shadow_cached == 0 &&
+              p.shareable == 1 && p.primary == 0,
           "donor stays the write-combined shareable non-primary class");
 
     allocation = make_allocation(
@@ -373,7 +394,8 @@ static void test_scanout_donor_adoption(void)
               AGXW_MEMORY_OK,
           "one-allocation direct scanout primary is accepted");
     check(p.direct_scanout == 1 && p.primary == 1 && p.shareable == 1 &&
-              p.cached == 0 && p.cpu_visible == 0 &&
+              p.cached == 0 && p.shadow_cached == 0 &&
+              p.cpu_visible == 0 &&
               p.scanout_donor == 0 &&
               p.adopt_content == 0,
           "direct scanout is GPU/DCP-only and independent of adoption");

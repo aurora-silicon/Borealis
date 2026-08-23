@@ -80,6 +80,12 @@ static int fake_call(void *opaque, const char tag[4], const void *input,
         return -1;
     if (output_len != 0)
         memset(output, 0, output_len);
+    if (memcmp(tag, "A412", 4) == 0 && output_len >= 4u) {
+        output[0] = 0x78u;
+        output[1] = 0x56u;
+        output[2] = 0x34u;
+        output[3] = 0x12u;
+    }
     if (memcmp(tag, "A401", 4) == 0 && (f->storm_on_a401 || f->storm_boot1_only)) {
         /* The storm arrives while A401 is outstanding, exactly as the real
          * runtime delivers it reentrantly from the call's wait loop. */
@@ -320,6 +326,7 @@ static void test_version_gate(void)
         {ASI_DCP_IOMFB_VI_SET_TEMPERATURE_HINT, "A374", "A358"},
         {ASI_DCP_IOMFB_START_SIGNAL, "A401", "A401"},
         {ASI_DCP_IOMFB_IS_MAIN_DISPLAY, "A411", "A411"},
+        {ASI_DCP_IOMFB_SET_DIGITAL_OUT_MODE, "A412", "A412"},
         {ASI_DCP_IOMFB_GET_COLOR_REMAP_MODE, "A426", "A426"},
         {ASI_DCP_IOMFB_CREATE_DEFAULT_FB, "A445", "A443"},
         {ASI_DCP_IOMFB_VIDEO_POWER_SAVINGS, "A449", "A447"},
@@ -370,6 +377,36 @@ static void test_init_refuses_wrong_firmware(void)
                                     &f, g_regs, 5u, 4u, 0x1208u, true) ==
               ASI_DCP_IOMFB_ERR_ARGUMENT,
           "V12_3 client refused: the callback table is V13_5-numbered");
+}
+
+static void test_set_digital_out_mode(void)
+{
+    struct asi_dcp_iomfb_client client;
+    struct fake f;
+    uint8_t request[8];
+    uint32_t result = 0u;
+
+    check(asi_dcp_iomfb_pack_set_digital_out_mode(
+              UINT32_C(0x11223344), UINT32_C(0xa1b2c3d4), request) ==
+              ASI_DCP_IOMFB_OK,
+          "A412 request packs");
+    check(request[0] == 0x44u && request[1] == 0x33u &&
+              request[2] == 0x22u && request[3] == 0x11u &&
+              request[4] == 0xd4u && request[5] == 0xc3u &&
+              request[6] == 0xb2u && request[7] == 0xa1u,
+          "A412 request is color ID then timing ID, both little endian");
+
+    fixture(&f, &client);
+    check(asi_dcp_iomfb_client_set_digital_out_mode(
+              &client, UINT32_C(0x11223344), UINT32_C(0xa1b2c3d4),
+              &result) == ASI_DCP_IOMFB_OK,
+          "A412 client call succeeds");
+    check(result == UINT32_C(0x12345678),
+          "A412 client returns firmware's u32 result");
+    check(f.call_count == 1u && memcmp(f.calls[0].tag, "A412", 4) == 0 &&
+              f.calls[0].in_len == 8u && f.calls[0].out_len == 4u &&
+              memcmp(f.calls[0].input, request, sizeof(request)) == 0,
+          "A412 helper dispatches the packed request through ops.call");
 }
 
 /* ---- Storm replies ---- */
@@ -631,6 +668,332 @@ static void test_piodma_map_unmap(void)
     check(out[16] == ASI_DCP_IOMFB_MAP_PIODMA_REJECT &&
               client.piodma_rejects == 1,
           "platform map failure produces Asahi's EINVAL reject");
+}
+
+/* ---- Behavioral TimingElements parser fixtures ---- */
+
+#define PROP_TEST_CAPACITY 32768u
+
+struct property_blob {
+    uint8_t data[PROP_TEST_CAPACITY];
+    size_t length;
+};
+
+enum test_property_type {
+    TEST_PROPERTY_DICTIONARY = 1,
+    TEST_PROPERTY_ARRAY = 2,
+    TEST_PROPERTY_INT64 = 4,
+    TEST_PROPERTY_STRING = 9,
+    TEST_PROPERTY_BLOB = 10,
+    TEST_PROPERTY_BOOL = 11,
+};
+
+static void property_bytes(struct property_blob *blob, const void *data,
+                           size_t length)
+{
+    check(length <= PROP_TEST_CAPACITY - blob->length,
+          "property fixture capacity");
+    memcpy(blob->data + blob->length, data, length);
+    blob->length += length;
+}
+
+static void property_u32(struct property_blob *blob, uint32_t value)
+{
+    uint8_t bytes[4] = {(uint8_t)value, (uint8_t)(value >> 8),
+                        (uint8_t)(value >> 16), (uint8_t)(value >> 24)};
+
+    property_bytes(blob, bytes, sizeof(bytes));
+}
+
+static void property_align(struct property_blob *blob)
+{
+    static const uint8_t zero[3] = {0u, 0u, 0u};
+    size_t padding = (4u - (blob->length & 3u)) & 3u;
+
+    property_bytes(blob, zero, padding);
+}
+
+static void property_tag(struct property_blob *blob, uint8_t type,
+                         uint32_t size)
+{
+    check(size <= UINT32_C(0x00ffffff), "property tag size");
+    property_align(blob);
+    property_u32(blob, size | ((uint32_t)type << 24));
+}
+
+static void property_string(struct property_blob *blob, const char *value)
+{
+    size_t length = strlen(value);
+
+    check(length <= UINT32_MAX, "property string length");
+    property_tag(blob, TEST_PROPERTY_STRING, (uint32_t)length);
+    property_bytes(blob, value, length);
+}
+
+static void property_int(struct property_blob *blob, uint64_t value)
+{
+    uint8_t bytes[8];
+    unsigned int i;
+
+    property_tag(blob, TEST_PROPERTY_INT64, 0u);
+    for (i = 0u; i < sizeof(bytes); i++)
+        bytes[i] = (uint8_t)(value >> (i * 8u));
+    property_bytes(blob, bytes, sizeof(bytes));
+}
+
+static void property_bool(struct property_blob *blob, bool value)
+{
+    property_tag(blob, TEST_PROPERTY_BOOL, value ? 1u : 0u);
+}
+
+static void property_dimension(struct property_blob *blob, uint32_t active,
+                               uint32_t total, uint32_t front,
+                               uint32_t sync, uint32_t rate,
+                               bool include_rate)
+{
+    property_tag(blob, TEST_PROPERTY_DICTIONARY, include_rate ? 5u : 4u);
+    property_string(blob, "Active");
+    property_int(blob, active);
+    property_string(blob, "Total");
+    property_int(blob, total);
+    property_string(blob, "FrontPorch");
+    property_int(blob, front);
+    property_string(blob, "SyncWidth");
+    property_int(blob, sync);
+    if (include_rate) {
+        property_string(blob, "PreciseSyncRate");
+        property_int(blob, rate);
+    }
+}
+
+static void property_color(struct property_blob *blob, uint32_t id,
+                           uint32_t score, uint32_t depth, uint32_t eotf,
+                           uint32_t encoding, bool is_virtual)
+{
+    property_tag(blob, TEST_PROPERTY_DICTIONARY, 9u);
+    property_string(blob, "Colorimetry");
+    property_int(blob, 10u);
+    property_string(blob, "Depth");
+    property_int(blob, depth);
+    property_string(blob, "DynamicRange");
+    property_int(blob, 0u);
+    property_string(blob, "EOTF");
+    property_int(blob, eotf);
+    property_string(blob, "ID");
+    property_int(blob, id);
+    property_string(blob, "IsVirtual");
+    property_bool(blob, is_virtual);
+    property_string(blob, "PixelEncoding");
+    property_int(blob, encoding);
+    property_string(blob, "Score");
+    property_int(blob, score);
+    /* An unknown blob proves that selection does not depend on a closed list
+     * of firmware keys. */
+    property_string(blob, "FirmwareColorData");
+    property_tag(blob, TEST_PROPERTY_BLOB, 3u);
+    property_bytes(blob, "rgb", 3u);
+}
+
+static void property_colors(struct property_blob *blob, uint32_t base_id)
+{
+    property_tag(blob, TEST_PROPERTY_ARRAY, 4u);
+    property_color(blob, base_id + 1u, 900u, 10u, 0u, 0u, true);
+    property_color(blob, base_id + 2u, 800u, 10u, 2u, 0u, false);
+    property_color(blob, base_id + 3u, 700u, 10u, 0u, 2u, false);
+    property_color(blob, base_id + 4u, 600u, 10u, 0u, 0u, false);
+}
+
+static void property_timing(struct property_blob *blob, uint32_t width,
+                            uint32_t rate, uint32_t timing_id,
+                            uint32_t timing_score, uint32_t color_base,
+                            bool is_virtual)
+{
+    property_tag(blob, TEST_PROPERTY_DICTIONARY, 9u);
+    property_string(blob, "HorizontalAttributes");
+    /* Real catalogs do not require a horizontal PreciseSyncRate. */
+    property_dimension(blob, width, width + 76u, 20u, 20u, 0u, false);
+    property_string(blob, "VerticalAttributes");
+    property_dimension(blob, 1964u, 2000u, 10u, 10u, rate, true);
+    property_string(blob, "MinimumVariableRefreshRate");
+    property_int(blob, UINT32_C(24) << 16);
+    property_string(blob, "MaximumVariableRefreshRate");
+    property_int(blob, UINT32_C(120) << 16);
+    property_string(blob, "ColorModes");
+    property_colors(blob, color_base);
+    property_string(blob, "ID");
+    property_int(blob, timing_id);
+    property_string(blob, "IsVirtual");
+    property_bool(blob, is_virtual);
+    property_string(blob, "Score");
+    property_int(blob, timing_score);
+    property_string(blob, "FirmwarePrivate");
+    property_tag(blob, TEST_PROPERTY_DICTIONARY, 1u);
+    property_string(blob, "Version");
+    property_int(blob, 7u);
+}
+
+static void build_timing_elements(struct property_blob *blob)
+{
+    memset(blob, 0, sizeof(*blob));
+    property_u32(blob, UINT32_C(0xd3));
+    property_tag(blob, TEST_PROPERTY_ARRAY, 5u);
+    /* Virtual high-score mode must not win. */
+    property_timing(blob, 3024u, UINT32_C(120) << 16, 0x901u, 1000u,
+                    0x9000u, true);
+    /* The second 60 Hz entry has the higher timing score and should win. */
+    property_timing(blob, 3024u, UINT32_C(60) << 16, 0x601u, 100u,
+                    0x6000u, false);
+    property_timing(blob, 3024u, (UINT32_C(60) << 16) + 100u, 0x602u, 200u,
+                    0x6100u, false);
+    property_timing(blob, 3024u, (UINT32_C(120) << 16) + 31u, 0x120u, 300u,
+                    0x1200u, false);
+    /* A valid non-J414s timing is parsed but not retained. */
+    property_timing(blob, 3456u, UINT32_C(120) << 16, 0x316u, 400u,
+                    0x3100u, false);
+}
+
+static void test_timing_elements_parser(void)
+{
+    struct property_blob blob;
+    struct asi_dcp_iomfb_timing_catalog catalog;
+    size_t prefix;
+
+    build_timing_elements(&blob);
+    memset(&catalog, 0, sizeof(catalog));
+    check(asi_dcp_iomfb_parse_timing_elements(blob.data, blob.length,
+                                               &catalog) ==
+              ASI_DCP_IOMFB_OK,
+          "TimingElements byte stream parses");
+    check(catalog.complete == 1u && catalog.modes_seen == 5u &&
+              catalog.modes_rejected == 2u,
+          "catalog retains both J414s rates and counts ignored modes");
+    check(catalog.hz60.valid && catalog.hz60.timing_mode_id == 0x602u &&
+              catalog.hz60.color_mode_id == 0x6104u &&
+              catalog.hz60.timing_score == 200u &&
+              catalog.hz60.color_score == 600u &&
+              catalog.hz60.precise_sync_rate ==
+                  (UINT32_C(60) << 16) + 100u &&
+              catalog.hz60.use_swap_timestamps == 0u,
+          "60 Hz keeps the highest timing score and nested SDR RGB color");
+    check(catalog.hz120.valid && catalog.hz120.timing_mode_id == 0x120u &&
+              catalog.hz120.color_mode_id == 0x1204u &&
+              catalog.hz120.use_swap_timestamps == 1u &&
+              catalog.hz120.h_total == 3100u &&
+              catalog.hz120.v_total == 2000u &&
+              catalog.hz120.min_vrr == (UINT32_C(24) << 16) &&
+              catalog.hz120.max_vrr == (UINT32_C(120) << 16),
+          "120 Hz retains A412 IDs, timing geometry, VRR range and timestamp flag");
+
+    /* A malformed property must not partially overwrite the caller's last
+     * known-good result. */
+    catalog.hz60.timing_mode_id = UINT32_C(0xfeedbeef);
+    check(asi_dcp_iomfb_parse_timing_elements(blob.data, blob.length - 1u,
+                                               &catalog) ==
+              ASI_DCP_IOMFB_ERR_PROPERTY,
+          "truncated TimingElements rejected");
+    check(catalog.hz60.timing_mode_id == UINT32_C(0xfeedbeef),
+          "failed parse leaves the caller's result untouched");
+
+    for (prefix = 0u; prefix < blob.length; prefix++) {
+        int status = asi_dcp_iomfb_parse_timing_elements(
+            blob.data, prefix, &catalog);
+
+        check(status != ASI_DCP_IOMFB_OK,
+              "every truncated TimingElements prefix is rejected");
+    }
+
+    blob.data[0] = 0u;
+    check(asi_dcp_iomfb_parse_timing_elements(blob.data, blob.length,
+                                               &catalog) ==
+              ASI_DCP_IOMFB_ERR_PROPERTY,
+          "wrong property header rejected");
+}
+
+static void send_property(struct fake *f, const struct property_blob *blob,
+                          const char *key, uint8_t *reply,
+                          struct asi_dcp_iomfb_property_result *result)
+{
+    uint8_t start[4];
+    uint8_t *chunk;
+    uint8_t end[0x40];
+    size_t offset;
+
+    check(blob->length <= UINT32_MAX, "D126 fixture length");
+    start[0] = (uint8_t)blob->length;
+    start[1] = (uint8_t)(blob->length >> 8);
+    start[2] = (uint8_t)(blob->length >> 16);
+    start[3] = (uint8_t)(blob->length >> 24);
+    memset(reply, 0, 4u);
+    cb(f, "D126", start, sizeof(start), reply, 4u, ASI_DCP_IOMFB_OK);
+    check(reply[0] == 1u, "D126 accepts TimingElements allocation");
+
+    chunk = calloc(1u, 0x1008u);
+    check(chunk != NULL, "D127 fixture allocation");
+    for (offset = 0u; offset < blob->length;) {
+        size_t remaining = blob->length - offset;
+        uint32_t length = remaining > 0x1000u ? 0x1000u : (uint32_t)remaining;
+        uint32_t wire_offset = (uint32_t)offset;
+
+        memset(chunk, 0, 0x1008u);
+        memcpy(chunk, blob->data + offset, length);
+        chunk[0x1000] = (uint8_t)wire_offset;
+        chunk[0x1001] = (uint8_t)(wire_offset >> 8);
+        chunk[0x1002] = (uint8_t)(wire_offset >> 16);
+        chunk[0x1003] = (uint8_t)(wire_offset >> 24);
+        chunk[0x1004] = (uint8_t)length;
+        chunk[0x1005] = (uint8_t)(length >> 8);
+        chunk[0x1006] = (uint8_t)(length >> 16);
+        chunk[0x1007] = (uint8_t)(length >> 24);
+        memset(reply, 0, 4u);
+        cb(f, "D127", chunk, 0x1008u, reply, 4u, ASI_DCP_IOMFB_OK);
+        check(reply[0] == 1u, "D127 accepts contiguous property chunk");
+        offset += length;
+    }
+    free(chunk);
+
+    memset(end, 0, sizeof(end));
+    memcpy(end, key, strlen(key));
+    memset(reply, 0, 4u);
+    check(asi_dcp_iomfb_client_callback_result(
+              f->client, "D128", end, sizeof(end), reply, 4u, result) ==
+              ASI_DCP_IOMFB_OK,
+          "D128 result callback");
+}
+
+static void test_timing_elements_d128_result(void)
+{
+    struct asi_dcp_iomfb_client client;
+    struct property_blob blob;
+    struct fake f;
+    struct asi_dcp_iomfb_property_result result;
+    uint8_t reply[4];
+
+    fixture(&f, &client);
+    build_timing_elements(&blob);
+    memset(&result, 0, sizeof(result));
+    send_property(&f, &blob, "TimingElements", reply, &result);
+    check(reply[0] == 1u && f.chunk_frees == 1u,
+          "D128 accepts parsed TimingElements and frees the transfer");
+    check(result.has_timing_catalog == 1u &&
+              result.timing_status == ASI_DCP_IOMFB_OK &&
+              result.timing_catalog.complete,
+          "D128 returns the allocation-free TimingElements result");
+    check(result.timing_catalog.hz60.timing_mode_id == 0x602u &&
+              result.timing_catalog.hz120.timing_mode_id == 0x120u,
+          "D128 result carries validated 60/120 timing IDs");
+
+    /* Truncation remains a complete D126/D127 transfer, so this exercises
+     * parser rejection rather than the chunk completeness gate. */
+    blob.length--;
+    memset(&result, 0xff, sizeof(result));
+    send_property(&f, &blob, "TimingElements", reply, &result);
+    check(reply[0] == 0u && f.chunk_frees == 2u &&
+              result.has_timing_catalog == 1u &&
+              result.timing_status == ASI_DCP_IOMFB_ERR_PROPERTY,
+          "D128 reports malformed TimingElements and still frees the buffer");
+    check(!result.timing_catalog.hz60.valid &&
+              !result.timing_catalog.hz120.valid,
+          "malformed D128 result contains no stale mode IDs");
 }
 
 static void test_prop_chunks(void)
@@ -941,10 +1304,13 @@ int main(void)
 {
     test_version_gate();
     test_init_refuses_wrong_firmware();
+    test_set_digital_out_mode();
     test_constant_replies();
     test_rt_bandwidth_reply();
     test_memdesc_lifecycle();
     test_piodma_map_unmap();
+    test_timing_elements_parser();
+    test_timing_elements_d128_result();
     test_prop_chunks();
     test_get_time_and_clock();
     test_mini_led_temperature();

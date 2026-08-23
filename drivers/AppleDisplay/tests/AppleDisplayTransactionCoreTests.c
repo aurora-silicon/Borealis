@@ -330,6 +330,15 @@ static void test_close_preserves_bound_owners(void)
               asi_disp_transaction_cursor_claimed(&core, 0xabc000u) &&
               asi_disp_transaction_cursor_claimed(&core, 0xdef000u),
           "close retains exact firmware and cursor ownership");
+    check(asi_disp_transaction_release_cursor_ownership(&core) == 1u &&
+              asi_disp_transaction_token_count(&core) == 2u &&
+              !asi_disp_transaction_cursor_claimed(&core, 0xabc000u) &&
+              !asi_disp_transaction_cursor_claimed(&core, 0xdef000u) &&
+              asi_disp_transaction_surface_claimed(&core, 0x30000u) &&
+              asi_disp_transaction_surface_claimed(&core, 0x30100u),
+          "panel-off releases only cursor images and preserves both surfaces");
+    check(asi_disp_transaction_release_cursor_ownership(&core) == 0u,
+          "repeated cursor retirement is idempotent");
     check(asi_disp_transaction_token_take_unbound(&core, &owner) ==
               ASI_DISP_TRANSACTION_OK && owner.host_token == 301u,
           "close drains never-issued owner separately");
@@ -342,7 +351,7 @@ static void test_close_preserves_bound_owners(void)
           "exact terminal event releases bound owner");
     check(!asi_disp_transaction_cursor_claimed(&core, 0xabc000u) &&
               !asi_disp_transaction_cursor_claimed(&core, 0xdef000u),
-          "terminal event releases previous and next cursor generations");
+          "terminal event preserves retired cursor ownership");
     check(asi_disp_transaction_token_take_any(&core, &owner) ==
               ASI_DISP_TRANSACTION_ERR_NOT_FOUND,
           "take-any reports a fully drained barrier");
