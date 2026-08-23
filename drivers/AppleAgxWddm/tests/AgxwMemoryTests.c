@@ -100,8 +100,8 @@ static void test_vulkan_bo(void)
     check(p.supported_segment_set == AGXW_APERTURE_SEGMENT_SET,
           "read/write segment mask names the aperture");
     check(p.cpu_visible == 1, "ordinary BO is CPU-visible");
-    check(p.cached == 1,
-          "ordinary BO stays cached until direct PFN cache class is proven");
+    check(p.cached == 0,
+          "ordinary BO is write-combined like an Asahi GEM BO");
     check(p.shadow_cached == 1,
           "ordinary BO keeps representational fallback in cached storage");
     check(p.disable_large_page_mapping == 0,
@@ -142,15 +142,15 @@ static void test_allocation_policy(void)
     check(plan(NULL, 0, 0, &allocation, &p) == AGXW_MEMORY_OK,
           "GPU-only BO is accepted");
     check(p.cpu_visible == 0, "NO_CPU_MAP suppresses CPU-visible allocation flag");
-    check(p.cached == 1,
-          "ordinary NO_CPU_MAP stays cached until direct PFN class is proven");
+    check(p.cached == 0,
+          "ordinary NO_CPU_MAP BO retains the WC allocation contract");
 
     allocation = make_allocation(
         AGXW_PAGE_SIZE, AGXW_ALLOC_VM_PRIVATE);
     check(plan(NULL, 0, 0, &allocation, &p) == AGXW_MEMORY_OK,
-          "non-WRITEBACK VM-private BO is accepted behind the WC gate");
-    check(p.cached == 1 && p.shadow_cached == 1 && p.sparse_shadow == 1,
-          "ordinary source and sparse fallback stay cached behind WC gate");
+          "non-WRITEBACK VM-private BO is accepted as WC");
+    check(p.cached == 0 && p.shadow_cached == 1 && p.sparse_shadow == 1,
+          "ordinary source is WC while sparse fallback remains cached");
 
     allocation = make_allocation(AGXW_PAGE_SIZE, 0);
     allocation.align_log2 = 0;
@@ -191,9 +191,9 @@ static void test_sparse_shadow_policy(void)
 
     allocation = make_allocation(AGXW_PAGE_SIZE, 0);
     check(plan(NULL, 0, 0, &allocation, &p) == AGXW_MEMORY_OK &&
-              p.cached == 1 && p.shadow_cached == 1 &&
+              p.cached == 0 && p.shadow_cached == 1 &&
               p.sparse_shadow == 0,
-          "eager ordinary source and fallback stay cached behind WC gate");
+          "eager ordinary source is WC and fallback stays cached");
 
     allocation = make_allocation(
         AGXW_PAGE_SIZE, AGXW_ALLOC_WRITEBACK | AGXW_ALLOC_SHAREABLE);
@@ -336,14 +336,20 @@ static void test_resource_ownership(void)
           "standard-allocation WRITEBACK policy is retained");
 
     allocation = make_allocation(
+        AGXW_PAGE_SIZE, AGXW_ALLOC_SHAREABLE);
+    check(plan(&resource, sizeof(resource), 1, &allocation, &p) ==
+              AGXW_MEMORY_OK && p.shareable == 1 && p.cached == 0,
+          "ordinary shared allocation keeps one WC cache contract");
+
+    allocation = make_allocation(
         AGXW_PAGE_SIZE, AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_PRIMARY);
     check(plan(&resource, sizeof(resource), 1, &allocation, &p) ==
               AGXW_MEMORY_OK,
           "shareable primary allocation is accepted");
     check(p.primary == 1 && p.shareable == 1 && p.cpu_visible == 1,
           "primary identity and CPU-visible ownership are retained");
-    check(p.cached == 1 && p.shadow_cached == 1,
-          "primary source and noncanonical fallback stay cached behind WC gate");
+    check(p.cached == 0 && p.shadow_cached == 1,
+          "primary source is WC and noncanonical fallback stays cached");
 
     allocation.flags |= AGXW_ALLOC_WRITEBACK;
     check(plan(&resource, sizeof(resource), 1, &allocation, &p) ==

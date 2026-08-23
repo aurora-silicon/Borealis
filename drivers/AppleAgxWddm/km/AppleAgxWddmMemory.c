@@ -1694,6 +1694,38 @@ BOOLEAN AgxwGetAllocationPagingPlan(
     return TRUE;
 }
 
+_Use_decl_annotations_
+BOOLEAN AgxwGetAllocationBindingIdentityLocked(
+    PAGXW_ADAPTER Adapter,
+    HANDLE AllocationHandle,
+    uintptr_t *AllocationCookie,
+    uint64_t *AllocationGeneration,
+    enum agxw_direct_cache_class *CacheClass)
+{
+    const AGXW_ALLOCATION *allocation;
+
+    if (AllocationCookie != NULL)
+        *AllocationCookie = (uintptr_t)0u;
+    if (AllocationGeneration != NULL)
+        *AllocationGeneration = 0u;
+    if (CacheClass != NULL)
+        *CacheClass = AGXW_DIRECT_CACHE_UNKNOWN;
+    if (Adapter == NULL || AllocationHandle == NULL ||
+        AllocationCookie == NULL || AllocationGeneration == NULL ||
+        CacheClass == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return FALSE;
+    allocation = AgxwAllocationFromDriverHandle(
+        AllocationHandle, Adapter);
+    if (allocation == NULL || allocation->CreateGeneration == 0u)
+        return FALSE;
+    *AllocationCookie = (uintptr_t)allocation;
+    *AllocationGeneration = allocation->CreateGeneration;
+    *CacheClass = allocation->Plan.cached != 0u
+                      ? AGXW_DIRECT_CACHE_WRITEBACK
+                      : AGXW_DIRECT_CACHE_WRITECOMBINED;
+    return TRUE;
+}
+
 /* VidMm's MAP_APERTURE_SEGMENT MDL is callback-scoped: it commonly disappears
  * before the GPU completes. Keep an independent MDL *description* of the
  * still-resident allocation PFNs for each bound native page. We do not lock,
@@ -1926,11 +1958,13 @@ static BOOLEAN AgxwSubmitDirectFlushWindowProvision(PAGXW_ADAPTER Adapter)
         return FALSE;
     Adapter->SubmitDirectFlushMdlBytes = mdl_bytes;
     Adapter->SubmitDirectFlushPageCapacity = AGXW_SOURCE_ALIAS_BATCH_PAGES;
-    if (AgxwDiagnosticsCountersEnabled(Adapter)) {
+    {
         SIZE_T seen_bytes =
             (SIZE_T)AGXW_FINAL_SYNC_SEEN_CAPACITY *
                 sizeof(*Adapter->SubmitDirectFlushSeenTable);
 
+        /* This table now enforces physical-page deduplication. Counters are
+         * still optional, but the set itself belongs to the submit path. */
         Adapter->SubmitDirectFlushSeenTable =
             (struct agxw_direct_page_seen_entry *)ExAllocatePool2(
                 POOL_FLAG_NON_PAGED, seen_bytes,
@@ -5371,6 +5405,7 @@ VOID AgxwDirectFlushRunBeginAccounted(
     Run->UniquePages = 0u;
     Run->DuplicatePages = 0u;
     Run->OverflowPages = 0u;
+    Run->WriteCombinedPages = 0u;
     Run->DeviceWritesMemory = DeviceWritesMemory;
     Run->CensusEnabled =
         Adapter != NULL &&
@@ -5381,7 +5416,7 @@ VOID AgxwDirectFlushRunBeginAccounted(
     Run->Usable = Adapter != NULL &&
                   Adapter->SubmitDirectFlushMdl != NULL &&
                   Adapter->SubmitDirectFlushPageCapacity != 0u;
-    if (Run->CensusEnabled &&
+    if (Adapter != NULL &&
         Adapter->SubmitDirectFlushSeenTable != NULL &&
         Adapter->SubmitDirectFlushSeenCapacity != 0u) {
         epoch = ++Adapter->SubmitDirectFlushSeenEpoch;
@@ -5396,18 +5431,21 @@ VOID AgxwDirectFlushRunBeginAccounted(
     }
 }
 
-VOID AgxwDirectFlushRunNoteCandidate(
+static BOOLEAN AgxwDirectFlushRunObservePage(
     _Inout_ PAGXW_ADAPTER Adapter,
     _Inout_ PAGXW_DIRECT_FLUSH_RUN Run,
     uint64_t PhysicalAddress)
 {
-    if (Adapter == NULL || Run == NULL || !Run->CensusEnabled)
-        return;
-    (VOID)agxw_direct_page_census_add(
+    int duplicate;
+
+    if (Adapter == NULL || Run == NULL)
+        return FALSE;
+    duplicate = agxw_direct_page_census_add(
         Adapter->SubmitDirectFlushSeenTable,
         Adapter->SubmitDirectFlushSeenCapacity, Run->SeenEpoch,
         PhysicalAddress, &Run->CandidatePages, &Run->UniquePages,
         &Run->DuplicatePages, &Run->OverflowPages);
+    return duplicate == 1;
 }
 
 static VOID AgxwDirectFlushRunPublishCensus(
@@ -5557,6 +5595,12 @@ NTSTATUS AgxwDirectFlushRunAdd(
 
     if (Adapter == NULL || Run == NULL)
         return STATUS_INVALID_PARAMETER;
+    if (AgxwDirectFlushRunObservePage(Adapter, Run, physical)) {
+        if (AgxwDiagnosticsCountersEnabled(Adapter))
+            (VOID)InterlockedIncrement64(
+                &Adapter->DirectBindingPhysicalDedupPages);
+        return STATUS_SUCCESS;
+    }
     if (!Run->Usable) {
         AgxwDirectFlushRunNoteFallback(Adapter, Run);
         return AgxwFlushDirectPhysicalForDeviceLocked(
@@ -5600,6 +5644,34 @@ NTSTATUS AgxwDirectFlushRunAdd(
 }
 
 _Use_decl_annotations_
+NTSTATUS AgxwDirectFlushRunAddWriteCombined(
+    PAGXW_ADAPTER Adapter, PAGXW_DIRECT_FLUSH_RUN Run,
+    uint64_t PhysicalAddress)
+{
+    const uint64_t page_mask = NTASI_AGX_BO_UAT_PAGE_SIZE - 1u;
+    uint64_t physical = PhysicalAddress & ~page_mask;
+
+    if (Adapter == NULL || Run == NULL)
+        return STATUS_INVALID_PARAMETER;
+    if (AgxwDirectFlushRunObservePage(Adapter, Run, physical)) {
+        if (AgxwDiagnosticsCountersEnabled(Adapter))
+            (VOID)InterlockedIncrement64(
+                &Adapter->DirectBindingPhysicalDedupPages);
+        return STATUS_SUCCESS;
+    }
+    Run->WriteCombinedPages++;
+    return STATUS_SUCCESS;
+}
+
+static ULONG_PTR AgxwDirectFlushDrainWriteCombinedIpi(ULONG_PTR Context)
+{
+    UNREFERENCED_PARAMETER(Context);
+    KeFlushWriteBuffer();
+    KeMemoryBarrier();
+    return 0u;
+}
+
+_Use_decl_annotations_
 NTSTATUS AgxwDirectFlushRunFinish(
     PAGXW_ADAPTER Adapter, PAGXW_DIRECT_FLUSH_RUN Run)
 {
@@ -5613,6 +5685,19 @@ NTSTATUS AgxwDirectFlushRunFinish(
         status = AgxwDirectFlushRunPublishFallbackLocked(Adapter, Run);
     } else {
         status = AgxwDirectFlushRunPublishLocked(Adapter, Run);
+    }
+    if (Run->WriteCombinedPages != 0u) {
+        /* WC has no dirty WB cache lines to clean. Publish every CPU's pending
+         * write-combine buffer once for the complete synchronization phase. */
+        (VOID)KeIpiGenericCall(
+            AgxwDirectFlushDrainWriteCombinedIpi, 0u);
+        if (AgxwDiagnosticsCountersEnabled(Adapter)) {
+            (VOID)InterlockedIncrement64(
+                &Adapter->DirectBindingWcPublicationCalls);
+            (VOID)InterlockedExchangeAdd64(
+                &Adapter->DirectBindingWcOrderedPages,
+                (LONG64)Run->WriteCombinedPages);
+        }
     }
     AgxwDirectFlushRunPublishCensus(Adapter, Run);
     return status;
@@ -11858,9 +11943,11 @@ static NTSTATUS AgxwCreateAllocationImpl(
         return STATUS_NO_MEMORY;
     }
     allocation->DirectScanout = plan.direct_scanout != 0u ? TRUE : FALSE;
-#if AGXW_ENABLE_SCANOUT_ADOPTION
     adapter->AllocationCreateGeneration++;
+    if (adapter->AllocationCreateGeneration == 0u)
+        adapter->AllocationCreateGeneration++;
     allocation->CreateGeneration = adapter->AllocationCreateGeneration;
+#if AGXW_ENABLE_SCANOUT_ADOPTION
     allocation->ScanoutDonor = plan.scanout_donor != 0u ? TRUE : FALSE;
     if (plan.adopt_content != 0u) {
         Diagnostic->Stage = AGXW_CREATE_ALLOCATION_FAILURE_ADOPT;
@@ -12536,6 +12623,8 @@ static NTSTATUS AgxwRetireAllocationBackingLocked(
         }
     }
     AgxwAdoptUnlinkForDestroyLocked(adapter, allocation);
+    AgxwDirectBindingRemoveAllocationLocked(
+        adapter, (uintptr_t)allocation, allocation->CreateGeneration);
     *link = allocation->Next;
     adapter->AllocationCount--;
     (VOID)InterlockedExchangeAdd(

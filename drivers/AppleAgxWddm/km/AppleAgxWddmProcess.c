@@ -378,6 +378,11 @@ NTSTATUS AgxwCreateProcess(CONST HANDLE hAdapter,
             return STATUS_OBJECT_NAME_COLLISION;
         }
     }
+    adapter->DirectBindingProcessGeneration++;
+    if (adapter->DirectBindingProcessGeneration == 0u)
+        adapter->DirectBindingProcessGeneration++;
+    process->DirectBindingGeneration =
+        adapter->DirectBindingProcessGeneration;
     process->Next = adapter->ProcessList;
     adapter->ProcessList = process;
     AgxwProcessUnlock(adapter);
@@ -444,6 +449,7 @@ NTSTATUS AgxwDestroyProcess(CONST HANDLE hAdapter, CONST HANDLE hKmdProcess)
             adapter, 4u, STATUS_DRIVER_INTERNAL_ERROR);
         return STATUS_DRIVER_INTERNAL_ERROR;
     }
+    AgxwDirectBindingRemoveProcessLocked(adapter, process);
     *link = process->Next;
     AgxwReleasePageTableShadowsForProcessLocked(adapter, hKmdProcess);
     process->Next = NULL;

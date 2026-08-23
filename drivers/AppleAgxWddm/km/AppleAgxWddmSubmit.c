@@ -1923,12 +1923,10 @@ static NTSTATUS AgxwSubmitApplyShadowRangePolicyLocked(
     /* A 64-KiB VidMm leaf names source UMA directly, but the measured
      * fragmented 4-KiB fallback names an allocation-owned native shadow.
      * Walk only the submitted VM range and refresh/mark a shadow when the
-     * resolved physical page belongs to one. STATUS_NOT_FOUND means this is
-     * a validated direct leaf (or another driver-owned handleless leaf), for
-     * which no ownership copy is required. Direct physical sharing does not
-     * imply CPU/device cache coherence, so explicitly clean/invalidate its
-     * exact native page before publication. The adapter-global gather remains
-     * deliberately disabled. */
+     * resolved physical page belongs to one. STATUS_NOT_FOUND means the page
+     * has no representational shadow. The direct-binding registry must then
+     * authenticate its allocation and CPU cache class. Handleless or stale
+     * leaves fail closed. The adapter-global gather remains disabled. */
     if (Adapter == NULL || Source == NULL || Length == 0u ||
         GpuVa > UINT64_MAX - Length)
         return STATUS_INVALID_PARAMETER;
@@ -2049,8 +2047,21 @@ static NTSTATUS AgxwSubmitApplyShadowRangePolicyLocked(
                 Adapter, physical);
         }
         if (status == STATUS_NOT_FOUND) {
+            enum agxw_direct_cache_class cache_class =
+                AGXW_DIRECT_CACHE_UNKNOWN;
+
             if (Perf != NULL)
                 Perf->direct_pages++;
+            /* A shadow miss proves only that this is a direct leaf. Cache
+             * maintenance is legal only after the committed binding registry
+             * authenticates process generation, exact VA, physical page and
+             * allocation cache class. Unknown and stale identities block the
+             * submit. They never fall through to an MmCached PFN alias. */
+            status = AgxwDirectBindingClassifyLocked(
+                Adapter, Source->vm_id, current,
+                physical & ~page_mask, &cache_class);
+            if (!NT_SUCCESS(status))
+                return status;
             /* With a staged run the clean is deferred to the end of the walk,
              * which costs one mapping per run instead of one per page.  No GPU
              * work can start in between: DeviceLock is held across the whole
@@ -2063,18 +2074,20 @@ static NTSTATUS AgxwSubmitApplyShadowRangePolicyLocked(
             if (FlushRun == NULL)
                 FlushRun = Adapter->SubmitDirectFlushRun;
             if (FlushRun == NULL) {
-                status = AgxwFlushDirectPhysicalForDeviceLocked(
-                    Adapter, physical & ~page_mask,
-                    Action == AGXW_SUBMIT_SHADOW_MARK_GPU_DIRTY);
+                /* Every production wrapper owns a run. Refuse a WC page here
+                 * because a per-page cached fallback would violate its CPU
+                 * mapping class. The WB fallback remains exact. */
+                status = cache_class == AGXW_DIRECT_CACHE_WRITEBACK
+                             ? AgxwFlushDirectPhysicalForDeviceLocked(
+                                   Adapter, physical & ~page_mask,
+                                   Action ==
+                                       AGXW_SUBMIT_SHADOW_MARK_GPU_DIRTY)
+                             : STATUS_INVALID_DEVICE_STATE;
+            } else if (cache_class ==
+                       AGXW_DIRECT_CACHE_WRITECOMBINED) {
+                status = AgxwDirectFlushRunAddWriteCombined(
+                    Adapter, FlushRun, physical & ~page_mask);
             } else {
-                /* Observation only. Keep publishing duplicates until a
-                 * hardware run proves their volume and a separate
-                 * optimization changes that contract. Count candidates even
-                 * when the experimental direct-clean bypass is active. */
-                if (FlushRun->CensusEnabled) {
-                    AgxwDirectFlushRunNoteCandidate(
-                        Adapter, FlushRun, physical & ~page_mask);
-                }
                 if (InterlockedCompareExchange(
                         &Adapter->TunableDirectFlushPolicy, 0, 0) != 0) {
                     /* Experiment only, off by default. The page is still
@@ -2114,8 +2127,31 @@ static NTSTATUS AgxwSubmitApplyShadowRangeLocked(
     uint64_t GpuVa, uint64_t Length,
     enum agxw_submit_shadow_action Action)
 {
-    return AgxwSubmitApplyShadowRangePolicyLocked(
-        Adapter, Source, GpuVa, Length, Action, FALSE, NULL, NULL);
+    AGXW_DIRECT_FLUSH_RUN local_flush_run;
+    PAGXW_DIRECT_FLUSH_RUN flush_run;
+    NTSTATUS status;
+    NTSTATUS flush_status;
+
+    if (Adapter == NULL)
+        return STATUS_INVALID_PARAMETER;
+    flush_run = Adapter->SubmitDirectFlushRun;
+    if (flush_run != NULL) {
+        return AgxwSubmitApplyShadowRangePolicyLocked(
+            Adapter, Source, GpuVa, Length, Action,
+            FALSE, NULL, flush_run);
+    }
+    AgxwDirectFlushRunBeginAccounted(
+        Adapter, &local_flush_run,
+        Action == AGXW_SUBMIT_SHADOW_MARK_GPU_DIRTY,
+        AgxwDirectFlushAccountingNone);
+    status = AgxwSubmitApplyShadowRangePolicyLocked(
+        Adapter, Source, GpuVa, Length, Action,
+        FALSE, NULL, &local_flush_run);
+    /* Finish on failure too. Nothing reaches firmware, but every page already
+     * accepted by the synchronization phase keeps its promised publication. */
+    flush_status = AgxwDirectFlushRunFinish(
+        Adapter, &local_flush_run);
+    return NT_SUCCESS(status) ? flush_status : status;
 }
 
 /* The declared read set is a WHOLE-DEVICE advisory set: the UMD walks its
@@ -6593,17 +6629,9 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
     source.ttbat_physical = adapter->ResourceInventory.ranges[
         NTASI_AGX_RESOURCE_TTBS].start;
     source.vm_id = view.VmId;
-    /* Establish the CPU publication boundary on every submit, including the
-     * all-direct 64-KiB path.  The DMA header itself is CPU-written after the
-     * last kernel transition; restricting this drain to fragmented fallback
-     * pages produced a reproducible stale header at DMA VA + 0x10.  Per-range
-     * KeFlushIoBuffers below performs the data-cache clean. */
-    /* Submit path: the DMA payload is read through a cached alias (see
-     * AgxwSubmitReadPhysical), which is coherent without an all-core
-     * rendezvous.  Gated with the present-path drains. */
-    if (AgxwSubmitCddIpiDrainEnabled(adapter)) {
-        (void)KeIpiGenericCall(AgxwSubmitDrainCpuWriteBuffersIpi, 0u);
-    }
+    /* The exact DMA synchronization phase below now publishes WC write
+     * buffers once if and only if its authenticated page set contains WC.
+     * WB-only submissions avoid the cross-CPU rendezvous entirely. */
     KeMemoryBarrier();
     /* First synchronize only the DMA range selected by this context's live
      * UAT. The old adapter-global pass copied every allocation from every

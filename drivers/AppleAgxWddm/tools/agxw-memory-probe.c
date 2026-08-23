@@ -2591,6 +2591,34 @@ paging_diagnostics:
                    reset_after_retire_ticks,
                    reset_after_gpu_ticks);
         }
+        if (diagnostics.version >= 130u) {
+            printf("DIRECT_BINDING publish=%" PRIu64
+                   " remove=%" PRIu64
+                   " growth=%" PRIu64
+                   " publish_fail=%" PRIu64
+                   " lookup=%" PRIu64
+                   " wb=%" PRIu64
+                   " wc=%" PRIu64
+                   " missing=%" PRIu64
+                   " stale=%" PRIu64
+                   " conflict=%" PRIu64
+                   " wc_publish=%" PRIu64
+                   " wc_ordered=%" PRIu64
+                   " physical_dedup=%" PRIu64 "\n",
+                   diagnostics.direct_binding_registry_publish_pages,
+                   diagnostics.direct_binding_registry_remove_pages,
+                   diagnostics.direct_binding_registry_growths,
+                   diagnostics.direct_binding_registry_publish_failures,
+                   diagnostics.direct_binding_lookup_pages,
+                   diagnostics.direct_binding_lookup_writeback,
+                   diagnostics.direct_binding_lookup_write_combined,
+                   diagnostics.direct_binding_lookup_missing,
+                   diagnostics.direct_binding_lookup_stale,
+                   diagnostics.direct_binding_lookup_conflicts,
+                   diagnostics.direct_binding_wc_publication_calls,
+                   diagnostics.direct_binding_wc_ordered_pages,
+                   diagnostics.direct_binding_physical_dedup_pages);
+        }
         printf("CREATE_ALLOC_ENTRY_REASON 0x%02" PRIx32
                " (1=null_args 2=stopping 4=not_started 8=no_hardware"
                " 16=no_firmware 32=no_uat 64=no_pool 128=bad_flags)\n",

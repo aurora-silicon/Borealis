@@ -3610,6 +3610,19 @@ static NTSTATUS AgxwUpdatePageTable(
         hardware_destination[index] = (LONG64)staged[index];
     }
     KeMemoryBarrier();
+    if (Update->PageTableLevel == 0u && Update->hProcess != NULL &&
+        output_count != 0u) {
+        uint64_t first_binding_va =
+            (uint64_t)Update->FirstPteVirtualAddress &
+            ~(uint64_t)(NTASI_AGX_UAT_PAGE_SIZE - 1u);
+
+        /* The hardware-format image is now committed and DeviceLock still
+         * excludes remap/destroy. Publish the exact cache provenance for
+         * direct leaves; shadow and invalid leaves remove any older binding. */
+        AgxwDirectBindingApplyPageTableUpdateLocked(
+            Adapter, Update->hProcess, Update->hAllocation,
+            first_binding_va, staged, output_count);
+    }
     if (root_process != NULL)
         AgxwPageTableRootCommitLocked(
             Adapter, root_process,

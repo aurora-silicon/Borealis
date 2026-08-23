@@ -2429,6 +2429,7 @@ static NTSTATUS AgxwRemoveDevice(const PVOID MiniportDeviceContext)
     }
     AgxwDestroyQueueBackend(adapter);
     AgxwDestroyPagingState(adapter);
+    AgxwDirectBindingRelease(adapter);
     KeEnterCriticalRegion();
     ExAcquirePushLockExclusive(&adapter->DeviceLock);
     (VOID)agxw_lifecycle_remove_succeeded(&adapter->Lifecycle);

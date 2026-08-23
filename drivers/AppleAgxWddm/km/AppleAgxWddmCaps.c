@@ -3432,6 +3432,49 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
         diagnostics.last_gpu_completion_qpc =
             (uint64_t)InterlockedCompareExchange64(
                 &Adapter->LastGpuCompletionQpc, 0, 0);
+#define AGXW_COPY_V130_U64(Field, Member)                                \
+        diagnostics.Field = (uint64_t)InterlockedCompareExchange64(      \
+            &Adapter->Member, 0, 0)
+        AGXW_COPY_V130_U64(
+            direct_binding_registry_publish_pages,
+            DirectBindingRegistryPublishPages);
+        AGXW_COPY_V130_U64(
+            direct_binding_registry_remove_pages,
+            DirectBindingRegistryRemovePages);
+        AGXW_COPY_V130_U64(
+            direct_binding_registry_growths,
+            DirectBindingRegistryGrowths);
+        AGXW_COPY_V130_U64(
+            direct_binding_registry_publish_failures,
+            DirectBindingRegistryPublishFailures);
+        AGXW_COPY_V130_U64(
+            direct_binding_lookup_pages,
+            DirectBindingLookupPages);
+        AGXW_COPY_V130_U64(
+            direct_binding_lookup_writeback,
+            DirectBindingLookupWriteback);
+        AGXW_COPY_V130_U64(
+            direct_binding_lookup_write_combined,
+            DirectBindingLookupWriteCombined);
+        AGXW_COPY_V130_U64(
+            direct_binding_lookup_missing,
+            DirectBindingLookupMissing);
+        AGXW_COPY_V130_U64(
+            direct_binding_lookup_stale,
+            DirectBindingLookupStale);
+        AGXW_COPY_V130_U64(
+            direct_binding_lookup_conflicts,
+            DirectBindingLookupConflicts);
+        AGXW_COPY_V130_U64(
+            direct_binding_wc_publication_calls,
+            DirectBindingWcPublicationCalls);
+        AGXW_COPY_V130_U64(
+            direct_binding_wc_ordered_pages,
+            DirectBindingWcOrderedPages);
+        AGXW_COPY_V130_U64(
+            direct_binding_physical_dedup_pages,
+            DirectBindingPhysicalDedupPages);
+#undef AGXW_COPY_V130_U64
         /* v52: exact AGBP bitmap census and last CreateAllocation failure. */
         AgxwFillMemoryDiagnostics(Adapter, diagnosticsOutput);
         /* v51: adoption counters + the on-demand read of the latched

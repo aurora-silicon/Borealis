@@ -153,7 +153,7 @@ _Static_assert(sizeof(struct agxw_adapter_identity) == 48, "sizeof adapter_ident
  * public paging failure actionable without logging or registry I/O from the
  * paging callback. */
 #define AGXW_PAGING_DIAGNOSTICS_MAGIC   0x44504741u /* 'AGPD' */
-#define AGXW_PAGING_DIAGNOSTICS_VERSION 129u
+#define AGXW_PAGING_DIAGNOSTICS_VERSION 130u
 
 /* v96: small crash-resilient event rings for the first desktop frames.  A
  * compositor can fill several full-screen buffers before its first flip is
@@ -219,9 +219,10 @@ struct agxw_direct_page_seen_entry {
     uint32_t reserved;
 };
 
-/* Observation-only exact set accounting for the final-sync direct pages.
- * A full or unavailable table keeps the candidate as unique and increments
- * overflow so the exported unique count never masquerades as exact. */
+/* Exact set accounting for one direct-page synchronization phase. A return of
+ * 1 proves an exact physical duplicate and lets the caller skip repeated cache
+ * maintenance. A full or unavailable table keeps the candidate as unique and
+ * increments overflow, preserving correctness when dedup cannot be proven. */
 static inline int agxw_direct_page_census_add(
     struct agxw_direct_page_seen_entry *entries,
     uint32_t capacity, uint32_t epoch, uint64_t physical_address,
@@ -2718,6 +2719,25 @@ struct agxw_paging_diagnostics {
     uint64_t preempt_timing_max_retire_ticks;
     uint64_t tdr_reset_entry_qpc;
     uint64_t last_gpu_completion_qpc;
+
+    /* v130: generation-qualified direct binding authority. A successful WC
+     * lookup avoids a transient MmCached alias and contributes one page to a
+     * single phase-wide WC publication. Missing, stale, or conflicting
+     * identity blocks submission. physical_dedup_pages is cache operations
+     * removed after exact PFN identity matched within one phase. */
+    uint64_t direct_binding_registry_publish_pages;
+    uint64_t direct_binding_registry_remove_pages;
+    uint64_t direct_binding_registry_growths;
+    uint64_t direct_binding_registry_publish_failures;
+    uint64_t direct_binding_lookup_pages;
+    uint64_t direct_binding_lookup_writeback;
+    uint64_t direct_binding_lookup_write_combined;
+    uint64_t direct_binding_lookup_missing;
+    uint64_t direct_binding_lookup_stale;
+    uint64_t direct_binding_lookup_conflicts;
+    uint64_t direct_binding_wc_publication_calls;
+    uint64_t direct_binding_wc_ordered_pages;
+    uint64_t direct_binding_physical_dedup_pages;
 };
 
 /* Why AgxwCreateAllocation refused at stage AGXW_CREATE_ALLOCATION_FAILURE_ENTRY
@@ -2739,7 +2759,7 @@ struct agxw_paging_diagnostics {
 #define AGXW_SUBMIT_WALK_SITE_RETAIN_WRITE   2u
 #define AGXW_SUBMIT_WALK_SITE_RETAIN_READ    3u
 
-_Static_assert(sizeof(struct agxw_paging_diagnostics) == 12608,
+_Static_assert(sizeof(struct agxw_paging_diagnostics) == 12712,
                "sizeof paging_diagnostics");
 
 /* Why an AGXW_ALLOC_ADOPT_EXISTING CreateAllocation was refused (v51

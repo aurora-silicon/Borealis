@@ -32,6 +32,21 @@ struct _AGXW_USER_UAT_STATE {
 static NTSTATUS AgxwUserUatStatus(
     PAGXW_USER_UAT_STATE State, int Result);
 
+static uint64_t AgxwUserUatBindingOwnerGenerationLocked(
+    PAGXW_USER_UAT_STATE State)
+{
+    PAGXW_PROCESS process;
+
+    if (State == NULL || State->Adapter == NULL ||
+        State->KmdProcess == NULL)
+        return 0u;
+    process = (PAGXW_PROCESS)State->KmdProcess;
+    if (process->Magic != AGXW_PROCESS_MAGIC ||
+        process->Adapter != State->Adapter)
+        return 0u;
+    return process->DirectBindingGeneration;
+}
+
 static VOID AgxwUserUatInvalidateReadRetentionLocked(
     PAGXW_USER_UAT_STATE State)
 {
@@ -1512,6 +1527,7 @@ NTSTATUS AgxwUserUatStateMapPagesLocked(
     struct ntasi_agx_uat_path_snapshot *journal;
     SIZE_T index;
     int result;
+    NTSTATUS status;
 
     if (!AgxwUserUatStateIsConfiguredLocked(State) ||
         PhysicalPages == NULL || Protection == NULL || PageCount == 0u ||
@@ -1537,7 +1553,31 @@ NTSTATUS AgxwUserUatStateMapPagesLocked(
         &State->Mapper, DeviceAddress, PhysicalPages,
         (uint32_t)PageCount, Protection, journal, PageCount);
     ExFreePoolWithTag(journal, AGXW_USER_UAT_JOURNAL_TAG);
-    return AgxwUserUatStatus(State, result);
+    status = AgxwUserUatStatus(State, result);
+    if (!NT_SUCCESS(status))
+        return status;
+    status = AgxwDirectBindingApplyKmdMapLocked(
+        State->Adapter, State->KmdProcess, DeviceAddress,
+        PhysicalPages, PageCount, AGXW_DIRECT_CACHE_WRITEBACK,
+        (uintptr_t)State,
+        AgxwUserUatBindingOwnerGenerationLocked(State));
+    if (!NT_SUCCESS(status)) {
+        /* MapPages is transactional to its callers. If cache provenance
+         * cannot be published, remove the new UAT leaves before reporting
+         * failure so a queue never inherits a live, unauthenticated alias. */
+        journal = (struct ntasi_agx_uat_path_snapshot *)ExAllocatePool2(
+            POOL_FLAG_PAGED, PageCount * sizeof(*journal),
+            AGXW_USER_UAT_JOURNAL_TAG);
+        if (journal == NULL ||
+            agxw_kernel_uat_unmap_pages(
+                &State->Mapper, DeviceAddress, (uint32_t)PageCount,
+                journal, PageCount) != AGXW_KERNEL_UAT_OK) {
+            (VOID)InterlockedExchange(&State->Adapter->PagingPoisoned, 1);
+        }
+        if (journal != NULL)
+            ExFreePoolWithTag(journal, AGXW_USER_UAT_JOURNAL_TAG);
+    }
+    return status;
 }
 
 _Use_decl_annotations_
@@ -1548,6 +1588,7 @@ NTSTATUS AgxwUserUatStateReconcilePagesLocked(
 {
     struct ntasi_agx_uat_path_snapshot *journal;
     int result;
+    NTSTATUS status;
 
     if (!AgxwUserUatStateIsConfiguredLocked(State) ||
         PhysicalPages == NULL || Protection == NULL || PageCount == 0u ||
@@ -1564,7 +1605,14 @@ NTSTATUS AgxwUserUatStateReconcilePagesLocked(
         &State->Mapper, DeviceAddress, PhysicalPages,
         (uint32_t)PageCount, Protection, journal, PageCount);
     ExFreePoolWithTag(journal, AGXW_USER_UAT_JOURNAL_TAG);
-    return AgxwUserUatStatus(State, result);
+    status = AgxwUserUatStatus(State, result);
+    if (!NT_SUCCESS(status))
+        return status;
+    return AgxwDirectBindingApplyKmdMapLocked(
+        State->Adapter, State->KmdProcess, DeviceAddress,
+        PhysicalPages, PageCount, AGXW_DIRECT_CACHE_WRITEBACK,
+        (uintptr_t)State,
+        AgxwUserUatBindingOwnerGenerationLocked(State));
 }
 
 _Use_decl_annotations_
@@ -1629,6 +1677,7 @@ NTSTATUS AgxwUserUatStateUnmapPagesLocked(
 {
     struct ntasi_agx_uat_path_snapshot *journal;
     int result;
+    NTSTATUS status;
 
     if (!AgxwUserUatStateIsConfiguredLocked(State) ||
         PageCount == 0u || PageCount > UINT32_MAX ||
@@ -1645,7 +1694,13 @@ NTSTATUS AgxwUserUatStateUnmapPagesLocked(
         &State->Mapper, DeviceAddress, (uint32_t)PageCount,
         journal, PageCount);
     ExFreePoolWithTag(journal, AGXW_USER_UAT_JOURNAL_TAG);
-    return AgxwUserUatStatus(State, result);
+    status = AgxwUserUatStatus(State, result);
+    if (NT_SUCCESS(status)) {
+        AgxwDirectBindingRemoveRangeLocked(
+            State->Adapter, State->KmdProcess,
+            DeviceAddress, PageCount);
+    }
+    return status;
 }
 
 _Use_decl_annotations_

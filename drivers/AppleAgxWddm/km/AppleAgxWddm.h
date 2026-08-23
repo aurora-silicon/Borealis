@@ -86,6 +86,7 @@ _Static_assert(DXGKDDI_INTERFACE_VERSION ==
 #include "agxw_cdd_copy.h"
 #include "agxw_context.h"
 #include "agxw_context0.h"
+#include "agxw_direct_binding.h"
 #include "agxw_firmware.h"
 #include "agxw_hardware.h"
 #include "agxw_history.h"
@@ -3420,6 +3421,24 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG64 TdrResetEntryQpc;
     volatile LONG64 LastGpuCompletionQpc;
 
+    /* Append-only v130 direct-page cache provenance. The opaque registry has
+     * exact process-generation/VA bindings and a four-PFN cache-class index. */
+    PVOID DirectBindingRegistry;
+    ULONG64 DirectBindingProcessGeneration; /* under DeviceLock */
+    volatile LONG64 DirectBindingRegistryPublishPages;
+    volatile LONG64 DirectBindingRegistryRemovePages;
+    volatile LONG64 DirectBindingRegistryGrowths;
+    volatile LONG64 DirectBindingRegistryPublishFailures;
+    volatile LONG64 DirectBindingLookupPages;
+    volatile LONG64 DirectBindingLookupWriteback;
+    volatile LONG64 DirectBindingLookupWriteCombined;
+    volatile LONG64 DirectBindingLookupMissing;
+    volatile LONG64 DirectBindingLookupStale;
+    volatile LONG64 DirectBindingLookupConflicts;
+    volatile LONG64 DirectBindingWcPublicationCalls;
+    volatile LONG64 DirectBindingWcOrderedPages;
+    volatile LONG64 DirectBindingPhysicalDedupPages;
+
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Take the firmware down and record where. Use INSTEAD OF assigning
@@ -3628,8 +3647,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x595f8 for the v126 VM read-snapshot reuse counters;
  * -> 0x59618 for the v127 allocation CPU-cache-class census;
  * -> 0x596f0 for the v128 auxiliary RX geometry and census;
- * -> 0x59f38 for the v129 preemption timeline. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x59f38u,
+ * -> 0x59f38 for the v129 preemption timeline;
+ * -> 0x59fa0 for the v130 direct-binding registry and counters. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x59fa0u,
                "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     (FIELD_OFFSET(AGXW_ADAPTER, PreemptAdmissionRundown) & 7u) == 0u,
@@ -3771,6 +3791,9 @@ typedef struct _AGXW_PROCESS {
     PHYSICAL_ADDRESS PagingDmaTwinPhysicalAddress;
     uint64_t RootPhysicalAddress;
     UINT RootEntries;
+    /* Monotonic adapter-local identity. A recycled process pointer can never
+     * authenticate a stale direct-page cache-class binding. */
+    ULONG64 DirectBindingGeneration;
 } AGXW_PROCESS, *PAGXW_PROCESS;
 
 struct _AGXW_FENCE_DEPENDENCY_SUBMIT;
@@ -4032,6 +4055,12 @@ BOOLEAN AgxwGetAllocationPagingPlan(
     _In_ PAGXW_ADAPTER Adapter,
     _In_ HANDLE AllocationHandle,
     _Out_ struct agxw_allocation_plan *Plan);
+BOOLEAN AgxwGetAllocationBindingIdentityLocked(
+    _In_ PAGXW_ADAPTER Adapter,
+    _In_opt_ HANDLE AllocationHandle,
+    _Out_ uintptr_t *AllocationCookie,
+    _Out_ uint64_t *AllocationGeneration,
+    _Out_ enum agxw_direct_cache_class *CacheClass);
 /* Whole-request allocation leaf preparation. No live fallback record, source
  * copy, counter, or destination PTE is published until commit. */
 NTSTATUS AgxwPrepareAllocationLeafTransactionLocked(
@@ -4126,6 +4155,7 @@ typedef struct _AGXW_DIRECT_FLUSH_RUN {
     uint64_t UniquePages;
     uint64_t DuplicatePages;
     uint64_t OverflowPages;
+    uint64_t WriteCombinedPages;
     BOOLEAN DeviceWritesMemory;
     BOOLEAN Usable;
     BOOLEAN CensusEnabled;
@@ -4146,11 +4176,12 @@ VOID AgxwDirectFlushRunBeginAccounted(
     _In_opt_ PAGXW_ADAPTER Adapter, _Out_ PAGXW_DIRECT_FLUSH_RUN Run,
     _In_ BOOLEAN DeviceWritesMemory,
     _In_ AGXW_DIRECT_FLUSH_ACCOUNTING Accounting);
-VOID AgxwDirectFlushRunNoteCandidate(
+_Must_inspect_result_
+NTSTATUS AgxwDirectFlushRunAdd(
     _Inout_ PAGXW_ADAPTER Adapter, _Inout_ PAGXW_DIRECT_FLUSH_RUN Run,
     _In_ uint64_t PhysicalAddress);
 _Must_inspect_result_
-NTSTATUS AgxwDirectFlushRunAdd(
+NTSTATUS AgxwDirectFlushRunAddWriteCombined(
     _Inout_ PAGXW_ADAPTER Adapter, _Inout_ PAGXW_DIRECT_FLUSH_RUN Run,
     _In_ uint64_t PhysicalAddress);
 _Must_inspect_result_
@@ -4936,6 +4967,32 @@ NTSTATUS AgxwQueueMapProcessRootGenerationLocked(
 NTSTATUS AgxwQueueUnmapProcessRootGenerationLocked(
     _Inout_ PAGXW_ADAPTER Adapter, _In_ HANDLE KmdProcess, ULONG Pasid,
     _Inout_ PAGXW_USER_UAT_STATE State);
+
+/* AppleAgxWddmDirectBinding.c -- direct VidMm PFN cache provenance. */
+VOID AgxwDirectBindingRelease(_Inout_ PAGXW_ADAPTER Adapter);
+VOID AgxwDirectBindingApplyPageTableUpdateLocked(
+    _Inout_ PAGXW_ADAPTER Adapter, _In_ HANDLE ProcessHandle,
+    _In_opt_ HANDLE AllocationHandle, uint64_t FirstGpuVa,
+    _In_reads_(PageCount) const uint64_t *EncodedPtes,
+    uint32_t PageCount);
+NTSTATUS AgxwDirectBindingApplyKmdMapLocked(
+    _Inout_ PAGXW_ADAPTER Adapter, _In_ HANDLE ProcessHandle,
+    uint64_t DeviceAddress,
+    _In_reads_(PageCount) const uint64_t *PhysicalPages,
+    SIZE_T PageCount, enum agxw_direct_cache_class CacheClass,
+    uintptr_t OwnerCookie, uint64_t OwnerGeneration);
+VOID AgxwDirectBindingRemoveRangeLocked(
+    _Inout_ PAGXW_ADAPTER Adapter, _In_ HANDLE ProcessHandle,
+    uint64_t DeviceAddress, SIZE_T PageCount);
+VOID AgxwDirectBindingRemoveProcessLocked(
+    _Inout_ PAGXW_ADAPTER Adapter, _In_ HANDLE ProcessHandle);
+VOID AgxwDirectBindingRemoveAllocationLocked(
+    _Inout_ PAGXW_ADAPTER Adapter, uintptr_t AllocationCookie,
+    uint64_t AllocationGeneration);
+NTSTATUS AgxwDirectBindingClassifyLocked(
+    _Inout_ PAGXW_ADAPTER Adapter, uint32_t VmId,
+    uint64_t GpuVa, uint64_t PhysicalAddress,
+    _Out_ enum agxw_direct_cache_class *CacheClass);
 
 /* AppleAgxWddmSubmit.c -- WDDM 2 GPU-VA command fetch/preflight. */
 NTSTATUS AgxwSubmitCommandVirtual(

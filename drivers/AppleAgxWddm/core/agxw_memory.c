@@ -169,19 +169,13 @@ int agxw_create_allocation_plan(
     plan.supported_segment_set = AGXW_APERTURE_SEGMENT_SET;
     plan.cpu_visible =
         (allocation->flags & AGXW_ALLOC_NO_CPU_MAP) == 0u ? 1u : 0u;
-    /* Keep ordinary VidMm sources cached until submit can prove the cache class
-     * of every direct PFN it publishes. The current publisher fabricates an
-     * MDL over direct PFNs and requests MmCached for KeFlushIoBuffers; changing
-     * an ordinary Lock2 mapping to WC first would create an unproven conflicting
-     * ARM64 cache-attribute alias. The source/shadow split below is the required
-     * architecture for restoring WC, but activation must land with the
-     * generation-qualified binding registry and WC publication path. */
+    /* Match Asahi's GEM contract: ordinary userspace BOs are WC and only an
+     * explicit WRITEBACK request gets a WB CPU alias. UpdatePageTable records
+     * that class against the exact process generation, GPU VA and four PFNs.
+     * Submit validates the record before choosing WB cleaning or the WC
+     * write-buffer publication barrier, and never maps a WC PFN as MmCached. */
     plan.cached =
-        ((allocation->flags & AGXW_ALLOC_WRITEBACK) != 0u ||
-         (allocation->flags & (AGXW_ALLOC_SCANOUT_DONOR |
-                               AGXW_ALLOC_DIRECT_SCANOUT)) == 0u)
-            ? 1u
-            : 0u;
+        (allocation->flags & AGXW_ALLOC_WRITEBACK) != 0u ? 1u : 0u;
 
     /* Representational fallback is a different physical storage domain. Keep
      * ordinary fallback in the cached, elastic zone so restoring WC sources
