@@ -1,4 +1,4 @@
-# GPU handoff - AppleAgxWddm, as of 0.1.802.0 (2026-08-22)
+# GPU handoff - AppleAgxWddm, as of 0.1.803.0 (2026-08-22)
 
 Target: J414s (M2 Pro MacBook Pro), profile `internal-storage`, driver
 `AppleAgxWddm` on `ACPI\NTAS0024`. Unified GPU + display miniport, WDDM 2.1.
@@ -7,9 +7,49 @@ Everything below is measured on hardware unless it says otherwise. Tick values
 are the ARM generic timer at **24 MHz**, so 1 tick = 41.67 ns. Every number in
 this file has been converted for you.
 
-### Current operator state: remove false whole-BO clean declarations
+### Current operator state: image-map waste removed; preemption still fails
 
-0.1.802.0 is installed as the sole ranked `oem306.inf`. It retains the accepted
+0.1.803.0 is installed as the sole ranked `oem348.inf`. It retains native
+timelines and adds Honeykrisp commit
+`44d18765ff6bd3cae65fe20a334d01a8918ddbbf`. Image binding now stores BO and
+allocation-offset metadata without raw CPU-mapping every plane. Actual host
+image copies map private planes through tracked ownership on demand, invalidate
+conservative source spans, and publish allocation-relative destination spans.
+Raw Vulkan and foreign mappings remain whole-BO conservative. The KMD SHA-256
+is `033BDACDFD7BCB47DEF20FC7F2B268A8A3FC6ABBAC3CDAAE475369C7AE9B1801`;
+the packaged Honeykrisp SHA-256 is
+`D4CEE3CA6B44938C5962111C96F0EE0D24BDE032A0C5AC8A8C4B5E6CF07C1EBC`.
+
+This is the largest synchronization win so far. Two independent cold-boot
+Steam brackets measured 5.34 and 5.67 MiB of candidate native pages per
+successful submit, down from 207.15 MiB on 0.1.802. UMD-declared sync cost fell
+from 12.402 ms to 0.043--0.055 ms, final sync from 12.750 ms to 0.598--0.789 ms,
+and total SubmitCommand CPU cost from 15.274 ms to 3.285--4.323 ms. Both runs
+had zero submit, backing, allocation, elastic, or physical-census overflow
+failures. Keep lazy image mapping enabled by default.
+
+Both brackets eventually reproduced the parallel preemption failure. The first
+completed 233 SubmitCommand calls and 225 exact scanouts; the second completed
+181 calls and 175 scanouts. Each then recorded one TDR recovery attempt at
+stage 21 with `0xc0000483`, firmware-down five, and mailbox poison one. DWM
+restarted after the same secondary `udwm.dll` `0xc00001ad` exception. The
+repeat makes 0.1.803 a negative stability iteration even though its bounded
+performance result is accepted. Evidence is under
+`build/gputriage/lazy-image-803/`.
+
+A dedicated branch owns preemption recovery. The main performance line should
+now attribute and eliminate the remaining raw DXVK allocator mappings. DXVK
+persistently maps private 4--64 MiB host-visible chunks; Honeykrisp currently
+treats each raw mapping lifetime as a new whole-BO CPU producer on every
+submit. Add an opt-in private allocation contract, exact suballocation write
+ranges, and producer/clean epochs. Arbitrary Vulkan and every shared, imported,
+or exported allocation remain fail-safe RAW. Replace the ninth-disjoint-range
+whole-BO collapse with smallest-gap superset compaction, and never clear a
+newer producer epoch after an older submit succeeds or fails.
+
+### 0.1.802: native WDDM timeline accepted
+
+0.1.802.0 was installed as the sole ranked `oem306.inf`. It retains the accepted
 0.1.801 KMD allocator and adds Honeykrisp commit
 `4a05883604a7e65f1dc6d9e1704b52e5e903be95`, which advertises D3DKMT
 wait-before-signal semantics through the generic sync provider. Mesa therefore
@@ -39,9 +79,9 @@ per successful submit. Workload timing differs from 0.1.801, so do not infer a
 regression from the small absolute change; the same false whole-BO source still
 dominates. Evidence is under `build/gputriage/native-timeline-802/`.
 
-The next measured target is Honeykrisp commit `9318963eb9401483eb106032630e5ce487103e32`:
+The next measured target was Honeykrisp commit `9318963eb9401483eb106032630e5ce487103e32`:
 stop raw-mapping every image plane at bind and publish exact host-copy spans.
-After its independent hardware result, add cooperative DXVK producer tracking.
+Its combined hardware result is recorded above. Next add cooperative DXVK producer tracking.
 DXVK currently persistently maps 4--64 MiB host-visible allocator chunks;
 Honeykrisp treats each raw mapping lifetime as a fresh whole-BO CPU write on
 every submit. Only opted-in private DXVK allocations may become tracked.

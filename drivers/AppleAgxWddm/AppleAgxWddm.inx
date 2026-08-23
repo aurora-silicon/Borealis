@@ -1966,6 +1966,10 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
+; 0.1.803 no longer raw-maps every Honeykrisp image plane when memory is bound.
+; Host image copies map private planes through tracked ownership only on first
+; CPU access, invalidate conservative source spans, and publish allocation-
+; relative destination spans. Raw application and foreign maps stay whole-BO.
 ; 0.1.802 teaches the D3DKMT sync provider that WDDM monitored fences accept
 ; GPU waits before the matching signal is queued. Vulkan can therefore use
 ; native timelines and immediate submission instead of a redundant Mesa
@@ -3379,7 +3383,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 08/22/2026,0.1.802.0
+DriverVer   = 08/22/2026,0.1.803.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

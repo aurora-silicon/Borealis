@@ -5,6 +5,43 @@ on hardware. Each entry identifies the tested artifact, the bounded test, and
 the observed result. A failed experiment remains here when the next version
 supersedes its implementation.
 
+## 0.1.803.0 - lazy image mapping cuts sync bytes 97%; preemption rejects stability
+
+- Date: 2026-08-22
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole ranked package `oem348.inf`; driver `0.1.803.0` reached
+  the desktop with `CM_PROB_NONE`, DWM and Explorer responsive
+- KMD SHA-256:
+  `033BDACDFD7BCB47DEF20FC7F2B268A8A3FC6ABBAC3CDAAE475369C7AE9B1801`
+- Honeykrisp SHA-256:
+  `D4CEE3CA6B44938C5962111C96F0EE0D24BDE032A0C5AC8A8C4B5E6CF07C1EBC`
+- Honeykrisp source: combined native-timeline/lazy-image commit
+  `44D18765FF6BD3CAE65FE20A334D01A8918DDBBF`
+- Change: image binding stores BO and allocation-offset metadata without
+  raw-mapping every image plane. Host image copies map private planes through
+  tracked ownership on demand and publish conservative allocation-relative
+  spans. Arbitrary Vulkan and foreign mappings remain whole-BO conservative.
+- Verification before deployment: focused host-copy tests passed normally and
+  under ASan/UBSan; 9,692 D3DKMT checks, scanout normal/sanitized, ARM64 and x64
+  SDK ABIs, ARM64 cross-build, PE audit, catalog, signatures, and package gates
+  passed.
+- Performance result: two independent cold-boot Steam brackets reduced
+  candidate backing from 207.15 MiB on 0.1.802 to 5.34 and 5.67 MiB per
+  successful submit. UMD-declared sync fell from 12.402 to 0.043--0.055 ms,
+  final sync from 12.750 to 0.598--0.789 ms, and whole SubmitCommand CPU cost
+  from 15.274 to 3.285--4.323 ms. This is a 97% byte reduction and remains the
+  default architecture.
+- Stability result: the first bracket completed 233 SubmitCommand calls and
+  225 exact scanouts; the retry completed 181 calls and 175 scanouts. Both then
+  hit one recovery attempt at stage 21 with `0xc0000483`, firmware-down five,
+  mailbox poison one, and a secondary DWM `udwm.dll` `0xc00001ad` restart.
+  There were no submit, backing, allocation, elastic, or census failures.
+- Verdict: accept the performance change, reject 0.1.803 as a stability
+  milestone, and fix forward. Preemption recovery remains a dedicated parallel
+  workstream. Next attribute and eliminate recurring private DXVK mapped-chunk
+  declarations with exact suballocation producer epochs.
+- Preserved evidence: `build/gputriage/lazy-image-803/`.
+
 ## 0.1.802.0 - native WDDM timeline accepted; whole-BO sync unchanged
 
 - Date: 2026-08-22
