@@ -3107,3 +3107,91 @@ inside the A407 completion and no longer passes the phase counter.
   `971CE66998F94C7F78E1834038BD37B9154E3CE761FAC86A844241BABC4699A9`;
   DXVK DXGI
   `5A1B73A4334929307FF960D297E5B91F2A864BF3F715CF6562454527912889EF`.
+
+## 0.1.819 -- negotiated WC release removes broadcast IPIs; CPU 8 clock stalls
+
+- Date: 2026-08-23.
+- Target: J414s, native fixed 120 Hz, diagnostics level 1, ABI v133/12840.
+  The paired Honeykrisp and KMD package was installed live after disabling the
+  GPU, clearing and flushing `ConfigFlags`, and purging 0.1.818. A bounded
+  shutdown request wedged, so the guest received a physical VDM reset and a
+  cold `internal-storage --gpu-initdata` boot. No no-GPU boot occurred. The
+  boot selected sole-ranked `oem352.inf`, version `0.1.819.0`, reached
+  `CM_PROB_NONE`, and entered a responsive 120 Hz desktop.
+- Change: Honeykrisp v5 now publishes an exact `HOST_WRITES_RELEASED` contract.
+  It completes all producer work, issues the ARM64 system memory barrier, and
+  then calls `D3DKMTSubmitCommand`. KMD accepts the proof only on a validated
+  v5 complete read/clean set. Proven submissions use one local write-buffer
+  drain and memory barrier; legacy, foreign, and unproven submissions retain
+  the all-processor fallback. Separate counters make the two paths auditable.
+  Honeykrisp commit `4eae218daecdbfd9c8f90e6381cf9bba28a73985` and KMD
+  commit `007d809d` are the exact paired sources.
+- Verification before deployment: Honeykrisp's 9,692 behavioral checks,
+  ASan/UBSan and scanout suites, ARM64/x64 D3DKMT ABI checks, the WDDM normal
+  and sanitizer suites, 455 compiled contract checks, strict ARM64
+  `/O2 /W4 /WX`, packed-store, stack, PE, package, catalog, signature, and
+  shipped-artifact gates passed. ARM64 object code contains `dmb sy`
+  immediately before Honeykrisp's SubmitCommand call. KMD object code contains
+  the local flush plus `dmb sy`; `KeIpiGenericCall` remains reachable only from
+  the compatibility fallback.
+- Publication result: positive and exact. A successful Steam plus interactive
+  cursor capture recorded 1,571 real synchronized submissions. The local WC
+  counter advanced by 1,562 and the broadcast counter remained zero. This
+  removes the 0.1.818 workload's 2,346 per-submit all-processor rendezvous and
+  approximately 21,114 remote Fast-IPI deliveries without weakening the
+  fallback contract.
+- Performance result: useful but still inadequate. In the loaded capture,
+  1,580 SubmitCommand calls averaged 3.915 ms and 1,571 final synchronizations
+  averaged 3.317 ms. The comparable 0.1.818 Steam/cursor capture measured
+  4.542 ms and 3.648 ms respectively; diagnostics level and interval differ,
+  so the 13.8% total and 9.1% final-sync reductions are directional, not a
+  strict A/B. Direct publication fell from 0.209 to 0.149 ms per submit.
+  Declared read synchronization now dominates at 2.815 ms, including 1.914 ms
+  in direct-page cache cleaning. It visited 5,538,153 unique 16-KiB pages and
+  cleaned 5,505,721 across the capture, about 55 MiB per submit. Plan
+  validation remains 0.338 ms; backing retention 0.383 ms; materialization
+  0.099 ms; VM publication 0.103 ms.
+- Display and GPU completion remained exact in the last clean record: 1,517
+  presents produced 1,517 scanout completions, A407/A408/D589 counts matched,
+  all SubmitCommand entries succeeded, and there were zero TDR attempts,
+  outstanding fences, GPU fault reports, firmware-down events, poison, or DCP
+  mismatch.
+- Stability result: negative. An approximately 105-second bounded Steam plus
+  continuous-cursor task left DWM, Explorer, Steam, and SSH responsive when
+  the task was stopped. The diagnostic probe then lost the guest seconds
+  later. Hypervisor and kernel state were captured before reset. Exact
+  `KiBugCheckData` is active 3, code `0x101` (`CLOCK_WATCHDOG_TIMEOUT`), with
+  parameters `0x14, 0, 0xffffbf0a001f7580, 8`: processor 8 missed its clock
+  watchdog. CPU 0 stopped in `KeAccumulateTicks -> KeBugCheck2 ->
+  xHalHaltSystem`; every other active processor accepted the bugcheck freeze
+  request and parked in `KiCheckStall`. CPU 5's sampled
+  `AppleAgxWddm.sys+0x9a754` is the first prologue instruction of
+  `ntasi_agx_uat_walk_cached` and is only where the freeze IPI interrupted it;
+  it is not evidence of a driver lock or IRQL leak. The new WC path removed
+  every KMD broadcast IPI, so this terminal failure is not the 0.1.818
+  per-submit rendezvous trigger. The processor-8 clock/interrupt transport
+  failure remains a separate system-stability blocker.
+- The submit hot path also still creates excessive auxiliary work. The clean
+  interval added 46,201 scheduler-DPC generations for 1,571 real submissions,
+  4,644 completion drain passes of which 4,618 found no completion, and 4,577
+  auxiliary-ring calls. Demand gating remains mandatory after the dominant
+  declared-page publication cost is reduced.
+- Preserved evidence: `build/gputriage/819-before.txt`,
+  `build/gputriage/819-after.txt`, `build/gputriage/819-delta.txt`, and
+  `build/gputriage/irqstall-20260823-083135/` including exact
+  `KiBugCheckData`, all-CPU stacks/registers, timer-reflector snapshots, and
+  EL2 interrupt state.
+- Package SHA-256: KMD
+  `5C887E56FA18273ABBC81C07AC4244E32B08DCCCCBCF8712472FD22D7DC9D3473`;
+  INF
+  `0C5DF70941382AB9211F62CF2004A2DE88CC6FC8D00E5CAAAB11AA78410DD46F`;
+  CAT
+  `65D9BA10479C118D5F3CDBBCEA5BF9D9E066DAC2C66B025EB20D6C52E4407AB1`;
+  Honeykrisp
+  `629AB6EF3215A3F0DA13D8DB934478C6ED282BF9EE9F97B782FB71FB27370407`;
+  Triton
+  `BB883962D6C9CBAD8AA548B8E69155AB325C908BF4616EA114E1D7FD3C2E2D30`;
+  DXVK D3D11
+  `0CB9B9CCF2E9CA51B8AA1297E0D65A1C3AC4870BB49711BEA64EE58A191E076F`;
+  DXVK DXGI
+  `F781C858A916D98833E753E25441CDCB401143C533709B2E455F51734C832342`.

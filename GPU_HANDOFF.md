@@ -1,4 +1,4 @@
-# GPU handoff - AppleAgxWddm, as of 0.1.811.0 (2026-08-23)
+# GPU handoff - AppleAgxWddm, as of 0.1.819.0 (2026-08-23)
 
 Target: J414s (M2 Pro MacBook Pro), profile `internal-storage`, driver
 `AppleAgxWddm` on `ACPI\NTAS0024`. Unified GPU + display miniport, WDDM 2.1.
@@ -7,44 +7,53 @@ Everything below is measured on hardware unless it says otherwise. Tick values
 are the ARM generic timer at **24 MHz**, so 1 tick = 41.67 ns. Every number in
 this file has been converted for you.
 
-### Current operator state: false DPC wakes removed; firmware doorbell storm remains
+### Current operator state: WC broadcast gone; declared-page cleaning dominates
 
-0.1.811.0 is the sole ranked `oem348.inf`. It captures the scheduler request
-generation before checking the raw AGX mailbox ring, queues the mailbox worker
-only when that ring has demand, and returns from an empty application drain
-before acquiring its owner gate. Producer ordering is payload, ring-tail
-publication, then scheduler generation, so a raw message is either visible in
-the current pass or advances a later generation that forces a bounded rerun.
-Display and cursor DPCs no longer manufacture unrelated mailbox callbacks.
+0.1.819.0 is the sole ranked `oem352.inf`. Honeykrisp v5 now completes its
+producer work, executes an ARM64 system memory barrier, and sets the negotiated
+`HOST_WRITES_RELEASED` proof immediately before `D3DKMTSubmitCommand`. KMD
+accepts that proof only with validated v5 complete read and clean sets. Proven
+submissions use one local write-buffer drain and memory barrier. Legacy,
+foreign, and unproven submissions keep the all-processor compatibility path.
 
-The hardware result is negative. Cursor hover feedback worked after desktop
-entry, proving the native cursor plane and Windows input/hit-testing remained
-coherent, then composition froze again. All 453 cursor transactions and all
-623 A407/A408/D589 transactions retired exactly with zero DCP errors. The same
-empty-ledger TDR followed 178 completed submissions and three fully retired
-preempts. Recovery failed at stage 21 with `STATUS_DEVICE_HARDWARE_ERROR` and
-poisoned the firmware.
+The fast path is active on hardware. In the last clean Steam/cursor record,
+1,562 WC submissions used local publication and zero used the broadcast
+fallback. This removes the 0.1.818 workload's 2,346 per-submit all-processor
+rendezvous and roughly 21,114 remote Fast-IPI deliveries. Keep the negotiated
+path enabled by default.
 
-The fix removed one false source but exposed that the dominant interrupt load
-is real AGX firmware doorbells. Before TDR, 178 submits produced 9,687
-scheduler-DPC generations, 14,123 application-doorbell drains, and 35,011
-message-zero ISR receipts. Submit cost remained fast at 1.622 ms total,
-0.903 ms final sync, and 0.736 ms direct read publication; candidate traffic
-was 21.17 MiB per submit. The stability problem is not submit latency or DCP.
+Performance improved but is not close to finished. The loaded record averaged
+3.915 ms per SubmitCommand and 3.317 ms per final synchronization, versus
+4.542 ms and 3.648 ms in the preceding similar 0.1.818 workload. Direct
+publication fell to 0.149 ms. The new dominant cost is declared read
+synchronization at 2.815 ms per submit, including 1.914 ms of cache cleaning.
+The driver cleaned about 55 MiB across roughly 3,500 direct 16-KiB pages per
+submit. Backing retention costs 0.383 ms, plan validation 0.338 ms,
+materialization 0.099 ms, and VM publication 0.103 ms. Eliminate repeated
+declared-page census and cleaning first; then collapse repeated retention/UAT
+resolution and the remaining validation walk.
 
-Asahi handles each exact firmware RX doorbell by draining FWLog, KTrace, Stats,
-then Event. Aurora publishes all of those channel rings in initdata but only
-advances Event. The unread auxiliary ring pointers can therefore cause
-firmware to ring continuously. Add exact per-ring pointer/advance telemetry,
-then consume the six FWLog subrings, KTrace, and Stats with Asahi's validation
-and ordering before Event. Keep the 0.1.811 demand gate; do not restore
-unconditional mailbox work.
+The bounded stability gate still failed, but with a different exact stop. A
+roughly 105-second Steam plus continuous-cursor task ended in bugcheck `0x101`
+(`CLOCK_WATCHDOG_TIMEOUT`). `KiBugCheckData` names processor 8. CPU 0 stopped
+in `KeAccumulateTicks -> KeBugCheck2 -> xHalHaltSystem`; all peers accepted the
+bugcheck freeze request and parked in `KiCheckStall`. KMD emitted zero
+broadcast IPIs during the preceding capture, so the removed per-submit
+`KeIpiGenericCall` is not this failure's trigger. Preserve the live EL2 and
+all-CPU evidence under `build/gputriage/irqstall-20260823-083135/`; fix the
+processor-8 timer/interrupt transport separately from the submit hot path.
+
+Idle and completion admission are still wasteful. The clean interval produced
+46,201 scheduler-DPC generations for 1,571 real submissions and 4,644
+completion drain passes, 4,618 of them empty. After declared-page publication,
+demand-gate these producers until an idle desktop is actually idle.
 
 The KMD SHA-256 is
-`CA9BBC8AFD183CD73C23A6FE915914328CFFC4D64BC5E06C88D5944D58EBE5F2`;
+`5C887E56FA18273ABBC81C07AC4244E32B08DCCCCBCF8712472FD22D7DC9D3473`;
 the packaged Honeykrisp SHA-256 is
-`4970212ADD67C245CB8C75F96CD907F3DF4C5C9BAAD653B1C6B2B2B0BEDD9B5E`.
-Evidence is under `build/gputriage/dpc-demand-811/`.
+`629AB6EF3215A3F0DA13D8DB934478C6ED282BF9EE9F97B782FB71FB27370407`.
+Exact performance evidence is `build/gputriage/819-delta.txt`; the complete
+iteration record is in `drivers/AppleAgxWddm/HARDWARE-ITERATIONS.md`.
 
 ### 0.1.810: submit regression repaired; empty-ledger TDR remains
 

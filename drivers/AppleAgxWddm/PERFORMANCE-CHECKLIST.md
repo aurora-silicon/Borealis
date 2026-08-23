@@ -7,18 +7,25 @@ become performance claims.
 
 ## Current measured budget
 
-The latest healthy 26.616-second 60 Hz desktop capture recorded 570 submits,
-568 final synchronizations and 375 completed presents. Final synchronization
-cost 7.055 ms per submit and consumed 95.82 GiB of cache publication, or 3.60
-GiB/s. Each displayed frame caused 1.52 submits and about 262 MiB of CPU cache
-cleaning. The direct publisher cleaned 11,061 unique native pages per submit;
-697 more candidates were duplicates. Submit cost, not the display transaction
-path, remains the dominant frame-rate limiter.
+The latest healthy pre-failure 0.1.819 Steam/cursor capture recorded 1,580
+SubmitCommand calls, 1,571 final synchronizations, and 1,517 exact presents and
+scanout completions. Total submit CPU time was 3.915 ms per call; final
+synchronization was 3.317 ms per real submit. This is still the frame-rate
+limiter.
 
-Completion work is the second proven CPU sink: one 45-second capture recorded
-17,744 completion-side `DeviceLock` acquisitions, 6,818 scheduler DPC entries
-and 7,931 DPC requests. Conservative TLB fallback separately emits up to 63
-ASID invalidations, each with its own full barrier sequence.
+Declared read synchronization is 2.815 ms per submit. Direct cache cleaning is
+1.914 ms of that cost and cleaned 5,505,721 unique 16-KiB pages in the capture,
+about 3,504 pages or 54.8 MiB per submit. The entire declared path visited
+5,538,153 unique pages. The remaining measured submit phases are backing
+retention 0.383 ms, plan validation 0.338 ms, direct publication 0.149 ms,
+VM publication 0.103 ms, materialization 0.099 ms, write retention 0.216 ms,
+and read retention 0.042 ms.
+
+The negotiated producer-release path removed the per-submit all-processor
+rendezvous: 1,562 WC submissions used local publication and zero used the
+broadcast fallback. Idle/completion admission is now the other large CPU sink.
+The same clean interval created 46,201 scheduler-DPC generations and 4,644
+completion drain passes, 4,618 of them empty, for only 1,571 real submissions.
 
 ## Landed and retained defaults
 
@@ -31,47 +38,57 @@ ASID invalidations, each with its own full barrier sequence.
 - [x] Lazily materialize image mappings and use indexed shadow lookup.
 - [x] Batch direct-page MDLs instead of mapping every 16 KiB page separately.
 - [x] Keep present/scanout transactions outside the render-submit hot path.
+- [x] Cache read-retention snapshots by exact VM, mapping generation, and
+  ordered read vector.
+- [x] Cache upper UAT walks for one submit epoch and re-read every live leaf.
+- [x] Preallocate and reuse bounded submit scratch storage.
+- [x] Deduplicate direct physical pages within each final synchronization.
+- [x] Negotiate a Honeykrisp v5 producer release and use local WC publication;
+  keep the all-processor path only for legacy, foreign, or unproven work.
+- [x] Use native IOMFB and the firmware VRR timing contract for fixed 120 Hz.
 
 ## Active hardware iteration
 
-- [ ] Replace Honeykrisp's per-submit BO-table clean scan with dirty and
-  conservative bitset worklists. ARM64 ICD build and host suites pass;
-  independent concurrency review and hardware measurement remain.
-- [ ] Restore the requested VidMm cache class while keeping fallback shadow
-  storage independently cached and elastic. KMD host, sanitizer and ARM64
-  gates pass; hardware allocation census remains.
-- [ ] Prove native IOMFB mode selection and A412 at 60 Hz before enabling the
-  firmware-described 120 Hz timing.
-- [ ] Enable a real WDDM hardware cursor only after preallocation, static caps,
-  disabled-VidPN semantics, power replay and DCP ownership all pass hardware.
+- [ ] Replace the repeated declared direct-page census and whole-page clean
+  with allocation dirty epochs and exact dirty ranges. Unchanged WB pages must
+  not be visited or cleaned again; unknown foreign writers stay conservative.
+- [ ] Remove the low-hit shadow-owner hash from the submit hot path. Its 0.1.817
+  hardware census recorded 6,935 hits against 2,480,837 misses and cannot repay
+  hashing every lookup.
+- [ ] Root-cause the independent processor-8 `0x101` clock watchdog preserved
+  in `build/gputriage/irqstall-20260823-083135/`. The 0.1.819 KMD broadcast
+  counter was zero, so do not restore per-submit IPIs.
+- [ ] Keep the native hardware cursor. Its DCP transactions and hit-testing are
+  correct, but Steam plus sustained cursor traffic still triggers the system
+  clock-watchdog failure and therefore has not passed the stability gate.
 
 ## Remaining bottlenecks, in order
 
-- [ ] Publish a generation-qualified direct binding registry. Key entries by
-  process/root identity, GPU VA, allocation generation, mapping generation,
-  source PFN and cache class. Unknown, ambiguous or stale bindings stay on the
-  exact clean path.
-- [ ] Complete producer-side cross-CPU publication for WC mappings, then skip
-  data-cache clean only for proven WC bindings. A submit-thread memory barrier
-  alone cannot drain another CPU's store buffer.
-- [ ] Replace repeated submit UAT walks with one mapping-generation-qualified
-  resolution table shared by declared, plan, executable, read-retention and
-  write-retention consumers. Preserve each consumer's failure policy.
-- [ ] Split direct-publisher telemetry into map, flush and unmap time; then use
-  a reserved VA window or persistent generation-invalidated aliases according
-  to the measured split.
+- [ ] Make the complete v5 clean set carry reusable dirty epochs/ranges, then
+  validate epochs instead of re-walking roughly 3,500 direct pages every
+  submit. Preserve exact conservative handling for imported/shared memory.
+- [ ] Share one mapping-generation-qualified ownership/UAT resolution table
+  among declared, plan, executable, read-retention, and write-retention
+  consumers. Preserve each consumer's failure policy and active reference.
+- [ ] Convert KMD's second v5 attachment/executable walk to validation-only
+  when Honeykrisp supplies a complete, generation-qualified plan. The current
+  plan pass is 0.338 ms per submit.
+- [ ] Make direct-page publication dirty-epoch/range driven rather than a
+  census of every eligible page. Keep map, flush, and unmap telemetry separate
+  until persistent aliases are proven worthwhile.
+- [ ] Replace the 4-KiB VidMm to 16-KiB AGX shadow architecture with the local
+  AGBP memory segment once current ownership has no remaining large hot-path
+  cost. Preserve elastic fallback for incompatible imports.
 - [ ] Batch completion ring prepare/apply under one `DeviceLock`, notify
   dxgkrnl outside the lock, then reacquire once to commit the notified prefix.
   Never mark a terminal notified before `DxgkCbNotifyInterrupt` succeeds.
 - [ ] Batch all fallback ASID TLB invalidations between one leading and one
   trailing barrier sequence. Count targeted/fallback reasons, ASIDs and ticks.
-- [ ] Attribute DPC requests to display, AGX mailbox, terminal, preempt,
-  paging, retry and poll producers before coalescing any source.
-- [ ] Make the 2 ms completion poll adaptive after measuring no-progress polls
-  versus doorbell-less completions it actually rescues.
-- [ ] Reuse or right-size submit scratch storage and measure zeroing cost.
-- [ ] Move to the stage-2 local-segment memory architecture after the current
-  ownership model has no remaining measured large bottleneck.
+- [ ] Demand-gate scheduler DPC, completion-poll, and auxiliary-ring producers
+  by exact work generation. Empty completion drains must decay to zero at
+  idle; keep a bounded rescue only for measured doorbell-less completions.
+- [ ] Attribute remaining DPC requests to display, AGX mailbox, terminal,
+  preempt, paging, retry, and poll producers before coalescing any source.
 
 ## Efficiency and power gates
 
