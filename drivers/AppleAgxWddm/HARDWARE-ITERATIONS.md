@@ -3247,3 +3247,58 @@ inside the A407 completion and no longer passes the phase counter.
   `E99CBCCEF4D99BA0F9FCCE9825FBE22FD6FB0CAA607EFA787D802FB7CAE7CE37`;
   DXVK DXGI
   `A43BFEDB8E36ED253B7493C0E1DEFAE34828D9D75244EF815F18BD753ABB1971`.
+
+## 0.1.821 -- WC-first command staging uses local publication
+
+- Date: 2026-08-23.
+- Target: J414s, native fixed 120 Hz, diagnostics level 2, ABI v133/12840.
+  The signed package was installed live with the 0.1.820 GPU disabled, then a
+  one-shot shutdown, physical reset, and cold GPU-enabled
+  `internal-storage --gpu-initdata` boot selected sole-ranked `oem352.inf`,
+  version `0.1.821.0`. No no-GPU boot or hot devnode restart occurred.
+- Change: the early WC command-buffer gather now owns a purpose-specific direct
+  flush run. It derives `HostWritesReleased` through the strict v5 predicate
+  and applies the range with the original no-accounting policy. Legacy v1-v4,
+  v5 without the proof, foreign, and malformed declarations retain the
+  all-processor fallback. Non-submit synchronization is unchanged.
+- Verification before deployment: the complete WDDM normal and ASan/UBSan
+  suites passed, including 455 contract and 4,110 resolution checks. Strict
+  ARM64 `/O2 /W4 /WX`, packed-store code generation, queue/TDR/linked-stack,
+  package completeness, catalog coverage, signature, and shipped-artifact
+  verification also passed.
+- Publication result: positive and exact. The 85-second Steam plus 6,000-move
+  cursor bracket recorded 1,523 real final synchronizations, 3,053 local WC
+  publications, and zero broadcasts. The seven extra local publications came
+  from non-final WC work; no all-core fallback ran. All 1,523 kicks completed.
+- Performance result: positive but still inadequate. Across 1,530
+  SubmitCommand calls, total CPU time averaged 3.122 ms. Final synchronization
+  averaged 2.327 ms across 1,523 real submits. Declared synchronization was
+  1.696 ms, including 1.202 ms of cache cleaning; it visited 1,980.5 and
+  cleaned 1,952.5 unique 16-KiB pages per submit, or 30.5 MiB. Plan validation
+  cost 0.435 ms, direct publication 0.169 ms, backing retention 0.508 ms,
+  materialization 0.136 ms, and publication 0.119 ms. Relative to the similar
+  0.1.819 Steam/cursor capture, total CPU time fell 20.3%, final sync 29.9%,
+  declared sync 39.7%, cache-clean time 37.2%, and cleaned pages 44.3%.
+- Correctness and stability result: positive for the bounded gate. The bracket
+  produced 1,433 presents and 1,433 exact scanout completions. DCP A407/A408
+  counts matched and D589 retired every transaction. Submit failures, TDR
+  attempts, GPU faults, poison, outstanding/notifying fences, stale/conflicting
+  bindings, kick failures, DCP overlap/token/drop errors, and System display
+  reset events were all zero. DWM, Explorer, Steam, SSH, and the GPU devnode
+  remained responsive after the capture.
+- Preserved evidence: `build/gputriage/821-before.txt`,
+  `build/gputriage/821-after.txt`, and `build/gputriage/821-delta.txt`.
+- Package SHA-256: KMD
+  `662085B23ECB519599DB0BD43929B24F152D906536688141779FAD3FE3FC154C`;
+  INF
+  `EEAB65ACC8E5FD45469FC51774F05AC542B54AE7D02DE1950A4CBC539BD71827`;
+  CAT
+  `AB21B935A3367ACC1FB4A6CDBDF5CE984CB47786DF1777D894F00EA4DB74E203`;
+  Honeykrisp
+  `4077DC016F220B4739040BD1C930AC2E199284412D00AA9B38AB342BA97D99BD`;
+  Triton
+  `FB96C04F99A459C2E189FA6D184A23285CDFA2D362F0C0FDC45CD30555F1DEB7`;
+  DXVK D3D11
+  `3DCCC1369A35EEB2FC2222C5E8AEFCFC45ED572653703C416A895DDE1866EB24`;
+  DXVK DXGI
+  `952023D7B2B9D97ED57913A3343417ED44B90A7B44397099EE06E06556796658`.

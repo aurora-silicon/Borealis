@@ -7,6 +7,19 @@ become performance claims.
 
 ## Current measured budget
 
+The bounded 0.1.821 Steam plus cursor bracket is the current reference. Across
+1,530 SubmitCommand calls and 1,523 real final synchronizations, total submit
+CPU time was 3.122 ms/call and final synchronization was 2.327 ms/submit.
+Declared synchronization was 1.696 ms, including 1.202 ms of WB cleaning.
+It visited 1,980.5 and cleaned 1,952.5 unique 16-KiB pages per submit, or
+30.5 MiB. Plan validation cost 0.435 ms, backing retention 0.508 ms,
+materialization 0.136 ms, and publication 0.119 ms.
+
+WC-first and command-staging publication are now both proven. The bracket
+recorded 3,053 local WC publications and zero broadcasts. Against the similar
+0.1.819 capture, total submit CPU time fell 20.3%, final sync 29.9%, declared
+sync 39.7%, cache-clean time 37.2%, and cleaned pages 44.3%.
+
 The short 0.1.820 hardware baseline proves WC-first is the correct next
 architecture. Across 24 compositor submits, declared synchronization fell to
 0.974 ms, final synchronization to 1.291 ms, and total SubmitCommand CPU time
@@ -58,11 +71,15 @@ completion drain passes, 4,618 of them empty, for only 1,571 real submissions.
 - [x] Deduplicate direct physical pages within each final synchronization.
 - [x] Negotiate a Honeykrisp v5 producer release and use local WC publication;
   keep the all-processor path only for legacy, foreign, or unproven work.
+- [x] Prefer WC for ordinary Windows Vulkan allocations and private staging;
+  retain WB for explicit `HOST_CACHED` and shared/external executable memory.
+- [x] Apply the v5 producer-release proof to the early WC command-buffer
+  gather without changing its accounting or weakening legacy fallbacks.
 - [x] Use native IOMFB and the firmware VRR timing contract for fixed 120 Hz.
 
 ## Active hardware iteration
 
-- [ ] Publish the WC command-staging gather with the validated v5
+- [x] Publish the WC command-staging gather with the validated v5
   `HOST_WRITES_RELEASED` proof. The 0.1.820 baseline recorded exactly one local
   and one broadcast WC publication per submit; 0.1.821 must retain WC-first
   while returning broadcast publication to zero.

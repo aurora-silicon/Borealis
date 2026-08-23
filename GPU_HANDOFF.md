@@ -1,4 +1,4 @@
-# GPU handoff - AppleAgxWddm, as of 0.1.820.0 (2026-08-23)
+# GPU handoff - AppleAgxWddm, as of 0.1.821.0 (2026-08-23)
 
 Target: J414s (M2 Pro MacBook Pro), profile `internal-storage`, driver
 `AppleAgxWddm` on `ACPI\NTAS0024`. Unified GPU + display miniport, WDDM 2.1.
@@ -7,7 +7,39 @@ Everything below is measured on hardware unless it says otherwise. Tick values
 are the ARM generic timer at **24 MHz**, so 1 tick = 41.67 ns. Every number in
 this file has been converted for you.
 
-### Current operator state: WC-first works, but command staging restored one IPI
+### Current operator state: WC-first is stable; repeated resolution dominates
+
+0.1.821.0 is the sole ranked `oem352.inf`. It preserves 0.1.820's WC-first
+allocation policy and extends the validated v5 producer-release proof to the
+early command-buffer gather. The 85-second Steam plus 6,000-move hardware
+bracket recorded 1,523 real submissions, 3,053 local WC publications, and zero
+broadcasts. All 1,523 kicks completed; 1,433 presents matched 1,433 exact
+scanout completions. DWM, Explorer, Steam, and the devnode remained responsive.
+
+The loaded bracket averaged 3.122 ms per SubmitCommand and 2.327 ms per final
+synchronization. Declared synchronization was 1.696 ms, including 1.202 ms of
+WB cleaning; it cleaned 1,952.5 16-KiB pages or 30.5 MiB per submit. Against
+the similar 0.1.819 Steam/cursor capture, total CPU time fell 20.3%, final sync
+29.9%, declared sync 39.7%, and cleaned pages 44.3%. The workload is not a
+frame-exact A/B, but the cache-class and publication counters prove the change.
+
+The next largest safe target is repeated translation and classification. This
+capture performed 6,328,319 direct-binding lookups and 4,176,698 submit UAT
+cache hits across 1,523 submits while declared, plan, executable, and retention
+consumers revisited the same GPU VAs. Build one `DeviceLock`-scoped cache keyed
+by VM identity, page-table generation, TTBAT, and 16-KiB GPU VA; cache the live
+leaf and lazily validated direct cache class. Drop it at every lock release.
+
+There were zero submit failures, TDR attempts, GPU faults, poison sites,
+stale/conflicting direct bindings, kick failures, DCP overlaps, token errors,
+or Windows display-reset events. Evidence is `build/gputriage/821-before.txt`,
+`build/gputriage/821-after.txt`, and `build/gputriage/821-delta.txt`.
+The packaged KMD SHA-256 is
+`662085B23ECB519599DB0BD43929B24F152D906536688141779FAD3FE3FC154C`;
+the packaged Honeykrisp SHA-256 is
+`4077DC016F220B4739040BD1C930AC2E199284412D00AA9B38AB342BA97D99BD`.
+
+### 0.1.820: WC-first works, but command staging restored one IPI
 
 0.1.820.0 is the sole ranked `oem351.inf`. It makes ordinary Windows Vulkan
 memory write-combined by default, keeps explicit `HOST_CACHED` and shared or

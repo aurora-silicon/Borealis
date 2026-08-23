@@ -6879,18 +6879,40 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
     source.ttbat_physical = adapter->ResourceInventory.ranges[
         NTASI_AGX_RESOURCE_TTBS].start;
     source.vm_id = view.VmId;
-    /* The exact DMA synchronization phase below now publishes WC write
-     * buffers once if and only if its authenticated page set contains WC.
-     * WB-only submissions avoid the cross-CPU rendezvous entirely. */
+    submit_private = (const struct agxw_submit_private *)
+        pSubmitCommand->pDmaBufferPrivateData;
+    /* Honeykrisp writes the DMA buffer before the same system barrier that
+     * releases its complete v5 clean set. Attach that proof to this early
+     * gather too: WC staging otherwise takes the legacy all-core publisher
+     * before the later submit-wide run can see the contract. The predicate
+     * fails closed for every legacy, foreign, or malformed declaration. */
+    {
+        AGXW_DIRECT_FLUSH_RUN dma_flush_run;
+        NTSTATUS dma_flush_status;
+
+        AgxwDirectFlushRunBeginAccounted(
+            adapter, &dma_flush_run, FALSE,
+            AgxwDirectFlushAccountingNone);
+        dma_flush_run.HostWritesReleased =
+            agxw_submit_private_host_writes_released(submit_private)
+                ? TRUE
+                : FALSE;
+        status = AgxwSubmitApplyShadowRangePolicyLocked(
+            adapter, &source,
+            (uint64_t)pSubmitCommand->DmaBufferVirtualAddress,
+            (uint64_t)pSubmitCommand->DmaBufferSize,
+            AGXW_SUBMIT_SHADOW_SYNC_TO_GPU,
+            AGXW_SUBMIT_INPUT_SYNC_PUBLISH,
+            FALSE, NULL, &dma_flush_run);
+        dma_flush_status =
+            AgxwDirectFlushRunFinish(adapter, &dma_flush_run);
+        if (NT_SUCCESS(status))
+            status = dma_flush_status;
+    }
     KeMemoryBarrier();
     /* First synchronize only the DMA range selected by this context's live
      * UAT. The old adapter-global pass copied every allocation from every
      * process and was both the dominant DWM cost and a coherency violation. */
-    status = AgxwSubmitApplyShadowRangeLocked(
-        adapter, &source,
-        (uint64_t)pSubmitCommand->DmaBufferVirtualAddress,
-        (uint64_t)pSubmitCommand->DmaBufferSize,
-        AGXW_SUBMIT_SHADOW_SYNC_TO_GPU);
     if (!NT_SUCCESS(status))
         goto unlock;
     diag_stage = 8;
@@ -6924,8 +6946,6 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
         goto unlock;
     }
     diag_stage = 10;
-    submit_private = (const struct agxw_submit_private *)
-        pSubmitCommand->pDmaBufferPrivateData;
     {
 
         /* Version 2 makes attachments an explicit complete GPU write set.
