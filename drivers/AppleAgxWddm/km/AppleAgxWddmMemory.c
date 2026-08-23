@@ -5812,6 +5812,41 @@ NTSTATUS AgxwDirectFlushRunAddWriteCombined(
     return STATUS_SUCCESS;
 }
 
+_Use_decl_annotations_
+NTSTATUS AgxwDirectFlushRunAcceptWriteCombinedCertificateRange(
+    PAGXW_ADAPTER Adapter, PAGXW_DIRECT_FLUSH_RUN Run,
+    const struct agxw_wc_binding_certificate_census *Census)
+{
+    /* WC publication is one core write-buffer barrier, not per-PFN cache
+     * maintenance. The certificate can therefore restore the exact census
+     * totals without storing the physical vector. Its UAT and direct-binding
+     * epochs proved those same pages remain WC before this function runs.
+     * WB pages never enter this path because they still need an exact MDL.
+     * Merge one certified range at a time so a v5 set containing a few WB
+     * resources still avoids the WC census for every independent WC range. */
+    if (Adapter == NULL || Run == NULL ||
+        !agxw_wc_binding_certificate_census_valid(Census) ||
+        Run->CensusPublished ||
+        Run->CandidatePages > UINT64_MAX - Census->candidate_pages ||
+        Run->UniquePages > UINT64_MAX - Census->unique_pages ||
+        Run->DuplicatePages > UINT64_MAX - Census->duplicate_pages ||
+        Run->OverflowPages > UINT64_MAX - Census->overflow_pages ||
+        Run->WriteCombinedPages > UINT64_MAX - Census->ordered_pages)
+        return STATUS_INVALID_PARAMETER;
+    Run->CandidatePages += Census->candidate_pages;
+    Run->UniquePages += Census->unique_pages;
+    Run->DuplicatePages += Census->duplicate_pages;
+    Run->OverflowPages += Census->overflow_pages;
+    Run->WriteCombinedPages += Census->ordered_pages;
+    if (AgxwDiagnosticsCountersEnabled(Adapter) &&
+        Census->duplicate_pages != 0u) {
+        (VOID)InterlockedExchangeAdd64(
+            &Adapter->DirectBindingPhysicalDedupPages,
+            (LONG64)Census->duplicate_pages);
+    }
+    return STATUS_SUCCESS;
+}
+
 static ULONG_PTR AgxwDirectFlushDrainWriteCombinedIpi(ULONG_PTR Context)
 {
     UNREFERENCED_PARAMETER(Context);

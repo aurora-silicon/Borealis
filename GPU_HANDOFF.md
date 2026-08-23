@@ -1,4 +1,4 @@
-# GPU handoff - AppleAgxWddm, as of 0.1.824.0 (2026-08-23)
+# GPU handoff - AppleAgxWddm, as of 0.1.825.0 (2026-08-23)
 
 Target: J414s (M2 Pro MacBook Pro), profile `internal-storage`, driver
 `AppleAgxWddm` on `ACPI\NTAS0024`. Unified GPU + display miniport, WDDM 2.1.
@@ -7,41 +7,48 @@ Everything below is measured on hardware unless it says otherwise. Tick values
 are the ARM generic timer at **24 MHz**, so 1 tick = 41.67 ns. Every number in
 this file has been converted for you.
 
-### Current operator state: 0.1.824 removed DXVK's forced WB upload policy
+### Current operator state: 0.1.825 exact-vector certificate had zero live hits
 
-0.1.824.0 is the sole ranked `oem354.inf` and is live at `CM_PROB_NONE` on the
-native fixed-120 path. Honeykrisp still exposes explicit `HOST_CACHED` memory,
-but pinned DXVK no longer rewrites ordinary coherent tiler allocation masks to
-require that type. Ordinary persistently mapped upload pools therefore retain
-Honeykrisp's Asahi-compatible WC-first ordering; explicit cached/readback and
-all non-Honeykrisp tilers are unchanged.
+0.1.825.0 is the sole ranked `oem352.inf` at `CM_PROB_NONE` on the native
+fixed-120 path. Its diagnostics contract is v135/13112. The version adds an
+eight-way persistent WC census certificate keyed by an entire exact v5 clean
+vector and all relevant VM/UAT/process/binding/cache-conflict epochs. Every hit
+would retain the required local ordering barrier; WB, mixed, shadow, unmapped,
+overflow, and stale cases stay exact.
 
-The matched Steam interval completed 456 SubmitCommand calls, 450 real final
-synchronizations, and 430 exact presents. Total submit CPU was 2.518 ms/call,
-down 18.9% from 0.1.822's 3.106 ms reference. WB cleaning fell from 2,267 pages
-and 1.122 ms per submit to 15.24 pages and 0.0110 ms: 99.3% fewer WB pages and
-99.0% less WB-clean CPU. The interval classified 1,553.9 WC pages per submit,
-used local publication only, and recorded zero broadcast WC publication,
-submit failure, TDR, GPU fault, poison, kick failure, or compositor fault.
+The implementation is correct but the hardware result is negative. In a
+steady 343-submit Steam interval, every logical read vector changed, all 343
+lookups missed by exact range vector, all 343 misses published a replacement,
+and certificate hits and hit pages were both zero. The vector averaged 8.42
+ranges. Final synchronization therefore still classified 4,368.1 direct pages
+per submit and averaged 3.346 ms. Total SubmitCommand CPU was 4.265 ms,
+declared synchronization 2.780 ms, backing retention 0.565 ms,
+materialization 0.125 ms, and publication 0.177 ms. Only one WB page was
+cleaned per submit. This heavier bracket is not a frame-matched regression
+claim; it proves that whole-vector persistence has no yield. Replace it with
+per-range certificates so stable WC allocations can hit while transient
+command ranges remain exact.
 
-The timer-reflector one-shot rescue also passed the formerly fatal load gate.
-Steam remained open while two bounded interactive tasks moved the hardware
-cursor 6,001 times in total. The gate completed 2,259 more submissions and
-2,197 exact presents/scanout completions; DWM, Explorer, Steam, SSH, and the
-GPU devnode remained live. A first 6,000-step task hit its 40-second task limit
-after 3,001 moves because Windows' sleep granularity made it slower than its
-nominal 24 seconds; the remaining 3,000-step task completed, so this is a test
-harness timeout rather than a driver failure.
+Before the platform stop, all 343 kicks and presents completed exactly, with
+zero TDR, GPU fault, poison, kick failure, display mismatch, or broadcast WC
+publication. The loaded-Steam 6,000-move cursor gate then ended in bugcheck
+`0x1DB IPI_WATCHDOG_TIMEOUT`, not a GPU TDR. CPU 1 entered `KeBugCheck2`; all
+peers froze in `KiCheckStall` through `KiIpiProcessRequests`. The separately
+root-caused mechanism is a one-deep Fast-IPI transport priority inversion: an
+old active Windows token can suppress a newer deliverable wake until Windows'
+exact 300 ms watchdog expires. The prepared Asahi-style fix commits transport
+wake ownership at interrupt acceptance while retaining exact Windows token
+ownership until EOI. Hardware-gate that transport fix before the next loaded
+cursor performance test.
 
-The cursor gate exposes the next dominant bottleneck. Final synchronization
-visited 4,270 direct pages per submit and cost 2.400 ms even though only 7.24
-WB pages per submit needed cleaning. The remaining work is overwhelmingly the
-repeated WC physical census/classification, not cache maintenance. The same
-gate also generated 20.24 scheduler-DPC generations and 2.95 empty completion
-drains per submit. Land a persistent DeviceLock-qualified WC binding
-certificate next, then demand-gate false mailbox/completion work.
+0.1.824 remains the matched performance reference. Its 456-submit Steam
+interval averaged 2.518 ms/call and 0.625 ms/final synchronization; WB cleaning
+was 0.0110 ms across 15.24 pages per submit. Its subsequent 6,001-move cursor
+interval exposed the target: 4,270 direct pages and 2.400 ms final sync per
+submit, plus 20.24 scheduler-DPC generations and 2.95 empty completion drains
+per submit.
 
-Evidence is under `build/gputriage/824/`.
+Evidence is under `build/gputriage/825/` and `build/gputriage/824/`.
 
 ### 0.1.823: O(1) miss publication, hardware gate blocked by platform timer
 

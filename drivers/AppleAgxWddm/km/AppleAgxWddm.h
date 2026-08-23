@@ -3508,6 +3508,20 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG64 SubmitVaCacheEpochEnds;
     volatile LONG64 SubmitVaCacheLockRestarts;
 
+    /* Append-only v135 persistent WC clean-range certificate census. */
+    volatile LONG64 WcBindingCertificateLookups;
+    volatile LONG64 WcBindingCertificateHits;
+    volatile LONG64 WcBindingCertificateMisses;
+    volatile LONG64 WcBindingCertificatePublishes;
+    volatile LONG64 WcBindingCertificatePublishFailures;
+    volatile LONG64 WcBindingCertificateInvalidations;
+    volatile LONG64 WcBindingCertificateHitRanges;
+    volatile LONG64 WcBindingCertificateHitPages;
+    volatile LONG64 WcBindingCertificateUatEpochMisses;
+    volatile LONG64 WcBindingCertificateBindingEpochMisses;
+    volatile LONG64 WcBindingCertificateRangeMisses;
+    volatile LONG64 WcBindingCertificateEligibilityRejects;
+
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Take the firmware down and record where. Use INSTEAD OF assigning
@@ -3722,8 +3736,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x59fe8 for the v132 submit-scoped shadow-copy epoch and counters;
  * -> 0x5a040 for the submit-resolution scratch and counters;
  * -> 0x5a050 for the v133 WC publication-path counters;
- * -> 0x5a110 for the v134 submit GPU-VA cache pointers and counters. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5a110u,
+ * -> 0x5a110 for the v134 submit GPU-VA cache pointers and counters;
+ * -> 0x5a170 for the v135 persistent WC certificate counters. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5a170u,
                "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     (FIELD_OFFSET(AGXW_ADAPTER, PreemptAdmissionRundown) & 7u) == 0u,
@@ -3868,6 +3883,10 @@ typedef struct _AGXW_PROCESS {
     /* Monotonic adapter-local identity. A recycled process pointer can never
      * authenticate a stale direct-page cache-class binding. */
     ULONG64 DirectBindingGeneration;
+    /* Every semantic direct binding change advances this DeviceLock-owned
+     * epoch. UINT64_MAX retires certification for the process instead of
+     * wrapping to an old certificate value. */
+    ULONG64 DirectBindingMutationGeneration;
 } AGXW_PROCESS, *PAGXW_PROCESS;
 
 struct _AGXW_FENCE_DEPENDENCY_SUBMIT;
@@ -4269,6 +4288,10 @@ _Must_inspect_result_
 NTSTATUS AgxwDirectFlushRunAddWriteCombined(
     _Inout_ PAGXW_ADAPTER Adapter, _Inout_ PAGXW_DIRECT_FLUSH_RUN Run,
     _In_ uint64_t PhysicalAddress);
+_Must_inspect_result_
+NTSTATUS AgxwDirectFlushRunAcceptWriteCombinedCertificateRange(
+    _Inout_ PAGXW_ADAPTER Adapter, _Inout_ PAGXW_DIRECT_FLUSH_RUN Run,
+    _In_ const struct agxw_wc_binding_certificate_census *Census);
 _Must_inspect_result_
 NTSTATUS AgxwDirectFlushRunFinish(
     _Inout_ PAGXW_ADAPTER Adapter, _Inout_ PAGXW_DIRECT_FLUSH_RUN Run);
@@ -5078,6 +5101,10 @@ NTSTATUS AgxwDirectBindingClassifyLocked(
     _Inout_ PAGXW_ADAPTER Adapter, uint32_t VmId,
     uint64_t GpuVa, uint64_t PhysicalAddress,
     _Out_ enum agxw_direct_cache_class *CacheClass);
+uint64_t AgxwDirectBindingMutationGenerationLocked(
+    _Inout_ PAGXW_ADAPTER Adapter, _In_ HANDLE ProcessHandle);
+uint64_t AgxwDirectBindingPfnConflictGenerationLocked(
+    _Inout_ PAGXW_ADAPTER Adapter);
 
 /* AppleAgxWddmSubmit.c -- WDDM 2 GPU-VA command fetch/preflight. */
 NTSTATUS AgxwSubmitCommandVirtual(
@@ -5228,6 +5255,33 @@ BOOLEAN AgxwUserUatSubmitEpochCurrentLocked(
     _In_ PAGXW_DEVICE Device,
     _In_ uintptr_t VmIdentity,
     _In_ uint64_t MappingGeneration);
+NTSTATUS AgxwUserUatWcCertificateLookupLocked(
+    _Inout_ PAGXW_DEVICE Device,
+    _In_reads_(RangeCount) const struct agxw_submit_read_range *Ranges,
+    _In_ uint32_t RangeCount,
+    _Out_ PVOID *Certificate,
+    _Out_ uint64_t *BackingSignatureA,
+    _Out_ uint64_t *BackingSignatureB,
+    _Out_ enum agxw_wc_binding_certificate_match *MatchReason);
+NTSTATUS AgxwUserUatWcCertificateRangeLocked(
+    _Inout_ PAGXW_DEVICE Device, _In_ PVOID Certificate,
+    _In_ uint32_t RangeIndex,
+    _Out_ struct agxw_wc_binding_certificate_census *Census);
+NTSTATUS AgxwUserUatWcCertificateCreateLocked(
+    _Inout_ PAGXW_DEVICE Device,
+    _In_reads_(RangeCount) const struct agxw_submit_read_range *Ranges,
+    _In_ uint32_t RangeCount,
+    _Out_ PVOID *Builder);
+NTSTATUS AgxwUserUatWcCertificateRecordRangeLocked(
+    _Inout_ PAGXW_DEVICE Device, _Inout_ PVOID Builder,
+    _In_ uint32_t RangeIndex,
+    _In_ const struct agxw_wc_binding_certificate_census *Census);
+NTSTATUS AgxwUserUatWcCertificatePublishLocked(
+    _Inout_ PAGXW_DEVICE Device, _Inout_ PVOID Builder,
+    _In_ uint64_t BackingSignatureA,
+    _In_ uint64_t BackingSignatureB);
+VOID AgxwUserUatWcCertificateReleaseBuilderLocked(
+    _Inout_ PAGXW_DEVICE Device, _Inout_ PVOID Builder);
 /* PASSIVE_LEVEL; caller holds Adapter->DeviceLock. Caller retains physical
  * page ownership. Only missing intermediate tables are KMD-owned, and any
  * failed map rolls back all PTEs/tables before an exact-ASID TLBI. */

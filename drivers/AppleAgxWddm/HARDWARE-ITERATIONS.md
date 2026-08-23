@@ -3471,3 +3471,71 @@ inside the A407 completion and no longer passes the phase counter.
   `238479C7FEE0B1DE4B343016E7C40551CC9F99CA67FC4416FC0328BB9CCB5487`;
   Honeykrisp
   `380CFE5D09F707E13F8C2C1894ADBDD0DF1BB5B2C2D47D1DC37C7E559843E5B5`.
+
+## 0.1.825 -- exact-vector persistent WC certificate
+
+- Date: 2026-08-23.
+- Target: J414s, native fixed 120 Hz, diagnostics level 2, ABI v135/13112.
+  The signed package was installed live with 0.1.824 disabled, followed by a
+  one-shot shutdown, physical reset, and cold GPU-enabled
+  `internal-storage --gpu-initdata` boot. No no-GPU boot or hot devnode restart
+  occurred. The boot selected sole-ranked `oem352.inf`, version `0.1.825.0`,
+  and the devnode reached `CM_PROB_NONE`.
+- Change: retain up to eight exact v5 clean-range vectors per user UAT. A hit
+  reuses the previously proven WC census while still executing the required
+  local ordered publication. The key includes exact byte ranges, VM/UAT,
+  process, per-process binding, and global opposite-cache-class conflict
+  epochs. WB, mixed, shadow, unmapped, overflow, and stale cases remain exact.
+- Verification before deployment: the full normal and ASan/UBSan host suites,
+  strict ARM64 compile, packed-store, queue/TDR stack, linked-stack, package,
+  catalog, signature, and shipped-artifact gates passed. Independent review
+  found no correctness blocker. The v135 probe was corrected to print all 12
+  certificate counters copied by KMD.
+- Performance result: negative. In a steady 20-second Steam interval, all 343
+  lookups missed, all 343 misses were exact-vector range misses, and zero
+  certificate hits or hit pages occurred. Every sample reported a logical
+  read-set change; the average clean vector contained 8.42 ranges. The
+  eight-way cache therefore cannot reuse a whole vector when one or more
+  per-submit command ranges change. It republished a safe certificate 343
+  times and rejected one ineligible range per submit without weakening the
+  exact fallback. This iteration must be replaced by per-range certification,
+  not a larger whole-vector cache.
+- Measured cost in that interval: 343 SubmitCommand calls averaged 4.265 ms;
+  final synchronization averaged 3.346 ms while classifying 4,368.1 direct
+  pages per submit. Declared synchronization averaged 2.780 ms, backing
+  retention 0.565 ms, materialization 0.125 ms, and publication 0.177 ms.
+  Only one WB page was cleaned per submit; local publication advanced twice
+  per submit and broadcast publication remained zero. The bracket is heavier
+  than the matched 0.1.824 reference, so it is evidence of zero certificate
+  yield, not a frame-matched regression claim.
+- Correctness result before the platform stop: all 343 kicks completed and all
+  343 presents received exact scanout completions. Submit failures, TDR
+  attempts, GPU faults, poison, kick failures, display mismatches, and
+  broadcast WC publication were zero.
+- Stability result: negative for the loaded-Steam 6,000-move cursor gate. The
+  system ended in bugcheck `0x1DB IPI_WATCHDOG_TIMEOUT`, not a GPU TDR. CPU 1
+  entered `KeBugCheck2`; every peer froze in `KiCheckStall` through
+  `KiIpiProcessRequests`. This matches the separately root-caused Fast-IPI
+  transport priority inversion: an older active Windows token can suppress a
+  newer deliverable request until the exact 300 ms watchdog expires. Preserve
+  the certificate result separately; fix transport wake acknowledgement before
+  using cursor load as a performance gate again.
+- Preserved evidence: `build/gputriage/825/steam-delta.txt`,
+  `build/gputriage/825/cert-before.txt`,
+  `build/gputriage/825/cert-after.txt`,
+  `build/gputriage/825/cert-delta.txt`, and
+  `build/gputriage/825/cursor-hang/`.
+- Package SHA-256: KMD
+  `0A51E218254438905862008E237D344C14BB457AFFCBD8FCBB2ED621D528078C`;
+  INF
+  `410B50E092F4601693560B116D5440E4A888D9B13B46739614CBE11EF0E2C82D`;
+  CAT
+  `22D967F614D532B822924E0DB6E58D41AE7957E5E5108BA8428579650EB45F1F`;
+  Honeykrisp
+  `C114D95E77CEF1D996F73D0026A4E40AECC79DDD513C7B53E06A843368026352`;
+  Triton
+  `25269AF5057774CECC5E8B781308BB5E2804F7C912CB77D9E6B34CB24C51B63A`;
+  DXVK D3D11
+  `5982E3D30C8978CC2BD554D9E2141999591007A8AC64BD8E8A20C211B865BE5C`;
+  DXVK DXGI
+  `8A982F6E7233D45E148107EB82F07476EA6D02D144276FFF1F5257C921627612`.

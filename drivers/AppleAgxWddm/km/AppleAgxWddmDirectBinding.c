@@ -16,11 +16,13 @@
 #define AGXW_DIRECT_BINDING_TABLE_TAG   'tDGA'
 #define AGXW_DIRECT_BINDING_INITIAL_CAPACITY 1024u
 #define AGXW_DIRECT_BINDING_MAX_CAPACITY (1u << 20)
+#define AGXW_DIRECT_BINDING_SLOT_LIVE 1u
 
 typedef struct _AGXW_DIRECT_BINDING_RUNTIME {
     struct agxw_direct_binding_registry Registry;
     SIZE_T BindingBytes;
     SIZE_T PfnBytes;
+    uint64_t PfnConflictMutationGeneration;
     BOOLEAN Poisoned;
 } AGXW_DIRECT_BINDING_RUNTIME, *PAGXW_DIRECT_BINDING_RUNTIME;
 
@@ -35,6 +37,60 @@ static PAGXW_PROCESS AgxwDirectBindingProcessLocked(
         process->DirectBindingGeneration == 0u)
         return NULL;
     return process;
+}
+
+static VOID AgxwDirectBindingNoteMutationLocked(PAGXW_PROCESS Process)
+{
+    if (Process == NULL || Process->DirectBindingMutationGeneration == 0u)
+        return;
+    if (Process->DirectBindingMutationGeneration == UINT64_MAX) {
+        /* Never wrap onto a certificate that may still carry an old epoch. */
+        Process->DirectBindingMutationGeneration = 0u;
+        return;
+    }
+    Process->DirectBindingMutationGeneration++;
+}
+
+static VOID AgxwDirectBindingNotePfnConflictMutationLocked(
+    PAGXW_DIRECT_BINDING_RUNTIME Runtime)
+{
+    if (Runtime == NULL || Runtime->PfnConflictMutationGeneration == 0u)
+        return;
+    if (Runtime->PfnConflictMutationGeneration == UINT64_MAX) {
+        Runtime->PfnConflictMutationGeneration = 0u;
+        return;
+    }
+    Runtime->PfnConflictMutationGeneration++;
+}
+
+_Use_decl_annotations_
+uint64_t AgxwDirectBindingMutationGenerationLocked(
+    PAGXW_ADAPTER Adapter, HANDLE ProcessHandle)
+{
+    PAGXW_DIRECT_BINDING_RUNTIME runtime;
+    PAGXW_PROCESS process =
+        AgxwDirectBindingProcessLocked(Adapter, ProcessHandle);
+
+    if (process == NULL)
+        return 0u;
+    runtime = (PAGXW_DIRECT_BINDING_RUNTIME)Adapter->DirectBindingRegistry;
+    if (runtime == NULL || runtime->Poisoned)
+        return 0u;
+    return process->DirectBindingMutationGeneration;
+}
+
+_Use_decl_annotations_
+uint64_t AgxwDirectBindingPfnConflictGenerationLocked(
+    PAGXW_ADAPTER Adapter)
+{
+    PAGXW_DIRECT_BINDING_RUNTIME runtime;
+
+    if (Adapter == NULL)
+        return 0u;
+    runtime = (PAGXW_DIRECT_BINDING_RUNTIME)Adapter->DirectBindingRegistry;
+    if (runtime == NULL || runtime->Poisoned)
+        return 0u;
+    return runtime->PfnConflictMutationGeneration;
 }
 
 static VOID AgxwDirectBindingFreeTables(
@@ -126,6 +182,7 @@ static NTSTATUS AgxwDirectBindingEnsureLocked(
         if (runtime == NULL)
             return STATUS_INSUFFICIENT_RESOURCES;
         RtlZeroMemory(runtime, sizeof(*runtime));
+        runtime->PfnConflictMutationGeneration = 1u;
         status = AgxwDirectBindingAllocateTables(
             AGXW_DIRECT_BINDING_INITIAL_CAPACITY,
             &runtime->Registry, &runtime->BindingBytes,
@@ -258,6 +315,7 @@ VOID AgxwDirectBindingApplyPageTableUpdateLocked(
         struct ntasi_agx_uat_prot protection;
         uint64_t physical = 0u;
         BOOLEAN direct = FALSE;
+        BOOLEAN conflict_mutation = FALSE;
         int result;
 
         if ((allocation_known || paging_twin_known) &&
@@ -279,14 +337,41 @@ VOID AgxwDirectBindingApplyPageTableUpdateLocked(
             }
         }
         if (!direct) {
+            result = agxw_direct_binding_registry_key_conflicts(
+                &runtime->Registry, &key);
+            if (result < 0) {
+                runtime->Poisoned = TRUE;
+                return;
+            }
+            conflict_mutation = result == 1;
             result = agxw_direct_binding_registry_remove(
                 &runtime->Registry, &key);
-            if (result == AGXW_DIRECT_BINDING_OK &&
-                AgxwDiagnosticsCountersEnabled(Adapter))
-                (VOID)InterlockedIncrement64(
-                    &Adapter->DirectBindingRegistryRemovePages);
+            if (result == AGXW_DIRECT_BINDING_OK) {
+                AgxwDirectBindingNoteMutationLocked(process);
+                if (conflict_mutation)
+                    AgxwDirectBindingNotePfnConflictMutationLocked(runtime);
+                if (AgxwDiagnosticsCountersEnabled(Adapter))
+                    (VOID)InterlockedIncrement64(
+                        &Adapter->DirectBindingRegistryRemovePages);
+            }
             continue;
         }
+        result = agxw_direct_binding_registry_key_conflicts(
+            &runtime->Registry, &key);
+        if (result < 0) {
+            runtime->Poisoned = TRUE;
+            return;
+        }
+        conflict_mutation = result == 1;
+        result = agxw_direct_binding_registry_pfn_conflicts(
+            &runtime->Registry, physical,
+            allocation_known ? cache_class
+                             : AGXW_DIRECT_CACHE_WRITEBACK);
+        if (result < 0) {
+            runtime->Poisoned = TRUE;
+            return;
+        }
+        conflict_mutation = conflict_mutation || result == 1;
         result = agxw_direct_binding_registry_publish(
             &runtime->Registry, &key,
             allocation_known ? allocation_cookie : (uintptr_t)process,
@@ -308,6 +393,9 @@ VOID AgxwDirectBindingApplyPageTableUpdateLocked(
             runtime->Poisoned = TRUE;
             return;
         }
+        AgxwDirectBindingNoteMutationLocked(process);
+        if (conflict_mutation)
+            AgxwDirectBindingNotePfnConflictMutationLocked(runtime);
     }
 }
 
@@ -343,7 +431,17 @@ NTSTATUS AgxwDirectBindingApplyKmdMapLocked(
         struct agxw_direct_binding_key key = AgxwDirectBindingKey(
             process, DeviceAddress +
                          (uint64_t)page * AGXW_DIRECT_BINDING_PAGE_SIZE);
-        int result = agxw_direct_binding_registry_publish(
+        int old_conflict = agxw_direct_binding_registry_key_conflicts(
+            &runtime->Registry, &key);
+        int new_conflict = agxw_direct_binding_registry_pfn_conflicts(
+            &runtime->Registry, PhysicalPages[page], CacheClass);
+        int result;
+
+        if (old_conflict < 0 || new_conflict < 0) {
+            runtime->Poisoned = TRUE;
+            return STATUS_INVALID_DEVICE_STATE;
+        }
+        result = agxw_direct_binding_registry_publish(
             &runtime->Registry, &key, OwnerCookie, OwnerGeneration,
             PhysicalPages[page], CacheClass, NULL);
 
@@ -354,6 +452,9 @@ NTSTATUS AgxwDirectBindingApplyKmdMapLocked(
                     &Adapter->DirectBindingRegistryPublishFailures);
             return STATUS_INVALID_DEVICE_STATE;
         }
+        AgxwDirectBindingNoteMutationLocked(process);
+        if (old_conflict == 1 || new_conflict == 1)
+            AgxwDirectBindingNotePfnConflictMutationLocked(runtime);
         if (AgxwDiagnosticsCountersEnabled(Adapter))
             (VOID)InterlockedIncrement64(
                 &Adapter->DirectBindingRegistryPublishPages);
@@ -384,12 +485,23 @@ VOID AgxwDirectBindingRemoveRangeLocked(
         struct agxw_direct_binding_key key = AgxwDirectBindingKey(
             process, DeviceAddress +
                          (uint64_t)page * AGXW_DIRECT_BINDING_PAGE_SIZE);
+        int conflict = agxw_direct_binding_registry_key_conflicts(
+            &runtime->Registry, &key);
+
+        if (conflict < 0) {
+            runtime->Poisoned = TRUE;
+            return;
+        }
 
         if (agxw_direct_binding_registry_remove(
-                &runtime->Registry, &key) == AGXW_DIRECT_BINDING_OK &&
-            AgxwDiagnosticsCountersEnabled(Adapter))
-            (VOID)InterlockedIncrement64(
-                &Adapter->DirectBindingRegistryRemovePages);
+                &runtime->Registry, &key) == AGXW_DIRECT_BINDING_OK) {
+            AgxwDirectBindingNoteMutationLocked(process);
+            if (conflict == 1)
+                AgxwDirectBindingNotePfnConflictMutationLocked(runtime);
+            if (AgxwDiagnosticsCountersEnabled(Adapter))
+                (VOID)InterlockedIncrement64(
+                    &Adapter->DirectBindingRegistryRemovePages);
+        }
     }
 }
 
@@ -399,6 +511,7 @@ VOID AgxwDirectBindingRemoveProcessLocked(
 {
     PAGXW_DIRECT_BINDING_RUNTIME runtime;
     PAGXW_PROCESS process;
+    BOOLEAN conflict_mutation = FALSE;
     uint32_t removed;
 
     if (Adapter == NULL)
@@ -407,9 +520,33 @@ VOID AgxwDirectBindingRemoveProcessLocked(
     process = AgxwDirectBindingProcessLocked(Adapter, ProcessHandle);
     if (runtime == NULL || process == NULL)
         return;
+    {
+        uint32_t slot;
+
+        for (slot = 0u; slot < runtime->Registry.binding_capacity; slot++) {
+            const struct agxw_direct_binding_entry *entry =
+                &runtime->Registry.bindings[slot];
+            int conflict;
+
+            if (entry->state != AGXW_DIRECT_BINDING_SLOT_LIVE ||
+                entry->key.process_cookie != (uintptr_t)process ||
+                entry->key.process_generation !=
+                    process->DirectBindingGeneration)
+                continue;
+            conflict = agxw_direct_binding_registry_pfn_conflicts(
+                &runtime->Registry, entry->physical_address,
+                (enum agxw_direct_cache_class)entry->cache_class);
+            if (conflict < 0)
+                runtime->Poisoned = TRUE;
+            else if (conflict == 1)
+                conflict_mutation = TRUE;
+        }
+    }
     removed = agxw_direct_binding_registry_remove_process(
         &runtime->Registry, (uintptr_t)process,
         process->DirectBindingGeneration);
+    if (removed != 0u && conflict_mutation)
+        AgxwDirectBindingNotePfnConflictMutationLocked(runtime);
     if (AgxwDiagnosticsCountersEnabled(Adapter))
         (VOID)InterlockedExchangeAdd64(
             &Adapter->DirectBindingRegistryRemovePages,
@@ -422,6 +559,7 @@ VOID AgxwDirectBindingRemoveAllocationLocked(
     uint64_t AllocationGeneration)
 {
     PAGXW_DIRECT_BINDING_RUNTIME runtime;
+    BOOLEAN conflict_mutation = FALSE;
     uint32_t removed;
 
     if (Adapter == NULL || AllocationCookie == (uintptr_t)0u ||
@@ -430,8 +568,44 @@ VOID AgxwDirectBindingRemoveAllocationLocked(
     runtime = (PAGXW_DIRECT_BINDING_RUNTIME)Adapter->DirectBindingRegistry;
     if (runtime == NULL)
         return;
+    {
+        uint32_t slot;
+
+        /* Allocation retirement can happen after VidMm withdrew its runtime
+         * handle. Invalidate every process certificate that named one of its
+         * bindings before removing the registry entries. DeviceLock keeps
+         * each process cookie live for the complete scan. */
+        for (slot = 0u; slot < runtime->Registry.binding_capacity; slot++) {
+            const struct agxw_direct_binding_entry *entry =
+                &runtime->Registry.bindings[slot];
+            PAGXW_PROCESS process;
+
+            if (entry->state != AGXW_DIRECT_BINDING_SLOT_LIVE ||
+                entry->allocation_cookie != AllocationCookie ||
+                entry->allocation_generation != AllocationGeneration)
+                continue;
+            {
+                int conflict = agxw_direct_binding_registry_pfn_conflicts(
+                    &runtime->Registry, entry->physical_address,
+                    (enum agxw_direct_cache_class)entry->cache_class);
+
+                if (conflict < 0)
+                    runtime->Poisoned = TRUE;
+                else if (conflict == 1)
+                    conflict_mutation = TRUE;
+            }
+            process = AgxwDirectBindingProcessLocked(
+                Adapter, (HANDLE)entry->key.process_cookie);
+            if (process != NULL &&
+                process->DirectBindingGeneration ==
+                    entry->key.process_generation)
+                AgxwDirectBindingNoteMutationLocked(process);
+        }
+    }
     removed = agxw_direct_binding_registry_remove_allocation(
         &runtime->Registry, AllocationCookie, AllocationGeneration);
+    if (removed != 0u && conflict_mutation)
+        AgxwDirectBindingNotePfnConflictMutationLocked(runtime);
     if (AgxwDiagnosticsCountersEnabled(Adapter))
         (VOID)InterlockedExchangeAdd64(
             &Adapter->DirectBindingRegistryRemovePages,

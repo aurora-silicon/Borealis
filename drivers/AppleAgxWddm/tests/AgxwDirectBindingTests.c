@@ -102,6 +102,12 @@ static void test_conflicting_cache_alias(void)
               &registry, &wb, UINT64_C(0x800000), &cache,
               NULL, NULL, NULL) == AGXW_DIRECT_BINDING_CONFLICT,
           "WB lookup refuses a PFN also owned as WC");
+    check(agxw_direct_binding_registry_pfn_conflicts(
+              &registry, UINT64_C(0x800000),
+              AGXW_DIRECT_CACHE_WRITEBACK) == 1 &&
+          agxw_direct_binding_registry_key_conflicts(
+              &registry, &wc) == 1,
+          "conflict queries expose cross-process cache-class invalidation");
     check(agxw_direct_binding_registry_lookup(
               &registry, &wc, UINT64_C(0x800000), &cache,
               NULL, NULL, NULL) == AGXW_DIRECT_BINDING_CONFLICT,
@@ -280,6 +286,142 @@ static void test_stale_index_and_saturated_publish(void)
           "corrupted PFN cross-index fails closed");
 }
 
+struct test_range {
+    uint64_t address;
+    uint64_t length;
+};
+
+static void test_wc_certificate_authority(void)
+{
+    const struct test_range ranges[] = {
+        {UINT64_C(0x100000000), UINT64_C(0x400000)},
+        {UINT64_C(0x110000000), UINT64_C(0x10000)},
+    };
+    struct test_range changed_ranges[2];
+    const struct agxw_wc_binding_certificate_key original = {
+        .vm_identity = (uintptr_t)0x1000u,
+        .mapping_generation = 17u,
+        .process_cookie = (uintptr_t)0x2000u,
+        .process_generation = 23u,
+        .binding_mutation_generation = 31u,
+        .pfn_conflict_generation = 37u,
+        .vm_id = 3u,
+    };
+    struct agxw_wc_binding_certificate_key changed = original;
+    const struct agxw_wc_binding_certificate_census census = {
+        260u, 256u, 4u, 0u, 256u,
+    };
+    struct agxw_wc_binding_certificate_census invalid_census = census;
+
+    memcpy(changed_ranges, ranges, sizeof(ranges));
+    check(agxw_wc_binding_certificate_match(
+              &original, ranges, 2u, &original, ranges, 2u,
+              sizeof(ranges[0])) == AGXW_WC_CERTIFICATE_MATCH,
+          "certificate reuses only an exact VM, process, binding and range key");
+    check(agxw_wc_binding_certificate_match(
+              NULL, NULL, 0u, &original, ranges, 2u,
+              sizeof(ranges[0])) == AGXW_WC_CERTIFICATE_COLD,
+          "missing certificate takes the exact census path");
+
+    changed.mapping_generation++;
+    check(agxw_wc_binding_certificate_match(
+              &original, ranges, 2u, &changed, ranges, 2u,
+              sizeof(ranges[0])) == AGXW_WC_CERTIFICATE_UAT_CHANGED,
+          "leaf or permission mutation invalidates the certificate");
+    changed = original;
+    changed.process_generation++;
+    check(agxw_wc_binding_certificate_match(
+              &original, ranges, 2u, &changed, ranges, 2u,
+              sizeof(ranges[0])) == AGXW_WC_CERTIFICATE_PROCESS_CHANGED,
+          "recycled process identity invalidates the certificate");
+    changed = original;
+    changed.binding_mutation_generation++;
+    check(agxw_wc_binding_certificate_match(
+              &original, ranges, 2u, &changed, ranges, 2u,
+              sizeof(ranges[0])) == AGXW_WC_CERTIFICATE_BINDING_CHANGED,
+          "PFN, cache class, or allocation lifetime mutation invalidates the certificate");
+    changed = original;
+    changed.pfn_conflict_generation++;
+    check(agxw_wc_binding_certificate_match(
+              &original, ranges, 2u, &changed, ranges, 2u,
+              sizeof(ranges[0])) == AGXW_WC_CERTIFICATE_BINDING_CHANGED,
+          "an opposite-class alias invalidates every affected WC certificate");
+    changed_ranges[1].length += UINT64_C(0x4000);
+    check(agxw_wc_binding_certificate_match(
+              &original, ranges, 2u, &original, changed_ranges, 2u,
+              sizeof(ranges[0])) == AGXW_WC_CERTIFICATE_RANGES_CHANGED,
+          "range changes cannot use a prior physical census");
+
+    check(agxw_wc_binding_certificate_pages_eligible(
+              260u, 260u, 0u, 0u, 0u, 260u),
+          "an entirely direct WC clean range is certifiable");
+    check(!agxw_wc_binding_certificate_pages_eligible(
+              260u, 259u, 1u, 0u, 0u, 259u) &&
+          !agxw_wc_binding_certificate_pages_eligible(
+              260u, 260u, 0u, 0u, 1u, 259u) &&
+          !agxw_wc_binding_certificate_pages_eligible(
+              260u, 259u, 0u, 1u, 0u, 259u),
+          "shadow, WB, and unmapped pages retain the exact walk");
+    check(agxw_wc_binding_certificate_census_valid(&census),
+          "certificate preserves exact candidate, unique, duplicate and ordered totals");
+    invalid_census.ordered_pages--;
+    check(!agxw_wc_binding_certificate_census_valid(&invalid_census),
+          "certificate rejects a census that would under-publish WC writes");
+    invalid_census = census;
+    invalid_census.overflow_pages = 1u;
+    check(!agxw_wc_binding_certificate_census_valid(&invalid_census),
+          "census-table overflow keeps the range on the exact path");
+}
+
+static void test_wc_certificate_rotating_vectors(void)
+{
+    const struct agxw_wc_binding_certificate_key topology = {
+        .vm_identity = (uintptr_t)0x1000u,
+        .mapping_generation = 41u,
+        .process_cookie = (uintptr_t)0x2000u,
+        .process_generation = 43u,
+        .binding_mutation_generation = 47u,
+        .pfn_conflict_generation = 53u,
+        .vm_id = 5u,
+    };
+    const struct test_range vectors[3][2] = {
+        {{UINT64_C(0x100000000), UINT64_C(0x4000)},
+         {UINT64_C(0x200000000), UINT64_C(0x8000)}},
+        {{UINT64_C(0x100004000), UINT64_C(0x4000)},
+         {UINT64_C(0x200008000), UINT64_C(0x8000)}},
+        {{UINT64_C(0x100008000), UINT64_C(0x4000)},
+         {UINT64_C(0x200010000), UINT64_C(0x8000)}},
+    };
+    struct agxw_wc_binding_certificate_view views[3];
+    uint32_t cycle;
+    uint32_t vector;
+
+    memset(views, 0, sizeof(views));
+    for (cycle = 0u; cycle < 2u; cycle++) {
+        for (vector = 0u; vector < 3u; vector++) {
+            enum agxw_wc_binding_certificate_match reason;
+            uint32_t matched = UINT32_MAX;
+            int result = agxw_wc_binding_certificate_find(
+                views, 3u, &topology, vectors[vector], 2u,
+                sizeof(vectors[vector][0]), &matched, &reason);
+
+            if (cycle == 0u) {
+                check(result != AGXW_WC_CERTIFICATE_MATCH &&
+                          matched == UINT32_MAX,
+                      "each rotating vector warms a distinct bounded way");
+                views[vector].key = &topology;
+                views[vector].ranges = vectors[vector];
+                views[vector].range_count = 2u;
+            } else {
+                check(result == AGXW_WC_CERTIFICATE_MATCH &&
+                          reason == AGXW_WC_CERTIFICATE_MATCH &&
+                          matched == vector,
+                      "triple-buffer vectors hit on their second cycle");
+            }
+        }
+    }
+}
+
 int main(void)
 {
     test_publish_lookup_remove();
@@ -288,6 +430,8 @@ int main(void)
     test_rebind_and_rehash();
     test_same_class_alias_lifetime();
     test_stale_index_and_saturated_publish();
+    test_wc_certificate_authority();
+    test_wc_certificate_rotating_vectors();
     printf("agxw-direct-binding: PASS (%d checks)\n", g_checks);
     return 0;
 }

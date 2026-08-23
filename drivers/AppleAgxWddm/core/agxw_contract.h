@@ -153,7 +153,7 @@ _Static_assert(sizeof(struct agxw_adapter_identity) == 48, "sizeof adapter_ident
  * public paging failure actionable without logging or registry I/O from the
  * paging callback. */
 #define AGXW_PAGING_DIAGNOSTICS_MAGIC   0x44504741u /* 'AGPD' */
-#define AGXW_PAGING_DIAGNOSTICS_VERSION 134u
+#define AGXW_PAGING_DIAGNOSTICS_VERSION 135u
 
 /* v96: small crash-resilient event rings for the first desktop frames.  A
  * compositor can fill several full-screen buffers before its first flip is
@@ -2795,6 +2795,23 @@ struct agxw_paging_diagnostics {
     uint64_t submit_va_cache_epoch_starts;
     uint64_t submit_va_cache_epoch_ends;
     uint64_t submit_va_cache_lock_restarts;
+
+    /* v135: persistent v5 WC clean-range certification. A hit matches
+     * the exact range bytes, UAT mutation epoch, process identity, and direct
+     * binding mutation epoch. It skips hit_pages exact leaf/class/census
+     * visits but never skips the one WC producer publication barrier. */
+    uint64_t wc_binding_certificate_lookups;
+    uint64_t wc_binding_certificate_hits;
+    uint64_t wc_binding_certificate_misses;
+    uint64_t wc_binding_certificate_publishes;
+    uint64_t wc_binding_certificate_publish_failures;
+    uint64_t wc_binding_certificate_invalidations;
+    uint64_t wc_binding_certificate_hit_ranges;
+    uint64_t wc_binding_certificate_hit_pages;
+    uint64_t wc_binding_certificate_uat_epoch_misses;
+    uint64_t wc_binding_certificate_binding_epoch_misses;
+    uint64_t wc_binding_certificate_range_misses;
+    uint64_t wc_binding_certificate_eligibility_rejects;
 };
 
 /* Why AgxwCreateAllocation refused at stage AGXW_CREATE_ALLOCATION_FAILURE_ENTRY
@@ -2822,7 +2839,13 @@ _Static_assert(offsetof(struct agxw_paging_diagnostics,
 _Static_assert(offsetof(struct agxw_paging_diagnostics,
                         direct_binding_wc_broadcast_publications) == 12832,
                "paging_diagnostics.wc_broadcast_publications");
-_Static_assert(sizeof(struct agxw_paging_diagnostics) == 13016,
+_Static_assert(offsetof(struct agxw_paging_diagnostics,
+                        wc_binding_certificate_lookups) == 13016,
+               "paging_diagnostics.wc_certificate_lookups");
+_Static_assert(offsetof(struct agxw_paging_diagnostics,
+                        wc_binding_certificate_eligibility_rejects) == 13104,
+               "paging_diagnostics.wc_certificate_eligibility_rejects");
+_Static_assert(sizeof(struct agxw_paging_diagnostics) == 13112,
                "sizeof paging_diagnostics");
 
 /* Why an AGXW_ALLOC_ADOPT_EXISTING CreateAllocation was refused (v51

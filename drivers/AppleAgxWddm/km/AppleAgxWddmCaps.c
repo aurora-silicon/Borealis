@@ -3589,6 +3589,46 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
         AGXW_COPY_V134_U64(
             submit_va_cache_lock_restarts, SubmitVaCacheLockRestarts);
 #undef AGXW_COPY_V134_U64
+#define AGXW_COPY_V135_U64(Field, Member)                                \
+        diagnostics.Field = (uint64_t)InterlockedCompareExchange64(      \
+            &Adapter->Member, 0, 0)
+        AGXW_COPY_V135_U64(
+            wc_binding_certificate_lookups,
+            WcBindingCertificateLookups);
+        AGXW_COPY_V135_U64(
+            wc_binding_certificate_hits,
+            WcBindingCertificateHits);
+        AGXW_COPY_V135_U64(
+            wc_binding_certificate_misses,
+            WcBindingCertificateMisses);
+        AGXW_COPY_V135_U64(
+            wc_binding_certificate_publishes,
+            WcBindingCertificatePublishes);
+        AGXW_COPY_V135_U64(
+            wc_binding_certificate_publish_failures,
+            WcBindingCertificatePublishFailures);
+        AGXW_COPY_V135_U64(
+            wc_binding_certificate_invalidations,
+            WcBindingCertificateInvalidations);
+        AGXW_COPY_V135_U64(
+            wc_binding_certificate_hit_ranges,
+            WcBindingCertificateHitRanges);
+        AGXW_COPY_V135_U64(
+            wc_binding_certificate_hit_pages,
+            WcBindingCertificateHitPages);
+        AGXW_COPY_V135_U64(
+            wc_binding_certificate_uat_epoch_misses,
+            WcBindingCertificateUatEpochMisses);
+        AGXW_COPY_V135_U64(
+            wc_binding_certificate_binding_epoch_misses,
+            WcBindingCertificateBindingEpochMisses);
+        AGXW_COPY_V135_U64(
+            wc_binding_certificate_range_misses,
+            WcBindingCertificateRangeMisses);
+        AGXW_COPY_V135_U64(
+            wc_binding_certificate_eligibility_rejects,
+            WcBindingCertificateEligibilityRejects);
+#undef AGXW_COPY_V135_U64
         /* v52: exact AGBP bitmap census and last CreateAllocation failure. */
         AgxwFillMemoryDiagnostics(Adapter, diagnosticsOutput);
         /* v51: adoption counters + the on-demand read of the latched

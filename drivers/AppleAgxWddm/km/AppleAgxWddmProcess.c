@@ -383,6 +383,7 @@ NTSTATUS AgxwCreateProcess(CONST HANDLE hAdapter,
         adapter->DirectBindingProcessGeneration++;
     process->DirectBindingGeneration =
         adapter->DirectBindingProcessGeneration;
+    process->DirectBindingMutationGeneration = 1u;
     process->Next = adapter->ProcessList;
     adapter->ProcessList = process;
     AgxwProcessUnlock(adapter);

@@ -24,6 +24,16 @@ census/classification of already-known WC bindings now dominates. Scheduler
 admission also remained excessive at 20.24 DPC generations and 2.95 empty
 completion drains per submit.
 
+0.1.825 tested an eight-way persistent certificate keyed by the entire v5
+clean-range vector. It was correct but produced zero hits in a 343-submit
+Steam interval: every sample changed the logical range vector, every lookup
+missed by range, and the average vector contained 8.42 ranges. Final sync still
+classified 4,368.1 direct pages per submit and cost 3.346 ms. Do not enlarge
+the exact-vector cache. Reuse must be per range so stable WC allocations can
+hit while transient command ranges remain exact. The subsequent cursor/load
+gate ended in the separately root-caused `0x1DB` Fast-IPI transport watchdog,
+not a GPU TDR.
+
 The bounded 0.1.821 Steam plus cursor bracket is the older WC-first reference.
 Across
 1,530 SubmitCommand calls and 1,523 real final synchronizations, total submit
@@ -137,13 +147,20 @@ completion drain passes, 4,618 of them empty, for only 1,571 real submissions.
   cursor gate passed.
 - [x] Keep the native hardware cursor. Its bounded/coalesced DCP path passed
   6,001 moves under Steam with 2,197 exact presents and no hang.
+- [ ] Retire Fast-IPI transport wake ownership at interrupt acceptance while
+  retaining exact Windows token ownership until EOI. The 0.1.825 loaded-cursor
+  stop is `0x1DB`: CPU 1 entered `KeBugCheck2` while every peer froze through
+  `KiIpiProcessRequests`. Hardware-gate the Asahi-style accept-time wake
+  acknowledgement before using sustained cursor load as a submit benchmark.
 
 ## Remaining bottlenecks, in order
 
-- [ ] Persist a DeviceLock-qualified WC binding certificate, then validate its
-  binding/UAT/map/PFN/cache/lifetime epochs instead of re-walking 4,270 direct
-  pages per cursor-loaded submit. Preserve exact conservative handling for
-  imported/shared/raw memory and invalidate on every ownership change.
+- [ ] Persist DeviceLock-qualified WC certificates per range, then validate
+  each stable range's binding/UAT/map/PFN/cache/lifetime epochs instead of
+  re-walking 4,270 direct pages per cursor-loaded submit. Preserve exact
+  conservative handling for imported/shared/raw memory and invalidate on every
+  ownership change. The 0.1.825 whole-vector design was safe but had zero hits
+  because every one of 343 live read vectors changed.
 - [x] Share one mapping-generation-qualified ownership/UAT resolution table
   among declared, plan, executable, read-retention, and write-retention
   consumers. 0.1.822 preserves each consumer's policy, but low hit rates and

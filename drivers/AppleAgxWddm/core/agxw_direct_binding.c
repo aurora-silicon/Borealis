@@ -8,6 +8,129 @@
 #define AGXW_DIRECT_SLOT_LIVE 1u
 #define AGXW_DIRECT_SLOT_TOMBSTONE 2u
 
+static int agxw_wc_binding_certificate_key_valid(
+    const struct agxw_wc_binding_certificate_key *key)
+{
+    return key != NULL && key->vm_identity != (uintptr_t)0u &&
+           key->mapping_generation != 0u &&
+           key->process_cookie != (uintptr_t)0u &&
+           key->process_generation != 0u &&
+           key->binding_mutation_generation != 0u && key->vm_id != 0u &&
+           key->pfn_conflict_generation != 0u && key->reserved == 0u;
+}
+
+int agxw_wc_binding_certificate_match(
+    const struct agxw_wc_binding_certificate_key *cached_key,
+    const void *cached_ranges, uint32_t cached_range_count,
+    const struct agxw_wc_binding_certificate_key *requested_key,
+    const void *requested_ranges, uint32_t requested_range_count,
+    size_t range_size)
+{
+    if (cached_key == NULL)
+        return AGXW_WC_CERTIFICATE_COLD;
+    if (!agxw_wc_binding_certificate_key_valid(cached_key) ||
+        !agxw_wc_binding_certificate_key_valid(requested_key) ||
+        range_size == 0u ||
+        (cached_range_count != 0u && cached_ranges == NULL) ||
+        (requested_range_count != 0u && requested_ranges == NULL) ||
+        (size_t)cached_range_count > SIZE_MAX / range_size ||
+        (size_t)requested_range_count > SIZE_MAX / range_size)
+        return AGXW_WC_CERTIFICATE_INVALID;
+    if (cached_key->vm_identity != requested_key->vm_identity ||
+        cached_key->mapping_generation != requested_key->mapping_generation ||
+        cached_key->vm_id != requested_key->vm_id)
+        return AGXW_WC_CERTIFICATE_UAT_CHANGED;
+    if (cached_key->process_cookie != requested_key->process_cookie ||
+        cached_key->process_generation != requested_key->process_generation)
+        return AGXW_WC_CERTIFICATE_PROCESS_CHANGED;
+    if (cached_key->binding_mutation_generation !=
+            requested_key->binding_mutation_generation ||
+        cached_key->pfn_conflict_generation !=
+            requested_key->pfn_conflict_generation)
+        return AGXW_WC_CERTIFICATE_BINDING_CHANGED;
+    if (cached_range_count != requested_range_count ||
+        (cached_range_count != 0u &&
+         memcmp(cached_ranges, requested_ranges,
+                (size_t)cached_range_count * range_size) != 0))
+        return AGXW_WC_CERTIFICATE_RANGES_CHANGED;
+    return AGXW_WC_CERTIFICATE_MATCH;
+}
+
+int agxw_wc_binding_certificate_find(
+    const struct agxw_wc_binding_certificate_view *views,
+    uint32_t view_count,
+    const struct agxw_wc_binding_certificate_key *requested_key,
+    const void *requested_ranges, uint32_t requested_range_count,
+    size_t range_size, uint32_t *matched_view,
+    enum agxw_wc_binding_certificate_match *miss_reason)
+{
+    enum agxw_wc_binding_certificate_match reason =
+        AGXW_WC_CERTIFICATE_COLD;
+    uint32_t index;
+
+    if (matched_view != NULL)
+        *matched_view = UINT32_MAX;
+    if (miss_reason != NULL)
+        *miss_reason = AGXW_WC_CERTIFICATE_INVALID;
+    if (views == NULL || view_count == 0u ||
+        !agxw_wc_binding_certificate_key_valid(requested_key) ||
+        requested_range_count == 0u || requested_ranges == NULL ||
+        range_size == 0u ||
+        (size_t)requested_range_count > SIZE_MAX / range_size ||
+        matched_view == NULL || miss_reason == NULL)
+        return AGXW_WC_CERTIFICATE_INVALID;
+    for (index = 0u; index < view_count; index++) {
+        int match = agxw_wc_binding_certificate_match(
+            views[index].key, views[index].ranges,
+            views[index].range_count, requested_key, requested_ranges,
+            requested_range_count, range_size);
+
+        if (match == AGXW_WC_CERTIFICATE_MATCH) {
+            *matched_view = index;
+            *miss_reason = AGXW_WC_CERTIFICATE_MATCH;
+            return AGXW_WC_CERTIFICATE_MATCH;
+        }
+        /* A resident certificate with the current topology but another exact
+         * vector is the most useful miss diagnosis. Stale topology is next;
+         * empty ways remain a cold miss. */
+        if (match == AGXW_WC_CERTIFICATE_RANGES_CHANGED ||
+            (reason == AGXW_WC_CERTIFICATE_COLD &&
+             match != AGXW_WC_CERTIFICATE_COLD)) {
+            reason = (enum agxw_wc_binding_certificate_match)match;
+        }
+    }
+    *miss_reason = reason;
+    return reason;
+}
+
+int agxw_wc_binding_certificate_pages_eligible(
+    uint64_t pages, uint64_t direct_pages, uint64_t shadow_pages,
+    uint64_t unmapped_pages, uint64_t writeback_pages,
+    uint64_t writecombined_pages)
+{
+    return pages != 0u && direct_pages == pages && shadow_pages == 0u &&
+           unmapped_pages == 0u && writeback_pages == 0u &&
+           writecombined_pages == pages;
+}
+
+int agxw_wc_binding_certificate_census_valid(
+    const struct agxw_wc_binding_certificate_census *census)
+{
+    /* The exact WC path orders each PFN accepted as unique once; the seen
+     * table removes duplicates. A certificate must reproduce that equality
+     * exactly. Seen-table overflow is not a proof of uniqueness, so it stays
+     * on the exact path instead of being persisted. */
+    if (census == NULL || census->candidate_pages == 0u ||
+        census->unique_pages == 0u ||
+        census->candidate_pages < census->duplicate_pages ||
+        census->candidate_pages - census->duplicate_pages !=
+            census->unique_pages ||
+        census->overflow_pages != 0u ||
+        census->ordered_pages != census->unique_pages)
+        return 0;
+    return 1;
+}
+
 static uint64_t agxw_direct_mix64(uint64_t value)
 {
     value ^= value >> 30;
@@ -206,6 +329,61 @@ static int agxw_direct_pfn_remove(
         registry->pfn_tombstones++;
     }
     return AGXW_DIRECT_BINDING_OK;
+}
+
+int agxw_direct_binding_registry_pfn_conflicts(
+    const struct agxw_direct_binding_registry *registry,
+    uint64_t physical_address,
+    enum agxw_direct_cache_class cache_class)
+{
+    uint32_t subpage;
+
+    if (registry == NULL || physical_address == 0u ||
+        (physical_address & (AGXW_DIRECT_BINDING_PAGE_SIZE - 1u)) != 0u ||
+        cache_class < AGXW_DIRECT_CACHE_WRITEBACK ||
+        cache_class > AGXW_DIRECT_CACHE_WRITECOMBINED)
+        return AGXW_DIRECT_BINDING_INVALID;
+    for (subpage = 0u; subpage < AGXW_DIRECT_BINDING_SUBPAGES; subpage++) {
+        uint64_t pfn = (physical_address >>
+                        AGXW_DIRECT_BINDING_SUBPAGE_SHIFT) + subpage;
+        uint32_t slot;
+        int found;
+        int result = agxw_direct_pfn_slot(
+            registry, pfn, &slot, &found);
+
+        if (result != AGXW_DIRECT_BINDING_OK)
+            return result;
+        if (!found)
+            continue;
+        if ((cache_class == AGXW_DIRECT_CACHE_WRITEBACK &&
+             registry->pfns[slot].writecombined_refs != 0u) ||
+            (cache_class == AGXW_DIRECT_CACHE_WRITECOMBINED &&
+             registry->pfns[slot].writeback_refs != 0u))
+            return 1;
+    }
+    return 0;
+}
+
+int agxw_direct_binding_registry_key_conflicts(
+    const struct agxw_direct_binding_registry *registry,
+    const struct agxw_direct_binding_key *key)
+{
+    const struct agxw_direct_binding_entry *entry;
+    uint32_t slot;
+    int found;
+    int result;
+
+    if (registry == NULL || !agxw_direct_key_valid(key))
+        return AGXW_DIRECT_BINDING_INVALID;
+    result = agxw_direct_binding_slot(registry, key, &slot, &found);
+    if (result != AGXW_DIRECT_BINDING_OK)
+        return result;
+    if (!found)
+        return 0;
+    entry = &registry->bindings[slot];
+    return agxw_direct_binding_registry_pfn_conflicts(
+        registry, entry->physical_address,
+        (enum agxw_direct_cache_class)entry->cache_class);
 }
 
 static int agxw_direct_binding_remove_slot(

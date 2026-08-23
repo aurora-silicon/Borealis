@@ -2692,6 +2692,31 @@ paging_diagnostics:
                    diagnostics.submit_va_cache_epoch_ends,
                    diagnostics.submit_va_cache_lock_restarts);
         }
+        if (diagnostics.version >= 135u) {
+            printf("WC_BINDING_CERTIFICATE lookup=%" PRIu64
+                   " hit=%" PRIu64
+                   " miss=%" PRIu64
+                   " publish=%" PRIu64
+                   " publish_fail=%" PRIu64
+                   " invalidate=%" PRIu64
+                   " hit_ranges=%" PRIu64
+                   " hit_pages=%" PRIu64
+                   " epoch_miss=%" PRIu64 "/%" PRIu64
+                   " range_miss=%" PRIu64
+                   " eligibility_reject=%" PRIu64 "\n",
+                   diagnostics.wc_binding_certificate_lookups,
+                   diagnostics.wc_binding_certificate_hits,
+                   diagnostics.wc_binding_certificate_misses,
+                   diagnostics.wc_binding_certificate_publishes,
+                   diagnostics.wc_binding_certificate_publish_failures,
+                   diagnostics.wc_binding_certificate_invalidations,
+                   diagnostics.wc_binding_certificate_hit_ranges,
+                   diagnostics.wc_binding_certificate_hit_pages,
+                   diagnostics.wc_binding_certificate_uat_epoch_misses,
+                   diagnostics.wc_binding_certificate_binding_epoch_misses,
+                   diagnostics.wc_binding_certificate_range_misses,
+                   diagnostics.wc_binding_certificate_eligibility_rejects);
+        }
         printf("CREATE_ALLOC_ENTRY_REASON 0x%02" PRIx32
                " (1=null_args 2=stopping 4=not_started 8=no_hardware"
                " 16=no_firmware 32=no_uat 64=no_pool 128=bad_flags)\n",
