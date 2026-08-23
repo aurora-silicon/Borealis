@@ -1,4 +1,4 @@
-# GPU handoff - AppleAgxWddm, as of 0.1.822.0 (2026-08-23)
+# GPU handoff - AppleAgxWddm, as of 0.1.823.0 (2026-08-23)
 
 Target: J414s (M2 Pro MacBook Pro), profile `internal-storage`, driver
 `AppleAgxWddm` on `ACPI\NTAS0024`. Unified GPU + display miniport, WDDM 2.1.
@@ -7,7 +7,30 @@ Everything below is measured on hardware unless it says otherwise. Tick values
 are the ARM generic timer at **24 MHz**, so 1 tick = 41.67 ns. Every number in
 this file has been converted for you.
 
-### Current operator state: 0.1.822 is stable; miss publication is redundant
+### Current operator state: 0.1.823 removed miss re-probing; timer rescue blocks the gate
+
+0.1.823.0 is the sole ranked `oem352.inf`. A VA-cache miss now carries a
+DeviceLock-epoch-stamped empty-slot reservation through the exact UAT walk, so
+successful publication is one validated store instead of a second hash/probe
+chain. The first live record proves the path: 1,076,218 misses, 791,939
+publishes, and zero publication probes or publication-probe exhaustions. All
+submit/TDR/fault/poison and broadcast-WC counters were zero.
+
+The 6,000-move Steam gate did not complete. It ended in bugcheck `0x101`, Arg1
+`0x14`, Arg4 `1`: CPU 1 stopped receiving clock interrupts and the other CPUs
+froze in `KiCheckStall`. This repeats the independent m1n1 timer-reflector
+failure previously captured on CPU 8. Preserve 0.1.823, fix the sub-watchdog
+timer rescue, and only then rerun the bracket. Evidence is under
+`build/gputriage/823/` and `build/gputriage/823-hang/`.
+
+The next dominant submit fix is outside the KMD: pinned DXVK forces ordinary
+Honeykrisp tiler allocations to `HOST_CACHED`, overriding Honeykrisp's WC-first
+memory ordering. The prepared fix retains tiler render behavior but leaves
+ordinary host-visible coherent pools WC; explicit `HOST_CACHED` remains WB.
+That directly targets the measured 2,267 WB pages (35.4 MiB) and 1.122 ms of
+cleaning per submit.
+
+### 0.1.822: stable VA-cache baseline
 
 0.1.822.0 is the sole ranked `oem353.inf`. It replaces the saturated physical
 shadow-owner cache with an 8,192-entry, 16-probe GPU-VA cache whose lifetime is

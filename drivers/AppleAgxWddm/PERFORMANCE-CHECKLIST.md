@@ -102,12 +102,16 @@ completion drain passes, 4,618 of them empty, for only 1,571 real submissions.
 - [x] Remove the low-hit shadow-owner hash from the submit hot path. Its 0.1.817
   hardware census recorded 6,935 hits against 2,480,837 misses and cannot repay
   hashing every lookup.
-- [ ] Return the empty VA-cache slot from a miss lookup and publish the exact
+- [x] Return the empty VA-cache slot from a miss lookup and publish the exact
   walk through that stamped token in O(1). Preserve the 16-probe ceiling,
-  70% load cap, exact slow path, and all v134 counter equations.
-- [ ] Root-cause the independent processor-8 `0x101` clock watchdog preserved
-  in `build/gputriage/irqstall-20260823-083135/`. The 0.1.819 KMD broadcast
-  counter was zero, so do not restore per-submit IPIs.
+  70% load cap, exact slow path, and all v134 counter equations. The 0.1.823
+  boot record saw 1,076,218 misses and 791,939 publishes with zero publication
+  probes or publication-probe exhaustions.
+- [ ] Fix the independent `0x101` clock watchdog preserved first on processor
+  8 in `build/gputriage/irqstall-20260823-083135/` and again on processor 1 in
+  `build/gputriage/823-hang/`. The KMD broadcast counter is zero, so do not
+  restore per-submit IPIs; the held stacks implicate lost clock-interrupt
+  delivery rather than the submit cache.
 - [ ] Keep the native hardware cursor. Its DCP transactions and hit-testing are
   correct, but Steam plus sustained cursor traffic still triggers the system
   clock-watchdog failure and therefore has not passed the stability gate.

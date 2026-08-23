@@ -3371,3 +3371,44 @@ inside the A407 completion and no longer passes the phase counter.
   `81FAD4B82D13E2D93DE722C988F86ED1047E8A029A0DA008D4D3C094CD2B75F6`;
   DXVK DXGI
   `97B017A5F3AACFB6EBE235677663A7F2BF0D0A38C24F06F9BF82120D5E289EE0`.
+
+## 0.1.823 -- O(1) reserved-slot VA-cache publication
+
+- Date: 2026-08-23.
+- Target: J414s, native fixed 120 Hz, diagnostics level 2, ABI v134/13016.
+  The signed package was installed live with 0.1.822 disabled, followed by a
+  one-shot shutdown, physical reset, and cold GPU-enabled
+  `internal-storage --gpu-initdata` boot. No no-GPU boot or hot devnode restart
+  occurred. The boot selected sole-ranked `oem352.inf`, version `0.1.823.0`,
+  and the devnode reached `CM_PROB_NONE`.
+- Change: a miss lookup now returns a DeviceLock-epoch-stamped VA and empty-slot
+  reservation. After the authoritative UAT walk, publication validates the
+  stamp, VA, slot bounds, load cap, and vacancy, then performs one slot store.
+  Capped, exhausted, unavailable, or invalid reservations retain the exact
+  fallback. Consumer permissions and the uninterrupted DeviceLock lifetime are
+  unchanged.
+- Verification before deployment: the full normal and ASan/UBSan suites passed
+  with 11,509 cache behavior checks and 457 contract checks. Independent review
+  approved the reservation lifetime. Strict ARM64, packed-store, queue, TDR,
+  linked-stack, package completeness, catalog coverage, and signature gates
+  passed.
+- Live fast-path result: correct. The first boot record contained 1,076,218
+  translation misses, 791,939 cache publishes, and 240,181 class publishes.
+  Publication probes and publication-probe exhaustions were both exactly zero;
+  lookup remained bounded at 16 probes. The record reported zero submit
+  failures, TDR attempts, GPU faults, poison, kick failures, or broadcast WC
+  publication.
+- Stability result: negative for the bounded Steam plus 6,000-cursor-move gate.
+  SSH disappeared before the post-probe. The held guest contained bugcheck
+  `0x101 CLOCK_WATCHDOG_TIMEOUT`, Arg1 `0x14`, Arg4 `1`; CPU 1 stopped receiving
+  clock interrupts while the other CPUs entered `KiCheckStall`. This is the
+  same platform timer-reflector class previously captured on CPU 8, not a GPU
+  submit/TDR/fault result. No post-bracket performance delta is claimed.
+- Preserved evidence: `build/gputriage/823/initial.txt`,
+  `build/gputriage/823-before.txt`, and `build/gputriage/823-hang/`.
+- Package SHA-256: KMD
+  `6AAFBDA4AE7829C48C882B4A50BAE0A7465D9A761CD13AE4FDA0605F1C3F2DCA`;
+  INF
+  `C94D26D7372A2C1117FABA80B3B50D03259257D6E3FE823B3357C4CD5E727A07`;
+  CAT
+  `1186F1E1AB5E0CDB7ABAF5AD989A1DC3B214DF8FA97AD5AFBD3C84A9BC421E7D`.
