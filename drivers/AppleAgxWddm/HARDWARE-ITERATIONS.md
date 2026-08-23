@@ -2679,3 +2679,45 @@ inside the A407 completion and no longer passes the phase counter.
   DXVK DXGI
   `CDBB4B9CE1E44C57837EE28F7B976315BBCC1C562E196E8F9AA712D5ABD5A3B3`.
   Evidence is under `build/gputriage/dpc-demand-811/`.
+
+## 0.1.812 -- drain auxiliary RX rings; redundant doorbells remain
+
+- Date: 2026-08-23.
+- Target: J414s, diagnostics level 2, ABI v128/12536. The signed package was
+  installed as the sole ranked `oem350.inf`. The live node was disabled for
+  deployment, left enabled for the next boot, shut down once, and cold-booted
+  with `internal-storage --gpu-initdata`. The loaded SYS hash matched the
+  package exactly.
+- FWLog, KTrace, and Stats now drain before Event on each validated firmware
+  RX doorbell, matching Asahi's order. The driver validates all eight cursor
+  pairs before the first AP-owned `rptr` update. CHANNEL_SHARED must be
+  `MmNonCached`; the hot path copies no payload and performs no whole-mapping
+  cache flush. The full normal/sanitized host suite passed, including 703
+  completion checks, as did ARM64 `/W4 /WX`, packed-store code generation,
+  queue/TDR/linked-stack, catalog, signature, and package verification.
+- Stability result: negative. Taskbar hover feedback was not visible during
+  this boot. DWM faulted once in `udwm.dll` with `0xc00001ad`, restarted, and
+  the GPU reached the same empty-ledger TDR after all 165 submissions retired.
+  Recovery failed at stage 21 with `0xc0000483`; firmware-down reached five
+  and the mailbox was poisoned.
+- The auxiliary-ring hypothesis is disproven as the freeze's root cause.
+  The driver discarded 5,728 Stats messages and no FWLog or KTrace messages,
+  but the interrupt load remained. Of 7,857 auxiliary drain calls, 7,648
+  found every auxiliary ring empty. These 97.3% redundant firmware-doorbell
+  passes each repeated worker admission, DeviceLock acquisition, auxiliary
+  cursor scans, and Event drain. A captured prefix of identical RX doorbells
+  can be validated, serviced once, and committed as one notification batch;
+  entries published after the captured tail remain pending.
+- Submission work remained expensive under the interrupt load: 2.287 ms total
+  SubmitCommand, 1.016 ms final synchronization, 0.688 ms direct read flush,
+  0.169 ms final direct publication, and 21.13 MiB candidates per submit.
+- Package SHA-256: KMD
+  `4239DFCC725D2503124D403FDE7DCDEA507CE8CBB7DEEB1C03CDCCC844482243`;
+  Honeykrisp
+  `834F10DEE706C6E4D688527865D73F6B0D9A95F832ECE21DFD67E6D9C825DEAD`;
+  Triton
+  `ACDF6DBF908640B8ABA4C97A9F3B30A37F5E48F9C3BADC2FA51B567630714726`;
+  DXVK D3D11
+  `0F9787658A65C01539F6396B7985D980C1D3E4F9BEF1F8276C1DB432A565B772`;
+  DXVK DXGI
+  `5C7E275C96C2EC23EC2178FAB14FA5D6B6230C01824259E649922B25E61858D5`.

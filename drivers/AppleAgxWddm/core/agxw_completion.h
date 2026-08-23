@@ -43,6 +43,29 @@ enum agxw_completion_transaction_state {
     AGXW_COMPLETION_TRANSACTION_POISONED = 2
 };
 
+enum agxw_rx_ring_status {
+    AGXW_RX_RING_OK = 0,
+    AGXW_RX_RING_EMPTY = 1,
+    AGXW_RX_RING_ERR_ARGUMENT = -1,
+    AGXW_RX_RING_ERR_GEOMETRY = -2,
+    AGXW_RX_RING_ERR_POINTER = -3,
+};
+
+struct agxw_rx_ring_discard {
+    uint32_t before_rptr;
+    uint32_t observed_wptr;
+    uint32_t advanced;
+};
+
+/* Firmware publishes wptr and the AP publishes rptr. Plan first, then commit
+ * only after every channel in the same doorbell has validated. */
+int agxw_rx_ring_plan_sampled_prefix(
+    const volatile uint8_t *state, uint32_t state_size,
+    uint32_t message_count, struct agxw_rx_ring_discard *discard);
+int agxw_rx_ring_commit_sampled_prefix(
+    volatile uint8_t *state, uint32_t state_size, uint32_t message_count,
+    const struct agxw_rx_ring_discard *discard);
+
 enum agxw_completion_timeout_decision {
     AGXW_COMPLETION_TIMEOUT_WAIT = 0,
     AGXW_COMPLETION_TIMEOUT_SUPERSEDED = 1,

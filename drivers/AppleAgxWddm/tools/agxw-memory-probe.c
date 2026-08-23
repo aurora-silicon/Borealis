@@ -2504,6 +2504,23 @@ paging_diagnostics:
                    diagnostics.read_retention_cache_invalidations,
                    diagnostics.read_retention_cache_validation_retries);
         }
+        if (diagnostics.version >= 128u) {
+            printf("AUX_RX calls=%" PRIu64 " empty=%" PRIu64
+                   " messages=%" PRIu64 "/%" PRIu64 "/%" PRIu64
+                   " failure=%" PRId32 "/%" PRIu32 "/%" PRIu32
+                   " rptr=%" PRIu32 " wptr=%" PRIu32
+                   " (fwlog/ktrace/stats)\n",
+                   diagnostics.auxiliary_rx_drain_calls,
+                   diagnostics.auxiliary_rx_empty_calls,
+                   diagnostics.auxiliary_rx_fwlog_messages,
+                   diagnostics.auxiliary_rx_ktrace_messages,
+                   diagnostics.auxiliary_rx_stats_messages,
+                   diagnostics.auxiliary_rx_last_failure_status,
+                   diagnostics.auxiliary_rx_last_failure_channel,
+                   diagnostics.auxiliary_rx_last_failure_subchannel,
+                   diagnostics.auxiliary_rx_last_failure_rptr,
+                   diagnostics.auxiliary_rx_last_failure_wptr);
+        }
         printf("CREATE_ALLOC_ENTRY_REASON 0x%02" PRIx32
                " (1=null_args 2=stopping 4=not_started 8=no_hardware"
                " 16=no_firmware 32=no_uat 64=no_pool 128=bad_flags)\n",

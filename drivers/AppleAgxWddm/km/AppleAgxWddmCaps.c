@@ -3372,6 +3372,36 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
             read_retention_cache_validation_retries,
             ReadRetentionCacheValidationRetries);
 #undef AGXW_COPY_V126_U64
+        diagnostics.auxiliary_rx_drain_calls =
+            (uint64_t)InterlockedCompareExchange64(
+                &Adapter->AuxiliaryRxDrainCalls, 0, 0);
+        diagnostics.auxiliary_rx_empty_calls =
+            (uint64_t)InterlockedCompareExchange64(
+                &Adapter->AuxiliaryRxEmptyCalls, 0, 0);
+        diagnostics.auxiliary_rx_fwlog_messages =
+            (uint64_t)InterlockedCompareExchange64(
+                &Adapter->AuxiliaryRxFwLogMessages, 0, 0);
+        diagnostics.auxiliary_rx_ktrace_messages =
+            (uint64_t)InterlockedCompareExchange64(
+                &Adapter->AuxiliaryRxKTraceMessages, 0, 0);
+        diagnostics.auxiliary_rx_stats_messages =
+            (uint64_t)InterlockedCompareExchange64(
+                &Adapter->AuxiliaryRxStatsMessages, 0, 0);
+        diagnostics.auxiliary_rx_last_failure_status =
+            InterlockedCompareExchange(
+                &Adapter->AuxiliaryRxLastFailureStatus, 0, 0);
+        diagnostics.auxiliary_rx_last_failure_channel =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->AuxiliaryRxLastFailureChannel, 0, 0);
+        diagnostics.auxiliary_rx_last_failure_subchannel =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->AuxiliaryRxLastFailureSubchannel, 0, 0);
+        diagnostics.auxiliary_rx_last_failure_rptr =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->AuxiliaryRxLastFailureRptr, 0, 0);
+        diagnostics.auxiliary_rx_last_failure_wptr =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->AuxiliaryRxLastFailureWptr, 0, 0);
         /* v52: exact AGBP bitmap census and last CreateAllocation failure. */
         AgxwFillMemoryDiagnostics(Adapter, diagnosticsOutput);
         /* v51: adoption counters + the on-demand read of the latched

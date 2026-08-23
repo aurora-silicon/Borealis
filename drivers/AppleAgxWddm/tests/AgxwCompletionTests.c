@@ -1312,6 +1312,75 @@ static void test_dpc_mailbox_and_completion_demand(void)
           "mailbox publication is current demand or a later DPC generation");
 }
 
+static void test_rx_ring_discards_only_sampled_prefix(void)
+{
+    _Alignas(uint32_t) uint8_t state[NTASI_AGX_CHANSTATE_SIZE] = {0};
+    struct agxw_rx_ring_discard discard;
+    volatile uint32_t *rptr = (volatile uint32_t *)(
+        state + NTASI_AGX_CHANSTATE_RPTR);
+    volatile uint32_t *wptr = (volatile uint32_t *)(
+        state + NTASI_AGX_CHANSTATE_WPTR);
+
+    *rptr = 17u;
+    *wptr = 23u;
+    check(agxw_rx_ring_plan_sampled_prefix(
+              state, sizeof(state), 256u, &discard) == AGXW_RX_RING_OK &&
+              discard.before_rptr == 17u &&
+              discard.observed_wptr == 23u && discard.advanced == 6u &&
+              *rptr == 17u &&
+              agxw_rx_ring_commit_sampled_prefix(
+                  state, sizeof(state), 256u, &discard) ==
+                  AGXW_RX_RING_OK && *rptr == 23u,
+          "RX plan leaves state unchanged before one exact commit");
+
+    *rptr = 254u;
+    *wptr = 3u;
+    check(agxw_rx_ring_plan_sampled_prefix(
+              state, sizeof(state), 256u, &discard) == AGXW_RX_RING_OK &&
+              discard.advanced == 5u && *rptr == 254u &&
+              agxw_rx_ring_commit_sampled_prefix(
+                  state, sizeof(state), 256u, &discard) ==
+                  AGXW_RX_RING_OK && *rptr == 3u,
+          "RX discard computes wrapped prefix length");
+
+    check(agxw_rx_ring_plan_sampled_prefix(
+              state, sizeof(state), 256u, &discard) ==
+              AGXW_RX_RING_EMPTY &&
+              discard.advanced == 0u && *rptr == 3u &&
+              agxw_rx_ring_commit_sampled_prefix(
+                  state, sizeof(state), 256u, &discard) ==
+                  AGXW_RX_RING_EMPTY,
+          "RX discard leaves an empty ring unchanged");
+
+    *rptr = 256u;
+    *wptr = 1u;
+    check(agxw_rx_ring_plan_sampled_prefix(
+              state, sizeof(state), 256u, &discard) ==
+              AGXW_RX_RING_ERR_POINTER &&
+              *rptr == 256u && discard.before_rptr == 256u &&
+              discard.observed_wptr == 1u,
+          "RX discard rejects an invalid cursor without publishing rptr");
+
+    *rptr = 4u;
+    *wptr = 7u;
+    check(agxw_rx_ring_plan_sampled_prefix(
+              state, NTASI_AGX_CHANSTATE_WPTR + sizeof(uint32_t) - 1u,
+              256u, &discard) == AGXW_RX_RING_ERR_GEOMETRY &&
+              *rptr == 4u,
+          "RX discard rejects truncated state without mutation");
+
+    *rptr = 9u;
+    *wptr = 12u;
+    check(agxw_rx_ring_plan_sampled_prefix(
+              state, sizeof(state), 256u, &discard) == AGXW_RX_RING_OK,
+          "RX commit-race fixture plans");
+    *rptr = 10u;
+    check(agxw_rx_ring_commit_sampled_prefix(
+              state, sizeof(state), 256u, &discard) ==
+              AGXW_RX_RING_ERR_POINTER && *rptr == 10u,
+          "RX commit rejects a changed AP cursor");
+}
+
 int main(void)
 {
     test_success_retry_and_exact_retirement();
@@ -1330,6 +1399,7 @@ int main(void)
     test_preempt_admission_epochs_define_exact_boundaries();
     test_preempt_terminal_waits_for_exact_dpc_generation();
     test_dpc_mailbox_and_completion_demand();
+    test_rx_ring_discards_only_sampled_prefix();
     printf("AgxwCompletionTests: PASS (%u checks)\n", checks);
     return 0;
 }

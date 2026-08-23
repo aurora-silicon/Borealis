@@ -2114,8 +2114,176 @@ static BOOLEAN AgxwCompletionTimeoutRecoveryAllowedLocked(
             &Adapter->MailboxPoisoned, 0, 0) == 0;
 }
 
-static NTSTATUS AgxwCompletionDrainEventChannelOwned(
+static NTSTATUS AgxwCompletionDrainAuxiliaryChannelsLocked(
     PAGXW_ADAPTER Adapter)
+{
+    static const uint32_t channel_ids[3] = {
+        NTASI_AGX_INITDATA_CHAN_FWLOG,
+        NTASI_AGX_INITDATA_CHAN_KTRACE,
+        NTASI_AGX_INITDATA_CHAN_STATS,
+    };
+    static const uint32_t expected_subchannels[3] = { 6u, 1u, 1u };
+    static const uint32_t expected_message_counts[3] = {
+        0x100u, 0x200u, 0x100u,
+    };
+    static const uint32_t expected_message_sizes[3] = {
+        0x38u, 0x38u, 0x40u,
+    };
+    struct auxiliary_plan {
+        volatile uint8_t *state;
+        uint32_t message_count;
+        uint32_t channel_id;
+        uint32_t subchannel;
+        struct agxw_rx_ring_discard discard;
+    } plans[8];
+    PAGXW_INITDATA_ALLOCATION shared;
+    BOOLEAN advanced = FALSE;
+    uint32_t plan_count = 0u;
+    uint32_t channel_index;
+
+    if (Adapter == NULL)
+        return STATUS_INVALID_PARAMETER;
+    if (!Adapter->InitdataGraphReady || !Adapter->InitdataPublished ||
+        !Adapter->EventChannelReady) {
+        ULONG latch = 0u;
+
+        if (!Adapter->InitdataGraphReady) latch |= 1u;
+        if (!Adapter->InitdataPublished) latch |= 2u;
+        if (!Adapter->EventChannelReady) latch |= 4u;
+        return (NTSTATUS)(AGXW_STATUS_EVENT_LATCH_BASE | latch);
+    }
+    if (!Adapter->AuxiliaryRxChannelsReady)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+
+    shared = &Adapter->InitdataAllocations[
+        NTASI_AGX_INITDATA_ALLOC_CHANNEL_SHARED];
+    if (!shared->PrimaryMapped || shared->Backing.CpuAddress == NULL ||
+        shared->Backing.Mdl == NULL ||
+        shared->Backing.CacheType != MmNonCached)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+
+    KeMemoryBarrier();
+    (VOID)InterlockedIncrement64(&Adapter->AuxiliaryRxDrainCalls);
+
+    for (channel_index = 0u; channel_index < 3u; channel_index++) {
+        const struct ntasi_agx_initdata_channel_layout_entry *channel =
+            &Adapter->AuxiliaryRxChannels[channel_index];
+        uint32_t subchannel;
+
+        if (channel->ring_access !=
+                NTASI_AGX_INITDATA_CHANNEL_RING_SHARED ||
+            channel->state_offset > shared->Backing.Size ||
+            channel->state_size >
+                shared->Backing.Size - channel->state_offset ||
+            channel->state_size !=
+                (size_t)expected_subchannels[channel_index] *
+                    NTASI_AGX_CHANSTATE_SIZE ||
+            channel->subchannels != expected_subchannels[channel_index] ||
+            channel->message_count !=
+                expected_message_counts[channel_index] ||
+            channel->message_size !=
+                expected_message_sizes[channel_index]) {
+            (VOID)InterlockedExchange(
+                &Adapter->AuxiliaryRxLastFailureStatus,
+                AGXW_RX_RING_ERR_GEOMETRY);
+            (VOID)InterlockedExchange(
+                &Adapter->AuxiliaryRxLastFailureChannel,
+                (LONG)channel_ids[channel_index]);
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
+
+        for (subchannel = 0u; subchannel < channel->subchannels;
+             subchannel++) {
+            struct auxiliary_plan *plan;
+            int result;
+
+            if (plan_count >= RTL_NUMBER_OF(plans))
+                return STATUS_DEVICE_CONFIGURATION_ERROR;
+            plan = &plans[plan_count];
+            plan->state =
+                (volatile uint8_t *)shared->Backing.CpuAddress +
+                channel->state_offset +
+                (size_t)subchannel * NTASI_AGX_CHANSTATE_SIZE;
+            plan->message_count = channel->message_count;
+            plan->channel_id = channel_ids[channel_index];
+            plan->subchannel = subchannel;
+            result = agxw_rx_ring_plan_sampled_prefix(
+                plan->state, NTASI_AGX_CHANSTATE_SIZE,
+                plan->message_count, &plan->discard);
+
+            if (result < 0) {
+                (VOID)InterlockedExchange(
+                    &Adapter->AuxiliaryRxLastFailureStatus, (LONG)result);
+                (VOID)InterlockedExchange(
+                    &Adapter->AuxiliaryRxLastFailureChannel,
+                    (LONG)plan->channel_id);
+                (VOID)InterlockedExchange(
+                    &Adapter->AuxiliaryRxLastFailureSubchannel,
+                    (LONG)plan->subchannel);
+                (VOID)InterlockedExchange(
+                    &Adapter->AuxiliaryRxLastFailureRptr,
+                    (LONG)plan->discard.before_rptr);
+                (VOID)InterlockedExchange(
+                    &Adapter->AuxiliaryRxLastFailureWptr,
+                    (LONG)plan->discard.observed_wptr);
+                return result == AGXW_RX_RING_ERR_POINTER ?
+                    STATUS_DEVICE_PROTOCOL_ERROR :
+                    STATUS_DEVICE_CONFIGURATION_ERROR;
+            }
+            plan_count++;
+        }
+    }
+
+    for (channel_index = 0u; channel_index < plan_count; channel_index++) {
+        struct auxiliary_plan *plan = &plans[channel_index];
+        int result = agxw_rx_ring_commit_sampled_prefix(
+            plan->state, NTASI_AGX_CHANSTATE_SIZE,
+            plan->message_count, &plan->discard);
+
+        if (result < 0) {
+            (VOID)InterlockedExchange(
+                &Adapter->AuxiliaryRxLastFailureStatus, (LONG)result);
+            (VOID)InterlockedExchange(
+                &Adapter->AuxiliaryRxLastFailureChannel,
+                (LONG)plan->channel_id);
+            (VOID)InterlockedExchange(
+                &Adapter->AuxiliaryRxLastFailureSubchannel,
+                (LONG)plan->subchannel);
+            (VOID)InterlockedExchange(
+                &Adapter->AuxiliaryRxLastFailureRptr,
+                (LONG)plan->discard.before_rptr);
+            (VOID)InterlockedExchange(
+                &Adapter->AuxiliaryRxLastFailureWptr,
+                (LONG)plan->discard.observed_wptr);
+            return STATUS_DEVICE_PROTOCOL_ERROR;
+        }
+        if (result == AGXW_RX_RING_EMPTY)
+            continue;
+
+        advanced = TRUE;
+        if (plan->channel_id == NTASI_AGX_INITDATA_CHAN_FWLOG) {
+            (VOID)InterlockedExchangeAdd64(
+                &Adapter->AuxiliaryRxFwLogMessages,
+                (LONG64)plan->discard.advanced);
+        } else if (plan->channel_id == NTASI_AGX_INITDATA_CHAN_KTRACE) {
+            (VOID)InterlockedExchangeAdd64(
+                &Adapter->AuxiliaryRxKTraceMessages,
+                (LONG64)plan->discard.advanced);
+        } else {
+            (VOID)InterlockedExchangeAdd64(
+                &Adapter->AuxiliaryRxStatsMessages,
+                (LONG64)plan->discard.advanced);
+        }
+    }
+
+    KeMemoryBarrier();
+    if (!advanced)
+        (VOID)InterlockedIncrement64(&Adapter->AuxiliaryRxEmptyCalls);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS AgxwCompletionDrainEventChannelOwned(
+    PAGXW_ADAPTER Adapter, BOOLEAN DrainAuxiliary)
 {
     NTSTATUS status;
 
@@ -2131,7 +2299,12 @@ static NTSTATUS AgxwCompletionDrainEventChannelOwned(
 
         KeEnterCriticalRegion();
         AgxwCompletionDeviceLockAcquire(Adapter, &lock_perf);
-        status = AgxwCompletionEventLiveLocked(Adapter, &live);
+        status = DrainAuxiliary ?
+            AgxwCompletionDrainAuxiliaryChannelsLocked(Adapter) :
+            STATUS_SUCCESS;
+        DrainAuxiliary = FALSE;
+        if (NT_SUCCESS(status))
+            status = AgxwCompletionEventLiveLocked(Adapter, &live);
         if (NT_SUCCESS(status)) {
             result = AgxwQueueCompletionEventPrepareLocked(
                 Adapter, &live, &Adapter->CompletionStore,
@@ -2377,7 +2550,7 @@ static NTSTATUS AgxwCompletionDrainApplicationRingOwned(
             return AgxwCompletionPoisonAcceptedWorkSite(
                 Adapter, STATUS_DEVICE_PROTOCOL_ERROR,
                 AGXW_POISON_SITE_NOT_DOORBELL);
-        status = AgxwCompletionDrainEventChannelOwned(Adapter);
+        status = AgxwCompletionDrainEventChannelOwned(Adapter, TRUE);
         if (status == STATUS_RETRY)
             return status;
         if (AgxwCompletionDrainNotReadyIsIdle(status)) {
@@ -2422,7 +2595,8 @@ static NTSTATUS AgxwCompletionDrainApplicationRingOwned(
      * queue cursors and never fabricate a scheduler fence. */
     if (InterlockedCompareExchange(
             &Adapter->AcceptedSubmissionCount, 0, 0) > 0) {
-        NTSTATUS status = AgxwCompletionDrainEventChannelOwned(Adapter);
+        NTSTATUS status = AgxwCompletionDrainEventChannelOwned(
+            Adapter, FALSE);
 
         (void)InterlockedIncrement(&Adapter->HardwareCompletionPollDrainCount);
         if (status == STATUS_RETRY) {

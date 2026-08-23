@@ -118,6 +118,9 @@ static NTSTATUS AgxwFirmwareInitdataRelease(PAGXW_ADAPTER Adapter)
     Adapter->EventChannelReady = FALSE;
     RtlZeroMemory(&Adapter->EventChannel,
                   sizeof(Adapter->EventChannel));
+    Adapter->AuxiliaryRxChannelsReady = FALSE;
+    RtlZeroMemory(Adapter->AuxiliaryRxChannels,
+                  sizeof(Adapter->AuxiliaryRxChannels));
     for (index = Adapter->InitdataAllocationCount; index > 0u; index--) {
         PAGXW_INITDATA_ALLOCATION record =
             &Adapter->InitdataAllocations[index - 1u];
@@ -170,10 +173,13 @@ static NTSTATUS AgxwFirmwareQueueDeviceControl(PAGXW_ADAPTER Adapter)
     PAGXW_INITDATA_ALLOCATION shared_record;
     const struct ntasi_agx_initdata_channel_layout_entry *channel;
     const struct ntasi_agx_initdata_channel_layout_entry *event_channel;
+    const struct ntasi_agx_initdata_channel_layout_entry *aux_channel;
     volatile LONG *read_pointer;
     volatile LONG *write_pointer;
     uint8_t *message;
     size_t message_length;
+    uint32_t aux_index;
+    uint32_t subchannel;
     int result;
 
     Adapter->DeviceControlChannelReady = FALSE;
@@ -182,6 +188,9 @@ static NTSTATUS AgxwFirmwareQueueDeviceControl(PAGXW_ADAPTER Adapter)
     Adapter->EventChannelReady = FALSE;
     RtlZeroMemory(&Adapter->EventChannel,
                   sizeof(Adapter->EventChannel));
+    Adapter->AuxiliaryRxChannelsReady = FALSE;
+    RtlZeroMemory(Adapter->AuxiliaryRxChannels,
+                  sizeof(Adapter->AuxiliaryRxChannels));
     result = ntasi_agx_initdata_g14x_v13_5_channel_layout_make(&layout);
     if (result != NTASI_AGX_INITDATA_G14X_V13_5_OK) {
         return STATUS_DEVICE_CONFIGURATION_ERROR;
@@ -195,6 +204,9 @@ static NTSTATUS AgxwFirmwareQueueDeviceControl(PAGXW_ADAPTER Adapter)
     if (private_record->Backing.CpuAddress == NULL ||
         private_record->Backing.Mdl == NULL ||
         shared_record->Backing.CpuAddress == NULL ||
+        shared_record->Backing.Mdl == NULL ||
+        !shared_record->PrimaryMapped ||
+        shared_record->Backing.CacheType != MmNonCached ||
         channel->ring_access != NTASI_AGX_INITDATA_CHANNEL_RING_PRIVATE ||
         channel->ring_offset > private_record->Backing.Size ||
         channel->ring_size >
@@ -213,6 +225,58 @@ static NTSTATUS AgxwFirmwareQueueDeviceControl(PAGXW_ADAPTER Adapter)
         event_channel->state_size <
             NTASI_AGX_CHANSTATE_WPTR + sizeof(*write_pointer)) {
         return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+
+    for (aux_index = 0u; aux_index < 3u; aux_index++) {
+        static const uint32_t channel_indices[3] = {
+            NTASI_AGX_INITDATA_CHAN_FWLOG,
+            NTASI_AGX_INITDATA_CHAN_KTRACE,
+            NTASI_AGX_INITDATA_CHAN_STATS,
+        };
+        static const uint32_t expected_subchannels[3] = { 6u, 1u, 1u };
+        static const uint32_t expected_message_counts[3] = {
+            0x100u, 0x200u, 0x100u,
+        };
+        static const uint32_t expected_message_sizes[3] = {
+            0x38u, 0x38u, 0x40u,
+        };
+
+        aux_channel = &layout.channels[channel_indices[aux_index]];
+        if (aux_channel->ring_access !=
+                NTASI_AGX_INITDATA_CHANNEL_RING_SHARED ||
+            aux_channel->message_count !=
+                expected_message_counts[aux_index] ||
+            aux_channel->message_size !=
+                expected_message_sizes[aux_index] ||
+            aux_channel->subchannels != expected_subchannels[aux_index] ||
+            aux_channel->state_size !=
+                (size_t)aux_channel->subchannels *
+                    NTASI_AGX_CHANSTATE_SIZE ||
+            aux_channel->state_offset > shared_record->Backing.Size ||
+            aux_channel->state_size >
+                shared_record->Backing.Size - aux_channel->state_offset ||
+            aux_channel->ring_offset > shared_record->Backing.Size ||
+            aux_channel->ring_size >
+                shared_record->Backing.Size - aux_channel->ring_offset) {
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
+        for (subchannel = 0u;
+             subchannel < aux_channel->subchannels; subchannel++) {
+            const uint8_t *state =
+                (const uint8_t *)shared_record->Backing.CpuAddress +
+                aux_channel->state_offset +
+                (size_t)subchannel * NTASI_AGX_CHANSTATE_SIZE;
+            uint32_t rptr;
+            uint32_t wptr;
+
+            RtlCopyMemory(
+                &rptr, state + NTASI_AGX_CHANSTATE_RPTR, sizeof(rptr));
+            RtlCopyMemory(
+                &wptr, state + NTASI_AGX_CHANSTATE_WPTR, sizeof(wptr));
+            if (rptr != 0u || wptr != 0u)
+                return STATUS_INVALID_DEVICE_STATE;
+        }
+        Adapter->AuxiliaryRxChannels[aux_index] = *aux_channel;
     }
 
     message = (uint8_t *)private_record->Backing.CpuAddress +
@@ -241,6 +305,7 @@ static NTSTATUS AgxwFirmwareQueueDeviceControl(PAGXW_ADAPTER Adapter)
     Adapter->DeviceControlChannelReady = TRUE;
     Adapter->EventChannel = *event_channel;
     Adapter->EventChannelReady = TRUE;
+    Adapter->AuxiliaryRxChannelsReady = TRUE;
     return STATUS_SUCCESS;
 }
 

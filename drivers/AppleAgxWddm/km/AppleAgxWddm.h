@@ -3389,6 +3389,21 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG64 CreateAllocationSparseCachedCount;
     volatile LONG64 CreateAllocationSparseWriteCombinedCount;
 
+    /* v128: source-generated firmware RX geometry and the discarded
+     * auxiliary-prefix census. Firmware owns wptr; this driver owns rptr. */
+    struct ntasi_agx_initdata_channel_layout_entry AuxiliaryRxChannels[3];
+    BOOLEAN AuxiliaryRxChannelsReady;
+    volatile LONG64 AuxiliaryRxDrainCalls;
+    volatile LONG64 AuxiliaryRxEmptyCalls;
+    volatile LONG64 AuxiliaryRxFwLogMessages;
+    volatile LONG64 AuxiliaryRxKTraceMessages;
+    volatile LONG64 AuxiliaryRxStatsMessages;
+    volatile LONG AuxiliaryRxLastFailureStatus;
+    volatile LONG AuxiliaryRxLastFailureChannel;
+    volatile LONG AuxiliaryRxLastFailureSubchannel;
+    volatile LONG AuxiliaryRxLastFailureRptr;
+    volatile LONG AuxiliaryRxLastFailureWptr;
+
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Take the firmware down and record where. Use INSTEAD OF assigning
@@ -3595,8 +3610,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  *    held-submit list, transaction state and counters;
  * -> 0x59590 for the v125 submit substage counters and direct-page table;
  * -> 0x595f8 for the v126 VM read-snapshot reuse counters;
- * -> 0x59618 for the v127 allocation CPU-cache-class census. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x59618u,
+ * -> 0x59618 for the v127 allocation CPU-cache-class census;
+ * -> 0x596f0 for the v128 auxiliary RX geometry and census. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x596f0u,
                "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     (FIELD_OFFSET(AGXW_ADAPTER, PreemptAdmissionRundown) & 7u) == 0u,

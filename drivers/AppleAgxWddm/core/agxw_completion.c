@@ -4,6 +4,72 @@
 
 #include <string.h>
 
+int agxw_rx_ring_plan_sampled_prefix(
+    const volatile uint8_t *state, uint32_t state_size,
+    uint32_t message_count, struct agxw_rx_ring_discard *discard)
+{
+    const volatile uint32_t *rptr_address;
+    const volatile uint32_t *wptr_address;
+    uint32_t rptr;
+    uint32_t wptr;
+
+    if (discard != NULL)
+        memset(discard, 0, sizeof(*discard));
+    if (state == NULL || discard == NULL)
+        return AGXW_RX_RING_ERR_ARGUMENT;
+    if (state_size < NTASI_AGX_CHANSTATE_WPTR + sizeof(uint32_t) ||
+        message_count < 2u ||
+        ((uintptr_t)state & (sizeof(uint32_t) - 1u)) != 0u)
+        return AGXW_RX_RING_ERR_GEOMETRY;
+
+    rptr_address =
+        (const volatile uint32_t *)(state + NTASI_AGX_CHANSTATE_RPTR);
+    wptr_address =
+        (const volatile uint32_t *)(state + NTASI_AGX_CHANSTATE_WPTR);
+    rptr = *rptr_address;
+    wptr = *wptr_address;
+    discard->before_rptr = rptr;
+    discard->observed_wptr = wptr;
+    if (rptr >= message_count || wptr >= message_count)
+        return AGXW_RX_RING_ERR_POINTER;
+    if (rptr == wptr)
+        return AGXW_RX_RING_EMPTY;
+
+    discard->advanced = wptr >= rptr ? wptr - rptr :
+        message_count - rptr + wptr;
+    return AGXW_RX_RING_OK;
+}
+
+int agxw_rx_ring_commit_sampled_prefix(
+    volatile uint8_t *state, uint32_t state_size, uint32_t message_count,
+    const struct agxw_rx_ring_discard *discard)
+{
+    volatile uint32_t *rptr_address;
+    uint32_t expected_advanced;
+
+    if (state == NULL || discard == NULL)
+        return AGXW_RX_RING_ERR_ARGUMENT;
+    if (state_size < NTASI_AGX_CHANSTATE_WPTR + sizeof(uint32_t) ||
+        message_count < 2u ||
+        ((uintptr_t)state & (sizeof(uint32_t) - 1u)) != 0u ||
+        discard->before_rptr >= message_count ||
+        discard->observed_wptr >= message_count)
+        return AGXW_RX_RING_ERR_GEOMETRY;
+    expected_advanced = discard->observed_wptr >= discard->before_rptr ?
+        discard->observed_wptr - discard->before_rptr :
+        message_count - discard->before_rptr + discard->observed_wptr;
+    if (discard->advanced != expected_advanced)
+        return AGXW_RX_RING_ERR_ARGUMENT;
+
+    rptr_address = (volatile uint32_t *)(state + NTASI_AGX_CHANSTATE_RPTR);
+    if (*rptr_address != discard->before_rptr)
+        return AGXW_RX_RING_ERR_POINTER;
+    if (discard->advanced == 0u)
+        return AGXW_RX_RING_EMPTY;
+    *rptr_address = discard->observed_wptr;
+    return AGXW_RX_RING_OK;
+}
+
 static bool reservation_valid(
     const struct ntasi_agx_queue_reservation *reservation)
 {
