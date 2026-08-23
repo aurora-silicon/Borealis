@@ -24,6 +24,10 @@ extern "C" {
 
 #define AGXW_KERNEL_UAT_MAX_TABLES 256u
 #define AGXW_KERNEL_UAT_MAX_MAPPINGS 256u
+/* One caller-owned validated hint per possible table keeps repeated CPU-alias
+ * resolution O(1). Keeping this outside the mapper preserves the mapper's
+ * frozen embedding layout. */
+#define AGXW_KERNEL_UAT_TABLE_LOOKUP_SLOTS 256u
 
 enum agxw_kernel_uat_status {
     AGXW_KERNEL_UAT_OK = 0,
@@ -89,6 +93,11 @@ struct agxw_kernel_uat_mapping {
     uint8_t in_use;
 };
 
+struct agxw_kernel_uat_table_lookup {
+    /* Encoded table index plus one. Zero means no hint. */
+    uint16_t entries[AGXW_KERNEL_UAT_TABLE_LOOKUP_SLOTS];
+};
+
 struct agxw_kernel_uat_mapper {
     struct agxw_kernel_uat_ops ops;
     struct agxw_kernel_uat_table tables[AGXW_KERNEL_UAT_MAX_TABLES];
@@ -120,6 +129,13 @@ int agxw_kernel_uat_unconfigure(struct agxw_kernel_uat_mapper *mapper);
 int agxw_kernel_uat_resolve_cpu_span(
     const struct agxw_kernel_uat_mapper *mapper, uint64_t physical_address,
     size_t size, uint64_t *cpu_cookie);
+/* Identical authoritative resolution with a caller-owned direct hint. Every
+ * hit validates the live table record and exact 16-KiB physical page; stale
+ * or colliding hints take the ledger fallback and can only lose speed. */
+int agxw_kernel_uat_resolve_cpu_span_cached(
+    const struct agxw_kernel_uat_mapper *mapper,
+    struct agxw_kernel_uat_table_lookup *lookup,
+    uint64_t physical_address, size_t size, uint64_t *cpu_cookie);
 
 /* journal_count must be at least page_count. Callers choose the allocation
  * policy; the portable core never performs an unbounded hidden allocation. */

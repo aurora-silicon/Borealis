@@ -360,6 +360,87 @@ static void test_borrowed_vidmm_tables(void)
           "idle imported tables are forgotten without being freed");
 }
 
+static void test_table_lookup_hint_is_validated(void)
+{
+    struct agxw_kernel_uat_mapper mapper;
+    struct agxw_kernel_uat_table_lookup lookup = {{0}};
+    struct agxw_kernel_uat_ops ops;
+    struct agxw_kernel_uat_page roots[2];
+    uint64_t cpu_cookie = 0u;
+    uint32_t root_index = AGXW_KERNEL_UAT_MAX_TABLES;
+    uint32_t other_index = AGXW_KERNEL_UAT_MAX_TABLES;
+    uint32_t slot = AGXW_KERNEL_UAT_TABLE_LOOKUP_SLOTS;
+    uint32_t saved_count;
+    uint32_t index;
+
+    initialize(&mapper, &ops, roots);
+    check(agxw_kernel_uat_configure(
+              &mapper, &roots[0], &roots[1], TEST_DVA_BASE,
+              TEST_DVA_LIMIT) == AGXW_KERNEL_UAT_OK,
+          "table-hint setup configures");
+    for (index = 0u; index < AGXW_KERNEL_UAT_MAX_TABLES; index++) {
+        if (mapper.tables[index].in_use == 0u)
+            continue;
+        if (mapper.tables[index].page.physical_address ==
+            roots[0].physical_address)
+            root_index = index;
+        else if (mapper.tables[index].page.physical_address ==
+                 roots[1].physical_address)
+            other_index = index;
+    }
+    check(root_index < AGXW_KERNEL_UAT_MAX_TABLES &&
+              other_index < AGXW_KERNEL_UAT_MAX_TABLES,
+          "table-hint setup finds both tracked roots");
+    check(agxw_kernel_uat_resolve_cpu_span_cached(
+              &mapper, &lookup, roots[0].physical_address + 8u,
+              sizeof(uint64_t), &cpu_cookie) == AGXW_KERNEL_UAT_OK &&
+              cpu_cookie == roots[0].cpu_cookie + 8u,
+          "table-hint lookup resolves exact tracked span");
+    for (index = 0u; index < AGXW_KERNEL_UAT_TABLE_LOOKUP_SLOTS; index++) {
+        if (lookup.entries[index] == (uint16_t)(root_index + 1u)) {
+            slot = index;
+            break;
+        }
+    }
+    check(slot < AGXW_KERNEL_UAT_TABLE_LOOKUP_SLOTS,
+          "successful lookup leaves an encoded table hint");
+
+    /* A populated hint is sufficient for the common lookup. Temporarily hide
+     * the fallback's population count to prove the second lookup consumes the
+     * validated hint rather than another ledger scan. */
+    saved_count = mapper.table_count;
+    mapper.table_count = 0u;
+    cpu_cookie = 0u;
+    check(agxw_kernel_uat_resolve_cpu_span_cached(
+              &mapper, &lookup, roots[0].physical_address + 16u,
+              sizeof(uint64_t), &cpu_cookie) == AGXW_KERNEL_UAT_OK &&
+              cpu_cookie == roots[0].cpu_cookie + 16u,
+          "validated hint resolves without the linear fallback");
+    mapper.table_count = saved_count;
+
+    /* A collision can only lose the optimization. Point the same slot at a
+     * different live table: exact physical validation rejects it, the ledger
+     * returns the right root, and the hint is repaired. */
+    lookup.entries[slot] = (uint16_t)(other_index + 1u);
+    cpu_cookie = 0u;
+    check(agxw_kernel_uat_resolve_cpu_span_cached(
+              &mapper, &lookup, roots[0].physical_address + 24u,
+              sizeof(uint64_t), &cpu_cookie) == AGXW_KERNEL_UAT_OK &&
+              cpu_cookie == roots[0].cpu_cookie + 24u &&
+              lookup.entries[slot] ==
+                  (uint16_t)(root_index + 1u),
+          "colliding hint falls back exactly and repairs itself");
+    check(agxw_kernel_uat_unconfigure(&mapper) == AGXW_KERNEL_UAT_OK,
+          "table-hint mapper unconfigures");
+    cpu_cookie = UINT64_MAX;
+    check(agxw_kernel_uat_resolve_cpu_span_cached(
+              &mapper, &lookup, roots[0].physical_address + 24u,
+              sizeof(uint64_t), &cpu_cookie) ==
+              AGXW_KERNEL_UAT_ERR_NOT_FOUND &&
+              cpu_cookie == 0u && lookup.entries[slot] == 0u,
+          "stale external hint fails closed after mapper teardown");
+}
+
 static void test_borrowed_l2_owned_l3_absent_leaf_cleanup(void)
 {
     struct agxw_kernel_uat_mapper mapper;
@@ -840,6 +921,7 @@ int main(void)
 {
     test_configure_map_walk_unmap();
     test_borrowed_vidmm_tables();
+    test_table_lookup_hint_is_validated();
     test_borrowed_l2_owned_l3_absent_leaf_cleanup();
     test_unconfigure_reclaims_root_orphans();
     test_reconcile_repairs_external_parent_replacement();

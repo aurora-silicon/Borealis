@@ -30,6 +30,27 @@ static int agxw_kernel_uat_ops_complete(
            ops->sync_tlbi != NULL;
 }
 
+static uint32_t agxw_kernel_uat_table_lookup_slot(uint64_t physical_address)
+{
+    uint64_t page = physical_address / NTASI_AGX_UAT_PAGE_SIZE;
+
+    /* Fold independent page-number bytes so tables separated by the 4-MiB
+     * direct-index period do not systematically collide. The slot count is a
+     * power of two and the target physical address is at most 48 bits. */
+    page ^= page >> 8u;
+    page ^= page >> 16u;
+    return (uint32_t)page & (AGXW_KERNEL_UAT_TABLE_LOOKUP_SLOTS - 1u);
+}
+
+static int agxw_kernel_uat_table_contains(
+    const struct agxw_kernel_uat_table *table, uint64_t physical_address)
+{
+    return table != NULL && table->in_use != 0u &&
+           physical_address >= table->page.physical_address &&
+           physical_address - table->page.physical_address <
+               NTASI_AGX_UAT_PAGE_SIZE;
+}
+
 void agxw_kernel_uat_init(struct agxw_kernel_uat_mapper *mapper,
                           const struct agxw_kernel_uat_ops *ops)
 {
@@ -48,16 +69,9 @@ static struct agxw_kernel_uat_table *agxw_kernel_uat_find_table(
     uint32_t index;
     uint32_t seen = 0u;
 
-    /* Bounded by populated entries, not by the array capacity, for exactly the
-     * reason agxw_kernel_uat_resolve_cpu_span documents below: this runs on the
-     * innermost page-walk step, six to ten times per mapped page, and most of
-     * those lookups miss -- so walking all 256 slots to prove a negative is the
-     * same pure waste that path measured at ~370k iterations per present.
-     *
-     * Counting entries rather than breaking at table_count is deliberate and
-     * carries the same justification: agxw_kernel_uat_release_table decrements
-     * table_count while clearing in_use in place, so live entries can sit above
-     * the count and a plain break would silently stop finding them. */
+    if (mapper == NULL) {
+        return NULL;
+    }
     for (index = 0;
          index < AGXW_KERNEL_UAT_MAX_TABLES && seen < mapper->table_count;
          index++) {
@@ -66,12 +80,8 @@ static struct agxw_kernel_uat_table *agxw_kernel_uat_find_table(
         if (table->in_use == 0u)
             continue;
         seen++;
-        if (
-            physical_address >= table->page.physical_address &&
-            physical_address - table->page.physical_address <
-                NTASI_AGX_UAT_PAGE_SIZE) {
+        if (agxw_kernel_uat_table_contains(table, physical_address))
             return table;
-        }
     }
     return NULL;
 }
@@ -202,50 +212,92 @@ int agxw_kernel_uat_configure(
     return AGXW_KERNEL_UAT_OK;
 }
 
+static int agxw_kernel_uat_resolve_cpu_span_indexed(
+    const struct agxw_kernel_uat_mapper *mapper, uint64_t physical_address,
+    size_t size, uint64_t *cpu_cookie, uint16_t *table_index)
+{
+    const struct agxw_kernel_uat_table *table = NULL;
+    uint32_t index;
+    uint32_t seen = 0u;
+    uint64_t offset;
+
+    if (cpu_cookie != NULL)
+        *cpu_cookie = 0u;
+    if (table_index != NULL)
+        *table_index = UINT16_MAX;
+    if (mapper == NULL || cpu_cookie == NULL || size == 0u ||
+        (uint64_t)size > UINT64_MAX - physical_address)
+        return AGXW_KERNEL_UAT_ERR_ARGUMENT;
+    for (index = 0u;
+         index < AGXW_KERNEL_UAT_MAX_TABLES && seen < mapper->table_count;
+         index++) {
+        if (mapper->tables[index].in_use == 0u)
+            continue;
+        seen++;
+        if (agxw_kernel_uat_table_contains(
+                &mapper->tables[index], physical_address)) {
+            table = &mapper->tables[index];
+            break;
+        }
+    }
+    if (table == NULL || table->page.cpu_cookie == 0u)
+        return AGXW_KERNEL_UAT_ERR_NOT_FOUND;
+    offset = physical_address - table->page.physical_address;
+    if ((uint64_t)size > NTASI_AGX_UAT_PAGE_SIZE - offset)
+        return AGXW_KERNEL_UAT_ERR_NOT_FOUND;
+    *cpu_cookie = table->page.cpu_cookie + offset;
+    if (table_index != NULL)
+        *table_index = (uint16_t)index;
+    return AGXW_KERNEL_UAT_OK;
+}
+
 int agxw_kernel_uat_resolve_cpu_span(
     const struct agxw_kernel_uat_mapper *mapper, uint64_t physical_address,
     size_t size, uint64_t *cpu_cookie)
 {
-    uint32_t index;
-    uint32_t seen = 0u;
+    return agxw_kernel_uat_resolve_cpu_span_indexed(
+        mapper, physical_address, size, cpu_cookie, NULL);
+}
+
+int agxw_kernel_uat_resolve_cpu_span_cached(
+    const struct agxw_kernel_uat_mapper *mapper,
+    struct agxw_kernel_uat_table_lookup *lookup,
+    uint64_t physical_address, size_t size, uint64_t *cpu_cookie)
+{
+    const struct agxw_kernel_uat_table *table;
+    uint32_t slot;
+    uint16_t encoded;
+    uint16_t index;
+    int result;
 
     if (cpu_cookie != NULL)
         *cpu_cookie = 0u;
-    if (mapper == NULL || cpu_cookie == NULL || size == 0u ||
+    if (mapper == NULL || lookup == NULL || cpu_cookie == NULL || size == 0u ||
         (uint64_t)size > UINT64_MAX - physical_address)
         return AGXW_KERNEL_UAT_ERR_ARGUMENT;
-    /* Bounded by populated entries, not by the array capacity.
-     *
-     * This is on the display copy's per-page path, where the payload lookups
-     * are guaranteed to MISS -- a DMA data page is in no kernel table -- so
-     * every one of them used to walk all 256 slots to prove a negative. At
-     * 1450 pages a frame that is ~370k iterations of pure waste per present,
-     * on the same thread that holds the adapter-wide DeviceLock.
-     *
-     * Counting entries rather than breaking at table_count is deliberate:
-     * agxw_kernel_uat_release_table decrements table_count while clearing
-     * in_use in place, so live entries can sit above the count and a plain
-     * break would silently stop finding them. */
-    for (index = 0u;
-         index < AGXW_KERNEL_UAT_MAX_TABLES && seen < mapper->table_count;
-         index++) {
-        const struct agxw_kernel_uat_table *table = &mapper->tables[index];
+
+    slot = agxw_kernel_uat_table_lookup_slot(physical_address);
+    encoded = lookup->entries[slot];
+    if (encoded != 0u && encoded <= AGXW_KERNEL_UAT_MAX_TABLES) {
         uint64_t offset;
 
-        if (table->in_use == 0u)
-            continue;
-        seen++;
-        if (table->page.cpu_cookie == 0u ||
-            physical_address < table->page.physical_address)
-            continue;
-        offset = physical_address - table->page.physical_address;
-        if (offset >= NTASI_AGX_UAT_PAGE_SIZE ||
-            (uint64_t)size > NTASI_AGX_UAT_PAGE_SIZE - offset)
-            continue;
-        *cpu_cookie = table->page.cpu_cookie + offset;
-        return AGXW_KERNEL_UAT_OK;
+        table = &mapper->tables[(uint32_t)encoded - 1u];
+        if (agxw_kernel_uat_table_contains(table, physical_address) &&
+            table->page.cpu_cookie != 0u) {
+            offset = physical_address - table->page.physical_address;
+            if ((uint64_t)size <= NTASI_AGX_UAT_PAGE_SIZE - offset) {
+                *cpu_cookie = table->page.cpu_cookie + offset;
+                return AGXW_KERNEL_UAT_OK;
+            }
+        }
+        lookup->entries[slot] = 0u;
     }
-    return AGXW_KERNEL_UAT_ERR_NOT_FOUND;
+
+    result = agxw_kernel_uat_resolve_cpu_span_indexed(
+        mapper, physical_address, size, cpu_cookie, &index);
+    if (result == AGXW_KERNEL_UAT_OK)
+        lookup->entries[slot] = (uint16_t)(index + 1u);
+    return result;
 }
 
 static int agxw_kernel_uat_mark_reachable_tables(

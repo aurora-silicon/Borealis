@@ -22,6 +22,7 @@ struct _AGXW_USER_UAT_STATE {
     HANDLE KmdProcess;
     struct agxw_kernel_uat_ops Ops;
     struct agxw_kernel_uat_mapper Mapper;
+    struct agxw_kernel_uat_table_lookup TableLookup;
     uint64_t RootPhysicalAddress;
     uint64_t PageTableMutationGeneration;
     uint64_t QueueReconciledGeneration;
@@ -1331,8 +1332,9 @@ BOOLEAN AgxwResolveUserUatCpuSpanLocked(
     if (!state->Configured) {
         return FALSE;
     }
-    return agxw_kernel_uat_resolve_cpu_span(
-               &state->Mapper, PhysicalAddress, Length, CpuCookie) ==
+    return agxw_kernel_uat_resolve_cpu_span_cached(
+               &state->Mapper, &state->TableLookup, PhysicalAddress, Length,
+               CpuCookie) ==
            AGXW_KERNEL_UAT_OK;
 }
 

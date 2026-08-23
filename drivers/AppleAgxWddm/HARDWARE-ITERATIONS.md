@@ -3659,3 +3659,56 @@ inside the A407 completion and no longer passes the phase counter.
   `51338CCCA863F812F7288684474389DC739E48BB25A621A246867A2518053F13`;
   CAT
   `1BD758F147DBB57658B02576EED8B7D8C9868D69BFDE2E55D476924DAFE0D023`.
+
+## 0.1.828 -- exact UAT table aliases remove repeated ledger scans
+
+- Date: 2026-08-23.
+- Target: J414s, native fixed 120 Hz, diagnostics level 2, ABI v135/13112.
+  The signed package was installed live, followed by a one-shot shutdown,
+  physical reset, and cold GPU-enabled `internal-storage --gpu-initdata` boot.
+  No no-GPU boot or hot devnode restart occurred. The boot selected sole-ranked
+  `oem80.inf`, version `0.1.828.0`; the GPU reached `CM_PROB_NONE`, and DWM,
+  Explorer, native fixed 120 Hz, and Steam loaded.
+- Change: add a 256-entry caller-owned physical-table alias array beside the
+  existing upper-walk cache. A hit identifies the tracked UAT table in O(1)
+  and revalidates its live ledger entry, exact 16-KiB physical base, CPU
+  cookie, and mapped span. Collision, stale entry, teardown, or mismatch
+  falls back to the former exact scan through at most 256 tables. The mapper
+  ABI and all leaf authority remain unchanged. The retained 0.1.827 per-page
+  WC topology certificate continues to fail closed.
+- Verification before deployment: kernel-UAT, direct-binding, submit
+  resolution, normal, ASan/UBSan, strict ARM64 `/O2 /W4 /WX`, linked-stack,
+  packed-store, package, catalog, signature, and shipped-artifact gates passed.
+  Independent review approved the exact validation and fallback rules. A host
+  microbenchmark reduced one million repeated resolutions of the last of 128
+  live tables from about 78.6 ms to about 1.9--2.0 ms.
+- Hardware performance result: positive. The controlled 20-second Steam
+  bracket completed 256 SubmitCommand calls and 251 real submissions. Total
+  submit CPU averaged 1.708 ms/call; final synchronization 0.828 ms/submit;
+  declared synchronization 0.157 ms; plan validation 0.626 ms; backing
+  retention 0.569 ms; materialization 0.175 ms; and publication 0.115 ms.
+  It classified 557,634 direct pages, or 2,221.6 per real submit. The WC
+  certificate replayed 523,256 pages (93.84%) and read-retention hit 239/251
+  lookups. This is not a matched percentage against 0.1.827 because this
+  bracket carried 69.5% more pages per submit; despite that heavier workload,
+  total, declared, and backing times were all lower.
+- Hardware correctness result: all 251 kicks completed and all 228 presents
+  received exact scanout completions. Submit failures, TDR attempts, GPU
+  faults, firmware-down, poison, kick timeout/failure, display mismatch,
+  outstanding fences, broadcast WC publication, and certificate publication
+  failure were zero. The later cumulative capture remained clean through 557
+  completed kicks and 516 exact presents.
+- Remaining measured cost: the plan walk dominates final synchronization at
+  0.626 ms/submit. Materialization cleared 1,240,720,768 bytes of VM structure
+  storage (4.71 MiB/submit), and scheduler admission generated 5,648 DPC epochs
+  (22.5/submit). These are the next isolated submit-memory and idle targets.
+  The independent exact `0xC8 IRQL_UNEXPECTED_VALUE` platform investigation
+  remains open and is not attributed to unfinished GPU work.
+- Preserved evidence: `build/gputriage/828/before.txt`,
+  `build/gputriage/828/after.txt`, and `build/gputriage/828/delta.txt`.
+- Package SHA-256: KMD
+  `0D97B49CA528AD48B21670ED03F3E5CB6111CEDC87198DB0EBB1488E519969F4`;
+  INF
+  `50562A77EAFDF8F2A4C8E4708A65912555B10ABB01648813C8C8B769D7FA2A3C`;
+  CAT
+  `3D620B13C252D82623D037E394596FC99E61B0341CF0929C37BC53C1B7EA3519`.

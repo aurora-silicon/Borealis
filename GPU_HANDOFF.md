@@ -1,4 +1,4 @@
-# GPU handoff - AppleAgxWddm, as of 0.1.827.0 (2026-08-23)
+# GPU handoff - AppleAgxWddm, as of 0.1.828.0 (2026-08-23)
 
 Target: J414s (M2 Pro MacBook Pro), profile `internal-storage`, driver
 `AppleAgxWddm` on `ACPI\NTAS0024`. Unified GPU + display miniport, WDDM 2.1.
@@ -7,40 +7,44 @@ Everything below is measured on hardware unless it says otherwise. Tick values
 are the ARM generic timer at **24 MHz**, so 1 tick = 41.67 ns. Every number in
 this file has been converted for you.
 
-### Current operator state: 0.1.827 makes WC topology reusable
+### Current operator state: 0.1.828 removes repeated UAT table scans
 
-0.1.827.0 is the sole-ranked GPU `oem352.inf` and booted at `CM_PROB_NONE` on
-native fixed 120 Hz. It replaces the useless exact-vector certificate with an
-epoch-authenticated 32,768-entry per-16-KiB-page WC topology cache. Full-range
-replay is fail-closed and retains submit-wide physical dedup plus the required
-local publication barrier. Normal and sanitizer behavioral tests passed
-103/103, strict packaging passed, and an independent review approved it for
-hardware.
+0.1.828.0 is the sole-ranked GPU `oem80.inf` and booted at `CM_PROB_NONE` on
+native fixed 120 Hz. It retains 0.1.827's per-page WC topology certificate and
+adds an exact caller-owned alias from a translated physical leaf address to
+the current tracked UAT table. Every alias hit revalidates the live table,
+exact 16-KiB physical address, CPU cookie, and span; collision, stale entry,
+teardown, or mismatch falls back to the former bounded scan. This removes the
+repeated linear search through as many as 256 tracked tables without changing
+the frozen mapper ABI or translation authority.
 
-The last valid live record proves the mechanism works: 195,415 page hits out
-of 307,983 direct candidates, 171 hits out of 235 lookups, zero publish
-failures, and zero broadcast WC publication. Across 235 real submits, total
-SubmitCommand CPU averaged 1.875 ms, final synchronization 0.849 ms, declared
-synchronization 0.268 ms, and direct publication 0.125 ms. The preceding
-0.1.826 loaded interval measured 2.556 ms total and 1.749 ms final sync. This
-is a material win, although it is a cumulative startup/Steam record rather
-than the intended steady after-delta.
+The controlled 20-second Steam bracket completed 251 real GPU submissions and
+228 exact presents. Total SubmitCommand CPU averaged 1.708 ms/call and final
+synchronization 0.828 ms/submit while processing 2,221.6 direct pages per
+submit. Declared synchronization was 0.157 ms, plan validation 0.626 ms,
+backing retention 0.569 ms, materialization 0.175 ms, and publication
+0.115 ms. The WC topology certificate replayed 523,256 of 557,634 candidate
+pages (93.84%) and the read-retention snapshot hit 239 of 251 lookups. All 251
+kicks completed; submit failures, TDR, fault, firmware-down, poison, kick
+failure, display mismatch, outstanding fences, broadcast publication, and WC
+certificate publication failure remained zero. The later captured cumulative
+record remained clean through 557 completed kicks and 516 exact presents.
 
-The bounded cursor/load gate ended before that after-delta. Exact held-state
-`KiBugCheckData` is `0xC8, 0, 0, 0, 0` (`IRQL_UNEXPECTED_VALUE`). CPU 2
-bugchecked from `KeClockInterruptNotify` while running the memory combiner and
-every peer parked in `KiCheckStall`; the last valid GPU record had 235/235
-completed kicks, 228/228 exact presents, an empty fence census, and zero TDR,
-fault, poison, kick failure, or display mismatch. This is the independent
-interrupt-return/IRQL class previously seen in 0.1.816--0.1.818, not evidence
-of unfinished GPU work. Preserve 0.1.827 and re-gate it after that platform
-failure is fixed. Evidence is under `build/gputriage/827/`.
+This is a positive directional result, not a matched percentage against
+0.1.827: the new bracket carried 69.5% more direct pages per submit than that
+version's cumulative record. Despite that, total submit time fell from
+1.875 ms to 1.708 ms, declared synchronization from 0.268 ms to 0.157 ms, and
+backing retention from 0.736 ms to 0.569 ms. The optimization is retained as
+the default. Evidence is under `build/gputriage/828/`.
 
-The next independent submit optimization is ready but not yet integrated: an
-exact, caller-owned UAT table-alias cache replaces repeated linear scans of up
-to 256 tracked tables. Host benchmarking improves one million 128-table
-resolutions from about 78.7 ms to about 1.95 ms. Keep it as a separate hardware
-iteration after 0.1.827 is recorded.
+The largest measured submit cost is now the redundant KMD v5 plan pass at
+0.626 ms/submit. Convert Honeykrisp's complete, generation-qualified clean set
+to validation-only reuse before spending effort on smaller publication
+bookkeeping. Materialization also clears 1,240,720,768 bytes of VM structure
+storage in this 251-submit bracket (4.71 MiB/submit), and scheduler admission
+still generated 5,648 DPC generations (22.5/submit). The independent exact
+`0xC8 IRQL_UNEXPECTED_VALUE` investigation remains open; it is not attributed
+to unfinished GPU work.
 
 ### 0.1.826: Fast-IPI wake serialization fixed
 

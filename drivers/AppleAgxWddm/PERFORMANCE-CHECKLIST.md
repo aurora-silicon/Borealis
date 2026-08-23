@@ -7,6 +7,28 @@ become performance claims.
 
 ## Current measured budget
 
+0.1.828 is the current controlled Steam bracket. Across 256 SubmitCommand
+calls, 251 real final synchronizations, and 228 exact presents, total submit
+CPU was 1.708 ms/call and final synchronization was 0.828 ms/submit while the
+driver classified 2,221.6 direct pages per submit. Declared synchronization
+was 0.157 ms, plan validation 0.626 ms, backing retention 0.569 ms,
+materialization 0.175 ms, and publication 0.115 ms. The per-page WC topology
+certificate replayed 523,256 of 557,634 candidates (93.84%), read-retention
+hit 239 of 251 lookups, and all kicks and presents completed exactly. Submit
+failures, TDR, GPU fault, firmware-down, poison, kick failure, display
+mismatch, outstanding fences, broadcast publication, and certificate
+publication failure were zero.
+
+0.1.828 adds an exact caller-owned physical-table alias cache to the retained
+0.1.827 WC certificate. Its bracket carried 69.5% more direct pages per submit
+than the 0.1.827 cumulative record, so this is not a matched percentage claim.
+Even under that heavier census, total submit time fell from 1.875 to 1.708 ms,
+declared synchronization from 0.268 to 0.157 ms, and backing retention from
+0.736 to 0.569 ms. The remaining dominant submit cost is now the redundant v5
+plan pass at 0.626 ms. The same bracket cleared 1,240,720,768 bytes of VM
+structure storage (4.71 MiB/submit) and generated 5,648 scheduler DPC epochs
+(22.5/submit), preserving the next memory and idle targets.
+
 0.1.824 is the new matched Steam reference. Across 456 SubmitCommand calls,
 450 real final synchronizations, and 430 exact presents, total submit CPU was
 2.518 ms/call and final synchronization was 0.625 ms/submit. WB cleaning was
@@ -117,6 +139,11 @@ completion drain passes, 4,618 of them empty, for only 1,571 real submissions.
 - [x] Cache read-retention snapshots by exact VM, mapping generation, and
   ordered read vector.
 - [x] Cache upper UAT walks for one submit epoch and re-read every live leaf.
+- [x] Cache the exact live UAT table alias selected by a translated physical
+  leaf address. Revalidate table liveness, exact physical base, CPU cookie,
+  and span on every hit; collision or stale state falls back to the bounded
+  scan. The 0.1.828 hardware bracket retained exact completion while lowering
+  declared synchronization and backing retention under a heavier page census.
 - [x] Preallocate and reuse bounded submit scratch storage.
 - [x] Deduplicate direct physical pages within each final synchronization.
 - [x] Negotiate a Honeykrisp v5 producer release and use local WC publication;
@@ -168,19 +195,20 @@ completion drain passes, 4,618 of them empty, for only 1,571 real submissions.
 
 ## Remaining bottlenecks, in order
 
-- [ ] Re-gate the implemented DeviceLock-qualified per-page WC certificate
-  after the independent `0xC8` interrupt/IRQL failure is fixed. 0.1.827
-  already replayed 195,415 pages with zero publish failures and cut cumulative
-  final sync to 0.849 ms, but the platform stop prevented a steady after-delta.
-  Preserve exact conservative handling for imported/shared/raw memory and
-  invalidation on every mapping, ownership, or cache-class change.
+- [x] Re-gate the implemented DeviceLock-qualified per-page WC certificate.
+  The controlled 0.1.828 bracket replayed 523,256 of 557,634 direct candidates
+  (93.84%), completed all 251 kicks and 228 exact presents, and recorded zero
+  publish failure, broadcast publication, TDR, fault, poison, kick failure, or
+  display mismatch. Preserve conservative handling for imported/shared/raw
+  memory and invalidate on every mapping, ownership, or cache-class change.
 - [x] Share one mapping-generation-qualified ownership/UAT resolution table
   among declared, plan, executable, read-retention, and write-retention
   consumers. 0.1.822 preserves each consumer's policy, but low hit rates and
   duplicate miss-side publication probing leave more work to remove.
 - [ ] Convert KMD's second v5 attachment/executable walk to validation-only
   when Honeykrisp supplies a complete, generation-qualified plan. The current
-  plan pass is 0.338 ms per submit.
+  0.1.828 plan pass is 0.626 ms per submit and is the largest isolated final
+  synchronization cost.
 - [ ] Make direct-page publication dirty-epoch/range driven rather than a
   census of every eligible page. Keep map, flush, and unmap telemetry separate
   until persistent aliases are proven worthwhile.
