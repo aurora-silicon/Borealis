@@ -374,4 +374,17 @@ int ntasi_agx_uat_walk(const struct ntasi_agx_uat_params *p, ntasi_agx_read64_fn
                        uint64_t ttbat_base, uint32_t vm_ctx, uint64_t va, uint64_t *pa_out,
                        uint64_t *leaf_pte_out);
 
+/*
+ * Same walk, but starting from an explicit L1 (root) table physical address
+ * instead of reading the TTBR for `va`'s half out of the TTBAT.  Callers that
+ * hold a page-table root directly -- a paging context that owns page tables but
+ * has no TTBAT/VM-context slot -- use this; the L1 -> L2 -> L3 descent and every
+ * validation rule are byte-for-byte the ones ntasi_agx_uat_walk() applies.
+ * `root_l1_base` must be page-aligned and nonzero.
+ */
+int ntasi_agx_uat_walk_root(const struct ntasi_agx_uat_params *p,
+                            ntasi_agx_read64_fn rd, void *ctx,
+                            uint64_t root_l1_base, uint64_t va,
+                            uint64_t *pa_out, uint64_t *leaf_pte_out);
+
 #endif

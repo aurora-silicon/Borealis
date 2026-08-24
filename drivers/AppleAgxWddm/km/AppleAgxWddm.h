@@ -4852,6 +4852,10 @@ VOID AgxwFreePagingDmaTwin(
 HANDLE AgxwProcessOwnerPidLocked(
     _In_ PAGXW_ADAPTER Adapter,
     _In_ HANDLE ProcessHandle);
+BOOLEAN AgxwProcessPagingRootLocked(
+    _In_ PAGXW_ADAPTER Adapter,
+    _In_ HANDLE ProcessHandle,
+    _Out_ uint64_t *RootPhysicalAddress);
 BOOLEAN AgxwProcessRootSnapshotLocked(
     _In_ PAGXW_ADAPTER Adapter,
     _In_ HANDLE ProcessHandle,

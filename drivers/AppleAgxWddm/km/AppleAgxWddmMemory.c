@@ -9722,6 +9722,44 @@ static NTSTATUS AgxwMemoryPagingVirtualWalkLocked(
     return STATUS_SUCCESS;
 }
 
+/* The rootless counterpart of AgxwMemoryPagingVirtualWalkLocked. The paging
+ * context owns real page tables -- the driver wrote every one of their PTEs in
+ * UPDATE_PAGE_TABLE -- it simply has no TTBAT slot to look a root up in. Walk
+ * from the root those same transactions published for the process. The reader
+ * is unchanged and still admits only retained hardware table twins, so this
+ * widens the address authority without widening what memory can be read. */
+static NTSTATUS AgxwMemoryPagingVirtualWalkRootLocked(
+    PAGXW_ADAPTER Adapter, uint64_t RootPhysical, uint64_t VirtualAddress,
+    uint8_t RequiredPermissions, uint64_t *PhysicalAddress)
+{
+    AGXW_PAGING_VIRTUAL_WALK_CONTEXT context;
+    uint64_t leaf = 0u;
+    int result;
+
+    if (PhysicalAddress != NULL)
+        *PhysicalAddress = 0u;
+    if (Adapter == NULL || RootPhysical == 0u || VirtualAddress == 0u ||
+        PhysicalAddress == NULL)
+        return STATUS_INVALID_PARAMETER;
+    context.Adapter = Adapter;
+    context.VmId = 0u;
+    result = ntasi_agx_uat_walk_root(
+        &ntasi_agx_uat_params_g13g14,
+        AgxwMemoryPagingVirtualRead64, &context,
+        RootPhysical, VirtualAddress, PhysicalAddress, &leaf);
+    if (result != NTASI_AGX_UAT_OK || *PhysicalAddress == 0u ||
+        *PhysicalAddress >= AGXW_PHYSICAL_ADDRESS_LIMIT) {
+        *PhysicalAddress = 0u;
+        return STATUS_INVALID_ADDRESS;
+    }
+    if ((ntasi_agx_uat_perm_gpu(leaf) & RequiredPermissions) !=
+        RequiredPermissions) {
+        *PhysicalAddress = 0u;
+        return STATUS_ACCESS_DENIED;
+    }
+    return STATUS_SUCCESS;
+}
+
 static BOOLEAN AgxwMemoryPagingVirtualRangeIsUser(
     uint64_t VirtualAddress, uint64_t Size)
 {
@@ -9855,6 +9893,7 @@ static NTSTATUS AgxwMemoryPagingVirtualResolveSideLocked(
     uint64_t physical = 0u;
     uint64_t registered_physical = 0u;
     BOOLEAN rootless = (VmId == 0u);
+    BOOLEAN walked = FALSE;
     NTSTATUS status;
 
     /* VmId 0 is lawful here and is in fact the only shape this hardware ever
@@ -9887,6 +9926,33 @@ static NTSTATUS AgxwMemoryPagingVirtualResolveSideLocked(
             return AgxwPagingSideRefuse(
                 Adapter, Local, AGXW_PAGING_SIDE_STEP_WALK,
                 STATUS_INVALID_ADDRESS);
+        walked = TRUE;
+    } else {
+        /* 0.1.848 named the remaining failure exactly: system side, shadow
+         * absent. An eviction destination is plain VidMm system memory that no
+         * shadow record and no direct binding describes -- only the PTE the
+         * preceding UPDATE_PAGE_TABLE wrote does. That PTE is reachable: the
+         * paging context has no TTBAT slot but it does have a published root.
+         * Walk it. The binding and shadow paths below stay as corroboration,
+         * and as the fallback for a process whose root is not yet published. */
+        uint64_t root_physical = 0u;
+
+        if (AgxwProcessPagingRootLocked(
+                Adapter, ProcessHandle, &root_physical)) {
+            status = AgxwMemoryPagingVirtualWalkRootLocked(
+                Adapter, root_physical, VirtualAddress,
+                RequiredPermissions, &physical);
+            if (NT_SUCCESS(status)) {
+                if ((physical &
+                     (AGXW_DIRECT_BINDING_PAGE_SIZE - 1u)) != 0u)
+                    return AgxwPagingSideRefuse(
+                        Adapter, Local, AGXW_PAGING_SIDE_STEP_WALK,
+                        STATUS_INVALID_ADDRESS);
+                walked = TRUE;
+            } else {
+                physical = 0u;
+            }
+        }
     }
 
     if (Local) {
@@ -9900,7 +9966,7 @@ static NTSTATUS AgxwMemoryPagingVirtualResolveSideLocked(
          * binding cookie and generation, so it is the same authority the fill
          * path already trusts.  When a root existed the two must agree; when it
          * did not, this IS the resolution. */
-        if (rootless) {
+        if (!walked) {
             physical = registered_physical;
             if (physical == 0u ||
                 (physical & (AGXW_DIRECT_BINDING_PAGE_SIZE - 1u)) != 0u)
@@ -9956,13 +10022,13 @@ static NTSTATUS AgxwMemoryPagingVirtualResolveSideLocked(
         return STATUS_SUCCESS;
     }
 
-    if (rootless) {
-        /* Both aliases name the same allocation at the same offset, so the
-         * system location of this page is the allocation's own shadow record --
-         * a fact the validation below already required the walked address to
-         * agree with.  Deriving it is therefore equivalent to discovering it,
-         * minus a page-table root this context does not have.  Allocations with
-         * no live shadow fall back to their direct system backing. */
+    if (!walked) {
+        /* No page-table root was available, so fall back to deriving the system
+         * location from the allocation: both aliases name the same allocation
+         * at the same offset, and the validation below already required the
+         * walked address to agree with that record.  This cannot describe an
+         * eviction destination -- plain VidMm system memory the allocation has
+         * never owned -- which is exactly why the walk above exists. */
         SIZE_T rootless_page = (SIZE_T)(
             AllocationPageOffset / AGXW_DIRECT_BINDING_PAGE_SIZE);
         PAGXW_ALLOCATION_FALLBACK_RECORD rootless_record =

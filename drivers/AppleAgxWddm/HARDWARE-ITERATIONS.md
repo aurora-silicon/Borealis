@@ -4262,3 +4262,36 @@ inside the A407 completion and no longer passes the phase counter.
   either the local or the system side, and the driver did not record which. That
   ambiguity is the whole remaining gap, so 0.1.848 tags all fourteen refusal
   points in the side resolver with a side-and-step detail code.
+
+## 0.1.849 -- eviction transfer executes; paging failures reach zero
+
+- Date: 2026-08-24.
+- Change: walk the paging context's own page tables. `0.1.848` named the last
+  refusal exactly -- detail 143 = system side, `SHADOW_ABSENT` -- and that decoded
+  to a real architectural gap: an eviction destination is plain VidMm system
+  memory that the allocation has never owned, so no shadow record and no direct
+  binding can describe it. The only thing that does is the PTE the preceding
+  `UPDATE_PAGE_TABLE` wrote. The adapter-global paging context has no TTBAT slot,
+  but it does own page tables and the driver already records the root those same
+  transactions published, so this iteration adds `ntasi_agx_uat_walk_root()` to
+  the portable UAT core -- the identical L1 -> L2 -> L3 descent with the root
+  supplied instead of looked up -- and resolves both transfer sides through it.
+  The binding and shadow paths remain as corroboration and as the fallback for a
+  process whose root is not yet published. The authenticated PTE reader is
+  unchanged, so the address authority widened without widening readable memory.
+- Pre-deployment verification: a new portable test proves the root walker agrees
+  with the TTBAT walker page for page on the same mock tables, and stops at the
+  same invalid entry; both AppleAgxWddm (normal + ASan/UBSan) and AppleAgxGpu
+  (26/26 suites) host matrices pass, plus the strict ARM64 `/O2 /W4 /WX /kernel`
+  build. UMD binaries unchanged, so the KMD was again the only variable.
+- Hardware result: PASS for the paging contract. The GPU devnode started clean,
+  DWM and a single explorer came up, and the adapter reports
+  `PagingFailureCount=0` with `PagingFailureStatus=0` -- the first boot with no
+  paging refusal at all. `LOCAL_SEGMENT` recorded `transfer_out=134217728` and
+  `transfer_in=134217728` over 20,023 transfer maps, so evictions and page-ins
+  now execute in both directions instead of being refused.
+- Open: performance, not correctness. A 63-second idle-desktop delta measured
+  9.30 ms per submit, of which read-set sync is 2.98 ms and the per-page cache
+  flush inside it is 2.27 ms across 1,715 pages per submit. Idle produced only 11
+  submits and 1 present in that window, so the interactive cost still needs a
+  loaded measurement before the next optimization is chosen.

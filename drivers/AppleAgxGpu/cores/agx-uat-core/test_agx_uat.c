@@ -919,6 +919,103 @@ static void test_absent_leaf_reclaims_owned_path(void)
           "already-absent leaf does not strand owned tables");
 }
 
+/* The explicit-root walker must agree with the TTBAT walker page for page: it
+ * is the same descent with the root supplied instead of looked up.  A paging
+ * context that owns page tables but has no VM-context slot depends on that
+ * equivalence, so prove it rather than assume it. */
+static void test_walk_root(void)
+{
+    struct mock_mem mem = {0};
+    const uint64_t ttbat_base = 0x1000ull;
+    const uint32_t vm_ctx = 3;
+    const uint64_t l1_base = 0x10000ull;
+    const uint64_t l2_base = 0x20000ull;
+    const uint64_t l3_base = 0x30000ull;
+    const uint64_t leaf_pa = 0x20008000ull;
+    uint64_t va = 0;
+    uint64_t ttbr_addr;
+    struct ntasi_agx_uat_prot prot = {.os = 1, .ap = 1, .uxn = 1, .pxn = 0,
+                                      .attridx = 0};
+    uint64_t pte_l1 = 0, pte_l2 = 0, pte_l3 = 0;
+    uint64_t pa_ttbat = 0, leaf_ttbat = 0;
+    uint64_t pa_root = 0, leaf_root = 0;
+
+    va = ((uint64_t)3u << NTASI_AGX_UAT_L1_BIT) |
+         ((uint64_t)5u << NTASI_AGX_UAT_L2_BIT) |
+         ((uint64_t)7u << NTASI_AGX_UAT_L3_BIT) | 0x100ull;
+    ttbr_addr = ttbat_base + ntasi_agx_uat_ttbat_off(vm_ctx, 0);
+    mock_mem_set(&mem, ttbr_addr, ntasi_agx_uat_ttbr_encode(l1_base, 3));
+    check(ntasi_agx_uat_pte_encode(&ntasi_agx_uat_params_g13g14, l2_base,
+                                   &prot, &pte_l1) == NTASI_AGX_UAT_OK,
+          "walk-root encode l1 pte");
+    check(ntasi_agx_uat_pte_encode(&ntasi_agx_uat_params_g13g14, l3_base,
+                                   &prot, &pte_l2) == NTASI_AGX_UAT_OK,
+          "walk-root encode l2 pte");
+    check(ntasi_agx_uat_pte_encode(&ntasi_agx_uat_params_g13g14, leaf_pa,
+                                   &prot, &pte_l3) == NTASI_AGX_UAT_OK,
+          "walk-root encode l3 pte");
+    mock_mem_set(&mem, l1_base + 3u * 8u, pte_l1);
+    mock_mem_set(&mem, l2_base + 5u * 8u, pte_l2);
+    mock_mem_set(&mem, l3_base + 7u * 8u, pte_l3);
+
+    check(ntasi_agx_uat_walk(&ntasi_agx_uat_params_g13g14, mock_read64, &mem,
+                             ttbat_base, vm_ctx, va, &pa_ttbat,
+                             &leaf_ttbat) == NTASI_AGX_UAT_OK,
+          "walk-root ttbat reference succeeds");
+    check(ntasi_agx_uat_walk_root(&ntasi_agx_uat_params_g13g14, mock_read64,
+                                  &mem, l1_base, va, &pa_root,
+                                  &leaf_root) == NTASI_AGX_UAT_OK,
+          "walk-root succeeds");
+    check(pa_root == pa_ttbat, "walk-root matches ttbat physical address");
+    check(leaf_root == leaf_ttbat, "walk-root matches ttbat leaf pte");
+    check(pa_root == 0x20008100ull, "walk-root resolves leaf pa | page_off");
+
+    /* The root walker stops at the same invalid entry the TTBAT walker does. */
+    mock_mem_set(&mem, l2_base + 5u * 8u, 0);
+    check(ntasi_agx_uat_walk_root(&ntasi_agx_uat_params_g13g14, mock_read64,
+                                  &mem, l1_base, va, &pa_root, &leaf_root) ==
+              NTASI_AGX_UAT_ERR_UNMAPPED,
+          "walk-root reports unmapped L2");
+    mock_mem_set(&mem, l2_base + 5u * 8u, pte_l2);
+
+    /* A root that was never published must never be walked. */
+    check(ntasi_agx_uat_walk_root(&ntasi_agx_uat_params_g13g14, mock_read64,
+                                  &mem, 0, va, &pa_root, &leaf_root) ==
+              NTASI_AGX_UAT_ERR_ARGUMENT,
+          "walk-root rejects a zero root");
+    check(ntasi_agx_uat_walk_root(&ntasi_agx_uat_params_g13g14, mock_read64,
+                                  &mem, l1_base + 8u, va, &pa_root,
+                                  &leaf_root) == NTASI_AGX_UAT_ERR_ARGUMENT,
+          "walk-root rejects an unaligned root");
+    check(ntasi_agx_uat_walk_root(NULL, mock_read64, &mem, l1_base, va,
+                                  &pa_root, &leaf_root) ==
+              NTASI_AGX_UAT_ERR_ARGUMENT,
+          "walk-root rejects null params");
+    check(ntasi_agx_uat_walk_root(&ntasi_agx_uat_params_g13g14, NULL, &mem,
+                                  l1_base, va, &pa_root, &leaf_root) ==
+              NTASI_AGX_UAT_ERR_ARGUMENT,
+          "walk-root rejects null rd");
+    check(ntasi_agx_uat_walk_root(&ntasi_agx_uat_params_g13g14, mock_read64,
+                                  &mem, l1_base, va, NULL, &leaf_root) ==
+              NTASI_AGX_UAT_ERR_ARGUMENT,
+          "walk-root rejects null pa_out");
+    check(ntasi_agx_uat_walk_root(&ntasi_agx_uat_params_g13g14, mock_read64,
+                                  &mem, l1_base, va, &pa_root, NULL) ==
+              NTASI_AGX_UAT_ERR_ARGUMENT,
+          "walk-root rejects null leaf_out");
+
+    /* An unserviceable reader surfaces ERR_READ, not a fabricated address. */
+    {
+        struct mock_mem empty = {0};
+
+        check(ntasi_agx_uat_walk_root(&ntasi_agx_uat_params_g13g14,
+                                      mock_read64, &empty, l1_base, va,
+                                      &pa_root, &leaf_root) ==
+                  NTASI_AGX_UAT_ERR_READ,
+              "walk-root reports read failure");
+    }
+}
+
 int main(void)
 {
     test_user_protection();
@@ -930,6 +1027,7 @@ int main(void)
     test_rejects();
     test_walk();
     test_walk_cache();
+    test_walk_root();
     test_mutable_page_tables();
     test_absent_leaf_reclaims_owned_path();
     test_path_journal();

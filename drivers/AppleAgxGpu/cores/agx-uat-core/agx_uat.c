@@ -521,28 +521,19 @@ int ntasi_agx_uat_unmap_page(const struct ntasi_agx_uat_params *p,
 /* Resolve the L3 table base for `va`: TTBAT -> L1 -> L2. This is the part that
  * is identical for every page inside one L3 window, and therefore the part the
  * walk cache exists to skip. */
-static int ntasi_agx_uat_walk_l3_base(const struct ntasi_agx_uat_params *p,
-                                      ntasi_agx_read64_fn rd, void *ctx,
-                                      uint64_t ttbat_base, uint32_t vm_ctx,
-                                      uint64_t va, uint64_t *l3_base_out)
+/* The L1 -> L2 descent, shared by the TTBAT walker and the explicit-root
+ * walker.  Identical reads and identical validation either way; only the
+ * provenance of `l1_base` differs. */
+static int ntasi_agx_uat_walk_l3_base_from_l1(
+    const struct ntasi_agx_uat_params *p, ntasi_agx_read64_fn rd, void *ctx,
+    uint64_t l1_base, uint64_t va, uint64_t *l3_base_out)
 {
-    unsigned sel = ntasi_agx_uat_ttbr_sel(p, va);
-    uint64_t ttbr_addr;
-    uint64_t ttbr_word = 0;
-    uint64_t l1_base = 0;
-    uint16_t asid_unused = 0;
     unsigned idx1;
     unsigned idx2;
     uint64_t pte1 = 0;
     uint64_t pte2 = 0;
 
-    if (sel > 1)
-        return NTASI_AGX_UAT_ERR_ARGUMENT;
-    ttbr_addr = ttbat_base + ntasi_agx_uat_ttbat_off(vm_ctx, sel);
-    if (rd(ctx, ttbr_addr, &ttbr_word) != 0)
-        return NTASI_AGX_UAT_ERR_READ;
-    if (ntasi_agx_uat_ttbr_decode(ttbr_word, &l1_base, &asid_unused) !=
-        NTASI_AGX_UAT_OK)
+    if (l1_base == 0)
         return NTASI_AGX_UAT_ERR_UNMAPPED;
     idx1 = ntasi_agx_uat_index(p, va, 1);
     if (idx1 == ~0u)
@@ -561,6 +552,29 @@ static int ntasi_agx_uat_walk_l3_base(const struct ntasi_agx_uat_params *p,
         return NTASI_AGX_UAT_ERR_UNMAPPED;
     *l3_base_out = pte2 & NTASI_AGX_UAT_OFFSET_MASK;
     return NTASI_AGX_UAT_OK;
+}
+
+static int ntasi_agx_uat_walk_l3_base(const struct ntasi_agx_uat_params *p,
+                                      ntasi_agx_read64_fn rd, void *ctx,
+                                      uint64_t ttbat_base, uint32_t vm_ctx,
+                                      uint64_t va, uint64_t *l3_base_out)
+{
+    unsigned sel = ntasi_agx_uat_ttbr_sel(p, va);
+    uint64_t ttbr_addr;
+    uint64_t ttbr_word = 0;
+    uint64_t l1_base = 0;
+    uint16_t asid_unused = 0;
+
+    if (sel > 1)
+        return NTASI_AGX_UAT_ERR_ARGUMENT;
+    ttbr_addr = ttbat_base + ntasi_agx_uat_ttbat_off(vm_ctx, sel);
+    if (rd(ctx, ttbr_addr, &ttbr_word) != 0)
+        return NTASI_AGX_UAT_ERR_READ;
+    if (ntasi_agx_uat_ttbr_decode(ttbr_word, &l1_base, &asid_unused) !=
+        NTASI_AGX_UAT_OK)
+        return NTASI_AGX_UAT_ERR_UNMAPPED;
+    return ntasi_agx_uat_walk_l3_base_from_l1(p, rd, ctx, l1_base, va,
+                                              l3_base_out);
 }
 
 /* Shared tail of both walkers: read the L3 leaf and decode it. */
@@ -630,6 +644,27 @@ int ntasi_agx_uat_walk_cached(const struct ntasi_agx_uat_params *p,
     entry->valid = 1;
     return ntasi_agx_uat_walk_leaf(p, rd, ctx, entry->l3_base, va,
                                    pa_out, leaf_pte_out);
+}
+
+int ntasi_agx_uat_walk_root(const struct ntasi_agx_uat_params *p,
+                            ntasi_agx_read64_fn rd, void *ctx,
+                            uint64_t root_l1_base, uint64_t va,
+                            uint64_t *pa_out, uint64_t *leaf_pte_out)
+{
+    uint64_t l3_base = 0;
+    int rc;
+
+    if (p == NULL || rd == NULL || pa_out == NULL || leaf_pte_out == NULL)
+        return NTASI_AGX_UAT_ERR_ARGUMENT;
+    if (root_l1_base == 0 ||
+        (root_l1_base & (NTASI_AGX_UAT_PAGE_SIZE - 1u)) != 0)
+        return NTASI_AGX_UAT_ERR_ARGUMENT;
+    rc = ntasi_agx_uat_walk_l3_base_from_l1(p, rd, ctx, root_l1_base, va,
+                                            &l3_base);
+    if (rc != NTASI_AGX_UAT_OK)
+        return rc;
+    return ntasi_agx_uat_walk_leaf(p, rd, ctx, l3_base, va, pa_out,
+                                   leaf_pte_out);
 }
 
 int ntasi_agx_uat_walk(const struct ntasi_agx_uat_params *p, ntasi_agx_read64_fn rd, void *ctx,

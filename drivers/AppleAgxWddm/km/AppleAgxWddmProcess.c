@@ -300,6 +300,46 @@ BOOLEAN AgxwProcessRootSnapshotLocked(
     return TRUE;
 }
 
+/* DeviceLock must be held. Return the published page-table root of a live
+ * process by handle alone.
+ *
+ * AgxwProcessRootSnapshotLocked additionally proves an expected PASID, which
+ * every SetRootPageTable caller knows. The virtual paging path does not: it is
+ * handed only hSystemContext, and 0.1.846 measured that the context is always
+ * the rootless adapter-global one, which owns page tables but has no
+ * VM-context/TTBAT slot. The root recorded by the very UPDATE_PAGE_TABLE
+ * transactions that built those tables is the exact address authority for it,
+ * so expose that root without inventing a PASID to match against. Structural
+ * validation is unchanged.
+ *
+ * The returned root is not range-checked here because the only consumer walks
+ * it through the authenticated paging reader, which admits a physical address
+ * solely when it is a retained hardware page-table twin -- a strictly stronger
+ * test than any address bound. */
+_Use_decl_annotations_
+BOOLEAN AgxwProcessPagingRootLocked(
+    PAGXW_ADAPTER Adapter, HANDLE ProcessHandle,
+    uint64_t *RootPhysicalAddress)
+{
+    PAGXW_PROCESS process;
+    UINT expected_entries = agxw_page_table_entry_count(2u);
+
+    if (RootPhysicalAddress != NULL)
+        *RootPhysicalAddress = 0u;
+    if (Adapter == NULL || ProcessHandle == NULL ||
+        RootPhysicalAddress == NULL || expected_entries == 0u)
+        return FALSE;
+    process = AgxwProcessFindLocked(Adapter, ProcessHandle);
+    if (process == NULL || process->Magic != AGXW_PROCESS_MAGIC ||
+        process->Adapter != Adapter ||
+        process->RootPhysicalAddress == 0u ||
+        (process->RootPhysicalAddress & (AGXW_PAGE_SIZE - 1u)) != 0u ||
+        process->RootEntries != expected_entries)
+        return FALSE;
+    *RootPhysicalAddress = process->RootPhysicalAddress;
+    return TRUE;
+}
+
 _Use_decl_annotations_
 NTSTATUS AgxwCreateProcess(CONST HANDLE hAdapter,
                            DXGKARG_CREATEPROCESS *pArgs)
