@@ -306,9 +306,13 @@ completion drain passes, 4,618 of them empty, for only 1,571 real submissions.
 - [ ] Replace the 4-KiB VidMm to 16-KiB AGX shadow architecture with the local
   AGBP memory segment. 0.1.839 reached the new four-PTE handleless leaf but
   rejected source PFNs unless they already coalesced, which WDDM does not
-  promise. The isolated 0.1.840 candidate removes only that false predicate
-  and keeps the process-owned twin plus exact fallback. Check this item only
-  after the native-leaf and copy-elimination counters pass the hardware gate.
+  promise. 0.1.840 removed that false predicate and crossed the former boot
+  bugcheck, but VidMm then rejected every native-local-eligible allocation
+  after `DxgkDdiCreateAllocation` returned success: 422 `CreateAllocation2`
+  calls returned `E_INVALIDARG`, DWM crash-looped before the first GPU submit,
+  and local native leaves stayed zero. Correct the returned segment/allocation
+  descriptor contract next. Check this item only after local residency and the
+  native-leaf/copy-elimination counters pass the hardware gate.
 - [ ] Batch completion ring prepare/apply under one `DeviceLock`, notify
   dxgkrnl outside the lock, then reacquire once to commit the notified prefix.
   Never mark a terminal notified before `DxgkCbNotifyInterrupt` succeeds.

@@ -3994,3 +3994,41 @@ inside the A407 completion and no longer passes the phase counter.
   `ACPI\\NTAS0024\\0` absent and exposed the completed dump plus the durable
   driver record. This separates the deterministic GPU package failure from the
   independent interrupt workstream.
+
+## 0.1.840 -- fragmented source PTEs accepted, allocation contract rejected
+
+- Date: 2026-08-24.
+- Change: remove only 0.1.839's invalid requirement that the four source PTEs
+  supplied for one native page already form an aligned, contiguous 16-KiB
+  physical run. Preserve the process-owned paging twin, exact request shape,
+  per-PTE validation, protection checks, twin bounds, and substituted UAT
+  coalescing.
+- Pre-deployment verification: normal and ASan/UBSan host matrices passed, the
+  portable paging suite passed 274 checks, and the strict ARM64 `/O2 /W4 /WX`,
+  packed-store, stack, link, package-sealing, and artifact gates passed. The
+  signed KMD SHA-256 was
+  `AEEA374F9CD83BEC755735E5DD5032559F01EDA800EABD46366875022DA2E91E`;
+  the INF SHA-256 was
+  `78DECD678199C3518A61D7C5A6D3B5B6219BFB382A5799DAA5F8C1260E44E6F3`.
+- Hardware result: negative. The cold GPU-enabled boot crossed 0.1.839's
+  pre-LogonUI `0x10E/0xB` failure and loaded `ACPI\\NTAS0024\\0` as
+  `Apple M2 Pro GPU`, `0.1.840.0`, `CM_PROB_NONE`, but never rendered a GPU
+  frame. DWM repeatedly failed in `dwmcore.dll` with `0x889800B0`, and the
+  interactive D3D11 probe failed `D3D11CreateDeviceAndSwapChain` with
+  `0x887A002D` before its first submission. The panel remained black.
+- Boundary proof: the exact v138 record remained unpoisoned with zero TDR,
+  firmware-down, completion-poison, `SubmitCommand`, and `FLIP_PRESENT`
+  activity. It recorded 536 native-local-eligible allocations totaling
+  35,127,296 bytes, but zero local native leaves. Every KMD
+  `DxgkDdiCreateAllocation` completed successfully (`CREATE_ALLOCATION_FAILURE
+  count=0`), while Honeykrisp's `D3DKMTCreateAllocation2` failure funnel logged
+  422 identical `E_INVALIDARG` results from Vulkan ICD RVA `0x000f7510`.
+  Disassembly maps that return site exactly to the failed `CreateAllocation2`
+  call in `d3dkmt_create_allocation`.
+- Root boundary: VidMm rejects the newly returned local-segment allocation
+  description after the KMD DDI succeeds. This is not a paging, firmware,
+  preemption, submit, scanout, or IPI failure. Shadow ingress nevertheless
+  reached 732,217,344 bytes while DWM retried device creation, so the native
+  segment has not removed any copy traffic yet. The next iteration must fix
+  the segment/allocation descriptor contract and prove actual local residency;
+  boot success alone is not acceptance.
