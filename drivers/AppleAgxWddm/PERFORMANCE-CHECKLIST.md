@@ -315,8 +315,12 @@ completion drain passes, 4,618 of them empty, for only 1,571 real submissions.
   rendered no frame. Target `dxgmms2` instead rejects the allocation's mixed
   budgeted/non-budgeted supported set. Classify the aperture as
   `NonLocalBudgetGroup`, retain `LocalBudgetGroup` on segment 2, and remove the
-  deprecated bit. Check this item only after local residency and the
-  native-leaf/copy-elimination counters pass the hardware gate.
+  deprecated bit. 0.1.842 crossed that allocation boundary and reached the
+  first native-local residency fill. It then bugchecked because operation 9,
+  `DXGK_OPERATION_VIRTUAL_FILL`, was unimplemented and returned internal
+  `STATUS_NOT_SUPPORTED`. Implement the exact process-qualified local fill,
+  then check this item only after local residency and the native-leaf and
+  copy-elimination counters pass the hardware gate.
 - [ ] Batch completion ring prepare/apply under one `DeviceLock`, notify
   dxgkrnl outside the lock, then reacquire once to commit the notified prefix.
   Never mark a terminal notified before `DxgkCbNotifyInterrupt` succeeds.

@@ -4063,3 +4063,43 @@ inside the A407 completion and no longer passes the phase counter.
   segment set`. The next iteration removes the deprecated bit and classifies
   the system-memory aperture as `NonLocalBudgetGroup`, leaving the reserved
   segment in `LocalBudgetGroup`.
+
+## 0.1.842 -- budget groups accepted, virtual fill unimplemented
+
+- Date: 2026-08-24.
+- Change: remove the deprecated `ApplicationTarget` flag and classify aperture
+  segment 1 as `NonLocalBudgetGroup`. Segment 2 remains the only
+  `LocalBudgetGroup`. This gives every segment in an allocation's supported
+  write set exactly one VidMm budget class.
+- Pre-deployment verification: the strict ARM64 `/O2 /W4 /WX` build,
+  packed-store, stack, link, catalog, package-sealing, and artifact checks
+  passed. The package kept all five user-mode files byte-identical to 0.1.840.
+  The signed KMD SHA-256 was
+  `71AAB47328B9314E927445887B739F0AE968CE58572036CA4BEB0708D171C081`;
+  the INF SHA-256 was
+  `F8B140656754A1FF3BF479BF9AB9730AE05B2058B2D67F013FAB61E307AD8D20`.
+- Hardware result: rejected after crossing the 0.1.840 allocation boundary.
+  The cold GPU boot rendered no frame and stopped before SSH or LogonUI with
+  `VIDEO_MEMORY_MANAGEMENT_INTERNAL` `0x10E`, subtype `0xB`. This was a
+  completed Windows bugcheck, not an IPI stall.
+- Exact crash proof: the matching live kernel's `KiBugCheckData` contains
+  arguments `0xB`, `0xfffffe017b6aa1a0`,
+  `0xffffffffc01e0102`, and `0xffff8c877cf31000`. Arg3 is
+  `STATUS_GRAPHICS_ALLOCATION_BUSY`. The live AGXW adapter was found through
+  `PoolBigPageTable` by its `AGXW` tag, exact `0x5B000` rounded allocation
+  size, and identity magic at the pinned `0x53C0` offset.
+- Driver record: `PagingFailureCount=1`, internal status
+  `STATUS_NOT_SUPPORTED`, operation 9 (`DXGK_OPERATION_VIRTUAL_FILL`), and no
+  poisoned state. The preceding accepted local leaf describes one valid
+  Segment-2 allocation page at GPU VA `0x08000000`; its allocation size and
+  fill size are both 64 KiB, and the requested byte pattern is zero.
+- Root cause: the corrected budget topology let VidMm create and place the
+  allocation in native local memory. VidMm then followed the documented GPUVA
+  residency sequence with `UPDATE_PAGE_TABLE`, `FLUSH_TLB`, and
+  `VIRTUAL_FILL`. `AgxwBuildPagingBuffer` implemented the first two but had no
+  operation-9 case, so its default branch returned `STATUS_NOT_SUPPORTED`.
+  The public boundary converted that to `STATUS_GRAPHICS_ALLOCATION_BUSY`.
+  Target dxgmms2 treats that error as invalid for this must-succeed fill and
+  issued `0x10E/0xB`. The next iteration must execute the fill against the
+  exact process, allocation, GPU-VA, physical-binding, and cache-class proof;
+  changing the return code would only rename the same missing operation.
