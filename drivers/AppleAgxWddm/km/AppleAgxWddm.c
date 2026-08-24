@@ -1184,6 +1184,7 @@ static NTSTATUS AgxwRollbackFailedRetainedStart(
     BOOLEAN DisplayStartAttempted)
 {
     NTSTATUS displayStatus = STATUS_SUCCESS;
+    BOOLEAN mailboxClosed;
     BOOLEAN stopped;
     int lifecycleResult;
 
@@ -1193,7 +1194,7 @@ static NTSTATUS AgxwRollbackFailedRetainedStart(
     Adapter->Stopping = TRUE;
     (VOID)InterlockedExchange(&Adapter->PagingPoisoned, 1);
     (VOID)InterlockedExchange(&Adapter->CompletionPoisoned, 1);
-    AgxwMailboxClose(Adapter);
+    mailboxClosed = AgxwMailboxAbortDrainAndClose(Adapter);
     KeMemoryBarrier();
 
     if (DisplayStartAttempted) {
@@ -1205,7 +1206,16 @@ static NTSTATUS AgxwRollbackFailedRetainedStart(
                 &Adapter->Display, APPLE_DISPLAY_VIDPN_TARGET_ID,
                 &displayInfo);
     }
-    if (Adapter->HardwareState.acquired_mask == 0u) {
+    if (!mailboxClosed) {
+        /* The receive callback still owns the RTKit transport.  Publishing
+         * CLOSED prevents another callback, but it does not make the active
+         * one disappear.  Keep the complete hardware graph mapped and awake;
+         * a later fail-closed removal may retry the acknowledged close. */
+        stopped = FALSE;
+        Adapter->FirmwareState.recovery_required = 1u;
+        (VOID)InterlockedExchange(&Adapter->MailboxPoisoned, 1);
+        PrimaryStatus = STATUS_IO_TIMEOUT;
+    } else if (Adapter->HardwareState.acquired_mask == 0u) {
         stopped = TRUE;
     } else if (Adapter->FirmwareBooted && Adapter->AscCpuStarted &&
                Adapter->RtkitTransportState.rtkit.booted) {
@@ -1219,7 +1229,6 @@ static NTSTATUS AgxwRollbackFailedRetainedStart(
          * sleep contract.  Fail closed at a raw no-DMA boundary, retain every
          * allocation for RemoveDevice, and poison future warm-wake attempts. */
         stopped = NT_SUCCESS(AgxwStopRestartedAscCpu(Adapter));
-        AgxwNoteFirmwareDown(Adapter);
         Adapter->FirmwareState.recovery_required = 1u;
         if (stopped)
             (VOID)InterlockedExchange(&Adapter->TdrDmaQuiesced, 1);
@@ -1228,11 +1237,12 @@ static NTSTATUS AgxwRollbackFailedRetainedStart(
         AgxwDisplayHasRetainedOwnership(Adapter);
     Adapter->HardwarePrepared =
         Adapter->HardwareState.acquired_mask != 0u;
-    AgxwNoteFirmwareDown(Adapter);
+    if (stopped || !Adapter->AscCpuStarted)
+        AgxwNoteFirmwareDown(Adapter);
     Adapter->PnpRetainedStop = stopped && Adapter->HardwarePrepared;
     if (!NT_SUCCESS(displayStatus))
         PrimaryStatus = displayStatus;
-    if (!stopped)
+    if (!stopped && mailboxClosed)
         PrimaryStatus = STATUS_DEVICE_HARDWARE_ERROR;
 
     KeEnterCriticalRegion();
