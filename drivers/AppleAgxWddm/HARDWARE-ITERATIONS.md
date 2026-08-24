@@ -4351,3 +4351,33 @@ inside the A407 completion and no longer passes the phase counter.
   strict ARM64 `/O2 /W4 /WX /kernel` build. UMD binaries unchanged.
 - Hardware: deployed and booted clean; the GPU devnode started, DWM and a single
   explorer came up. Soak result for the eviction path recorded separately.
+
+## 0.1.851 soak + the benchmark was measuring nothing
+
+- Date: 2026-08-24.
+- Soak: `0.1.851` held `PagingFailureCount=0` across the whole session, with
+  ~129 MiB evicted and ~129 MiB paged back in over 20,604 transfer maps. The
+  eviction path that refused in `0.1.848`, `0.1.849` and `0.1.850` now executes.
+- Tooling defect found and fixed: the triangle benchmark on the guest predated
+  the retry that drops `D3D11_CREATE_DEVICE_DEBUG`, so every run failed
+  `D3D11CreateDeviceAndSwapChain` with `DXGI_ERROR_SDK_COMPONENT_MISSING`
+  (0x887A002D), created no device, spun its frame loop against nothing and
+  reported "APP 481.15 fps". Every loaded number taken through it was fiction.
+  `tools/gputriage/build-triangle-macos.sh` now builds it from source with
+  `-DNDEBUG` so the flag is never requested and the copy cannot go stale again.
+- First honest loaded baseline (`0.1.851`, 600 frames, 24.8 s):
+  app **24.21 fps**, panel **20.05 presents/s** against a 60 Hz target, 1,126
+  submits (45.4/s). Submit cost is **1.949 ms**, which is only **8.9% of one CPU
+  core** -- the submit path is no longer what caps this workload. Per submit:
+  459 pages walked, 410 flushed, 0.65 MB of shadow copy-in, zero load rejects.
+- Where the ceiling actually is: presents, completions and every DCP transaction
+  all sit at exactly 20.05/s, and `DISPLAY_WORKER_BREAK.pending_present` fires
+  once per present. The display path is deliberately depth-1 -- the worker will
+  not start another physical flip until the exact completed PresentId has been
+  reported to dxgkrnl, because there is only one retained MPO3 completion slot.
+  Depth-1 alone does not explain 20 Hz though: one flip is taking ~50 ms where a
+  60 Hz vblank is 16.7 ms. `DISPLAY_WORKER_BREAK.no_slot` also fires once per
+  present but is benign -- it is the worker's normal "queue drained" exit.
+- Next: the driver has no present round-trip instrumentation, so the ~50 ms is
+  currently unattributed. Stamp QPC at flip push and at completion before
+  changing anything about flip depth.
