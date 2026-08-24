@@ -22,6 +22,9 @@
 #define APPLE_MTP_FIRMWARE_MAX_CONTAINER_SIZE \
     (APPLE_MTP_FIRMWARE_MAX_HEADER_SIZE + APPLE_MTP_FIRMWARE_MAX_DATA_SIZE)
 
+#define APPLE_MTP_GPIO_CONNECTION_AFE_RESET 0U
+#define APPLE_MTP_GPIO_CONNECTION_STM_RESET 1U
+
 typedef enum _APPLE_MTP_BOOTSTRAP_STATUS {
     AppleMtpBootstrapSuccess = 0,
     AppleMtpBootstrapInvalidArgument,
@@ -109,6 +112,17 @@ APPLE_MTP_BOOTSTRAP_STATUS
 AppleMtpRecordGpioRequirement(
     APPLE_MTP_GPIO_REQUIREMENT *Requirement,
     const APPLE_MTP_INIT_BLOCK_VIEW *Block
+    );
+
+/*
+ * Resolve the firmware-requested GPIO name to the ordered ACPI connection.
+ * The INIT Unknown/Id fields are protocol tokens echoed in the ACK, not stable
+ * board identifiers; current Asahi likewise resolves only the exact name.
+ */
+APPLE_MTP_BOOTSTRAP_STATUS
+AppleMtpGpioConnectionIndex(
+    const APPLE_MTP_GPIO_REQUIREMENT *Requirement,
+    uint32_t *ConnectionIndex
     );
 
 APPLE_MTP_BOOTSTRAP_STATUS

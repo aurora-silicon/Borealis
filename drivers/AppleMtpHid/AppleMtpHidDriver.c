@@ -1364,77 +1364,30 @@ AppleMtpEvtOperationTimeout(
         WdfWorkItemEnqueue(context->EndpointWorkItem);
 }
 
-typedef struct _APPLE_MTP_GPIO_BINDING {
-    const UCHAR *Name;
-    size_t NameLength;
-    USHORT InitUnknown;
-    USHORT InitId;
-    ULONG ConnectionIndex;
-} APPLE_MTP_GPIO_BINDING;
-
-static const UCHAR gAppleMtpAfeReset[] = "afe-reset";
-static const UCHAR gAppleMtpStmReset[] = "stm-reset";
-/*
- * Exact J414s binding joins: the INIT unknown/ID tokens are from the live
- * 13.5 MTP stream, while the names and physical connection ordinals are
- * pinned against t602x-j414-j416.dtsi. All fields must match before the
- * corresponding ACPI GPIO connection can be opened.
- */
-static const APPLE_MTP_GPIO_BINDING gAppleMtpJ414sGpioBindings[] = {
-    { gAppleMtpAfeReset, sizeof(gAppleMtpAfeReset) - 1U,
-      1U, 0xa7U, 0U },
-    { gAppleMtpStmReset, sizeof(gAppleMtpStmReset) - 1U,
-      1U, 0xa8U, 1U }
-};
-
-static const APPLE_MTP_GPIO_BINDING *
-AppleMtpFindGpioBinding(
-    const APPLE_MTP_GPIO_REQUIREMENT *Requirement
-    )
-{
-    ULONG index;
-
-    if (Requirement == NULL || !Requirement->Present)
-        return NULL;
-    for (index = 0; index < RTL_NUMBER_OF(gAppleMtpJ414sGpioBindings);
-         index++) {
-        const APPLE_MTP_GPIO_BINDING *binding =
-            &gAppleMtpJ414sGpioBindings[index];
-
-        if (Requirement->Unknown == binding->InitUnknown &&
-            Requirement->Id == binding->InitId &&
-            Requirement->NameLength == binding->NameLength &&
-            RtlCompareMemory(
-                Requirement->Name, binding->Name,
-                binding->NameLength) == binding->NameLength)
-            return binding;
-    }
-    return NULL;
-}
-
 static NTSTATUS
 AppleMtpOpenGpioTarget(
     PAPPLE_MTP_DEVICE_CONTEXT Context,
     PAPPLE_MTP_GPIO_INTERFACE GpioInterface
     )
 {
-    const APPLE_MTP_GPIO_BINDING *binding;
     PAPPLE_MTP_GPIO_CONNECTION connection;
     WDF_OBJECT_ATTRIBUTES attributes;
     WDF_IO_TARGET_OPEN_PARAMS openParams;
     UNICODE_STRING path;
     WCHAR pathBuffer[RESOURCE_HUB_PATH_CHARS];
+    uint32_t connectionIndex;
     NTSTATUS status;
 
     if (!GpioInterface->Requirement.Present)
         return STATUS_SUCCESS;
     if (GpioInterface->Target != NULL)
         return STATUS_SUCCESS;
-    binding = AppleMtpFindGpioBinding(&GpioInterface->Requirement);
-    if (binding == NULL || binding->ConnectionIndex >=
-            APPLE_MTP_HID_GPIO_CONNECTION_COUNT)
+    if (AppleMtpGpioConnectionIndex(
+            &GpioInterface->Requirement, &connectionIndex) !=
+            AppleMtpBootstrapSuccess ||
+        connectionIndex >= APPLE_MTP_HID_GPIO_CONNECTION_COUNT)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
-    connection = &Context->GpioConnections[binding->ConnectionIndex];
+    connection = &Context->GpioConnections[connectionIndex];
     if (!connection->Present)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
 

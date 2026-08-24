@@ -486,6 +486,7 @@ TestBootstrapStateAndGpio(void)
     APPLE_MTP_GPIO_REQUIREMENT controlGpio;
     APPLE_MTP_INIT_BLOCK_VIEW block;
     APPLE_MTP_GPIO_EVENT_VIEW event;
+    uint32_t connectionIndex;
 
     memset(&block, 0, sizeof(block));
     block.Type = APPLE_MTP_INIT_GPIO_REQUEST;
@@ -505,8 +506,18 @@ TestBootstrapStateAndGpio(void)
     block.StringLength = 9U;
     assert(AppleMtpRecordGpioRequirement(&controlGpio, &block) ==
            AppleMtpBootstrapSuccess);
+    assert(AppleMtpGpioConnectionIndex(
+               &controlGpio, &connectionIndex) == AppleMtpBootstrapSuccess &&
+           connectionIndex == APPLE_MTP_GPIO_CONNECTION_STM_RESET);
+    /* INIT token values vary by firmware generation; the exact name is the
+     * stable binding key and the tokens remain available for the ACK. */
+    controlGpio.Unknown = 0x55U;
+    controlGpio.Id = 0x44U;
+    assert(AppleMtpGpioConnectionIndex(
+               &controlGpio, &connectionIndex) == AppleMtpBootstrapSuccess &&
+           connectionIndex == APPLE_MTP_GPIO_CONNECTION_STM_RESET);
     event.Interface = 4U;
-    event.Gpio = 0xa8U;
+    event.Gpio = 0x44U;
     assert(AppleMtpGpioRequirementMatches(
                &controlGpio, 4U, &event) == AppleMtpBootstrapSuccess);
     event.Interface = 3U;

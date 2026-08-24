@@ -23,10 +23,12 @@ for that boot, and uses it only by the multitouch endpoint.
 
 ## Platform contract
 
-ACPI supplies DockChannel IRQ/config/data resources, interrupt 677, optional
-firmware staging memory, and named GPIO connections for AFE/STM reset. The
-driver uses translated resources and validates target-provided GPIO identities;
-it does not contain target MMIO addresses or derive physical pins from names.
+ACPI supplies DockChannel IRQ/config/data resources, the platform interrupt,
+optional firmware staging memory, and ordered GPIO connections for AFE/STM
+reset. The driver uses translated resources and resolves the exact firmware
+names `afe-reset` and `stm-reset` the same way Asahi does; opaque INIT token
+values are echoed to firmware but are not treated as stable board IDs. It does
+not contain target MMIO addresses or derive physical pins from names.
 
 Before Windows starts the device, firmware or m1n1 must leave MTP/DART and the
 ASC running, release DockChannel ownership, preserve pending INIT messages, and

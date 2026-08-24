@@ -63,6 +63,31 @@ AppleMtpRecordGpioRequirement(
 }
 
 APPLE_MTP_BOOTSTRAP_STATUS
+AppleMtpGpioConnectionIndex(
+    const APPLE_MTP_GPIO_REQUIREMENT *Requirement,
+    uint32_t *ConnectionIndex
+    )
+{
+    static const uint8_t afeReset[] = "afe-reset";
+    static const uint8_t stmReset[] = "stm-reset";
+
+    if (Requirement == NULL || ConnectionIndex == NULL ||
+        !Requirement->Present)
+        return AppleMtpBootstrapInvalidArgument;
+    if (Requirement->NameLength == sizeof(afeReset) - 1U &&
+        memcmp(Requirement->Name, afeReset, sizeof(afeReset) - 1U) == 0) {
+        *ConnectionIndex = APPLE_MTP_GPIO_CONNECTION_AFE_RESET;
+        return AppleMtpBootstrapSuccess;
+    }
+    if (Requirement->NameLength == sizeof(stmReset) - 1U &&
+        memcmp(Requirement->Name, stmReset, sizeof(stmReset) - 1U) == 0) {
+        *ConnectionIndex = APPLE_MTP_GPIO_CONNECTION_STM_RESET;
+        return AppleMtpBootstrapSuccess;
+    }
+    return AppleMtpBootstrapInvalidGpio;
+}
+
+APPLE_MTP_BOOTSTRAP_STATUS
 AppleMtpBootstrapRecordGpio(
     APPLE_MTP_BOOTSTRAP_CONTEXT *Context,
     const APPLE_MTP_INIT_BLOCK_VIEW *Block
