@@ -9807,6 +9807,37 @@ static NTSTATUS AgxwMapPagingDirectPhysicalSpanLocked(
     return STATUS_SUCCESS;
 }
 
+/* Virtual-paging side-resolution refusal codes. 0.1.847 proved the transfer is
+ * now entered and refused internally (operation 8, STATUS_NOT_FOUND, detail 0),
+ * so the remaining question is purely which side and which step came up empty.
+ * Encode both. Stays below 161 so AgxwUpdatePageTable's "keep the deeper
+ * detail" thresholds cannot mistake it for a page-table code. */
+#define AGXW_PAGING_DETAIL_SIDE_BASE 130
+#define AGXW_PAGING_DETAIL_SIDE_SYSTEM 8
+
+enum agxw_paging_side_step {
+    AGXW_PAGING_SIDE_STEP_WALK = 1,
+    AGXW_PAGING_SIDE_STEP_BINDING = 2,
+    AGXW_PAGING_SIDE_STEP_IDENTITY = 3,
+    AGXW_PAGING_SIDE_STEP_PARTITION = 4,
+    AGXW_PAGING_SIDE_STEP_SHADOW_ABSENT = 5,
+    AGXW_PAGING_SIDE_STEP_SHADOW_RECORD = 6,
+    AGXW_PAGING_SIDE_STEP_ADDRESS = 7,
+};
+
+static NTSTATUS AgxwPagingSideRefuse(
+    PAGXW_ADAPTER Adapter, BOOLEAN Local,
+    enum agxw_paging_side_step Step, NTSTATUS Status)
+{
+    if (Adapter != NULL)
+        (VOID)InterlockedExchange(
+            &Adapter->PagingFailureDetail,
+            (LONG)(AGXW_PAGING_DETAIL_SIDE_BASE +
+                   (Local ? 0 : AGXW_PAGING_DETAIL_SIDE_SYSTEM) +
+                   (int)Step));
+    return Status;
+}
+
 static NTSTATUS AgxwMemoryPagingVirtualResolveSideLocked(
     PAGXW_ADAPTER Adapter, PAGXW_ALLOCATION Allocation,
     HANDLE ProcessHandle, uint32_t VmId, HANDLE AllocationHandle,
@@ -9823,10 +9854,18 @@ static NTSTATUS AgxwMemoryPagingVirtualResolveSideLocked(
     SIZE_T shadow_page = 0u;
     uint64_t physical = 0u;
     uint64_t registered_physical = 0u;
+    BOOLEAN rootless = (VmId == 0u);
     NTSTATUS status;
 
+    /* VmId 0 is lawful here and is in fact the only shape this hardware ever
+     * produces: VidMm issues every virtual paging operation from the
+     * adapter-global paging context, which has no user UAT root (0.1.846
+     * measured AgxwVaClsCompanion=0 against AgxwVaClsGlobal=5676).  With no
+     * root to walk, the allocation itself is the address authority -- exactly
+     * as it already is for the hardware-proven VIRTUAL_FILL path. */
     if (Adapter == NULL || Allocation == NULL || ProcessHandle == NULL ||
-        VmId == 0u || AllocationHandle == NULL || VirtualAddress == 0u ||
+        VmId >= AGXW_VM_CONTEXT_COUNT ||
+        AllocationHandle == NULL || VirtualAddress == 0u ||
         LocalPhysicalBase == NULL || LocalPhysicalBaseValid == NULL ||
         Side == NULL ||
         (VirtualAddress & (AGXW_DIRECT_BINDING_PAGE_SIZE - 1u)) != 0u ||
@@ -9837,24 +9876,44 @@ static NTSTATUS AgxwMemoryPagingVirtualResolveSideLocked(
     expected_class = Allocation->Plan.cached != 0u
                          ? AGXW_DIRECT_CACHE_WRITEBACK
                          : AGXW_DIRECT_CACHE_WRITECOMBINED;
-    status = AgxwMemoryPagingVirtualWalkLocked(
-        Adapter, VmId, VirtualAddress, RequiredPermissions,
-        WalkCache, &physical);
-    if (!NT_SUCCESS(status))
-        return status;
-    if ((physical & (AGXW_DIRECT_BINDING_PAGE_SIZE - 1u)) != 0u)
-        return STATUS_INVALID_ADDRESS;
+    if (!rootless) {
+        status = AgxwMemoryPagingVirtualWalkLocked(
+            Adapter, VmId, VirtualAddress, RequiredPermissions,
+            WalkCache, &physical);
+        if (!NT_SUCCESS(status))
+            return AgxwPagingSideRefuse(
+                Adapter, Local, AGXW_PAGING_SIDE_STEP_WALK, status);
+        if ((physical & (AGXW_DIRECT_BINDING_PAGE_SIZE - 1u)) != 0u)
+            return AgxwPagingSideRefuse(
+                Adapter, Local, AGXW_PAGING_SIDE_STEP_WALK,
+                STATUS_INVALID_ADDRESS);
+    }
 
     if (Local) {
         status = AgxwDirectBindingResolveAllocationLocked(
             Adapter, ProcessHandle, AllocationHandle, VirtualAddress,
             &registered_physical, &cache_class);
         if (!NT_SUCCESS(status))
-            return status;
+            return AgxwPagingSideRefuse(
+                Adapter, Local, AGXW_PAGING_SIDE_STEP_BINDING, status);
+        /* The registry entry is authenticated against the allocation's own
+         * binding cookie and generation, so it is the same authority the fill
+         * path already trusts.  When a root existed the two must agree; when it
+         * did not, this IS the resolution. */
+        if (rootless) {
+            physical = registered_physical;
+            if (physical == 0u ||
+                (physical & (AGXW_DIRECT_BINDING_PAGE_SIZE - 1u)) != 0u)
+                return AgxwPagingSideRefuse(
+                    Adapter, Local, AGXW_PAGING_SIDE_STEP_ADDRESS,
+                    STATUS_INVALID_ADDRESS);
+        }
         if (registered_physical != physical ||
             cache_class != expected_class ||
             physical < AllocationPageOffset)
-            return STATUS_INVALID_DEVICE_STATE;
+            return AgxwPagingSideRefuse(
+                Adapter, Local, AGXW_PAGING_SIDE_STEP_IDENTITY,
+                STATUS_INVALID_DEVICE_STATE);
         if (!*LocalPhysicalBaseValid) {
             uint64_t allocation_physical = 0u;
 
@@ -9869,12 +9928,16 @@ static NTSTATUS AgxwMemoryPagingVirtualResolveSideLocked(
                     AGXW_DIRECT_BINDING_PAGE_SIZE,
                     &allocation_physical) != AGXW_BACKING_POOL_OK ||
                 allocation_physical != *LocalPhysicalBase)
-                return STATUS_INVALID_ADDRESS;
+                return AgxwPagingSideRefuse(
+                    Adapter, Local, AGXW_PAGING_SIDE_STEP_PARTITION,
+                    STATUS_INVALID_ADDRESS);
             *LocalPhysicalBaseValid = TRUE;
         } else if (*LocalPhysicalBase >
                        UINT64_MAX - AllocationPageOffset ||
                    physical != *LocalPhysicalBase + AllocationPageOffset) {
-            return STATUS_INVALID_DEVICE_STATE;
+            return AgxwPagingSideRefuse(
+                Adapter, Local, AGXW_PAGING_SIDE_STEP_IDENTITY,
+                STATUS_INVALID_DEVICE_STATE);
         }
         if (physical < Adapter->BackingPoolPartition.vidmm_local_base ||
             agxw_backing_pool_local_physical(
@@ -9885,10 +9948,48 @@ static NTSTATUS AgxwMemoryPagingVirtualResolveSideLocked(
                 AGXW_DIRECT_BINDING_PAGE_SIZE,
                 &registered_physical) != AGXW_BACKING_POOL_OK ||
             registered_physical != physical)
-            return STATUS_INVALID_ADDRESS;
+            return AgxwPagingSideRefuse(
+                Adapter, Local, AGXW_PAGING_SIDE_STEP_PARTITION,
+                STATUS_INVALID_ADDRESS);
         Side->Kind = AGXW_PAGING_VIRTUAL_BACKING_LOCAL;
         Side->PhysicalAddress = physical;
         return STATUS_SUCCESS;
+    }
+
+    if (rootless) {
+        /* Both aliases name the same allocation at the same offset, so the
+         * system location of this page is the allocation's own shadow record --
+         * a fact the validation below already required the walked address to
+         * agree with.  Deriving it is therefore equivalent to discovering it,
+         * minus a page-table root this context does not have.  Allocations with
+         * no live shadow fall back to their direct system backing. */
+        SIZE_T rootless_page = (SIZE_T)(
+            AllocationPageOffset / AGXW_DIRECT_BINDING_PAGE_SIZE);
+        PAGXW_ALLOCATION_FALLBACK_RECORD rootless_record =
+            AgxwMemoryFallbackAtLocked(Allocation, rootless_page);
+
+        if (rootless_record != NULL &&
+            rootless_record->Backing.PhysicalPages != NULL) {
+            physical = rootless_record->Backing.PhysicalPages[0];
+        } else {
+            status = AgxwDirectBindingResolveAllocationLocked(
+                Adapter, ProcessHandle, AllocationHandle, VirtualAddress,
+                &registered_physical, &cache_class);
+            if (!NT_SUCCESS(status))
+                return AgxwPagingSideRefuse(
+                    Adapter, Local,
+                    AGXW_PAGING_SIDE_STEP_SHADOW_ABSENT, status);
+            if (cache_class != expected_class)
+                return AgxwPagingSideRefuse(
+                    Adapter, Local, AGXW_PAGING_SIDE_STEP_IDENTITY,
+                    STATUS_INVALID_DEVICE_STATE);
+            physical = registered_physical;
+        }
+        if (physical == 0u ||
+            (physical & (AGXW_DIRECT_BINDING_PAGE_SIZE - 1u)) != 0u)
+            return AgxwPagingSideRefuse(
+                Adapter, Local, AGXW_PAGING_SIDE_STEP_ADDRESS,
+                STATUS_INVALID_ADDRESS);
     }
 
     status = AgxwFindAllocationShadowPhysicalLocked(
@@ -9899,7 +10000,9 @@ static NTSTATUS AgxwMemoryPagingVirtualResolveSideLocked(
         if (shadow_allocation != Allocation ||
             shadow_page != (SIZE_T)(
                 AllocationPageOffset / AGXW_DIRECT_BINDING_PAGE_SIZE))
-            return STATUS_INVALID_DEVICE_STATE;
+            return AgxwPagingSideRefuse(
+                Adapter, Local, AGXW_PAGING_SIDE_STEP_IDENTITY,
+                STATUS_INVALID_DEVICE_STATE);
         record = AgxwMemoryFallbackAtLocked(Allocation, shadow_page);
         if (record == NULL || record->State != 2u ||
             record->Allocation != Allocation ||
@@ -9912,26 +10015,34 @@ static NTSTATUS AgxwMemoryPagingVirtualResolveSideLocked(
             record->Backing.PhysicalPages == NULL ||
             record->Backing.PhysicalPages[0] != physical ||
             record->Alias.Mdl == NULL)
-            return STATUS_INVALID_DEVICE_STATE;
+            return AgxwPagingSideRefuse(
+                Adapter, Local, AGXW_PAGING_SIDE_STEP_SHADOW_RECORD,
+                STATUS_INVALID_DEVICE_STATE);
         Side->Kind = AGXW_PAGING_VIRTUAL_BACKING_SHADOW;
         Side->PhysicalAddress = physical;
         Side->Shadow = record;
         return STATUS_SUCCESS;
     }
     if (status != STATUS_NOT_FOUND)
-        return status;
+        return AgxwPagingSideRefuse(
+            Adapter, Local, AGXW_PAGING_SIDE_STEP_SHADOW_RECORD, status);
 
     status = AgxwDirectBindingResolveAllocationLocked(
         Adapter, ProcessHandle, AllocationHandle, VirtualAddress,
         &registered_physical, &cache_class);
     if (!NT_SUCCESS(status))
-        return status;
+        return AgxwPagingSideRefuse(
+            Adapter, Local, AGXW_PAGING_SIDE_STEP_BINDING, status);
     if (registered_physical != physical || cache_class != expected_class)
-        return STATUS_INVALID_DEVICE_STATE;
+        return AgxwPagingSideRefuse(
+            Adapter, Local, AGXW_PAGING_SIDE_STEP_IDENTITY,
+            STATUS_INVALID_DEVICE_STATE);
     if (physical >= Adapter->BackingPoolPartition.vidmm_local_base &&
         physical - Adapter->BackingPoolPartition.vidmm_local_base <
             Adapter->BackingPoolPartition.vidmm_local_size)
-        return STATUS_INVALID_DEVICE_STATE;
+        return AgxwPagingSideRefuse(
+            Adapter, Local, AGXW_PAGING_SIDE_STEP_PARTITION,
+            STATUS_INVALID_DEVICE_STATE);
     Side->Kind = AGXW_PAGING_VIRTUAL_BACKING_DIRECT;
     Side->PhysicalAddress = physical;
     return STATUS_SUCCESS;
@@ -10049,7 +10160,9 @@ NTSTATUS AgxwMemoryPagingTransferVirtualLocked(
     uint64_t completed;
     NTSTATUS status = STATUS_SUCCESS;
 
-    if (Adapter == NULL || ProcessHandle == NULL || VmId == 0u ||
+    /* VmId 0 means the caller is the rootless adapter-global paging context.
+     * That is the normal case on this hardware; see the side resolver. */
+    if (Adapter == NULL || ProcessHandle == NULL ||
         VmId >= AGXW_VM_CONTEXT_COUNT || Transfer == NULL ||
         KeGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_INVALID_PARAMETER;

@@ -4262,17 +4262,20 @@ NTSTATUS AgxwBuildPagingBuffer(
         break;
     case DXGK_OPERATION_VIRTUAL_TRANSFER:
     {
-        /* The transfer walks two GPU virtual aliases through a real user UAT
-         * root, so it genuinely needs the companion device's VM.  Record which
-         * context shape carried the request when that is unavailable; the
-         * refusal itself is what 0.1.844 already proved fatal, so the detail
-         * code is how the next iteration learns whether a rootless fallback is
-         * required at all. */
+        /* 0.1.846 measured this exactly: every virtual paging operation on this
+         * hardware arrives on the adapter-global paging context, which is
+         * rootless, so a companion device's VmId is never on offer.  Take the
+         * process the fill path already proves works, and pass the user VM only
+         * when a companion really did carry the request; VmId 0 tells the
+         * transfer to resolve through the allocation instead of a UAT root. */
+        HANDLE paging_process =
+            AgxwPagingProcessFromSystemContextLocked(
+                adapter, pBuildPagingBuffer->hSystemContext);
         PAGXW_DEVICE paging_device =
             AgxwPagingDeviceFromSystemContextLocked(
                 adapter, pBuildPagingBuffer->hSystemContext);
 
-        if (paging_device == NULL) {
+        if (paging_process == NULL) {
             (VOID)InterlockedExchange(
                 &adapter->PagingFailureDetail,
                 AGXW_PAGING_DETAIL_VIRTUAL_TRANSFER_NO_DEVICE +
@@ -4280,8 +4283,8 @@ NTSTATUS AgxwBuildPagingBuffer(
             status = STATUS_INVALID_HANDLE;
         } else {
             status = AgxwMemoryPagingTransferVirtualLocked(
-                adapter, paging_device->KmdProcess,
-                paging_device->VmId,
+                adapter, paging_process,
+                paging_device != NULL ? paging_device->VmId : 0u,
                 &pBuildPagingBuffer->TransferVirtual);
         }
         break;

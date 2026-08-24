@@ -4229,3 +4229,36 @@ inside the A407 completion and no longer passes the phase counter.
   rests on a premise this system never satisfies. The next iteration must resolve
   both transfer aliases the way the proven fill does, through the
   (process, allocation) direct-binding registry, and must not require a user VM.
+
+## 0.1.847 -- first desktop frame; eviction transfer refused internally
+
+- Date: 2026-08-24.
+- Change: stop requiring a user page-table root for `DXGK_OPERATION_VIRTUAL_TRANSFER`.
+  `VmId == 0` is now lawful and means "the adapter-global paging context issued
+  this", which 0.1.846 proved is the only shape this hardware produces. With no
+  root to walk, each side resolves the way the proven fill path already does:
+  the local alias through the (process, allocation) direct-binding registry, and
+  the system alias through the allocation's own shadow record at
+  `AllocationOffsetInBytes / 16 KiB`, falling back to direct system backing. Both
+  facts were already required to agree with the walked address, so deriving them
+  is equivalent to discovering them, minus a root that does not exist.
+- Pre-deployment verification: full normal and ASan/UBSan host matrices plus the
+  strict ARM64 `/O2 /W4 /WX /kernel` build. All five user-mode binaries were again
+  proven byte-identical to `0.1.844`-`0.1.846` modulo the Authenticode blob.
+- Hardware result: major progress, not yet a pass. The GPU devnode started clean
+  (`CM_PROB_NONE`), DWM launched, and **the desktop rendered** -- the first frame
+  since the `0.1.845` regression. No bugcheck: a later `abg hv state` showed all
+  ten CPUs idle, `HCR.FMO` set on every one, `ipi_sr=0`, healthy timers and
+  advancing captures, so this was neither an IPI stall nor a wedge. DWM then froze
+  on that frame while the hardware cursor kept moving.
+- Exact proof: immediately after boot the adapter recorded `PagingFailureCount=0`
+  with `AgxwVaPkVirtCount=AgxwVaCompleted=2` -- the native-local paging path
+  completed end to end for the first time. The freeze coincided with the count
+  rising to 1: `PagingFailureOperation=8`, `PagingFailureStatus=0xC0000225`
+  (`STATUS_NOT_FOUND`), `PagingFailureDetail=0`.
+- Root cause (partial): detail 0 rules out the dispatch-level refusal added in
+  0.1.846, so the transfer was entered and an internal resolution came up empty.
+  `STATUS_NOT_FOUND` can only originate from a direct-binding lookup miss, on
+  either the local or the system side, and the driver did not record which. That
+  ambiguity is the whole remaining gap, so 0.1.848 tags all fourteen refusal
+  points in the side resolver with a side-and-step detail code.
