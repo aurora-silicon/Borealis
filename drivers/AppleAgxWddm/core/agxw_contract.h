@@ -2816,10 +2816,11 @@ struct agxw_paging_diagnostics {
     /* v136: persistent read-set RANGE certification. One hit replays a whole
      * previously censused all-WC-direct clean range in O(1), skipping
      * hit_pages per-page UAT walks, shadow lookups, and classifications.
-     * Authority is the exact WC binding key PLUS the adapter-wide
-     * allocation-shadow publish generation, so a page that becomes a shadow
-     * owner retires every certified range. Every hit still executes the one
-     * local WC publication barrier; every miss takes the exact walk. */
+     * Authority is the exact WC binding key, the TTBAT/process-root hardware
+     * walk identity, and the adapter-wide allocation-shadow publish
+     * generation. A root replacement or page becoming a shadow owner retires
+     * every certified range. Every hit still executes the one local WC
+     * publication barrier; every miss takes the exact walk. */
     uint64_t read_range_certificate_lookups;
     uint64_t read_range_certificate_hits;
     uint64_t read_range_certificate_hit_pages;

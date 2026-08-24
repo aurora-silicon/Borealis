@@ -3848,3 +3848,65 @@ inside the A407 completion and no longer passes the phase counter.
   `598883D569B30D34D17EB9047D4497B73783DBDC862C531ED2DD423042DD2314`;
   INF
   `30C65BEC4FD1F154D0E271313D8AA1B3BE51F11646E27AE04D4D4F808A882F2C`.
+
+## 0.1.831 -- exact render-stack A/B and hardware-walk certificate identity
+
+- Date: 2026-08-23.
+- Purpose: isolate the rejected 0.1.830 KMD optimization from its unintended
+  user-mode code change. The package now accepts an explicit pre-signed render
+  stack only with caller-supplied SHA-256 values for all five members. A
+  KMD-only iteration copies those bytes without signing them again; a missing
+  file or one-bit hash mismatch stops packaging before the driver build.
+- Exact user-mode baseline: the staged package is byte-identical to the
+  working 0.1.829 render stack: Triton
+  `9B2C07C638C68D2DDA52FD7F562142921A5405C3D97881E651CCA7D5B425535E`,
+  D3D11 DXVK
+  `9E50D527D6F2EDD570B528933AF593068D8DF584E2B46741A4153F14564C6AE2`,
+  DXGI
+  `2ED684E5DA0DF44AF1275A80DD0D32DEE05831B77691FE8C766CBF905863AB7C`,
+  Honeykrisp
+  `65BFF6CE0007FC4D76736029043F915C7DCF9882399668C35CC7D7A4D5C41D04`,
+  and ICD JSON
+  `E3D4E25B14F15C85B4A9E8405FADF6858F8CA2AA5607B1D3214D58C0E2A73E4F`.
+- Certificate hardening: the read-range authority now records the exact TTBAT
+  physical address and process-root physical address used by the hardware
+  translation. Either identity changing retires the table before replay. This
+  is fail-closed hardening, not a claimed explanation for the 0.1.830 TDR:
+  current root migration replaces and frees the `UserUatState` that owns the
+  table, while in-place PTE and binding changes already move their generations.
+  The audit found no reachable stale-root survivor and no uncovered shadow,
+  UAT-mutation, binding-lifetime, cache-class-conflict, concurrency, overflow,
+  or fallback path under the held `DeviceLock`.
+- Host verification: normal and ASan/UBSan suites pass. Direct-binding tests
+  now pass 187 checks, including exact TTBAT and process-root retirement. The
+  strict ARM64 `/O2 /W4 /WX` build, packed-store, queue/TDR stack, and linked
+  kernel-stack gates pass; the maximum linked chain remains `0x1c80`.
+  Artifact-content checks pass, all package binaries are ARM64, and a
+  deliberately wrong render hash is rejected before build. The catalog was
+  generated and signed on the Windows target, then the sealed package and
+  artifact verifiers both passed. The staged and installed KMD is
+  `D9AD782A24F7653E8ACEC1B1180E07AD961951636B922010E059B9CF98EEBD0F`
+  and INF is
+  `E331C9D73763548948D41341BEA45617F23F8AAF3D4EEC251933252C3F444BF0`;
+  the signed catalog is
+  `55F145C5E47C81F93F53FB86D544432153AB2DA9F13F35F318350D175ED71A1A`.
+- Hardware result: accepted as a stable, fail-closed correction, but not as a
+  sufficient performance result. The live deployment installed as
+  `oem352.inf`; Windows reported `Apple M2 Pro GPU`, version `0.1.831.0`, and a
+  running KMD whose SHA-256 exactly matched the staged artifact. The cold-boot
+  gate reached 189 GPU submits and 190 successful completion notifications
+  with zero submit failures, kick timeouts/failures/not-ready results,
+  firmware-down events, poison, completion poison, or TDR recovery attempts.
+  All 132 scanout presents completed exactly and the fixed 120 Hz IOMFB mode
+  remained active. The boot log contained no `IPI-STALL` observation.
+- Performance result: the safe certificate still leaves substantial work.
+  Over the captured 189 calls, submit CPU cost was 2.882 ms/submit; read sync
+  was 0.815 ms/submit, backing retention was 0.816 ms/submit, final sync was
+  1.506 ms/submit, materialization was 0.221 ms/submit, and publication was
+  0.106 ms/submit. `READ_RANGE_CERT` hit 551 of 2,726 range lookups (20.21%)
+  and covered 1,969 pages, while the submit read-retention cache hit 123 of 189
+  lookups (65.08%). The build removes the 0.1.830 package confound and closes
+  the root-identity hole, but the restored exact user-mode stack and added root
+  identity checks cannot be separated causally by this combined correction.
+  The remaining measured sync and retention cost stays open for the next
+  one-variable iterations.

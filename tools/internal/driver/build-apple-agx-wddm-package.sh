@@ -17,6 +17,12 @@ driver_build=${AGX_WDDM_BUILD_DIR:-$project_dir/build/apple-agx-wddm}
 # the package or leaves a UMD that loads but cannot render.
 umd_build=${AURORA_UMD_BUILD_DIR:-$project_dir/build/aurora-umd}
 honeykrisp_build=${HONEYKRISP_D3DKMT_BUILD_DIR:-$project_dir/build/honeykrisp-d3dkmt-windows/arm64}
+pinned_render_dir=${AGX_WDDM_PINNED_SIGNED_RENDER_DIR:-}
+pinned_triton_sha=${AGX_WDDM_PINNED_TRITON_SHA256:-}
+pinned_d3d11_sha=${AGX_WDDM_PINNED_DXVK_D3D11_SHA256:-}
+pinned_dxgi_sha=${AGX_WDDM_PINNED_DXVK_DXGI_SHA256:-}
+pinned_vulkan_sha=${AGX_WDDM_PINNED_VULKAN_SHA256:-}
+pinned_icd_sha=${AGX_WDDM_PINNED_ICD_SHA256:-}
 gpu_diag=${AGX_GPU_DIAG:-0}
 stage=${STAGE_DIR:-$project_dir/build/apple-agx-wddm-stage}
 stage_image=${STAGE_IMAGE:-$project_dir/build/apple-agx-wddm-stage.dmg}
@@ -57,6 +63,40 @@ for required in "$driver_dir/build-macos.sh" "$driver_dir/AppleAgxWddm.cdf" \
     "$wdk/tools/10.0.26100.0/ARM64/devcon.exe"; do
     [[ -f $required ]] || { print -u2 "missing package input: $required"; exit 2; }
 done
+if [[ -n $pinned_render_dir ]]; then
+    [[ -n $pinned_triton_sha && -n $pinned_d3d11_sha &&
+       -n $pinned_dxgi_sha && -n $pinned_vulkan_sha &&
+       -n $pinned_icd_sha ]] || {
+        print -u2 'a pinned render stack requires every expected SHA-256 value'
+        exit 2
+    }
+    for pinned_member in AuroraD3D11Triton.dll dxvk_d3d11.dll \
+                         dxvk_dxgi.dll vulkan_asahi.dll \
+                         asahi_d3dkmt_icd.json; do
+        [[ -f $pinned_render_dir/$pinned_member ]] || {
+            print -u2 "missing pinned render member: $pinned_render_dir/$pinned_member"
+            exit 2
+        }
+    done
+    actual_triton_sha=$(shasum -a 256 "$pinned_render_dir/AuroraD3D11Triton.dll" | awk '{print $1}')
+    actual_d3d11_sha=$(shasum -a 256 "$pinned_render_dir/dxvk_d3d11.dll" | awk '{print $1}')
+    actual_dxgi_sha=$(shasum -a 256 "$pinned_render_dir/dxvk_dxgi.dll" | awk '{print $1}')
+    actual_vulkan_sha=$(shasum -a 256 "$pinned_render_dir/vulkan_asahi.dll" | awk '{print $1}')
+    actual_icd_sha=$(shasum -a 256 "$pinned_render_dir/asahi_d3dkmt_icd.json" | awk '{print $1}')
+    [[ ${actual_triton_sha:l} == ${pinned_triton_sha:l} &&
+       ${actual_d3d11_sha:l} == ${pinned_d3d11_sha:l} &&
+       ${actual_dxgi_sha:l} == ${pinned_dxgi_sha:l} &&
+       ${actual_vulkan_sha:l} == ${pinned_vulkan_sha:l} &&
+       ${actual_icd_sha:l} == ${pinned_icd_sha:l} ]] || {
+        print -u2 'pinned render bytes do not match their required SHA-256 values'
+        print -u2 "  triton: $actual_triton_sha"
+        print -u2 "  d3d11: $actual_d3d11_sha"
+        print -u2 "  dxgi : $actual_dxgi_sha"
+        print -u2 "  vulkan: $actual_vulkan_sha"
+        print -u2 "  icd: $actual_icd_sha"
+        exit 2
+    }
+fi
 grep -Fq 'Winsys backend: d3dkmt' "$honeykrisp_build/BUILD-MANIFEST.txt" || {
     print -u2 'Honeykrisp package input is not the D3DKMT winsys build'; exit 2
 }
@@ -110,20 +150,33 @@ trap '[[ -d $sign_dir ]] && rm -rf "$sign_dir"' EXIT HUP INT TERM
     -n 'Aurora Silicon Apple T6020 AGX WDDM render miniport' \
     -in "$driver_build/AppleAgxWddm.sys" -out "$sign_dir/AppleAgxWddm.sys" >/dev/null
 mv "$sign_dir/AppleAgxWddm.sys" "$driver_build/AppleAgxWddm.sys"
-for render_member in AuroraD3D11Triton.dll dxvk_d3d11.dll dxvk_dxgi.dll; do
+if [[ -n $pinned_render_dir ]]; then
+    # A KMD-only hardware iteration must not silently pick up whatever render
+    # binaries happen to be in the component build directories. These files
+    # are already signed and digest-pinned, so preserve every byte.
+    cp -f "$pinned_render_dir/AuroraD3D11Triton.dll" \
+        "$pinned_render_dir/dxvk_d3d11.dll" \
+        "$pinned_render_dir/dxvk_dxgi.dll" \
+        "$pinned_render_dir/vulkan_asahi.dll" \
+        "$pinned_render_dir/asahi_d3dkmt_icd.json" "$driver_build/"
+else
+    for render_member in AuroraD3D11Triton.dll dxvk_d3d11.dll \
+                         dxvk_dxgi.dll; do
+        "$signer" sign -pkcs12 "$certs/OEM_Test_Cert_2017.pfx" -pass '' \
+            -ac "$certs/OEM_Intermediate_Cert_2017.cer" -h sha256 \
+            -n 'Aurora Silicon D3D11 render userspace' \
+            -in "$umd_build/$render_member" -out "$sign_dir/$render_member" >/dev/null
+        mv "$sign_dir/$render_member" "$driver_build/$render_member"
+    done
     "$signer" sign -pkcs12 "$certs/OEM_Test_Cert_2017.pfx" -pass '' \
         -ac "$certs/OEM_Intermediate_Cert_2017.cer" -h sha256 \
-        -n 'Aurora Silicon D3D11 render userspace' \
-        -in "$umd_build/$render_member" -out "$sign_dir/$render_member" >/dev/null
-    mv "$sign_dir/$render_member" "$driver_build/$render_member"
-done
-"$signer" sign -pkcs12 "$certs/OEM_Test_Cert_2017.pfx" -pass '' \
-    -ac "$certs/OEM_Intermediate_Cert_2017.cer" -h sha256 \
-    -n 'Aurora Silicon Honeykrisp D3DKMT Vulkan ICD' \
-    -in "$honeykrisp_build/bin/vulkan_asahi.dll" \
-    -out "$sign_dir/vulkan_asahi.dll" >/dev/null
-mv "$sign_dir/vulkan_asahi.dll" "$driver_build/vulkan_asahi.dll"
-cp -f "$driver_dir/asahi_d3dkmt_icd.json" "$driver_build/asahi_d3dkmt_icd.json"
+        -n 'Aurora Silicon Honeykrisp D3DKMT Vulkan ICD' \
+        -in "$honeykrisp_build/bin/vulkan_asahi.dll" \
+        -out "$sign_dir/vulkan_asahi.dll" >/dev/null
+    mv "$sign_dir/vulkan_asahi.dll" "$driver_build/vulkan_asahi.dll"
+    cp -f "$driver_dir/asahi_d3dkmt_icd.json" \
+        "$driver_build/asahi_d3dkmt_icd.json"
+fi
 (cd "$driver_build" && shasum -a 256 AppleAgxWddm.sys \
     AppleAgxWddm.inf AuroraD3D11Triton.dll dxvk_d3d11.dll dxvk_dxgi.dll \
     vulkan_asahi.dll asahi_d3dkmt_icd.json > SHA256SUMS.txt)

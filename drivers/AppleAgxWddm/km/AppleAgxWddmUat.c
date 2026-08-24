@@ -1750,6 +1750,7 @@ NTSTATUS AgxwUserUatWcCertificatePublishPageLocked(
 _Use_decl_annotations_
 NTSTATUS AgxwUserUatReadRangeCertificatePrepareLocked(
     PAGXW_DEVICE Device,
+    uint64_t TtbatPhysical,
     enum agxw_read_range_certificate_match *MatchReason)
 {
     PAGXW_USER_UAT_STATE state;
@@ -1764,6 +1765,7 @@ NTSTATUS AgxwUserUatReadRangeCertificatePrepareLocked(
     if (Device == NULL || Device->Magic != AGXW_DEVICE_MAGIC ||
         Device->SystemDevice || Device->UserUatState == NULL ||
         Device->Adapter == NULL || MatchReason == NULL ||
+        TtbatPhysical == 0u ||
         KeGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_INVALID_PARAMETER;
     state = Device->UserUatState;
@@ -1777,6 +1779,14 @@ NTSTATUS AgxwUserUatReadRangeCertificatePrepareLocked(
         AgxwUserUatInvalidateReadRangeCertificateLocked(state);
         return status;
     }
+    if (!AgxwUserUatStateIsConfiguredLocked(state) ||
+        state->RootPhysicalAddress == 0u) {
+        *MatchReason = AGXW_READ_RANGE_CERTIFICATE_UAT_CHANGED;
+        AgxwUserUatInvalidateReadRangeCertificateLocked(state);
+        return STATUS_DEVICE_NOT_READY;
+    }
+    requested_key.ttbat_physical = TtbatPhysical;
+    requested_key.root_physical_address = state->RootPhysicalAddress;
     /* DeviceLock is held for the whole read-set sync; the shadow map only
      * mutates under it, so this snapshot is stable for the submit. */
     requested_key.shadow_lookup_generation =

@@ -69,10 +69,16 @@ int agxw_read_range_certificate_key_match(
         *miss_reason = AGXW_READ_RANGE_CERTIFICATE_INVALID;
     if (requested_key == NULL || miss_reason == NULL)
         return AGXW_READ_RANGE_CERTIFICATE_INVALID;
+    if (requested_key->ttbat_physical == 0u ||
+        requested_key->root_physical_address == 0u)
+        return AGXW_READ_RANGE_CERTIFICATE_INVALID;
     if (cached_key == NULL) {
         *miss_reason = AGXW_READ_RANGE_CERTIFICATE_COLD;
         return AGXW_READ_RANGE_CERTIFICATE_COLD;
     }
+    if (cached_key->ttbat_physical == 0u ||
+        cached_key->root_physical_address == 0u)
+        return AGXW_READ_RANGE_CERTIFICATE_INVALID;
     binding_match = agxw_wc_binding_certificate_key_match(
         &cached_key->binding, &requested_key->binding, &binding_reason);
     switch (binding_match) {
@@ -80,10 +86,17 @@ int agxw_read_range_certificate_key_match(
         /* The shadow map is the one authority the binding key does not
          * carry: a page that BECOMES a shadow owner must retire every
          * certified range even when no PTE or binding of this VM moved. */
-        reason = cached_key->shadow_lookup_generation ==
-                         requested_key->shadow_lookup_generation
-                     ? AGXW_READ_RANGE_CERTIFICATE_MATCH
-                     : AGXW_READ_RANGE_CERTIFICATE_SHADOW_CHANGED;
+        if (cached_key->ttbat_physical !=
+                requested_key->ttbat_physical ||
+            cached_key->root_physical_address !=
+                requested_key->root_physical_address) {
+            reason = AGXW_READ_RANGE_CERTIFICATE_UAT_CHANGED;
+        } else {
+            reason = cached_key->shadow_lookup_generation ==
+                             requested_key->shadow_lookup_generation
+                         ? AGXW_READ_RANGE_CERTIFICATE_MATCH
+                         : AGXW_READ_RANGE_CERTIFICATE_SHADOW_CHANGED;
+        }
         break;
     case AGXW_WC_CERTIFICATE_COLD:
         reason = AGXW_READ_RANGE_CERTIFICATE_COLD;

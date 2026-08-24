@@ -3489,7 +3489,8 @@ static NTSTATUS AgxwSubmitSyncDeclaredReadSetLocked(
          * every range then simply takes the layers below. */
         NTSTATUS range_prepare_status =
             AgxwUserUatReadRangeCertificatePrepareLocked(
-                device, &range_certificate_match);
+                device, Source->ttbat_physical,
+                &range_certificate_match);
 
         range_certificate_ready = NT_SUCCESS(range_prepare_status);
         if (measure && range_certificate_ready &&

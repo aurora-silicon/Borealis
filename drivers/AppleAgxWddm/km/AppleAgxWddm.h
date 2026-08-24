@@ -5296,9 +5296,11 @@ NTSTATUS AgxwUserUatWcCertificatePublishPageLocked(
  * without touching any leaf, shadow, or direct-binding slot; a hit therefore
  * still ends in the run's single local WC publication barrier. Every
  * non-STATUS_NOT_FOUND failure invalidates and fails closed to the exact
- * per-page walk. */
+ * per-page walk. TtbatPhysical is part of the proof because it is part of the
+ * hardware walk that produced the census. */
 NTSTATUS AgxwUserUatReadRangeCertificatePrepareLocked(
     _Inout_ PAGXW_DEVICE Device,
+    _In_ uint64_t TtbatPhysical,
     _Out_ enum agxw_read_range_certificate_match *MatchReason);
 NTSTATUS AgxwUserUatReadRangeCertificateReplayRangeLocked(
     _Inout_ PAGXW_DEVICE Device,

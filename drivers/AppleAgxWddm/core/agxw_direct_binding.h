@@ -103,6 +103,8 @@ enum agxw_wc_binding_certificate_match {
  * classification, and dedup feed -- because every mechanism that could change
  * the outcome moves one of the key's generations:
  *   - a UAT PTE mutation moves mapping_generation (and eagerly resets tables);
+ *   - a TTBAT or process-root replacement changes the exact hardware walk
+ *     source recorded in the key;
  *   - allocation/binding lifetime and cache-class provenance move the
  *     process/binding/pfn-conflict generations (agxw_wc_binding_certificate);
  *   - a page BECOMING a shadow owner publishes an allocation-shadow lookup
@@ -113,6 +115,13 @@ enum agxw_wc_binding_certificate_match {
  * exactly covered, or any key mismatch -- takes the unchanged exact walk. */
 struct agxw_read_range_certificate_key {
     struct agxw_wc_binding_certificate_key binding;
+    /* The exact hardware translation source used by the submit walker.
+     * Mapping generation belongs to the retained KMD mapper, but the walk is
+     * rooted by the adapter TTBAT plus the process root published in that
+     * slot. A certificate must name both rather than infer them from a state
+     * pointer that is one level removed from the hardware walk. */
+    uint64_t ttbat_physical;
+    uint64_t root_physical_address;
     /* Adapter-wide allocation-shadow publish generation. Zero is a legal
      * value (no shadow ever published) and must still compare exactly. */
     uint64_t shadow_lookup_generation;

@@ -410,6 +410,8 @@ static void test_read_range_certificate_authority(void)
             .pfn_conflict_generation = 37u,
             .vm_id = 3u,
         },
+        .ttbat_physical = UINT64_C(0x300000),
+        .root_physical_address = UINT64_C(0x400000),
         .shadow_lookup_generation = 0u,
     };
     struct agxw_read_range_certificate_key changed = original;
@@ -447,6 +449,24 @@ static void test_read_range_certificate_authority(void)
               &original, &changed, &reason) ==
               AGXW_READ_RANGE_CERTIFICATE_BINDING_CHANGED,
           "an opposite-class alias retires every certified range");
+    changed = original;
+    changed.ttbat_physical += UINT64_C(0x4000);
+    check(agxw_read_range_certificate_key_match(
+              &original, &changed, &reason) ==
+              AGXW_READ_RANGE_CERTIFICATE_UAT_CHANGED,
+          "a TTBAT replacement retires every certified range");
+    changed = original;
+    changed.root_physical_address += UINT64_C(0x4000);
+    check(agxw_read_range_certificate_key_match(
+              &original, &changed, &reason) ==
+              AGXW_READ_RANGE_CERTIFICATE_UAT_CHANGED,
+          "a process-root replacement retires every certified range");
+    changed = original;
+    changed.ttbat_physical = 0u;
+    check(agxw_read_range_certificate_key_match(
+              &original, &changed, &reason) ==
+              AGXW_READ_RANGE_CERTIFICATE_INVALID,
+          "an empty hardware-walk identity cannot authorize a range");
     changed = original;
     changed.shadow_lookup_generation++;
     check(agxw_read_range_certificate_key_match(
