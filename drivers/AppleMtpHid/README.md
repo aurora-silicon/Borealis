@@ -32,6 +32,12 @@ Before Windows starts the device, firmware or m1n1 must leave MTP/DART and the
 ASC running, release DockChannel ownership, preserve pending INIT messages, and
 retain the firmware-staging mapping.
 
+The package depends on Windows' inbox VHF/HID components (`vhf.sys` and
+`mshidkmdf.sys`). A full Windows installation binds the VHF children through
+`hidvhf.inf`. Setup's WinPE does not perform that child install, so the driver
+detects an otherwise unconfigured child, writes the same minimal service/class
+binding, and re-reports it once; an already bound child is never changed.
+
 ## Architecture
 
 - `AppleMtpHidDriver.c`, `.h`, `.inx`: KMDF resources, VHF children, power,

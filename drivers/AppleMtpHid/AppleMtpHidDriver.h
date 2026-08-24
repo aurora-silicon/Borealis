@@ -30,6 +30,12 @@
 #define APPLE_MTP_HID_VHF_INSTANCE_ID_CHARS 8U
 #define APPLE_MTP_HID_VHF_INSTANCE_ID_BUFFER_CHARS \
     (APPLE_MTP_HID_VHF_INSTANCE_ID_CHARS + 1U)
+/* hidvhf.inf normally writes these values for the VHF child.  Windows Setup's
+ * WinPE does not perform that child install, so the driver supplies the same
+ * minimal binding only when the child has no Service value. */
+#define APPLE_MTP_HID_VHF_CHILD_SERVICE L"mshidkmdf"
+#define APPLE_MTP_HID_HID_CLASS_GUID \
+    L"{745a17a0-74d3-11d0-b6fe-00a0c90f57da}"
 /* The trackpad CBOR image is machine-specific and intentionally not bundled.
  * Installers may stage any filename and override FirmwarePath in the service
  * Parameters key; the generic default keeps the driver board-neutral. */
@@ -75,6 +81,7 @@ typedef struct _APPLE_MTP_ENDPOINT {
     UCHAR Descriptor[APPLE_MTP_MAX_HID_DESCRIPTOR_SIZE];
     WCHAR VhfInstanceId[APPLE_MTP_HID_VHF_INSTANCE_ID_BUFFER_CHARS];
     volatile LONG VhfCreateStarted;
+    BOOLEAN VhfChildSeeded;
     VHFHANDLE Vhf;
     APPLE_MTP_BOOTSTRAP_CONTEXT Bootstrap;
     APPLE_MTP_BOOTSTRAP_COMMAND BootstrapPendingCommand;
@@ -122,6 +129,7 @@ typedef struct _APPLE_MTP_DEVICE_CONTEXT {
     ULONG FramingErrors;
     ULONG ReportsSubmitted;
     ULONG ReportsDropped;
+    ULONG VhfChildrenSeeded;
     BOOLEAN TapToClickFallback;
     BOOLEAN ButtonDisabled;
     USHORT TapMaxTime100us;

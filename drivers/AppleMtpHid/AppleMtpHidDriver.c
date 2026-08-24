@@ -1289,6 +1289,16 @@ AppleMtpEvtOperationTimeout(
     if (InterlockedCompareExchange(&context->Active, 1, 1) == 0)
         return;
 
+    /* VHF reports its child asynchronously.  Keep giving the passive-level
+     * work item a chance to bind an unconfigured WinPE child once it exists. */
+    for (index = 0; index < APPLE_MTP_HID_ENDPOINT_COUNT; index++) {
+        if (context->Endpoints[index].Vhf != NULL &&
+            !context->Endpoints[index].VhfChildSeeded) {
+            WdfWorkItemEnqueue(context->EndpointWorkItem);
+            break;
+        }
+    }
+
     KeAcquireSpinLock(&context->TransportLock, &oldIrql);
     for (index = 0; index < APPLE_MTP_HID_ENDPOINT_COUNT; index++) {
         PAPPLE_MTP_ENDPOINT endpoint = &context->Endpoints[index];
@@ -1632,6 +1642,123 @@ AppleMtpPrepareEndpointResources(
     return !NT_SUCCESS(gpioStatus) ? gpioStatus : firmwareStatus;
 }
 
+/*
+ * Bind a VHF child in Windows Setup's WinPE, which matches hidvhf.inf but does
+ * not actually install it.  The full child instance path cannot be known in
+ * advance because PnP prefixes VhfInstanceId with a parent-derived hash, so
+ * enumerate the VHF children and match the stable suffix supplied to VHF.
+ *
+ * A normal Windows install already gives the child a Service value.  That is
+ * treated as authoritative and left untouched.
+ */
+_IRQL_requires_(PASSIVE_LEVEL)
+static BOOLEAN
+AppleMtpSeedVhfChildDevnode(
+    PAPPLE_MTP_ENDPOINT Endpoint
+    )
+{
+    static const WCHAR childEnumPath[] =
+        L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Enum\\VHF\\"
+        L"HID_DEVICE_SYSTEM_VHF";
+    static const WCHAR serviceValue[] = APPLE_MTP_HID_VHF_CHILD_SERVICE;
+    static const WCHAR classGuidValue[] = APPLE_MTP_HID_HID_CLASS_GUID;
+    DECLSPEC_ALIGN(8) UCHAR nameBuffer[512];
+    DECLSPEC_ALIGN(8) UCHAR valueBuffer[128];
+    UNICODE_STRING path;
+    UNICODE_STRING suffix;
+    OBJECT_ATTRIBUTES attributes;
+    HANDLE parentKey = NULL;
+    BOOLEAN seeded = FALSE;
+    ULONG subkeyIndex;
+    NTSTATUS status;
+
+    RtlInitUnicodeString(&suffix, Endpoint->VhfInstanceId);
+    if (suffix.Length == 0U)
+        return FALSE;
+
+    RtlInitUnicodeString(&path, childEnumPath);
+    InitializeObjectAttributes(
+        &attributes, &path, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL,
+        NULL);
+    status = ZwOpenKey(&parentKey, KEY_READ, &attributes);
+    if (!NT_SUCCESS(status))
+        return FALSE;
+
+    for (subkeyIndex = 0U; ; subkeyIndex++) {
+        PKEY_BASIC_INFORMATION basic = (PKEY_BASIC_INFORMATION)nameBuffer;
+        PKEY_VALUE_PARTIAL_INFORMATION partial =
+            (PKEY_VALUE_PARTIAL_INFORMATION)valueBuffer;
+        UNICODE_STRING childName;
+        UNICODE_STRING childSuffix;
+        UNICODE_STRING valueName;
+        OBJECT_ATTRIBUTES childAttributes;
+        HANDLE childKey = NULL;
+        ULONG resultLength = 0U;
+        ULONG configFlags = 0U;
+
+        status = ZwEnumerateKey(
+            parentKey, subkeyIndex, KeyBasicInformation, nameBuffer,
+            sizeof(nameBuffer), &resultLength);
+        if (!NT_SUCCESS(status))
+            break;
+        if (basic->NameLength < suffix.Length)
+            continue;
+
+        childSuffix.Buffer = &basic->Name[
+            (basic->NameLength - suffix.Length) / sizeof(WCHAR)];
+        childSuffix.Length = suffix.Length;
+        childSuffix.MaximumLength = suffix.Length;
+        if (RtlCompareUnicodeString(&childSuffix, &suffix, TRUE) != 0)
+            continue;
+
+        childName.Buffer = basic->Name;
+        childName.Length = (USHORT)basic->NameLength;
+        childName.MaximumLength = childName.Length;
+        InitializeObjectAttributes(
+            &childAttributes, &childName,
+            OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, parentKey, NULL);
+        status = ZwOpenKey(
+            &childKey, KEY_QUERY_VALUE | KEY_SET_VALUE, &childAttributes);
+        if (!NT_SUCCESS(status))
+            continue;
+
+        RtlInitUnicodeString(&valueName, L"Service");
+        if (NT_SUCCESS(ZwQueryValueKey(
+                childKey, &valueName, KeyValuePartialInformation,
+                valueBuffer, sizeof(valueBuffer), &resultLength)) &&
+            partial->Type == REG_SZ && partial->DataLength > sizeof(WCHAR)) {
+            Endpoint->VhfChildSeeded = TRUE;
+            ZwClose(childKey);
+            break;
+        }
+
+        status = ZwSetValueKey(
+            childKey, &valueName, 0U, REG_SZ, (PVOID)serviceValue,
+            (ULONG)sizeof(serviceValue));
+        if (NT_SUCCESS(status)) {
+            RtlInitUnicodeString(&valueName, L"ClassGUID");
+            status = ZwSetValueKey(
+                childKey, &valueName, 0U, REG_SZ, (PVOID)classGuidValue,
+                (ULONG)sizeof(classGuidValue));
+        }
+        if (NT_SUCCESS(status)) {
+            RtlInitUnicodeString(&valueName, L"ConfigFlags");
+            status = ZwSetValueKey(
+                childKey, &valueName, 0U, REG_DWORD, &configFlags,
+                (ULONG)sizeof(configFlags));
+        }
+        if (NT_SUCCESS(status)) {
+            Endpoint->VhfChildSeeded = TRUE;
+            seeded = TRUE;
+        }
+        ZwClose(childKey);
+        break;
+    }
+
+    ZwClose(parentKey);
+    return seeded;
+}
+
 VOID
 AppleMtpEvtEndpointWorkItem(
     WDFWORKITEM WorkItem
@@ -1640,6 +1767,25 @@ AppleMtpEvtEndpointWorkItem(
     WDFDEVICE device = (WDFDEVICE)WdfWorkItemGetParentObject(WorkItem);
     PAPPLE_MTP_DEVICE_CONTEXT context = AppleMtpGetDeviceContext(device);
     ULONG index;
+
+    for (index = 0; index < APPLE_MTP_HID_ENDPOINT_COUNT; index++) {
+        PAPPLE_MTP_ENDPOINT endpoint = &context->Endpoints[index];
+
+        if (endpoint->Vhf == NULL || endpoint->VhfChildSeeded)
+            continue;
+        if (AppleMtpSeedVhfChildDevnode(endpoint)) {
+            /* PnP only selected a function driver when the child was first
+             * reported.  Delete and recreate it once so the seeded binding is
+             * applied to the same stable instance ID. */
+            context->VhfChildrenSeeded++;
+            VhfDelete(endpoint->Vhf, TRUE);
+            endpoint->Vhf = NULL;
+            InterlockedExchange(&endpoint->VhfCreateStarted, 0);
+            MTP_LOG(DPFLTR_INFO_LEVEL,
+                    "interface=%u kind=%u bound WinPE VHF child\n",
+                    endpoint->Interface, endpoint->Kind);
+        }
+    }
 
     for (index = 1U; index < APPLE_MTP_MAX_INTERFACES; index++) {
         PAPPLE_MTP_GPIO_INTERFACE gpioInterface =
@@ -1905,6 +2051,7 @@ AppleMtpEvtReleaseHardware(
         }
         InterlockedExchange(
             &context->Endpoints[index].VhfCreateStarted, 0);
+        context->Endpoints[index].VhfChildSeeded = FALSE;
     }
     for (index = 1U; index < APPLE_MTP_MAX_INTERFACES; index++) {
         if (context->GpioInterfaces[index].Target != NULL) {
