@@ -4186,3 +4186,46 @@ inside the A407 completion and no longer passes the phase counter.
   after proving both virtual aliases, the exact allocation-relative page, the
   local AGBP range, and the system shadow or direct backing for the same live
   process VM.
+
+## 0.1.846 -- virtual fill restored, transfer refused on the rootless context
+
+- Date: 2026-08-24.
+- Change: `0.1.845` replaced the fill path's process lookup with a strict
+  device lookup that additionally demands a companion registration, a non-system
+  device, and a live user `VmId`. `VIRTUAL_FILL` never needed any of that: it
+  resolves every leaf through the direct-binding registry keyed by
+  (process, allocation), not through a UAT root. This iteration reinstates the
+  hardware-proven `0.1.844` permissive process lookup for fills, keeps the strict
+  device lookup for transfers, and records the refusing context class in
+  `PagingFailureDetail`.
+- Pre-deployment verification: full normal and ASan/UBSan host matrices passed
+  (including 706 completion checks, 11,553 submit-resolution checks and 1,375
+  context checks), plus the strict ARM64 `/O2 /W4 /WX /kernel` build, packed-store,
+  stack, link, catalog and package-sealing gates. All five user-mode binaries were
+  proven byte-identical to `0.1.844`/`0.1.845` modulo the Authenticode blob, so the
+  KMD was the only variable.
+- Hardware result: partial pass. The `VIRTUAL_FILL` bugcheck is gone. The cold GPU
+  boot reached SSH, then bugchecked once on the *eviction* path instead.
+- Exact crash proof: the live adapter recorded `PagingFailureCount=1` --
+  a single refusal for the whole boot -- with `PagingFailureOperation=8`
+  (`DXGK_OPERATION_VIRTUAL_TRANSFER`), `PagingFailureStatus=0xC0000008`
+  (`STATUS_INVALID_HANDLE`) and `PagingFailureDetail=122`. The symbolized dxgmms2
+  stack is `VIDMM_DEVICE::Resume -> PageInDeviceInternal -> PageInFaultedAllocation
+  -> PageInOneAllocation -> PageInAllocation -> EvictAllReclaimedAllocation ->
+  EvictResources -> EvictResource -> TransferToSystem -> TransferMemory ->
+  TransferMemoryFast -> MemoryTransfer -> MemoryTransferInternal ->
+  MemoryTransferUsingGpuVaWorker -> CompleteBuildPagingBufferIteration`. The
+  observed `0x2B PANIC_STACK_SWITCH` is secondary: `KeBugCheck2` executed
+  `RtlpBreakWithStatusInstruction` with no kernel debugger attached, and the
+  resulting raise-during-unwind loop overran the kernel stack. The first bugcheck
+  is the real one.
+- Root cause: detail 122 decodes as `VIRTUAL_TRANSFER_NO_DEVICE + 2`, so the
+  refusing SystemContext was classified `AGXW_SET_ROOT_SYSTEM_CONTEXT_GLOBAL`.
+  The same boot counted `AgxwVaClsCompanion=0` against `AgxwVaClsGlobal=5676`:
+  VidMm issues *every* virtual paging operation through the adapter-global paging
+  context, and that context is deliberately rootless. `paging_device->VmId` is
+  therefore never available, so `0.1.845`'s transfer design -- walk both GPU
+  virtual aliases through a user UAT root selected by the paging device's VmId --
+  rests on a premise this system never satisfies. The next iteration must resolve
+  both transfer aliases the way the proven fill does, through the
+  (process, allocation) direct-binding registry, and must not require a user VM.

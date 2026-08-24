@@ -2913,6 +2913,17 @@ enum agxw_paging_update_detail {
     AGXW_UPDATE_DETAIL_TABLE = 18
 };
 
+/* Virtual paging context-resolution refusals. The low nibble carries the
+ * agxw_set_root_system_context_class of the SystemContext that issued the
+ * operation (0 unknown, 1 companion, 2 adapter-global), so a crash record names
+ * the context shape instead of only the fact that resolution failed.
+ *
+ * These stay below 161 on purpose. AgxwUpdatePageTable preserves an already
+ * recorded detail when it reads >= 161/181/191, so a stale virtual-paging code
+ * in that range would silently suppress a later page-table refusal detail. */
+#define AGXW_PAGING_DETAIL_VIRTUAL_FILL_NO_PROCESS 100
+#define AGXW_PAGING_DETAIL_VIRTUAL_TRANSFER_NO_DEVICE 120
+
 static NTSTATUS AgxwUpdateRefuse(
     PAGXW_ADAPTER Adapter, enum agxw_paging_update_detail Detail,
     NTSTATUS Status)
@@ -3957,6 +3968,41 @@ static PAGXW_DEVICE AgxwPagingDeviceFromSystemContextLocked(
     return NULL;
 }
 
+/* DeviceLock owns the live SystemContext registry and device lifetime. Return
+ * the KMD process of ANY still-registered paging SystemContext, companion or
+ * adapter-global.
+ *
+ * VIRTUAL_FILL needs a process handle and nothing else: it resolves every leaf
+ * through the direct-binding registry keyed by (process, allocation), never
+ * through a UAT root.  VidMm issues those fills from its own worker thread
+ * (ProcessDeferredCommand -> PageInOneAllocation -> CommitResource ->
+ * TransferToSegment -> FillAllocation), which runs on the adapter-global paging
+ * context -- the one that is deliberately rootless.  Requiring a companion
+ * device there refused a fill dxgmms2 treats as must-succeed and bugchecked
+ * 0.1.845 with 0x10E/0xB.  Keep this predicate exactly as permissive as the
+ * hardware-proven 0.1.844 shape. */
+static HANDLE AgxwPagingProcessFromSystemContextLocked(
+    PAGXW_ADAPTER Adapter, PVOID Context)
+{
+    PAGXW_CONTEXT context = (PAGXW_CONTEXT)Context;
+    ULONG index;
+
+    if (Adapter == NULL || Context == NULL)
+        return NULL;
+    for (index = 0u; index < Adapter->PagingCtxRegCount; index++) {
+        if (Adapter->PagingCtxReg[index].Context != Context)
+            continue;
+        if (context->Magic != AGXW_CONTEXT_MAGIC ||
+            context->Adapter != Adapter || !context->SystemContext ||
+            context->Device == NULL ||
+            context->Device->Magic != AGXW_DEVICE_MAGIC ||
+            context->Device->Adapter != Adapter)
+            return NULL;
+        return context->Device->KmdProcess;
+    }
+    return NULL;
+}
+
 _Use_decl_annotations_
 VOID AgxwPagingRegisterSystemContextLocked(
     PAGXW_ADAPTER Adapter, PVOID Context, BOOLEAN IsCompanion)
@@ -4216,29 +4262,47 @@ NTSTATUS AgxwBuildPagingBuffer(
         break;
     case DXGK_OPERATION_VIRTUAL_TRANSFER:
     {
+        /* The transfer walks two GPU virtual aliases through a real user UAT
+         * root, so it genuinely needs the companion device's VM.  Record which
+         * context shape carried the request when that is unavailable; the
+         * refusal itself is what 0.1.844 already proved fatal, so the detail
+         * code is how the next iteration learns whether a rootless fallback is
+         * required at all. */
         PAGXW_DEVICE paging_device =
             AgxwPagingDeviceFromSystemContextLocked(
                 adapter, pBuildPagingBuffer->hSystemContext);
 
-        status = paging_device != NULL
-                     ? AgxwMemoryPagingTransferVirtualLocked(
-                           adapter, paging_device->KmdProcess,
-                           paging_device->VmId,
-                           &pBuildPagingBuffer->TransferVirtual)
-                     : STATUS_INVALID_HANDLE;
+        if (paging_device == NULL) {
+            (VOID)InterlockedExchange(
+                &adapter->PagingFailureDetail,
+                AGXW_PAGING_DETAIL_VIRTUAL_TRANSFER_NO_DEVICE +
+                    (LONG)(pctx & 0xfu));
+            status = STATUS_INVALID_HANDLE;
+        } else {
+            status = AgxwMemoryPagingTransferVirtualLocked(
+                adapter, paging_device->KmdProcess,
+                paging_device->VmId,
+                &pBuildPagingBuffer->TransferVirtual);
+        }
         break;
     }
     case DXGK_OPERATION_VIRTUAL_FILL:
     {
-        PAGXW_DEVICE paging_device =
-            AgxwPagingDeviceFromSystemContextLocked(
+        HANDLE paging_process =
+            AgxwPagingProcessFromSystemContextLocked(
                 adapter, pBuildPagingBuffer->hSystemContext);
 
-        status = paging_device != NULL
-                     ? AgxwMemoryPagingFillVirtualLocked(
-                           adapter, paging_device->KmdProcess,
-                           &pBuildPagingBuffer->FillVirtual)
-                     : STATUS_INVALID_HANDLE;
+        if (paging_process == NULL) {
+            (VOID)InterlockedExchange(
+                &adapter->PagingFailureDetail,
+                AGXW_PAGING_DETAIL_VIRTUAL_FILL_NO_PROCESS +
+                    (LONG)(pctx & 0xfu));
+            status = STATUS_INVALID_HANDLE;
+        } else {
+            status = AgxwMemoryPagingFillVirtualLocked(
+                adapter, paging_process,
+                &pBuildPagingBuffer->FillVirtual);
+        }
         break;
     }
     case DXGK_OPERATION_DISCARD_CONTENT:
