@@ -7,13 +7,45 @@ become performance claims.
 
 ## Current measured budget
 
-0.1.837 is the current hardware-loaded package. It changes process admission,
-not the 0.1.834 submit pipeline: the system DXGPROCESS created during
-StartAdapter finalization is now accepted once hardware, firmware, policy and
-UAT are ready, while allocation/context/submit admission remains gated by the
-terminal `Started` state. The adapter reached the desktop with `CM_PROB_NONE`,
-all nine GPU start stages and display stage 11 complete, and zero compositor
-fault, TDR, firmware-down or poison event.
+0.1.838 is the current hardware-loaded package. It keeps a read-retention
+snapshot across a committed level-0 page-table update only after proving the
+exact changed GPU-VA span is disjoint from every retained read range. The
+adapter reached the desktop with `CM_PROB_NONE`; DWM, Explorer, and Settings
+remained responsive, with zero system display fault, TDR, firmware-down,
+completion fault, or poison event.
+
+A fresh five-second Settings/DWM bracket completed 103 SubmitCommand calls,
+100 full submit phases, and 35 exact presents. Submit CPU averaged 2.777
+ms/call, down 28.4% from the 0.1.837 Settings bracket. Read retention averaged
+0.979 ms/full submit, write retention 0.242 ms, materialization 0.248 ms, and
+the retained-plan pass 0.392 ms. Direct publication was 0.148 ms, declared
+synchronization 0.057 ms, and executable validation 0.067 ms.
+
+The range proof cut read-retention invalidations from 19 over 76 submits to
+three over 100 full submits, an 88% reduction per submit. It also kept the
+publication authority live often enough to cut retained-plan time 40.6% from
+0.659 ms to 0.392 ms. This is a hardware-positive default.
+
+It did not finish retention. The cache still rebuilt 39 times and walked
+276,106 16-KiB pages, about 7,080 pages per miss, despite only three epoch
+invalidations. Exact read-vector changes and the single retained snapshot now
+dominate misses. Do not repeat the failed 0.1.825 whole-vector cache idea
+without first proving key reuse. The architectural target remains explicit
+range/allocation shadow mapping state, so direct VidMm pages never enter the
+owner census.
+
+The same bracket cleared 443,139,680 bytes of per-VM materialized storage,
+4.23 MiB/full submit, and named 477,233,152 bytes through shared publication,
+4.55 MiB/full submit. No allocation-shadow copy-in occurred during the
+bracket. These are real structure initialization/publication costs, not
+physical allocation-shadow copies.
+
+0.1.837 changed process admission, not the 0.1.834 submit pipeline: the system
+DXGPROCESS created during StartAdapter finalization is accepted once hardware,
+firmware, policy and UAT are ready, while allocation/context/submit admission
+remains gated by the terminal `Started` state. The adapter reached the desktop
+with `CM_PROB_NONE`, all nine GPU start stages and display stage 11 complete,
+and zero compositor fault, TDR, firmware-down or poison event.
 
 A fresh five-second WinUI/DWM bracket on the exact v137 diagnostics contract
 completed 76 SubmitCommand calls and 35 exact presents. Submit CPU averaged
@@ -257,13 +289,17 @@ completion drain passes, 4,618 of them empty, for only 1,571 real submissions.
 - [x] Collapse the former KMD second broad synchronization into the 0.1.834
   single final pass and retain read/write ownership in bulk. The WinUI 0.1.837
   bracket confirms correctness but not completion of this workstream.
+- [x] Preserve read-retention ownership and publication authority across an
+  exact disjoint leaf page-table mutation. The 0.1.838 Settings bracket cut
+  invalidations per submit by 88%, retained-plan time by 40.6%, and total
+  SubmitCommand CPU by 28.4%, with zero TDR, fault, or poison event.
 - [ ] Remove the remaining retained-plan census/validation work when the v5
-  snapshot authority is current. It is still 0.659 ms/submit in the 0.1.837
-  WinUI bracket, the largest isolated final-sync cost.
+  snapshot authority is current. 0.1.838 reduced it from 0.659 to 0.392
+  ms/full submit, but it remains avoidable work.
 - [ ] Replace page-by-page read-retention discovery with range/allocation-
-  scoped shadow mapping state. A cache miss walked 10,855 pages on average in
-  the 0.1.837 WinUI bracket; unrelated page-table mutations invalidated 19
-  global epochs in five seconds. Direct VidMm pages must bypass this work.
+  scoped shadow mapping state. 0.1.838 removed most unrelated epoch
+  invalidation, yet 39 misses still walked 276,106 pages, about 7,080 pages per
+  miss. Direct VidMm pages must bypass this work.
 - [ ] Make direct-page publication dirty-epoch/range driven rather than a
   census of every eligible page. Keep map, flush, and unmap telemetry separate
   until persistent aliases are proven worthwhile.

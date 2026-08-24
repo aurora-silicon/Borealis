@@ -450,6 +450,50 @@ static void test_read_retention_cache_key(void)
           "malformed shadow-authority state fails the cache key closed");
 }
 
+static void test_read_retention_mapping_overlap(void)
+{
+    const struct agxw_submit_read_range ranges[3] = {
+        {UINT64_C(0x10000), UINT64_C(0x4000)},
+        {UINT64_C(0x24000), UINT64_C(0x8000)},
+        {UINT64_C(0x40000), UINT64_C(0x10000)},
+    };
+    struct agxw_submit_read_range malformed = {
+        UINT64_MAX - UINT64_C(0x1000), UINT64_C(0x2000),
+    };
+
+    check(agxw_read_retention_ranges_overlap_span(
+              ranges, 3u, UINT64_C(0x18000), UINT64_C(0x4000)) == 0,
+          "disjoint page-table mutation preserves a retained read vector");
+    check(agxw_read_retention_ranges_overlap_span(
+              ranges, 3u, UINT64_C(0x20000), UINT64_C(0x4000)) == 0,
+          "half-open mutation ending at a read start stays disjoint");
+    check(agxw_read_retention_ranges_overlap_span(
+              ranges, 3u, UINT64_C(0x1c000), UINT64_C(0x8000)) == 0,
+          "half-open mutation touching a read boundary stays disjoint");
+    check(agxw_read_retention_ranges_overlap_span(
+              ranges, 3u, UINT64_C(0x20000), UINT64_C(0x8000)) == 1,
+          "mutation intersecting the start of a read range invalidates");
+    check(agxw_read_retention_ranges_overlap_span(
+              ranges, 3u, UINT64_C(0x28000), UINT64_C(0x8000)) == 1,
+          "mutation intersecting the end of a read range invalidates");
+    check(agxw_read_retention_ranges_overlap_span(
+              ranges, 3u, UINT64_C(0x10000), UINT64_C(0x4000)) == 1,
+          "exactly replaced read range invalidates");
+    check(agxw_read_retention_ranges_overlap_span(
+              NULL, 0u, UINT64_C(0x10000), UINT64_C(0x4000)) == 0,
+          "valid mutation is disjoint from an empty read vector");
+    check(agxw_read_retention_ranges_overlap_span(
+              &malformed, 1u, UINT64_C(0x10000), UINT64_C(0x4000)) < 0,
+          "overflowing retained range fails disjointness closed");
+    check(agxw_read_retention_ranges_overlap_span(
+              ranges, 3u, UINT64_MAX - UINT64_C(0x1000),
+              UINT64_C(0x2000)) < 0,
+          "overflowing mutation fails disjointness closed");
+    check(agxw_read_retention_ranges_overlap_span(
+              NULL, 1u, UINT64_C(0x10000), UINT64_C(0x4000)) < 0,
+          "missing retained ranges fail disjointness closed");
+}
+
 static uint32_t get_u32le(const uint8_t *p)
 {
     return (uint32_t)p[0] | (uint32_t)p[1] << 8 |
@@ -832,6 +876,7 @@ int main(void)
 {
     test_read_retention_epoch_lifetime();
     test_read_retention_cache_key();
+    test_read_retention_mapping_overlap();
     test_firmware_queue_identity();
     test_plan_and_materialize();
     test_events();

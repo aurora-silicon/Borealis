@@ -2212,7 +2212,8 @@ VOID AgxwUserUatStateMarkQueueReconciledLocked(
 
 _Use_decl_annotations_
 VOID AgxwNoteUserUatProcessPageTableMutationLocked(
-    PAGXW_ADAPTER Adapter, HANDLE KmdProcess)
+    PAGXW_ADAPTER Adapter, HANDLE KmdProcess,
+    uint64_t MutationVa, uint64_t MutationLength)
 {
     uint32_t vm_id;
 
@@ -2241,12 +2242,38 @@ VOID AgxwNoteUserUatProcessPageTableMutationLocked(
         }
         if (previous < vm_id)
             continue;
-        AgxwUserUatInvalidateReadRetentionLocked(state);
+        {
+            uint64_t old_generation =
+                state->PageTableMutationGeneration;
+            uint64_t new_generation;
+            BOOLEAN retention_advanced = FALSE;
+
+            if (old_generation != UINT64_MAX) {
+                new_generation = old_generation + 1u;
+                if (state->ReadRetentionCache != NULL) {
+                    retention_advanced =
+                        AgxwReadRetentionSnapshotAdvanceDisjointMappingLocked(
+                            state->ReadRetentionCache,
+                            (uintptr_t)state,
+                            old_generation, new_generation,
+                            MutationVa, MutationLength,
+                            AgxwDirectBindingMutationGenerationLocked(
+                                state->Adapter, state->KmdProcess),
+                            AgxwDirectBindingPfnConflictGenerationLocked(
+                                state->Adapter),
+                            state->Adapter->
+                                AllocationShadowLookupGeneration);
+                }
+            } else {
+                /* Never roll a retained proof across epoch wrap. */
+                new_generation = 1u;
+            }
+            if (!retention_advanced)
+                AgxwUserUatInvalidateReadRetentionLocked(state);
+            state->PageTableMutationGeneration = new_generation;
+        }
         AgxwUserUatInvalidateWcCertificateLocked(state);
         AgxwUserUatInvalidateReadRangeCertificateLocked(state);
-        state->PageTableMutationGeneration++;
-        if (state->PageTableMutationGeneration == 0u)
-            state->PageTableMutationGeneration = 1u;
     }
 }
 
