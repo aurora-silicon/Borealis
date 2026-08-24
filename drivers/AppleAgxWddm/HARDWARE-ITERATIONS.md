@@ -4325,3 +4325,29 @@ inside the A407 completion and no longer passes the phase counter.
 - Next: `exact_classify` is still 5,520 per submit and the direct-class cache
   hits only 9,139 times against 403,190 misses, so the class result is being
   recomputed even when the VA entry is present. That is the next target.
+
+## 0.1.851 -- a walked eviction destination needs no registry entry
+
+- Date: 2026-08-24.
+- Finding: `0.1.850` ran clean from boot but recorded a single paging refusal
+  after roughly forty minutes of uptime -- operation 8, `STATUS_NOT_FOUND`,
+  detail 140. That decodes to system side, `BINDING`, which is a strictly later
+  step than `0.1.848`'s detail 143 (`SHADOW_ABSENT`): `0.1.849`'s root walk now
+  resolves the destination correctly, and it is the validation afterwards that
+  refuses it.
+- Root cause: the system-side branch still required the walked physical address
+  to also appear in the direct-binding registry. An eviction destination can
+  never satisfy that. VidMm hands the driver plain system memory the allocation
+  has never owned, so no shadow record and no binding describes it -- which is
+  precisely why the root walk exists.
+- Change: when the address came from the authenticated root walk, a missing
+  registry entry is no longer fatal. A registry hit is still cross-checked when
+  present, and the partition rule still holds absolutely: a system side may never
+  name AGBP local memory. The walk runs over page tables this driver exclusively
+  owns under DeviceLock, rooted at a physical address the driver published,
+  through a reader that admits only retained hardware table twins, so the PTE is
+  the authority and the registry is corroboration rather than a precondition.
+- Pre-deployment verification: full normal and ASan/UBSan host matrices plus the
+  strict ARM64 `/O2 /W4 /WX /kernel` build. UMD binaries unchanged.
+- Hardware: deployed and booted clean; the GPU devnode started, DWM and a single
+  explorer came up. Soak result for the eviction path recorded separately.

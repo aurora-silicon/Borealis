@@ -10096,13 +10096,28 @@ static NTSTATUS AgxwMemoryPagingVirtualResolveSideLocked(
     status = AgxwDirectBindingResolveAllocationLocked(
         Adapter, ProcessHandle, AllocationHandle, VirtualAddress,
         &registered_physical, &cache_class);
-    if (!NT_SUCCESS(status))
+    if (NT_SUCCESS(status)) {
+        if (registered_physical != physical ||
+            cache_class != expected_class)
+            return AgxwPagingSideRefuse(
+                Adapter, Local, AGXW_PAGING_SIDE_STEP_IDENTITY,
+                STATUS_INVALID_DEVICE_STATE);
+    } else if (!walked || status != STATUS_NOT_FOUND) {
         return AgxwPagingSideRefuse(
             Adapter, Local, AGXW_PAGING_SIDE_STEP_BINDING, status);
-    if (registered_physical != physical || cache_class != expected_class)
-        return AgxwPagingSideRefuse(
-            Adapter, Local, AGXW_PAGING_SIDE_STEP_IDENTITY,
-            STATUS_INVALID_DEVICE_STATE);
+    }
+    /* A walked leaf with no registry entry is the normal shape of an eviction
+     * destination, not an error: VidMm hands the driver plain system memory the
+     * allocation has never owned, so neither a shadow record nor a direct
+     * binding can describe it. 0.1.849 proved the walk itself is sound -- it
+     * runs over page tables this driver exclusively owns under DeviceLock,
+     * rooted at a physical address the driver published, through a reader that
+     * admits only retained hardware table twins -- so the PTE is the authority
+     * and a registry hit is corroboration when available, not a precondition.
+     * Requiring one refused a must-succeed transfer and froze DWM (0.1.850,
+     * operation 8, STATUS_NOT_FOUND, detail 140). The partition check below is
+     * the one rule that still must hold: a system side may never name AGBP
+     * local memory. */
     if (physical >= Adapter->BackingPoolPartition.vidmm_local_base &&
         physical - Adapter->BackingPoolPartition.vidmm_local_base <
             Adapter->BackingPoolPartition.vidmm_local_size)
