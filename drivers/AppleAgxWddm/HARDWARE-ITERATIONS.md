@@ -4103,3 +4103,48 @@ inside the A407 completion and no longer passes the phase counter.
   issued `0x10E/0xB`. The next iteration must execute the fill against the
   exact process, allocation, GPU-VA, physical-binding, and cache-class proof;
   changing the return code would only rename the same missing operation.
+
+## 0.1.843 -- native-local fill built, startup mailbox ownership failed
+
+- Date: 2026-08-24.
+- Change: implement operation 9 (`DXGK_OPERATION_VIRTUAL_FILL`) for an exact
+  process-qualified native-local allocation. The implementation proves the
+  live paging context, allocation generation, complete 16-KiB GPU-VA binding,
+  contiguous allocation-relative AGBP physical range, and exact WB/WC cache
+  class before filling through a bounded temporary physical mapping.
+- Pre-deployment verification: normal and ASan/UBSan host matrices passed,
+  the direct-binding suite passed 193 checks, and the strict ARM64
+  `/O2 /W4 /WX`, packed-store, stack, link, catalog, package-sealing, and
+  artifact checks passed. The signed KMD SHA-256 was
+  `45B78E96B4E5A2F49136087F6E184211397B1BF17F93C91C982C426B44709A89`;
+  the INF SHA-256 was
+  `C0F370F58540FD6D58B64214828E661AD2AD8B6F75C089109B7A0A2107B26D9F`.
+- Hardware result: negative before the first DWM allocation. The cold GPU
+  boot loaded `oem24.inf`, reported `Apple M2 Pro GPU`, version `0.1.843.0`,
+  and completed AGX firmware plus DCP takeover, but rendered no frame. The
+  devnode later entered `CM_PROB_FAILED_POST_START`; no bugcheck, TDR event,
+  or new crash dump was produced.
+- Boundary proof: the v138 diagnostic record contains zero allocations,
+  paging operations, direct bindings, native-local leaves, accepted submits,
+  and completion notifications. Submit/render payload fields retain the
+  `0xEEEEEEEE` initialization sentinel. Therefore the new VirtualFill path was
+  never entered and cannot be the cause of this boot failure.
+- Exact failure: the raw AGX mailbox ISR received 8,304 messages and entered
+  62,069 times before the first submit. Its 8,192-entry usable software ring
+  overflowed with `mailbox_overflow=1`, then set `mailbox_poisoned=1` and
+  retired firmware first at `AppleAgxWddm.c:461`. Application-ring high-water
+  and drain counters remained zero, proving the PASSIVE runtime consumer never
+  received even the first retained message. Completion and display-flip poison
+  are downstream PnP-stop effects.
+- Root cause: `MailboxQuiescing` is initialized set and remains set across the
+  entire embedded DCP start. The ISR must drain the level-sensitive hardware
+  FIFO during that interval, but the same gate suppresses its DPC/worker
+  handoff; the worker also refuses service while `Started` is false. Once AGX
+  firmware has completed RTKit boot and KickFW, it can publish event doorbells
+  throughout the comparatively long DCP takeover. Those messages therefore
+  accumulate only in the bounded raw retry ring until it overflows. Asahi
+  services RTKit receive traffic continuously after boot instead of deferring
+  it behind an unrelated display-start transaction. The next iteration must
+  transfer mailbox ownership from synchronous boot polling to the runtime
+  worker immediately when the AGX hardware transaction succeeds, while keeping
+  public WDDM submission admission closed until the full StartDevice commit.
