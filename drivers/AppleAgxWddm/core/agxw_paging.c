@@ -392,6 +392,85 @@ int agxw_pte_group_coalesce(const struct agxw_dxgk_pte *group,
     return 0;
 }
 
+int agxw_paging_dma_twin_leaf_span_validate(
+    const struct agxw_dxgk_pte *entries,
+    uint32_t entry_count, uint32_t start_index,
+    uint64_t first_pte_virtual_address,
+    uint64_t twin_physical_address,
+    uint64_t physical_address_limit)
+{
+    struct agxw_dxgk_pte substituted[AGXW_PTE_GROUP_COALESCE_4K];
+    uint64_t encoded;
+    uint64_t span;
+    uint32_t group_index;
+    uint32_t index;
+
+    if (entries == NULL ||
+        (entry_count != AGXW_PTE_GROUP_COALESCE_4K &&
+         entry_count != AGXW_WDDM_LARGE_PAGE_SIZE /
+                            AGXW_WDDM_PAGE_SIZE) ||
+        physical_address_limit == 0u) {
+        return -1;
+    }
+    span = (uint64_t)entry_count * AGXW_WDDM_PAGE_SIZE;
+    if ((start_index % entry_count) != 0u ||
+        (first_pte_virtual_address & (span - 1u)) != 0u ||
+        ((first_pte_virtual_address >> 12) &
+         ((AGXW_PAGING_MAX_STAGED_ENTRIES *
+           AGXW_PTE_GROUP_COALESCE_4K) - 1u)) != start_index ||
+        (twin_physical_address &
+         (AGXW_WDDM_LARGE_PAGE_SIZE - 1u)) != 0u ||
+        twin_physical_address >= physical_address_limit ||
+        AGXW_WDDM_LARGE_PAGE_SIZE >
+            physical_address_limit - twin_physical_address) {
+        return -1;
+    }
+
+    for (index = 0u; index < entry_count; index++) {
+        const struct agxw_dxgk_pte *pte = &entries[index];
+
+        if (!pte->valid || pte->zero || pte->large_page ||
+            pte->segment != 0u || pte->physical_adapter_index != 0u ||
+            pte->page_table_page_size != 0u ||
+            (pte->page_address & (AGXW_WDDM_PAGE_SIZE - 1u)) != 0u ||
+            pte->page_address == 0u ||
+            pte->page_address >= physical_address_limit ||
+            AGXW_WDDM_PAGE_SIZE >
+                physical_address_limit - pte->page_address) {
+            return -1;
+        }
+    }
+
+    /* The four-entry form observed during the failed .835 boot already names
+     * one exact native page. Prove that fact before replacing its identity
+     * with the isolated twin; this exception must never become a general
+     * shadow for discontiguous Windows pages. */
+    if (entry_count == AGXW_PTE_GROUP_COALESCE_4K &&
+        agxw_pte_group_coalesce(
+            entries, AGXW_PTE_GROUP_COALESCE_4K, 0u, &encoded) != 0) {
+        return -1;
+    }
+
+    for (index = 0u; index < entry_count;
+         index += AGXW_PTE_GROUP_COALESCE_4K) {
+        for (group_index = 0u;
+             group_index < AGXW_PTE_GROUP_COALESCE_4K;
+             group_index++) {
+            substituted[group_index] = entries[index + group_index];
+            substituted[group_index].page_address =
+                twin_physical_address +
+                (uint64_t)(index + group_index) * AGXW_WDDM_PAGE_SIZE;
+            substituted[group_index].segment = 0u;
+        }
+        if (agxw_pte_group_coalesce(
+                substituted, AGXW_PTE_GROUP_COALESCE_4K,
+                0u, &encoded) != 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
 int agxw_pte_expand_64k(const struct agxw_dxgk_pte *pte,
                         uint64_t driver_protection,
                         uint64_t out_ptes[AGXW_UAT_PAGES_PER_WDDM_LARGE_PAGE])

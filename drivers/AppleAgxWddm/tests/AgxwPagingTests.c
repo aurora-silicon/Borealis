@@ -586,6 +586,115 @@ static void test_4k_coalescing(void)
           "NULL out refused");
 }
 
+static void test_paging_dma_twin_leaf_spans(void)
+{
+    const uint64_t limit = UINT64_C(1) << 48;
+    const uint64_t twin = UINT64_C(0x800000);
+    struct agxw_dxgk_pte entries[16];
+    uint32_t index;
+
+    /* Exact .835 failure record: four contiguous PFNs for a native 16 KiB
+     * scheduler allocation, handleless at the WDK boundary. */
+    fill_group(entries, UINT64_C(0x1035a9d4000), 4u);
+    for (index = 0u; index < 4u; index++)
+        entries[index].no_execute = 1u;
+    check(agxw_paging_dma_twin_leaf_span_validate(
+              entries, 4u, 0u, UINT64_C(0x02000000),
+              twin, limit) == 0,
+          "the measured four-PTE native scheduler mapping is accepted");
+
+    fill_group(entries, UINT64_C(0x400000), 16u);
+    for (index = 0u; index < 16u; index++)
+        entries[index].page_address += (uint64_t)index * 4096u;
+    check(agxw_paging_dma_twin_leaf_span_validate(
+              entries, 16u, 0u, UINT64_C(0x04000000),
+              twin, limit) == 0,
+          "the measured sixteen-PTE discontiguous scheduler mapping is accepted");
+    check(agxw_paging_dma_twin_leaf_span_validate(
+              entries, 16u, 8176u, UINT64_C(0x01ff0000),
+              twin, limit) == 0,
+          "the final aligned sixteen-PTE logical span is accepted");
+
+    fill_group(entries, UINT64_C(0x500000), 4u);
+    check(agxw_paging_dma_twin_leaf_span_validate(
+              entries, 4u, 4u, UINT64_C(0x02004000),
+              twin, limit) == 0,
+          "a nonzero aligned four-PTE logical span is accepted");
+    entries[2].page_address += 4096u;
+    check(agxw_paging_dma_twin_leaf_span_validate(
+              entries, 4u, 4u, UINT64_C(0x02004000),
+              twin, limit) == -1,
+          "a discontiguous four-PTE exception is rejected");
+
+    fill_group(entries, UINT64_C(0x501000), 4u);
+    check(agxw_paging_dma_twin_leaf_span_validate(
+              entries, 4u, 4u, UINT64_C(0x02004000),
+              twin, limit) == -1,
+          "a native-misaligned four-PTE run is rejected");
+    fill_group(entries, UINT64_C(0x500000), 4u);
+    entries[1].read_only = 1u;
+    check(agxw_paging_dma_twin_leaf_span_validate(
+              entries, 4u, 4u, UINT64_C(0x02004000),
+              twin, limit) == -1,
+          "mixed four-PTE protections are rejected");
+
+    fill_group(entries, UINT64_C(0x400000), 16u);
+    check(agxw_paging_dma_twin_leaf_span_validate(
+              entries, 8u, 0u, UINT64_C(0x04000000),
+              twin, limit) == -1 &&
+              agxw_paging_dma_twin_leaf_span_validate(
+                  entries, 1u, 0u, UINT64_C(0x04000000),
+                  twin, limit) == -1,
+          "unmeasured paging-DMA entry counts are rejected");
+    check(agxw_paging_dma_twin_leaf_span_validate(
+              entries, 4u, 2u, UINT64_C(0x02000000),
+              twin, limit) == -1,
+          "a partial logical group is rejected");
+    check(agxw_paging_dma_twin_leaf_span_validate(
+              entries, 4u, 4u, UINT64_C(0x02000000),
+              twin, limit) == -1,
+          "a mismatched virtual-address index is rejected");
+    check(agxw_paging_dma_twin_leaf_span_validate(
+              entries, 4u, 0u, UINT64_C(0x02001000),
+              twin, limit) == -1,
+          "a non-native-aligned virtual address is rejected");
+
+    entries[0].valid = 0u;
+    check(agxw_paging_dma_twin_leaf_span_validate(
+              entries, 4u, 0u, UINT64_C(0x02000000),
+              twin, limit) == -1,
+          "an invalid source PTE is rejected");
+    entries[0] = make_pte(UINT64_C(0x400000));
+    entries[0].segment = 1u;
+    check(agxw_paging_dma_twin_leaf_span_validate(
+              entries, 4u, 0u, UINT64_C(0x02000000),
+              twin, limit) == -1,
+          "an unresolved segment offset is rejected");
+    entries[0] = make_pte(UINT64_C(0x400000));
+    entries[0].page_table_page_size = 1u;
+    check(agxw_paging_dma_twin_leaf_span_validate(
+              entries, 4u, 0u, UINT64_C(0x02000000),
+              twin, limit) == -1,
+          "an unexpected source page-size class is rejected");
+
+    fill_group(entries, UINT64_C(0x400000), 4u);
+    check(agxw_paging_dma_twin_leaf_span_validate(
+              entries, 4u, 0u, UINT64_C(0x02000000),
+              twin + 4096u, limit) == -1,
+          "a misaligned process twin is rejected");
+    check(agxw_paging_dma_twin_leaf_span_validate(
+              entries, 4u, 0u, UINT64_C(0x02000000),
+              twin, twin + UINT64_C(0x8000)) == -1,
+          "a truncated 64-KiB process twin is rejected");
+    check(agxw_paging_dma_twin_leaf_span_validate(
+              NULL, 4u, 0u, UINT64_C(0x02000000),
+              twin, limit) == -1 &&
+              agxw_paging_dma_twin_leaf_span_validate(
+                  entries, 4u, 0u, UINT64_C(0x02000000),
+                  twin, 0u) == -1,
+          "invalid paging-DMA validator arguments are rejected");
+}
+
 static void test_64k_expansion(void)
 {
     struct agxw_dxgk_pte p = make_pte(UINT64_C(0x800000));
@@ -920,6 +1029,7 @@ int main(void)
     test_update_protection_canonicalization();
     test_native_16k_group();
     test_4k_coalescing();
+    test_paging_dma_twin_leaf_spans();
     test_64k_expansion();
     test_nonleaf_table_entries();
     test_update_validate();

@@ -2429,20 +2429,18 @@ static BOOLEAN AgxwAllocationlessDmaRunMappedLocked(
 }
 
 /* DeviceLock must be held. Every kernel-owned lightweight SystemContext or
- * InternalContext can receive a 64-KiB scheduler DMA pool. VidMm maps it as
- * sixteen handleless, discontiguous 4-KiB PFNs before any aperture MAP. The
- * first buffer uses InitialUpdate and a later buffer can use flags zero. Admit
- * only that exact measured leaf shape and require a live KMD process for
- * substitution with that process's isolated zero twin. VidMm can publish this
- * pool before CreateContext, so a context-reference count is not an ordering
- * invariant. Read-only and writable PTEs are both safe because no twin is
- * shared across DXG processes. */
+ * InternalContext can receive a scheduler DMA pool. VidMm has mapped these as
+ * either sixteen discontiguous 4-KiB PFNs for a 64-KiB allocation or four
+ * contiguous PFNs for one native 16-KiB page. Both requests are handleless and
+ * can arrive before CreateContext. The portable validator pins their complete
+ * geometry and proves the substituted per-process twin group by group. */
 static BOOLEAN AgxwPagingDmaTwinUpdateValidLocked(
     PAGXW_ADAPTER Adapter,
     const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *Update,
     UINT Flags, BOOLEAN Repeat, uint64_t *TwinPhysicalAddress)
 {
-    uint64_t first_va;
+    struct agxw_dxgk_pte entries[
+        AGXW_WDDM_LARGE_PAGE_SIZE / AGXW_WDDM_PAGE_SIZE];
     uint64_t twin_physical = 0u;
     uint32_t index;
 
@@ -2458,37 +2456,24 @@ static BOOLEAN AgxwPagingDmaTwinUpdateValidLocked(
         Update->hAllocation != NULL || Update->PageTableLevel != 0u ||
         Update->DriverProtection != 0u ||
         Update->AllocationOffsetInBytes != 0u ||
-        Update->NumPageTableEntries !=
-            AGXW_WDDM_LARGE_PAGE_SIZE / PAGE_SIZE ||
-        (Update->StartIndex %
-         (AGXW_WDDM_LARGE_PAGE_SIZE / PAGE_SIZE)) != 0u ||
+        (Update->NumPageTableEntries != AGXW_PTE_GROUP_COALESCE_4K &&
+         Update->NumPageTableEntries !=
+             AGXW_WDDM_LARGE_PAGE_SIZE / PAGE_SIZE) ||
         Update->pPageTableEntries == NULL ||
         Update->pPageTableEntries64KB != NULL) {
         return FALSE;
     }
-    first_va = (uint64_t)Update->FirstPteVirtualAddress;
-    if ((first_va & (AGXW_WDDM_LARGE_PAGE_SIZE - 1u)) != 0u ||
-        ((first_va >> PAGE_SHIFT) &
-         ((AGXW_PAGING_MAX_STAGED_ENTRIES *
-           AGXW_PTE_GROUP_COALESCE_4K) - 1u)) !=
-            Update->StartIndex) {
-        return FALSE;
-    }
     for (index = 0u; index < Update->NumPageTableEntries; index++) {
-        struct agxw_dxgk_pte pte;
-
         if (!AgxwDxgkPteConvert(
-                &Update->pPageTableEntries[index], &pte) ||
-            !pte.valid || pte.zero || pte.large_page ||
-            pte.segment != 0u || pte.physical_adapter_index != 0u ||
-            pte.page_table_page_size != 0u ||
-            (pte.page_address & (PAGE_SIZE - 1u)) != 0u ||
-            pte.page_address == 0u ||
-            pte.page_address >= AGXW_PHYSICAL_ADDRESS_LIMIT ||
-            PAGE_SIZE >
-                AGXW_PHYSICAL_ADDRESS_LIMIT - pte.page_address) {
+                &Update->pPageTableEntries[index], &entries[index])) {
             return FALSE;
         }
+    }
+    if (agxw_paging_dma_twin_leaf_span_validate(
+            entries, Update->NumPageTableEntries, Update->StartIndex,
+            (uint64_t)Update->FirstPteVirtualAddress,
+            twin_physical, AGXW_PHYSICAL_ADDRESS_LIMIT) != 0) {
+        return FALSE;
     }
     *TwinPhysicalAddress = twin_physical;
     return TRUE;

@@ -2,129 +2,198 @@
 
 ## Decision
 
-Keep the existing aperture and add a second, CPU-visible VidMm segment over a
-physically disjoint part of AGBP. Route only ordinary private Honeykrisp BOs to
-the new segment. Aperture residency and sparse allocation shadows remain the
-eviction and correctness fallback.
+Use a fixed VidMm memory segment over a disjoint part of the existing AGBP
+reservation for the first native-backing iteration. This is the only route at
+the driver's WDDM 2.1 interface that gives VidMm a stable physical resource
+whose placements are guaranteed to satisfy AGX's 16-KiB UAT leaf contract.
 
-This removes steady 4-KiB-to-16-KiB repair without coupling page tables,
-display, sharing, or imported memory to the first hardware iteration.
+The segment is not a new 1-GiB reserve. AGBP is already reserved by firmware
+and required by the accepted driver. This iteration reassigns 256 MiB inside
+that extent. Aperture residency and sparse shadows remain the eviction and
+capacity fallback.
 
-## Measured baseline
+Do not invent an on-demand physical segment over arbitrary Windows pages.
+Windows system memory is 4-KiB-granular, and WDDM 2.1 supplies no complete
+placement-free/reuse notification protocol for a driver-created movable
+segment. A dynamic design belongs behind the later WDDM MapMmu/UnmapMmu and
+NotifyAlloc contracts, after the stable 2.1 driver is complete.
 
-The live `.834` capture recorded:
+## Why 0.1.835 failed
 
-- 1,105 GPU submissions;
-- 172 allocation shadows, 1,452 shadow bindings;
-- 808,484,864 bytes copied into shadows, 731,661 bytes (0.698 MiB) per submit;
-- zero shadow copy-out bytes and zero shadow failures;
-- 3,278,466,624 bytes of VM structure clearing, 2.829 MiB per submit.
+The first local-segment boot stopped before LogonUI with
+`VIDEO_MEMORY_MANAGEMENT_INTERNAL` `0x10E`, subtype `0xB`, and Arg3
+`0xffffffffc01e0102` (`STATUS_GRAPHICS_ALLOCATION_BUSY`). The durable paging
+record identifies the actual request and internal failure:
 
-The last figure is a separate workstream. This change targets the allocation
-shadow bandwidth and reports local-leaf admission independently.
+- operation 11 (`UPDATE_PAGE_TABLE`), CPU-virtual, level zero, flags zero;
+- `hAllocation == NULL`, StartIndex zero, four PTEs, FirstPteVA `0x02000000`;
+- four valid Segment0/NX entries naming consecutive PFNs
+  `0x1035a9d4..0x1035a9d7`, one aligned 16-KiB physical run;
+- internal `STATUS_INVALID_HANDLE`, detail 17 (`LEAF_4K`).
+
+The driver admitted only the older handleless 16-PTE/64-KiB scheduler shape.
+It rejected VidMm's valid four-PTE/native-page form, and the generic paging
+boundary then mislabeled that semantic failure as `ALLOCATION_BUSY`. There was
+no busy allocation: the request had no KMD allocation handle.
+
+The correction accepts exactly the two observed scheduler forms. It validates
+all four-PTE source fields and requires the new form itself to coalesce into
+one aligned native leaf before substituting the process-owned paging twin.
+The older 16-PTE form may remain physically discontiguous because each
+four-PTE group is replaced by the already proven contiguous twin. Every
+substituted group is encoded through the real UAT core before admission.
+Arbitrary handleless memory remains rejected.
+
+## WDDM contract
+
+The segment topology follows Microsoft's documented contracts:
+
+- A memory segment may represent firmware- or driver-reserved memory on an
+  integrated GPU.
+- A managed memory segment uses 4-KiB or 64-KiB pages. `Use64KBPages` requires
+  every pageable allocation to have 64-KiB size and alignment.
+- A CPU-visible physical segment publishes its GPU physical base and CPU
+  translated physical address. `CommitLimit` applies only to apertures.
+- `PopulatedFromSystemMemory` must remain clear when firmware reserved the
+  memory and it is absent from the OS-reported system-memory total.
+- `UPDATE_PAGE_TABLE.hAllocation` may be null for driver-handleless paging
+  allocations. With GPU pages larger than 4 KiB, VidMm supplies the component
+  4-KiB PTEs within each GPU page.
+
+Relevant primary documentation:
+
+- <https://learn.microsoft.com/windows-hardware/drivers/display/gpu-segments>
+- <https://learn.microsoft.com/windows-hardware/drivers/display/gpu-virtual-address>
+- <https://learn.microsoft.com/windows-hardware/drivers/display/support-for-64kb-pages>
+- <https://learn.microsoft.com/windows-hardware/drivers/ddi/d3dkmddi/ns-d3dkmddi-_dxgk_segmentflags>
+- <https://learn.microsoft.com/windows-hardware/drivers/ddi/d3dkmddi/ns-d3dkmddi-_dxgk_segmentdescriptor4>
+- <https://learn.microsoft.com/windows-hardware/drivers/ddi/d3dkmddi/ns-d3dkmddi-_dxgk_buildpagingbuffer_updatepagetable>
+
+`PopulatedByReservedDDRByFirmware` names this resource more precisely, but it
+is a WDDM 2.9 flag and is unavailable to the pinned 2.1 callback table. Its
+absence does not invalidate the older segment contract.
 
 ## Asahi invariant
 
-AGX UAT leaves are fixed at 16 KiB. Asahi rounds GEM object size to
-`mmu::UAT_PGSZ`, maps the object SG table directly, and rejects physical pages
-that do not satisfy `UAT_PGMSK`. The allocator supplies native physical
-granules; the mapper validates them. It does not repair arbitrary 4-KiB PFNs on
-every submission.
+Asahi requires a 16-KiB Linux kernel page size, rounds GEM objects to
+`UAT_PGSZ`, maps the object's SG table directly, and rejects physical pages
+that violate `UAT_PGMSK`. It has no allocation-shadow repair path because the
+system allocator already returns native physical granules.
 
-The Windows equivalent is a VidMm storage segment whose placements are natively
-representable by AGX, while retaining the existing shadow path when residency
-moves back to arbitrary system pages.
+Windows cannot reproduce that with arbitrary 4-KiB system PFNs. The equivalent
+is to let VidMm place ordinary BOs in a real segment backed by reserved,
+native-aligned physical memory, then feed those placements directly to the UAT.
 
-## Physical ownership
+## Physical ownership and reserve size
 
-AGBP v1 has a 1-GiB data extent containing 65,536 16-KiB pages. The pilot split
-is:
+AGBP v1 contains 65,536 16-KiB pages. The pilot partition is:
 
 | Owner | Size |
 | --- | ---: |
 | KMD cached | 512 MiB |
 | unowned 64-KiB alignment gap | 0-48 KiB |
 | VidMm local | 256 MiB |
-| KMD noncached/DCP tail | 255.95-256 MiB |
+| KMD noncached/DCP tail | about 256 MiB |
 
-The local base is rounded to 64 KiB because the segment advertises
-`Use64KBPages`. The tail retains 16,381-16,384 native pages, above the existing
-5,808-page four-donor reserve and the noncached pressure observed in the
-accepted sparse-shadow lineage. Capacity misses fall back to aperture; they
-must reduce optimization coverage rather than destabilize KMD/DCP backing.
+The local base is 64-KiB aligned. KMD never permanently maps this range, its
+bitmap never leases it, and its cached/noncached mappings cover only their
+disjoint partitions. Paging transfers create one bounded temporary WC mapping
+over the exact local range and remove it before returning.
 
-Ownership rules:
-
-1. `AgxwAcquireBackingPool` derives the split from the authenticated header
-   before mapping data.
-2. The local range never receives a permanent KMD mapping.
-3. KMD bitmap allocation, cached spill, statistics, and teardown operate only
-   on the cached and noncached KMD ranges.
-4. The alignment gap belongs to neither allocator.
-5. Paging transfers create a bounded temporary I/O mapping over the exact
-   local PFNs, with a matching MDL description for cache maintenance, then
-   unmap it.
-
-These rules prevent cached/noncached ARM64 aliases over the same physical page.
-
-## WDDM topology
-
-Segment 1 stays unchanged as the aperture. Segment 2 is:
-
-- non-aperture, CPU-visible, non-coherent;
-- `Use64KBPages=1`, `LocalBudgetGroup=1`, `DirectFlip=0`;
-- base and CPU-translated address equal to the reserved physical base;
-- size 256 MiB;
-- commit limit zero, because that field applies only to aperture segments.
-
-`PopulatedFromSystemMemory` remains clear. AGBP is firmware-reserved memory
-excluded from Windows' system-memory total; that flag is only for driver-
-allocated system memory. `PopulatedByReservedDDRByFirmware` is the exact later
-classification, but it is unavailable at the current WDDM 2.1 interface.
-
-Page directories, paging-process tables, DMA buffers, primaries, scanout,
-shared/imported allocations, and DCP donors remain aperture-only.
+The 256-MiB pilot is a correctness gate, not a final sizing claim. It adds no
+reservation and keeps the measured DCP/noncached reserve intact. Capacity
+misses must fall back to the aperture. After hardware telemetry reports local
+working-set high water, eviction rate, and KMD/DCP peaks, AGBP v2 can publish a
+right-sized boot-time partition. Removing the reserve entirely is not a
+contract-correct WDDM 2.1 option because Windows' 4-KiB allocator cannot supply
+AGX-native leaves on demand.
 
 ## Allocation and paging path
 
-The first admission class is the write-combined subset of the existing
-`sparse_shadow` policy: VM-private, non-shareable, non-primary, non-scanout,
-non-donor, non-adopted, and without reserved flags. This is the default
-Honeykrisp/Asahi render-BO class. It prefers local and supports local plus
-aperture. Explicit writeback allocations remain aperture-only until direct
-cache maintenance over firmware-reserved PFNs passes a separate hardware gate.
+The initial class is the default write-combined private Honeykrisp BO:
+VM-private, non-shareable, non-primary, non-scanout, non-donor, non-adopted,
+and without reserved flags. It prefers local and supports local plus aperture.
+Explicit writeback, shared/imported, display, page-table, and scheduler objects
+stay aperture-only.
 
-For a local PTE, page-table construction validates the segment-relative range,
-adds the local physical base, and feeds the resulting contiguous PFNs into the
-unchanged allocation-leaf transaction. A correct local placement must commit a
-direct leaf. Any local shadow or mixed local group is counted as a failed
-iteration.
+Allocations are 64-KiB aligned and rounded. For a local PTE, the driver checks
+the segment-relative range, adds the fixed local physical base, and runs the
+unchanged allocation-leaf transaction. Four adjacent AGX leaves represent one
+VidMm placement. A local placement producing any allocation shadow or mixed
+group is an iteration failure, not a supported fallback inside that placement.
 
-Residency transfer supports local, aperture, and system memory. It refuses a
-non-system source while a GPU submission retains the allocation, advances the
-VidMm MDL offset on every chunk, and performs the same clean/invalidate ordering
-used by the proven CDD copy path for cached aliases. WC mappings avoid cache
-maintenance.
+VidMm may evict local allocations to the aperture or system memory. Transfers
+validate the allocation-relative span, refuse a source retained by an active
+submission, and copy through temporary mappings. Ordinary WC moves require
+ordering barriers but no cache clean. The aperture sparse-shadow path remains
+available after eviction.
 
-## Migration gates
+## Remove retention census as well as copies
 
-Each gate is a separate hardware iteration:
+Native residency must remove both costs:
 
-1. QuerySegment reports exactly two non-overlapping segments, and no KMD
-   permanent mapping resolves inside the local range.
-2. Boot through LogonUI and exercise DWM, Start, Search, Control Center, cursor,
-   Steam, and two minutes of mixed interaction without TDR, paging poison,
-   corruption, or verifier error.
-3. `local_segment_native_leaf_pages` grows while unexpected-shadow, mixed,
-   range-reject, and busy-reject counters remain zero.
-4. Force local-memory pressure and observe byte-correct local-to-aperture/system
-   eviction and restoration with D3D11, D3D12, and Vulkan readback.
-5. Confirm shared/imported and all display allocations stay on aperture.
-6. Compare identical captures. Acceptance is at least a 90% reduction from the
-   808,484,864-byte baseline, over 95% local-direct leaf admission, and no
-   submit-latency, idle-DPC, or residency regression.
-7. Repeat eviction, device restart/TDR recovery, sleep/resume, and cold boot
-   before making the route a permanent default.
+1. no 4-KiB-to-16-KiB shadow allocation or copy for a local leaf;
+2. no submit-time scan to rediscover whether a local physical page owns a
+   shadow.
 
-Do not remove sparse shadows until these gates prove that every intended class
-retains native residency or performs a correct eviction transfer.
+The fresh 0.1.837 WinUI bracket shows why the second condition is mandatory.
+No shadow copy-in occurred, yet 22 read-retention misses walked 238,811 native
+pages (10,855 pages per miss) to find shadow owners. Final synchronization
+visited only 23,460 direct pages in the same bracket.
+
+The staged fix is a process-owned native interval ledger, published in the
+same page-table transaction that commits a local leaf:
+
+- key: process generation plus GPU-VA interval;
+- value: allocation identity/generation, local placement generation, and WC
+  class;
+- map: insert or coalesce only after the encoded PTE transaction commits;
+- unmap/remap: split or remove in the same mutation epoch before old identity
+  can be reused;
+- allocation/process teardown: remove all owned intervals before the lifetime
+  authority is released.
+
+A declared read range fully covered by current local intervals needs no shadow
+lifetime retain and skips the UAT/physical-owner census in O(log n + intervals).
+Unlike the existing broad direct-range certificate, this proof does not depend
+on the adapter-wide shadow generation: the local physical partition is
+disjoint from every KMD shadow pool, so a cross-process shadow publication
+cannot acquire a local PFN. A mixed or aperture range takes the unchanged exact
+retention path. Hardware acceptance requires local-range retention-walk pages
+to remain zero, not merely fewer.
+
+This interval ledger is the second stage after the local segment boots. It is
+not folded into the paging-shape correction because it changes a separate
+lifetime proof and needs an independent hardware iteration.
+
+## Expected elimination and gates
+
+The 0.1.834 architectural baseline copied 927,432,704 bytes into allocation
+shadows over 1,227 submits. The matched acceptance limit is at most
+92,743,270 copied bytes: at least 834,689,434 bytes eliminated, or more than
+90%. Local-direct leaf coverage must exceed 95%. A perfect native hit rate for
+the eligible class contributes zero copy-in, zero copy-out, and zero
+shadow-owner census pages for those leaves; aperture fallback remains visible
+in separate counters.
+
+Hardware gates, one architectural change per iteration:
+
+1. Enable Segment 2 with the four-PTE prerequisite. The new request is only
+   emitted when VidMm sees the segment, so separating these two halves would
+   not exercise the correction. QuerySegment must report two non-overlapping
+   segments;
+   LogonUI, DWM, Start, Search, Control Center, cursor, and Steam must remain
+   live for the bounded two-minute gate with zero TDR, poison, verifier error,
+   or failed present/completion.
+2. Require local native-leaf counters to grow while local-shadow, mixed-range,
+   range-reject, and busy-reject counters stay zero.
+3. Force local pressure and verify byte-exact local-to-aperture/system eviction
+   and restoration with D3D11, D3D12, and Vulkan readback. Shared/imported and
+   display allocations must remain aperture-only.
+4. Land the native interval ledger separately. On fully local declared ranges,
+   retention visits and shadow-owner lookups must stay zero across cold and
+   warm submits.
+5. Run matched captures and enforce the copy threshold above without submit,
+   idle-DPC, materialization, or residency regression.
+6. Repeat device restart/TDR recovery, sleep/resume, and cold boot before
+   retiring sparse shadows for any allocation class.

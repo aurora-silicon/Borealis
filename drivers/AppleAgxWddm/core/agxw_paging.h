@@ -157,6 +157,26 @@ int agxw_pte_group_coalesce(const struct agxw_dxgk_pte *group,
                             uint32_t group_size, uint64_t driver_protection,
                             uint64_t *pte_out);
 
+/*
+ * Validate VidMm's handleless paging-DMA mapping before the WDK wrapper
+ * substitutes the process-owned contiguous hardware twin. Windows has
+ * produced two measured forms: sixteen logical 4 KiB PTEs for a 64 KiB DMA
+ * allocation, and four logical 4 KiB PTEs for a 16 KiB allocation. The latter
+ * is safe only when VidMm itself supplied one native-aligned contiguous run;
+ * admitting arbitrary four-PTE system memory here would hide a real UAT
+ * representability failure.
+ *
+ * `entries` contain reconstructed byte addresses. `twin_physical_address`
+ * names a complete 64 KiB per-process twin. Returns 0 only when the original
+ * request and every substituted four-PTE group can be encoded losslessly.
+ */
+int agxw_paging_dma_twin_leaf_span_validate(
+    const struct agxw_dxgk_pte *entries,
+    uint32_t entry_count, uint32_t start_index,
+    uint64_t first_pte_virtual_address,
+    uint64_t twin_physical_address,
+    uint64_t physical_address_limit);
+
 /* Expand one WDDM 64 KiB leaf PTE into four native 16 KiB AGX PTEs. The
  * physical base must be 64 KiB aligned. Invalid input expands to four zero
  * descriptors. Returns 0 on success, -1 on any violation. */
