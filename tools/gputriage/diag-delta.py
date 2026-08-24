@@ -12,6 +12,7 @@ Usage: diag-delta.py BEFORE AFTER [--seconds N] [--all]
 Without --all only the sections that describe frame throughput are printed,
 because those are the ones an iteration is judged on.
 """
+import os
 import re
 import sys
 
@@ -119,9 +120,15 @@ def main():
             before.get("DISPLAY_SCANOUT.presents[0]", 0)
         done = after.get("DISPLAY_SCANOUT.completions", 0) - \
             before.get("DISPLAY_SCANOUT.completions", 0)
+        # The target is the panel's ACTUAL mode, not a constant. This printed
+        # "target 60.00" while the panel was running at 120 Hz, which quietly
+        # halved the apparent size of the gap every time anyone read it.
+        # AURORA_PANEL_HZ lets the caller state the measured mode; the default
+        # says "unknown" rather than inventing a number.
+        target = os.environ.get("AURORA_PANEL_HZ", "").strip()
+        suffix = f"(target {float(target):.2f})" if target else "(target: set AURORA_PANEL_HZ)"
         print(f"\nPANEL {flips / seconds:.2f} presents/s, "
-              f"{done / seconds:.2f} completions/s  "
-              f"(target 60.00)")
+              f"{done / seconds:.2f} completions/s  {suffix}")
 
 
 main()
