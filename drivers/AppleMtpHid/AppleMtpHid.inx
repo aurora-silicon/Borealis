@@ -56,6 +56,8 @@ HKR,"Parameters","TapMaxTimeMs",0x00010001,220
 HKR,"Parameters","TapMaxDistanceRaw",0x00010001,250
 HKR,"Parameters","ButtonDisabled",0x00010001,0
 HKR,"Parameters","OperationTimeoutMs",0x00010001,10000
+; Machine-specific Multitouch CBOR container, supplied out-of-tree.
+HKR,"Parameters","FirmwarePath",0x00000000,"\SystemRoot\System32\drivers\tpmtfw.bin"
 
 [AppleMtpHid_Install.NT.Wdf]
 KmdfService = AppleMtpHid, AppleMtpHid_Wdf

@@ -369,22 +369,43 @@ AppleMtpBuildResetInterfacePacket(
     uint8_t Sequence,
     uint8_t TargetInterface,
     uint8_t State,
+    uint8_t Phase,
+    uint32_t Status,
     uint8_t *Output,
     size_t OutputCapacity,
     size_t *OutputLength
     )
 {
-    uint8_t payload[4];
+    uint8_t payload[9];
 
     if (TargetInterface == APPLE_MTP_INTERFACE_COMM ||
         TargetInterface >= APPLE_MTP_MAX_INTERFACES)
         return AppleMtpInvalidInterface;
     if (State != 0U && State != 2U)
         return AppleMtpUnsupportedMessage;
+    if (Phase != APPLE_MTP_POWER_PHASE_WILL_CHANGE &&
+        Phase != APPLE_MTP_POWER_PHASE_HAS_CHANGED)
+        return AppleMtpUnsupportedMessage;
+
+    /*
+     * Power method 2.  The four-byte method-1 form this used to build is
+     * rejected outright by M5-era MTP firmware: its 0x40 handler tests the
+     * payload length before it looks at any field, so every method-1 message
+     * comes back 0xe00002c2 (kIOReturnBadArgument) regardless of interface or
+     * state.  That reads like a bad parameter value and is not one.
+     *
+     *   WillChange:  40 02 <iface> <state> 00 00 00 00 00
+     *   HasChanged:  40 02 <iface> <state> 01 <status le32>
+     */
     payload[0] = APPLE_MTP_COMMAND_RESET_INTERFACE;
-    payload[1] = 1U;
+    payload[1] = APPLE_MTP_POWER_METHOD;
     payload[2] = TargetInterface;
     payload[3] = State;
+    payload[4] = Phase;
+    payload[5] = (uint8_t)(Status & 0xffU);
+    payload[6] = (uint8_t)((Status >> 8) & 0xffU);
+    payload[7] = (uint8_t)((Status >> 16) & 0xffU);
+    payload[8] = (uint8_t)((Status >> 24) & 0xffU);
     return AppleMtpBuildMessagePacket(
         APPLE_DOCKCHANNEL_CHANNEL_COMMAND, Sequence,
         APPLE_MTP_INTERFACE_COMM, AppleMtpFeatureReport,
@@ -490,16 +511,25 @@ AppleMtpParseControlCommand(
         return AppleMtpSuccess;
 
     case APPLE_MTP_COMMAND_RESET_INTERFACE:
-        if (Message->PayloadLength != 4U || payload[1] != 1U)
+        if (Message->PayloadLength != 9U ||
+            payload[1] != APPLE_MTP_POWER_METHOD)
             return AppleMtpMalformedMessage;
         if (payload[2] == APPLE_MTP_INTERFACE_COMM ||
             payload[2] >= APPLE_MTP_MAX_INTERFACES)
             return AppleMtpInvalidInterface;
         if (payload[3] != 0U && payload[3] != 2U)
             return AppleMtpUnsupportedMessage;
+        if (payload[4] != APPLE_MTP_POWER_PHASE_WILL_CHANGE &&
+            payload[4] != APPLE_MTP_POWER_PHASE_HAS_CHANGED)
+            return AppleMtpUnsupportedMessage;
         View->Kind = AppleMtpControlCommandReset;
         View->TargetInterface = payload[2];
         View->ResetState = payload[3];
+        View->PowerPhase = payload[4];
+        View->PowerStatus = (uint32_t)payload[5] |
+                            ((uint32_t)payload[6] << 8) |
+                            ((uint32_t)payload[7] << 16) |
+                            ((uint32_t)payload[8] << 24);
         return AppleMtpSuccess;
 
     case APPLE_MTP_COMMAND_ACK_GPIO:

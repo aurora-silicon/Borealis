@@ -30,8 +30,12 @@
 #define APPLE_MTP_HID_VHF_INSTANCE_ID_CHARS 8U
 #define APPLE_MTP_HID_VHF_INSTANCE_ID_BUFFER_CHARS \
     (APPLE_MTP_HID_VHF_INSTANCE_ID_CHARS + 1U)
-#define APPLE_MTP_HID_FIRMWARE_PATH         \
-    L"\\SystemRoot\\System32\\drivers\\tpmtfw-j414s.bin"
+/* The trackpad CBOR image is machine-specific and intentionally not bundled.
+ * Installers may stage any filename and override FirmwarePath in the service
+ * Parameters key; the generic default keeps the driver board-neutral. */
+#define APPLE_MTP_HID_FIRMWARE_PATH_DEFAULT \
+    L"\\SystemRoot\\System32\\drivers\\tpmtfw.bin"
+#define APPLE_MTP_HID_FIRMWARE_PATH_CHARS   260U
 
 typedef struct _APPLE_MTP_MMIO {
     PUCHAR Base;
@@ -123,6 +127,7 @@ typedef struct _APPLE_MTP_DEVICE_CONTEXT {
     USHORT TapMaxTime100us;
     USHORT TapMaxDistanceRaw;
     ULONG OperationTimeoutMs;
+    WCHAR FirmwarePath[APPLE_MTP_HID_FIRMWARE_PATH_CHARS];
 } APPLE_MTP_DEVICE_CONTEXT, *PAPPLE_MTP_DEVICE_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(

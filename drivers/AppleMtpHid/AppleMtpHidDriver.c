@@ -55,6 +55,11 @@ AppleMtpLoadSettings(
     ULONG maxTimeMs;
     ULONG maxDistance;
     ULONG operationTimeoutMs;
+    UNICODE_STRING defaultFirmwarePath;
+    UNICODE_STRING configuredFirmwarePath;
+    UNICODE_STRING firmwareValueName;
+    WDFSTRING firmwareString = NULL;
+    WDF_OBJECT_ATTRIBUTES stringAttributes;
 
     Context->TapToClickFallback = TRUE;
     Context->ButtonDisabled = FALSE;
@@ -64,6 +69,13 @@ AppleMtpLoadSettings(
         (USHORT)APPLE_MTP_HID_TAP_MAX_DISTANCE_DEFAULT;
     Context->OperationTimeoutMs =
         APPLE_MTP_HID_OPERATION_TIMEOUT_MS_DEFAULT;
+    RtlInitUnicodeString(
+        &defaultFirmwarePath, APPLE_MTP_HID_FIRMWARE_PATH_DEFAULT);
+    NT_ASSERT(defaultFirmwarePath.Length < sizeof(Context->FirmwarePath));
+    RtlCopyMemory(Context->FirmwarePath, defaultFirmwarePath.Buffer,
+                  defaultFirmwarePath.Length);
+    Context->FirmwarePath[
+        defaultFirmwarePath.Length / sizeof(Context->FirmwarePath[0])] = L'\0';
     if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(
             Driver, KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &key)))
         return;
@@ -86,6 +98,33 @@ AppleMtpLoadSettings(
     if (operationTimeoutMs >= APPLE_MTP_HID_OPERATION_TIMEOUT_MS_MIN &&
         operationTimeoutMs <= APPLE_MTP_HID_OPERATION_TIMEOUT_MS_MAX)
         Context->OperationTimeoutMs = operationTimeoutMs;
+
+    /* Firmware is supplied by the installer/user and is board-specific.  A
+     * fixed-size driver-owned copy keeps the path valid after the registry
+     * objects are closed and refuses truncation or relative paths. */
+    WDF_OBJECT_ATTRIBUTES_INIT(&stringAttributes);
+    stringAttributes.ParentObject = Driver;
+    if (NT_SUCCESS(WdfStringCreate(
+            NULL, &stringAttributes, &firmwareString))) {
+        RtlInitUnicodeString(&firmwareValueName, L"FirmwarePath");
+        if (NT_SUCCESS(WdfRegistryQueryString(
+                key, &firmwareValueName, firmwareString))) {
+            WdfStringGetUnicodeString(
+                firmwareString, &configuredFirmwarePath);
+            if (configuredFirmwarePath.Buffer != NULL &&
+                configuredFirmwarePath.Length >= sizeof(WCHAR) &&
+                configuredFirmwarePath.Buffer[0] == L'\\' &&
+                configuredFirmwarePath.Length <
+                    sizeof(Context->FirmwarePath)) {
+                RtlCopyMemory(Context->FirmwarePath,
+                              configuredFirmwarePath.Buffer,
+                              configuredFirmwarePath.Length);
+                Context->FirmwarePath[
+                    configuredFirmwarePath.Length / sizeof(WCHAR)] = L'\0';
+            }
+        }
+        WdfObjectDelete(firmwareString);
+    }
     WdfRegistryClose(key);
 }
 
@@ -347,8 +386,10 @@ AppleMtpBootstrapReportId(
         return APPLE_MTP_COMMAND_ENABLE_INTERFACE;
     case AppleMtpBootstrapCommandFirmware:
         return APPLE_MTP_COMMAND_SEND_FIRMWARE;
-    case AppleMtpBootstrapCommandResetAssert:
-    case AppleMtpBootstrapCommandResetRelease:
+    case AppleMtpBootstrapCommandResetAssertWill:
+    case AppleMtpBootstrapCommandResetAssertHas:
+    case AppleMtpBootstrapCommandResetReleaseWill:
+    case AppleMtpBootstrapCommandResetReleaseHas:
         return APPLE_MTP_COMMAND_RESET_INTERFACE;
     default:
         return 0U;
@@ -409,13 +450,39 @@ AppleMtpSendBootstrapCommand(
             Endpoint->FirmwareLength, context->TxPacket,
             sizeof(context->TxPacket), &length);
         break;
-    case AppleMtpBootstrapCommandResetAssert:
-    case AppleMtpBootstrapCommandResetRelease:
+    case AppleMtpBootstrapCommandResetAssertWill:
+    case AppleMtpBootstrapCommandResetAssertHas:
+    case AppleMtpBootstrapCommandResetReleaseWill:
+    case AppleMtpBootstrapCommandResetReleaseHas: {
+        UCHAR state =
+            (Command == AppleMtpBootstrapCommandResetAssertWill ||
+             Command == AppleMtpBootstrapCommandResetAssertHas) ? 0U : 2U;
+        UCHAR phase =
+            (Command == AppleMtpBootstrapCommandResetAssertWill ||
+             Command == AppleMtpBootstrapCommandResetReleaseWill) ?
+                APPLE_MTP_POWER_PHASE_WILL_CHANGE :
+                APPLE_MTP_POWER_PHASE_HAS_CHANGED;
+
+        /*
+         * The device needs time to settle between announcing the move into
+         * state 2 and being told it has happened; sending HasChanged too early
+         * is rejected.  Stalling here is safe because bootstrap commands are
+         * issued at PASSIVE_LEVEL from the endpoint work item.
+         */
+        if (Command == AppleMtpBootstrapCommandResetReleaseHas) {
+            LARGE_INTEGER delay;
+
+            delay.QuadPart = -(LONGLONG)APPLE_MTP_POWER_SETTLE_MS * 10000LL;
+            KeReleaseSpinLock(&context->TransportLock, oldIrql);
+            KeDelayExecutionThread(KernelMode, FALSE, &delay);
+            KeAcquireSpinLock(&context->TransportLock, &oldIrql);
+        }
+
         mtpStatus = AppleMtpBuildResetInterfacePacket(
-            sequence, Endpoint->Interface,
-            Command == AppleMtpBootstrapCommandResetAssert ? 0U : 2U,
+            sequence, Endpoint->Interface, state, phase, 0U,
             context->TxPacket, sizeof(context->TxPacket), &length);
         break;
+    }
     default:
         mtpStatus = AppleMtpInvalidArgument;
         break;
@@ -1432,7 +1499,7 @@ AppleMtpLoadTrackpadFirmware(
         context->FirmwareStaging.DeviceAddress.QuadPart <= 0)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
 
-    RtlInitUnicodeString(&path, APPLE_MTP_HID_FIRMWARE_PATH);
+    RtlInitUnicodeString(&path, context->FirmwarePath);
     InitializeObjectAttributes(
         &attributes, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
         NULL, NULL);

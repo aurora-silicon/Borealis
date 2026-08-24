@@ -14,9 +14,12 @@ keyboard, multitouch surface, and actuator through this path rather than SPI.
 - Keyboard and actuator children remain independent when multitouch firmware,
   dimensions, or translation fails.
 
-No Apple firmware is committed. Firmware is selected by target data, parsed as
-a bounded `HIDF` v1 image, staged only in the resource supplied for that boot,
-and used only by the multitouch endpoint.
+No Apple firmware is committed. The installer or user must extract the
+machine-specific Multitouch CBOR container, place it on the Windows volume,
+and set the driver's `Parameters\\FirmwarePath` value when the generic
+`\\SystemRoot\\System32\\drivers\\tpmtfw.bin` name is not used. The driver
+parses it as a bounded `HIDF` v1 image, stages it only in the resource supplied
+for that boot, and uses it only by the multitouch endpoint.
 
 ## Platform contract
 
