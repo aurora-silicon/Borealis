@@ -2943,6 +2943,25 @@ AppleAicInitializeLocalUnit(PVOID InternalData, ULONG ProcessorNumber,
                   (LONG)(UINT32_C(1) << ProcessorNumber));
     NTASI_LOG(NTASI_STEP_LOCALUNIT_OK);
     NTASI_MARK(NTASI_STEP_LOCAL_UNIT_READY);
+    /*
+     * Firmware clears CONFIG.ENABLE at ExitBootServices.  Restore it before
+     * announcing readiness so the first clock interrupt can actually reach
+     * Windows; InitializeIoUnit repeats this idempotently as a backstop.
+     */
+    if (Context->Layout.has_global_config) {
+        volatile ULONG *EarlyConfiguration = NtasiMmio32(
+            Context, Context->Layout.global_config_address);
+
+        if (EarlyConfiguration != NULL) {
+            ULONG EarlyValue = READ_REGISTER_ULONG(EarlyConfiguration);
+            ULONG EnabledValue = ntasi_aic_native_enable_value(
+                &Context->Layout, EarlyValue);
+
+            if (EnabledValue != EarlyValue) {
+                WRITE_REGISTER_ULONG(EarlyConfiguration, EnabledValue);
+            }
+        }
+    }
     /* Tell m1n1 this CPU can service the native controller.  On T8142 this is
      * also the only reliable release edge for the startup interrupt carrier. */
     (VOID)NtasiTimerReflectCall(

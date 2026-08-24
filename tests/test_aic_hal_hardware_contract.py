@@ -373,6 +373,15 @@ class AicHalHardwareContractTests(unittest.TestCase):
         self.assertIn(ready, self.io_unit)
         self.assertIn("NtasiTimerReflectCall", self.io_unit)
 
+    def test_local_unit_restores_global_enable_before_readiness(self):
+        enable = self.local_unit.index("ntasi_aic_native_enable_value")
+        ready = self.local_unit.index(
+            "NTASI_TIMER_REFLECT_CALL_CONTROLLER_READY"
+        )
+        self.assertIn("Context->Layout.has_global_config", self.local_unit)
+        self.assertIn("WRITE_REGISTER_ULONG", self.local_unit)
+        self.assertLess(enable, ready)
+
     def test_hardware_build_is_the_default(self):
         self.assertIn(
             "enable_aic_diagnostics=${NTASI_AIC_DIAGNOSTICS:-0}",
