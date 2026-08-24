@@ -742,8 +742,37 @@ static void test_publication_authority_disjoint_advance(void)
           "missing publication authority fails disjoint advance closed");
 }
 
+/* The load cap is a cliff, not a soft limit: past it every lookup returns an
+ * invalid token, which bypasses the ownership cache and forces a full exact
+ * AgxwDirectBindingClassifyLocked for every remaining page of the submit.
+ * 0.1.850 measured that failure mode at capacity 8192 and a loaded capture
+ * afterwards recorded an occupancy high-water of 22,163 entries. Pin the
+ * headroom against that measurement so a future capacity edit cannot silently
+ * walk back into the cliff. */
+#define AGXW_MEASURED_OCCUPANCY_HIGH_WATER 22163u
+
+static void test_capacity_headroom_against_measured_peak(void)
+{
+    check((AGXW_SUBMIT_RESOLUTION_CACHE_CAPACITY &
+           (AGXW_SUBMIT_RESOLUTION_CACHE_CAPACITY - 1u)) == 0u,
+          "resolution capacity stays a power of two for slot masking");
+    check(AGXW_SUBMIT_RESOLUTION_LOAD_LIMIT ==
+              AGXW_SUBMIT_RESOLUTION_CACHE_CAPACITY * 7u / 10u,
+          "load ratio stays at the 70% double-hashing bound");
+    check(AGXW_SUBMIT_RESOLUTION_LOAD_LIMIT >=
+              2u * AGXW_MEASURED_OCCUPANCY_HIGH_WATER,
+          "load limit keeps 2x headroom over the measured occupancy peak");
+    /* The measured peak must also sit far enough below the table size that a
+     * 16-probe unsuccessful search is not the new cliff: alpha^16 with
+     * alpha <= 1/2 is under 2e-5. */
+    check(AGXW_MEASURED_OCCUPANCY_HIGH_WATER * 2u <=
+              AGXW_SUBMIT_RESOLUTION_CACHE_CAPACITY,
+          "measured peak stays at or below half the table for a bounded probe tail");
+}
+
 int main(void)
 {
+    test_capacity_headroom_against_measured_peak();
     test_exact_epoch_key_and_lifetime();
     test_translation_and_raw_unmapped();
     test_insertion_reservation();

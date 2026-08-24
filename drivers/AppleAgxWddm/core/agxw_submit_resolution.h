@@ -19,10 +19,30 @@
  * classifies). The cache was not merely cold on those submits -- it was full,
  * so the expensive path ran for every remaining page of the submit.
  *
- * 32768 raises the usable load limit to 22,937 entries. The probe's
- * `occupancy` high-water is what says whether that is enough; if a submit ever
- * pins it here again, this is the number to revisit. */
-#define AGXW_SUBMIT_RESOLUTION_CACHE_CAPACITY 32768u
+ * 32768 raised the usable load limit to 22,937 entries and took a windowed
+ * D3D11 submit from 9.30 ms to 5.82 ms. It is still not enough headroom: the
+ * next loaded capture recorded an occupancy high-water of 22,163 against that
+ * 22,937 limit, 96.6% of the cliff. One slightly larger frame re-enters the
+ * 8192 failure mode, and the stage that pays for it is the LAST consumer of
+ * the epoch -- the plan/executable walk, which runs after retention and the
+ * declared clean set have already filled the table.
+ *
+ * 65536 raises the limit to 45,874, 2.07x the measured peak. It also fixes the
+ * probe tail: with double hashing, an unsuccessful search exceeds the 16-probe
+ * budget with probability about alpha^16, and a probe exhaustion is as
+ * damaging as a load reject (both return an invalid token). At the measured
+ * peak that is alpha = 0.677 -> 3.2e-3 before, alpha = 0.338 -> 1.1e-8 after.
+ *
+ * The 70% load ratio below stays: it is the standard double-hashing bound, and
+ * raising it to buy capacity would trade a linear memory saving for an
+ * exponential probe-exhaustion tail. Grow the capacity, never the ratio.
+ *
+ * Cost is 65536 * 40 bytes of paged VA scratch plus an optional 65536 * 32
+ * bytes of owner scratch, both individually optional at Start (see
+ * AgxwSubmitScratchAcquire); a failed allocation degrades to the exact path
+ * rather than failing the adapter. The probe's `occupancy` high-water remains
+ * the number that says whether this is enough. */
+#define AGXW_SUBMIT_RESOLUTION_CACHE_CAPACITY 65536u
 #define AGXW_SUBMIT_RESOLUTION_PROBE_LIMIT 16u
 #define AGXW_SUBMIT_RESOLUTION_LOAD_LIMIT \
     (AGXW_SUBMIT_RESOLUTION_CACHE_CAPACITY * 7u / 10u)
