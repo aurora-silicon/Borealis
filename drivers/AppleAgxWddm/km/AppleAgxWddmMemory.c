@@ -5815,6 +5815,29 @@ NTSTATUS AgxwDirectFlushRunAddWriteCombined(
     return STATUS_SUCCESS;
 }
 
+_Use_decl_annotations_
+NTSTATUS AgxwDirectFlushRunNoteReplayedWriteCombined(
+    PAGXW_ADAPTER Adapter, PAGXW_DIRECT_FLUSH_RUN Run, uint64_t Pages)
+{
+    if (Adapter == NULL || Run == NULL || Pages == 0u)
+        return STATUS_INVALID_PARAMETER;
+    /* No per-page observe on purpose: a valid read-range certificate already
+     * proved every page WRITE-COMBINED direct under a pfn-conflict epoch that
+     * excludes cross-class aliasing, and within-class duplicates only inflate
+     * the ordered-page count. The pages still participate in the candidate
+     * census and, through WriteCombinedPages, in the run's single local
+     * publication barrier at Finish. */
+    if (Run->CandidatePages <= UINT64_MAX - Pages)
+        Run->CandidatePages += Pages;
+    else
+        Run->CandidatePages = UINT64_MAX;
+    if (Run->WriteCombinedPages <= UINT64_MAX - Pages)
+        Run->WriteCombinedPages += Pages;
+    else
+        Run->WriteCombinedPages = UINT64_MAX;
+    return STATUS_SUCCESS;
+}
+
 static ULONG_PTR AgxwDirectFlushDrainWriteCombinedIpi(ULONG_PTR Context)
 {
     UNREFERENCED_PARAMETER(Context);

@@ -3367,9 +3367,14 @@ static NTSTATUS AgxwSubmitSyncDeclaredReadSetLocked(
     PAGXW_DEVICE device = NULL;
     enum agxw_wc_binding_certificate_match certificate_match =
         AGXW_WC_CERTIFICATE_INVALID;
+    enum agxw_read_range_certificate_match range_certificate_match =
+        AGXW_READ_RANGE_CERTIFICATE_INVALID;
     BOOLEAN certificate_enabled;
     BOOLEAN certificate_ready = FALSE;
     BOOLEAN certificate_any_hit = FALSE;
+    BOOLEAN range_certificate_ready = FALSE;
+    BOOLEAN range_certificate_any_hit = FALSE;
+    BOOLEAN range_certificate_all_hit = TRUE;
     BOOLEAN owns_flush_run;
     LARGE_INTEGER start;
     BOOLEAN measure;
@@ -3477,6 +3482,26 @@ static NTSTATUS AgxwSubmitSyncDeclaredReadSetLocked(
             (VOID)InterlockedIncrement64(
                 &Adapter->WcBindingCertificatePublishFailures);
     }
+    if (certificate_enabled) {
+        /* The RANGE certificate is the O(1) layer above the per-page WC
+         * certificate: same binding authority plus the adapter-wide shadow
+         * publish generation. Its prepare failing never blocks the submit;
+         * every range then simply takes the layers below. */
+        NTSTATUS range_prepare_status =
+            AgxwUserUatReadRangeCertificatePrepareLocked(
+                device, &range_certificate_match);
+
+        range_certificate_ready = NT_SUCCESS(range_prepare_status);
+        if (measure && range_certificate_ready &&
+            range_certificate_match ==
+                AGXW_READ_RANGE_CERTIFICATE_SHADOW_CHANGED) {
+            (VOID)InterlockedIncrement64(
+                &Adapter->ReadRangeCertificateShadowEpochMisses);
+        }
+        if (!range_certificate_ready && measure)
+            (VOID)InterlockedIncrement64(
+                &Adapter->ReadRangeCertificatePublishFailures);
+    }
 
     for (index = 0u; index < read_range_count; index++) {
         uint64_t pages_before = perf.pages;
@@ -3487,7 +3512,68 @@ static NTSTATUS AgxwSubmitSyncDeclaredReadSetLocked(
         uint64_t write_combined_before = perf.write_combined_pages;
         ULONG staged_before = flush_run->PageCount;
 
-        if (certificate_ready) {
+        if (range_certificate_ready) {
+            uint64_t range_pages = 0u;
+            NTSTATUS range_status =
+                AgxwUserUatReadRangeCertificateReplayRangeLocked(
+                    device, &ranges[index], flush_run, &range_pages);
+
+            if (measure)
+                (VOID)InterlockedIncrement64(
+                    &Adapter->ReadRangeCertificateLookups);
+            if (NT_SUCCESS(range_status)) {
+                /* The whole range replays in O(1): the census outcome was
+                 * all-WC-direct and every authority that could change it is
+                 * pinned by the key. Account exactly what the walk would
+                 * have accounted; the run's one local publication barrier
+                 * still covers these pages. */
+                perf.pages += range_pages;
+                perf.direct_pages += range_pages;
+                perf.write_combined_pages += range_pages;
+                range_certificate_any_hit = TRUE;
+                if (measure) {
+                    /* Deterministic per-range contribution keeps the reuse
+                     * observer's backing signature stable across two warm
+                     * submits, which is what it is measuring. */
+                    AgxwSubmitSignatureAdd(
+                        &perf.backing_signature_a,
+                        &perf.backing_signature_b,
+                        ranges[index].gpu_va ^ range_pages,
+                        ranges[index].length);
+                    (VOID)InterlockedIncrement64(
+                        &Adapter->ReadRangeCertificateHits);
+                    (VOID)InterlockedExchangeAdd64(
+                        &Adapter->ReadRangeCertificateHitPages,
+                        (LONG64)range_pages);
+                }
+                continue;
+            }
+            range_certificate_all_hit = FALSE;
+            if (range_status != STATUS_NOT_FOUND) {
+                /* Table integrity failed; it was already invalidated.
+                 * Certification is over for this submit, the exact walk
+                 * is not. */
+                range_certificate_ready = FALSE;
+                if (measure)
+                    (VOID)InterlockedIncrement64(
+                        &Adapter->ReadRangeCertificateStaleDrops);
+            } else if (measure) {
+                (VOID)InterlockedIncrement64(
+                    &Adapter->ReadRangeCertificateMisses);
+            }
+        } else {
+            range_certificate_all_hit = FALSE;
+        }
+
+        /* After a shadow publish retired the range table, the per-page WC
+         * replay must sit out one submit: it does not consult the shadow
+         * map, so only the exact census can prove the new shadow owner is
+         * not inside these ranges -- and only the census can republish
+         * range entries under the new shadow generation. */
+        if (certificate_ready &&
+            !(range_certificate_ready &&
+              range_certificate_match ==
+                  AGXW_READ_RANGE_CERTIFICATE_SHADOW_CHANGED)) {
             uint64_t replay_pages = 0u;
             NTSTATUS replay_status =
                 AgxwUserUatWcCertificateReplayRangeLocked(
@@ -3534,7 +3620,7 @@ static NTSTATUS AgxwSubmitSyncDeclaredReadSetLocked(
             }
         }
 
-        if (certificate_ready) {
+        if (certificate_ready || range_certificate_ready) {
             BOOLEAN counters_monotonic =
                 perf.pages >= pages_before &&
                 perf.direct_pages >= direct_before &&
@@ -3553,14 +3639,51 @@ static NTSTATUS AgxwSubmitSyncDeclaredReadSetLocked(
                     perf.writeback_pages - writeback_before,
                     perf.write_combined_pages - write_combined_before);
 
-            if (!eligible && measure) {
+            if (!eligible && measure && certificate_ready) {
                 (VOID)InterlockedIncrement64(
                     &Adapter->WcBindingCertificateEligibilityRejects);
+            }
+            if (eligible && range_certificate_ready) {
+                /* The exact census just proved this whole range all-WC
+                 * direct under the current key snapshot; keep that proof
+                 * so the next warm submit replays it in O(1). Publication
+                 * is optional: failing it keeps the walk's result. */
+                BOOLEAN range_inserted = FALSE;
+                NTSTATUS range_publish_status =
+                    AgxwUserUatReadRangeCertificatePublishRangeLocked(
+                        device, &ranges[index],
+                        perf.pages - pages_before, &range_inserted);
+
+                if (NT_SUCCESS(range_publish_status)) {
+                    if (measure && range_inserted) {
+                        (VOID)InterlockedIncrement64(
+                            &Adapter->ReadRangeCertificatePublishes);
+                        AgxwSubmitPerfMaximum64(
+                            &Adapter->
+                                ReadRangeCertificateOccupancyHighWater,
+                            AgxwUserUatReadRangeCertificateOccupancyLocked(
+                                device));
+                    }
+                } else {
+                    if (range_publish_status == STATUS_DATA_ERROR)
+                        range_certificate_ready = FALSE;
+                    if (measure)
+                        (VOID)InterlockedIncrement64(
+                            &Adapter->
+                                ReadRangeCertificatePublishFailures);
+                }
             }
         }
     }
     flush_run->WcCertificateDevice = NULL;
     if (measure && certificate_enabled) {
+        if (range_certificate_any_hit) {
+            (VOID)InterlockedIncrement64(
+                &Adapter->ReadRangeCertificateSubmitHits);
+            if (range_certificate_all_hit)
+                (VOID)InterlockedIncrement64(
+                    &Adapter->ReadRangeCertificateFullSubmitHits);
+        }
         if (certificate_any_hit)
             (VOID)InterlockedIncrement64(
                 &Adapter->WcBindingCertificateHits);

@@ -56,6 +56,220 @@ int agxw_wc_binding_certificate_key_match(
     return reason;
 }
 
+int agxw_read_range_certificate_key_match(
+    const struct agxw_read_range_certificate_key *cached_key,
+    const struct agxw_read_range_certificate_key *requested_key,
+    enum agxw_read_range_certificate_match *miss_reason)
+{
+    enum agxw_wc_binding_certificate_match binding_reason;
+    int binding_match;
+    int reason;
+
+    if (miss_reason != NULL)
+        *miss_reason = AGXW_READ_RANGE_CERTIFICATE_INVALID;
+    if (requested_key == NULL || miss_reason == NULL)
+        return AGXW_READ_RANGE_CERTIFICATE_INVALID;
+    if (cached_key == NULL) {
+        *miss_reason = AGXW_READ_RANGE_CERTIFICATE_COLD;
+        return AGXW_READ_RANGE_CERTIFICATE_COLD;
+    }
+    binding_match = agxw_wc_binding_certificate_key_match(
+        &cached_key->binding, &requested_key->binding, &binding_reason);
+    switch (binding_match) {
+    case AGXW_WC_CERTIFICATE_MATCH:
+        /* The shadow map is the one authority the binding key does not
+         * carry: a page that BECOMES a shadow owner must retire every
+         * certified range even when no PTE or binding of this VM moved. */
+        reason = cached_key->shadow_lookup_generation ==
+                         requested_key->shadow_lookup_generation
+                     ? AGXW_READ_RANGE_CERTIFICATE_MATCH
+                     : AGXW_READ_RANGE_CERTIFICATE_SHADOW_CHANGED;
+        break;
+    case AGXW_WC_CERTIFICATE_COLD:
+        reason = AGXW_READ_RANGE_CERTIFICATE_COLD;
+        break;
+    case AGXW_WC_CERTIFICATE_UAT_CHANGED:
+        reason = AGXW_READ_RANGE_CERTIFICATE_UAT_CHANGED;
+        break;
+    case AGXW_WC_CERTIFICATE_PROCESS_CHANGED:
+        reason = AGXW_READ_RANGE_CERTIFICATE_PROCESS_CHANGED;
+        break;
+    case AGXW_WC_CERTIFICATE_BINDING_CHANGED:
+        reason = AGXW_READ_RANGE_CERTIFICATE_BINDING_CHANGED;
+        break;
+    default:
+        reason = AGXW_READ_RANGE_CERTIFICATE_INVALID;
+        break;
+    }
+    *miss_reason = (enum agxw_read_range_certificate_match)reason;
+    return reason;
+}
+
+static uint32_t agxw_read_range_certificate_bucket(
+    const struct agxw_read_range_certificate_table *table,
+    uint64_t gpu_va, uint64_t length)
+{
+    uint64_t mixed = gpu_va ^
+                     (length * UINT64_C(0x9e3779b97f4a7c15));
+    uint32_t buckets =
+        table->capacity / AGXW_READ_RANGE_CERTIFICATE_WAYS;
+
+    mixed ^= mixed >> 30;
+    mixed *= UINT64_C(0xbf58476d1ce4e5b9);
+    mixed ^= mixed >> 27;
+    mixed *= UINT64_C(0x94d049bb133111eb);
+    mixed ^= mixed >> 31;
+    return (uint32_t)mixed & (buckets - 1u);
+}
+
+static void agxw_read_range_certificate_touch(
+    struct agxw_read_range_certificate_table *table,
+    struct agxw_read_range_certificate_entry *entry)
+{
+    uint32_t serial = table->use_serial + 1u;
+
+    if (serial == 0u) {
+        uint32_t index;
+
+        /* Rebase the bounded recency clock without changing authority. */
+        for (index = 0u; index < table->capacity; index++) {
+            if (table->entries[index].gpu_va != 0u)
+                table->entries[index].last_used = 1u;
+        }
+        serial = 2u;
+    }
+    table->use_serial = serial;
+    entry->last_used = serial;
+}
+
+/* A certified range is identified by its exact BYTES, never by rounded page
+ * cover: two declared ranges that round to the same pages are still distinct
+ * proofs, because the census the entry replays was keyed the same way. */
+static int agxw_read_range_certificate_identity_valid(
+    uint64_t gpu_va, uint64_t length)
+{
+    return gpu_va != 0u && length != 0u &&
+           gpu_va <= UINT64_MAX - length;
+}
+
+int agxw_read_range_certificate_table_init(
+    struct agxw_read_range_certificate_table *table,
+    struct agxw_read_range_certificate_entry *entries,
+    uint32_t capacity)
+{
+    uint32_t buckets;
+
+    if (table == NULL || entries == NULL ||
+        capacity < AGXW_READ_RANGE_CERTIFICATE_WAYS * 2u ||
+        (capacity % AGXW_READ_RANGE_CERTIFICATE_WAYS) != 0u)
+        return AGXW_DIRECT_BINDING_INVALID;
+    buckets = capacity / AGXW_READ_RANGE_CERTIFICATE_WAYS;
+    if ((buckets & (buckets - 1u)) != 0u)
+        return AGXW_DIRECT_BINDING_INVALID;
+    memset(entries, 0, (size_t)capacity * sizeof(*entries));
+    memset(table, 0, sizeof(*table));
+    table->entries = entries;
+    table->capacity = capacity;
+    return AGXW_DIRECT_BINDING_OK;
+}
+
+void agxw_read_range_certificate_table_reset(
+    struct agxw_read_range_certificate_table *table)
+{
+    if (table == NULL || table->entries == NULL || table->capacity == 0u)
+        return;
+    memset(table->entries, 0,
+           (size_t)table->capacity * sizeof(*table->entries));
+    table->live = 0u;
+    table->use_serial = 0u;
+}
+
+int agxw_read_range_certificate_lookup(
+    struct agxw_read_range_certificate_table *table,
+    uint64_t gpu_va, uint64_t length, uint64_t *page_count)
+{
+    uint32_t bucket;
+    uint32_t way;
+
+    if (page_count != NULL)
+        *page_count = 0u;
+    if (table == NULL || table->entries == NULL ||
+        table->capacity < AGXW_READ_RANGE_CERTIFICATE_WAYS * 2u ||
+        page_count == NULL ||
+        !agxw_read_range_certificate_identity_valid(gpu_va, length))
+        return AGXW_DIRECT_BINDING_INVALID;
+    bucket = agxw_read_range_certificate_bucket(table, gpu_va, length);
+    for (way = 0u; way < AGXW_READ_RANGE_CERTIFICATE_WAYS; way++) {
+        struct agxw_read_range_certificate_entry *entry =
+            &table->entries[bucket * AGXW_READ_RANGE_CERTIFICATE_WAYS +
+                            way];
+
+        if (entry->gpu_va != gpu_va || entry->length != length)
+            continue;
+        if (entry->page_count == 0u || entry->reserved != 0u)
+            return AGXW_DIRECT_BINDING_STALE;
+        agxw_read_range_certificate_touch(table, entry);
+        *page_count = entry->page_count;
+        return AGXW_DIRECT_BINDING_OK;
+    }
+    return AGXW_DIRECT_BINDING_NOT_FOUND;
+}
+
+int agxw_read_range_certificate_publish(
+    struct agxw_read_range_certificate_table *table,
+    uint64_t gpu_va, uint64_t length, uint64_t page_count,
+    int *inserted)
+{
+    struct agxw_read_range_certificate_entry *victim = NULL;
+    uint32_t oldest = UINT32_MAX;
+    uint32_t bucket;
+    uint32_t way;
+
+    if (inserted != NULL)
+        *inserted = 0;
+    if (table == NULL || table->entries == NULL ||
+        table->capacity < AGXW_READ_RANGE_CERTIFICATE_WAYS * 2u ||
+        inserted == NULL || page_count == 0u ||
+        !agxw_read_range_certificate_identity_valid(gpu_va, length))
+        return AGXW_DIRECT_BINDING_INVALID;
+    bucket = agxw_read_range_certificate_bucket(table, gpu_va, length);
+    for (way = 0u; way < AGXW_READ_RANGE_CERTIFICATE_WAYS; way++) {
+        struct agxw_read_range_certificate_entry *entry =
+            &table->entries[bucket * AGXW_READ_RANGE_CERTIFICATE_WAYS +
+                            way];
+
+        if (entry->gpu_va == gpu_va && entry->length == length) {
+            /* Same identity, same epoch: the census result is a function
+             * of (bytes, key), so a disagreeing page count is corruption
+             * and fails closed. */
+            if (entry->page_count != page_count || entry->reserved != 0u)
+                return AGXW_DIRECT_BINDING_STALE;
+            agxw_read_range_certificate_touch(table, entry);
+            return AGXW_DIRECT_BINDING_OK;
+        }
+        if (entry->gpu_va == 0u) {
+            victim = entry;
+            oldest = 0u;
+            break;
+        }
+        if (entry->last_used < oldest) {
+            oldest = entry->last_used;
+            victim = entry;
+        }
+    }
+    if (victim == NULL)
+        return AGXW_DIRECT_BINDING_FULL;
+    if (victim->gpu_va == 0u)
+        table->live++;
+    memset(victim, 0, sizeof(*victim));
+    victim->gpu_va = gpu_va;
+    victim->length = length;
+    victim->page_count = page_count;
+    agxw_read_range_certificate_touch(table, victim);
+    *inserted = 1;
+    return AGXW_DIRECT_BINDING_OK;
+}
+
 int agxw_wc_binding_certificate_pages_eligible(
     uint64_t pages, uint64_t direct_pages, uint64_t shadow_pages,
     uint64_t unmapped_pages, uint64_t writeback_pages,

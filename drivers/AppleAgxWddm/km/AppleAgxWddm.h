@@ -3522,6 +3522,20 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG64 WcBindingCertificateRangeMisses;
     volatile LONG64 WcBindingCertificateEligibilityRejects;
 
+    /* Append-only v136 persistent read-set RANGE certificate census. */
+    volatile LONG64 ReadRangeCertificateLookups;
+    volatile LONG64 ReadRangeCertificateHits;
+    volatile LONG64 ReadRangeCertificateHitPages;
+    volatile LONG64 ReadRangeCertificateMisses;
+    volatile LONG64 ReadRangeCertificatePublishes;
+    volatile LONG64 ReadRangeCertificatePublishFailures;
+    volatile LONG64 ReadRangeCertificateInvalidations;
+    volatile LONG64 ReadRangeCertificateShadowEpochMisses;
+    volatile LONG64 ReadRangeCertificateSubmitHits;
+    volatile LONG64 ReadRangeCertificateFullSubmitHits;
+    volatile LONG64 ReadRangeCertificateStaleDrops;
+    volatile LONG64 ReadRangeCertificateOccupancyHighWater;
+
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Take the firmware down and record where. Use INSTEAD OF assigning
@@ -3737,8 +3751,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x5a040 for the submit-resolution scratch and counters;
  * -> 0x5a050 for the v133 WC publication-path counters;
  * -> 0x5a110 for the v134 submit GPU-VA cache pointers and counters;
- * -> 0x5a170 for the v135 persistent WC certificate counters. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5a170u,
+ * -> 0x5a170 for the v135 persistent WC certificate counters;
+ * -> 0x5a1d0 for the v136 read-set range certificate counters. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5a1d0u,
                "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     (FIELD_OFFSET(AGXW_ADAPTER, PreemptAdmissionRundown) & 7u) == 0u,
@@ -4291,6 +4306,16 @@ _Must_inspect_result_
 NTSTATUS AgxwDirectFlushRunAddWriteCombined(
     _Inout_ PAGXW_ADAPTER Adapter, _Inout_ PAGXW_DIRECT_FLUSH_RUN Run,
     _In_ uint64_t PhysicalAddress);
+/* Account read-range-certificate replayed WC pages into the run's publication
+ * census WITHOUT the per-page dedup feed. Legal only for pages a valid
+ * certificate proved WRITE-COMBINED direct: the run's Finish barrier is one
+ * local publication regardless of count, and cross-cache-class aliasing is
+ * excluded by the certificate's pfn-conflict generation, so skipping the
+ * observe can only leave MORE maintenance staged elsewhere, never less. */
+_Must_inspect_result_
+NTSTATUS AgxwDirectFlushRunNoteReplayedWriteCombined(
+    _Inout_ PAGXW_ADAPTER Adapter, _Inout_ PAGXW_DIRECT_FLUSH_RUN Run,
+    _In_ uint64_t Pages);
 _Must_inspect_result_
 NTSTATUS AgxwDirectFlushRunFinish(
     _Inout_ PAGXW_ADAPTER Adapter, _Inout_ PAGXW_DIRECT_FLUSH_RUN Run);
@@ -5265,6 +5290,27 @@ NTSTATUS AgxwUserUatWcCertificateReplayRangeLocked(
 NTSTATUS AgxwUserUatWcCertificatePublishPageLocked(
     _Inout_ PAGXW_DEVICE Device, _In_ uint64_t GpuVa,
     _In_ uint64_t PhysicalAddress, _Out_ BOOLEAN *Inserted);
+/* Read-set RANGE certificate: O(1) replay of a previously censused
+ * all-WC-direct clean range. DeviceLock is held; PASSIVE_LEVEL only. Replay
+ * accounts the range's pages into the flush run's WC publication census
+ * without touching any leaf, shadow, or direct-binding slot; a hit therefore
+ * still ends in the run's single local WC publication barrier. Every
+ * non-STATUS_NOT_FOUND failure invalidates and fails closed to the exact
+ * per-page walk. */
+NTSTATUS AgxwUserUatReadRangeCertificatePrepareLocked(
+    _Inout_ PAGXW_DEVICE Device,
+    _Out_ enum agxw_read_range_certificate_match *MatchReason);
+NTSTATUS AgxwUserUatReadRangeCertificateReplayRangeLocked(
+    _Inout_ PAGXW_DEVICE Device,
+    _In_ const struct agxw_submit_read_range *Range,
+    _Inout_ PAGXW_DIRECT_FLUSH_RUN FlushRun,
+    _Out_ uint64_t *PageCount);
+NTSTATUS AgxwUserUatReadRangeCertificatePublishRangeLocked(
+    _Inout_ PAGXW_DEVICE Device,
+    _In_ const struct agxw_submit_read_range *Range,
+    _In_ uint64_t PageCount, _Out_ BOOLEAN *Inserted);
+uint32_t AgxwUserUatReadRangeCertificateOccupancyLocked(
+    _In_ PAGXW_DEVICE Device);
 /* PASSIVE_LEVEL; caller holds Adapter->DeviceLock. Caller retains physical
  * page ownership. Only missing intermediate tables are KMD-owned, and any
  * failed map rolls back all PTEs/tables before an exact-ASID TLBI. */

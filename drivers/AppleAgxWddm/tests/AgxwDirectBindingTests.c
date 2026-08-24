@@ -398,6 +398,144 @@ static void test_wc_page_certificate_cache(void)
           "topology invalidation removes every cached page");
 }
 
+static void test_read_range_certificate_authority(void)
+{
+    const struct agxw_read_range_certificate_key original = {
+        .binding = {
+            .vm_identity = (uintptr_t)0x1000u,
+            .mapping_generation = 17u,
+            .process_cookie = (uintptr_t)0x2000u,
+            .process_generation = 23u,
+            .binding_mutation_generation = 31u,
+            .pfn_conflict_generation = 37u,
+            .vm_id = 3u,
+        },
+        .shadow_lookup_generation = 0u,
+    };
+    struct agxw_read_range_certificate_key changed = original;
+    enum agxw_read_range_certificate_match reason;
+
+    check(agxw_read_range_certificate_key_match(
+              NULL, &original, &reason) ==
+              AGXW_READ_RANGE_CERTIFICATE_COLD &&
+              reason == AGXW_READ_RANGE_CERTIFICATE_COLD,
+          "an absent read-range certificate is a cold miss");
+    check(agxw_read_range_certificate_key_match(
+              &original, &original, &reason) ==
+              AGXW_READ_RANGE_CERTIFICATE_MATCH,
+          "zero shadow generation is a legal exact authority");
+    changed.binding.mapping_generation++;
+    check(agxw_read_range_certificate_key_match(
+              &original, &changed, &reason) ==
+              AGXW_READ_RANGE_CERTIFICATE_UAT_CHANGED,
+          "a PTE mutation retires every certified range");
+    changed = original;
+    changed.binding.process_generation++;
+    check(agxw_read_range_certificate_key_match(
+              &original, &changed, &reason) ==
+              AGXW_READ_RANGE_CERTIFICATE_PROCESS_CHANGED,
+          "a recycled process identity retires every certified range");
+    changed = original;
+    changed.binding.binding_mutation_generation++;
+    check(agxw_read_range_certificate_key_match(
+              &original, &changed, &reason) ==
+              AGXW_READ_RANGE_CERTIFICATE_BINDING_CHANGED,
+          "a binding lifetime mutation retires every certified range");
+    changed = original;
+    changed.binding.pfn_conflict_generation++;
+    check(agxw_read_range_certificate_key_match(
+              &original, &changed, &reason) ==
+              AGXW_READ_RANGE_CERTIFICATE_BINDING_CHANGED,
+          "an opposite-class alias retires every certified range");
+    changed = original;
+    changed.shadow_lookup_generation++;
+    check(agxw_read_range_certificate_key_match(
+              &original, &changed, &reason) ==
+              AGXW_READ_RANGE_CERTIFICATE_SHADOW_CHANGED &&
+              reason == AGXW_READ_RANGE_CERTIFICATE_SHADOW_CHANGED,
+          "a page becoming a shadow owner retires every certified range");
+    changed = original;
+    changed.binding.reserved = 1u;
+    check(agxw_read_range_certificate_key_match(
+              &original, &changed, &reason) ==
+              AGXW_READ_RANGE_CERTIFICATE_INVALID,
+          "reserved read-range certificate state fails closed");
+}
+
+static void test_read_range_certificate_cache(void)
+{
+    struct agxw_read_range_certificate_entry entries[8];
+    struct agxw_read_range_certificate_table table;
+    const uint64_t va = UINT64_C(0x100000100);
+    const uint64_t length = UINT64_C(0x8f00);
+    const uint64_t pages = 3u;
+    uint64_t found_pages = 0u;
+    uint64_t last_va = 0u;
+    uint32_t index;
+    int inserted;
+
+    check(agxw_read_range_certificate_table_init(
+              &table, entries, 8u) == AGXW_DIRECT_BINDING_OK,
+          "read-range certificate accepts a four-way power-of-two table");
+    check(agxw_read_range_certificate_table_init(
+              &table, entries, 12u) == AGXW_DIRECT_BINDING_INVALID,
+          "a non-power-of-two bucket count is refused");
+    check(agxw_read_range_certificate_table_init(
+              &table, entries, 8u) == AGXW_DIRECT_BINDING_OK &&
+          agxw_read_range_certificate_publish(
+              &table, va, length, pages, &inserted) ==
+              AGXW_DIRECT_BINDING_OK && inserted == 1 &&
+          agxw_read_range_certificate_lookup(
+              &table, va, length, &found_pages) ==
+              AGXW_DIRECT_BINDING_OK && found_pages == pages,
+          "a certified range replays its exact census page count");
+    check(agxw_read_range_certificate_lookup(
+              &table, va, length + 1u, &found_pages) ==
+              AGXW_DIRECT_BINDING_NOT_FOUND &&
+          agxw_read_range_certificate_lookup(
+              &table, va + 1u, length, &found_pages) ==
+              AGXW_DIRECT_BINDING_NOT_FOUND,
+          "range identity is exact bytes, never rounded page cover");
+    check(agxw_read_range_certificate_publish(
+              &table, va, length, pages, &inserted) ==
+              AGXW_DIRECT_BINDING_OK && inserted == 0,
+          "republishing an unchanged range only refreshes recency");
+    check(agxw_read_range_certificate_publish(
+              &table, va, length, pages + 1u, &inserted) ==
+              AGXW_DIRECT_BINDING_STALE,
+          "one epoch cannot certify two page covers for the same bytes");
+    check(agxw_read_range_certificate_publish(
+              &table, va, length, 0u, &inserted) ==
+              AGXW_DIRECT_BINDING_INVALID &&
+          agxw_read_range_certificate_publish(
+              &table, 0u, length, pages, &inserted) ==
+              AGXW_DIRECT_BINDING_INVALID &&
+          agxw_read_range_certificate_publish(
+              &table, va, 0u, pages, &inserted) ==
+              AGXW_DIRECT_BINDING_INVALID,
+          "empty identities and empty proofs are refused");
+
+    for (index = 0u; index < 64u; index++) {
+        last_va = UINT64_C(0x200000000) +
+                  (uint64_t)index * AGXW_DIRECT_BINDING_PAGE_SIZE;
+        check(agxw_read_range_certificate_publish(
+                  &table, last_va, length, pages, &inserted) ==
+                  AGXW_DIRECT_BINDING_OK,
+              "bounded range cache replaces only an old same-set entry");
+    }
+    check(table.live <= table.capacity &&
+          agxw_read_range_certificate_lookup(
+              &table, last_va, length, &found_pages) ==
+              AGXW_DIRECT_BINDING_OK && found_pages == pages,
+          "the newest range survives bounded set-associative replacement");
+    agxw_read_range_certificate_table_reset(&table);
+    check(table.live == 0u &&
+          agxw_read_range_certificate_lookup(
+              &table, last_va, length, &found_pages) ==
+              AGXW_DIRECT_BINDING_NOT_FOUND,
+          "authority invalidation removes every certified range");
+}
+
 int main(void)
 {
     test_publish_lookup_remove();
@@ -408,6 +546,8 @@ int main(void)
     test_stale_index_and_saturated_publish();
     test_wc_certificate_authority();
     test_wc_page_certificate_cache();
+    test_read_range_certificate_authority();
+    test_read_range_certificate_cache();
     printf("agxw-direct-binding: PASS (%d checks)\n", g_checks);
     return 0;
 }

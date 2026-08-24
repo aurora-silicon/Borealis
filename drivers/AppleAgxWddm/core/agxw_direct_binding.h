@@ -92,6 +92,82 @@ enum agxw_wc_binding_certificate_match {
     AGXW_WC_CERTIFICATE_INVALID = -1,
 };
 
+/* Persistent read-set RANGE certificate.
+ *
+ * One entry proves that the exact declared clean range [gpu_va, gpu_va+length)
+ * was walked by the exact per-page census and every native page in it was a
+ * committed WRITE-COMBINED direct binding: zero shadow, zero unmapped, zero
+ * writeback pages, and no staged cache maintenance. While the authority key
+ * matches, a warm submit may replay that census outcome in O(1) per range --
+ * skipping the per-page UAT walk, shadow-owner lookup, direct-binding
+ * classification, and dedup feed -- because every mechanism that could change
+ * the outcome moves one of the key's generations:
+ *   - a UAT PTE mutation moves mapping_generation (and eagerly resets tables);
+ *   - allocation/binding lifetime and cache-class provenance move the
+ *     process/binding/pfn-conflict generations (agxw_wc_binding_certificate);
+ *   - a page BECOMING a shadow owner publishes an allocation-shadow lookup
+ *     entry, which moves shadow_lookup_generation even when the certified
+ *     VM's own mapping did not change (cross-process shared surfaces).
+ * The consuming submit still executes the single local WC publication barrier
+ * for the replayed pages. Anything else -- a miss, a stale entry, a byte not
+ * exactly covered, or any key mismatch -- takes the unchanged exact walk. */
+struct agxw_read_range_certificate_key {
+    struct agxw_wc_binding_certificate_key binding;
+    /* Adapter-wide allocation-shadow publish generation. Zero is a legal
+     * value (no shadow ever published) and must still compare exactly. */
+    uint64_t shadow_lookup_generation;
+};
+
+enum agxw_read_range_certificate_match {
+    AGXW_READ_RANGE_CERTIFICATE_MATCH = 0,
+    AGXW_READ_RANGE_CERTIFICATE_COLD = 1,
+    AGXW_READ_RANGE_CERTIFICATE_UAT_CHANGED = 2,
+    AGXW_READ_RANGE_CERTIFICATE_PROCESS_CHANGED = 3,
+    AGXW_READ_RANGE_CERTIFICATE_BINDING_CHANGED = 4,
+    AGXW_READ_RANGE_CERTIFICATE_SHADOW_CHANGED = 5,
+    AGXW_READ_RANGE_CERTIFICATE_INVALID = -1,
+};
+
+#define AGXW_READ_RANGE_CERTIFICATE_WAYS 4u
+
+struct agxw_read_range_certificate_entry {
+    uint64_t gpu_va;     /* exact first byte; nonzero */
+    uint64_t length;     /* exact byte count; nonzero */
+    uint64_t page_count; /* native pages the exact census visited */
+    uint32_t last_used;
+    uint32_t reserved;
+};
+
+struct agxw_read_range_certificate_table {
+    struct agxw_read_range_certificate_entry *entries;
+    uint32_t capacity;
+    uint32_t live;
+    uint32_t use_serial;
+    uint32_t reserved;
+};
+
+int agxw_read_range_certificate_key_match(
+    const struct agxw_read_range_certificate_key *cached_key,
+    const struct agxw_read_range_certificate_key *requested_key,
+    enum agxw_read_range_certificate_match *miss_reason);
+
+int agxw_read_range_certificate_table_init(
+    struct agxw_read_range_certificate_table *table,
+    struct agxw_read_range_certificate_entry *entries,
+    uint32_t capacity);
+
+void agxw_read_range_certificate_table_reset(
+    struct agxw_read_range_certificate_table *table);
+
+int agxw_read_range_certificate_lookup(
+    struct agxw_read_range_certificate_table *table,
+    uint64_t gpu_va, uint64_t length, uint64_t *page_count);
+
+int agxw_read_range_certificate_publish(
+    struct agxw_read_range_certificate_table *table,
+    uint64_t gpu_va, uint64_t length, uint64_t page_count,
+    int *inserted);
+
 #define AGXW_WC_PAGE_CERTIFICATE_WAYS 4u
 
 struct agxw_wc_page_certificate_entry {

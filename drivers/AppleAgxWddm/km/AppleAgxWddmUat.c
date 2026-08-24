@@ -16,6 +16,11 @@
 #define AGXW_USER_UAT_JOURNAL_TAG 'JUWA'
 #define AGXW_USER_UAT_WC_CERTIFICATE_TAG 'CUWA'
 #define AGXW_USER_UAT_WC_PAGE_CERTIFICATE_CAPACITY 32768u
+#define AGXW_USER_UAT_READ_RANGE_CERTIFICATE_TAG 'RUWA'
+/* 1024 exact (va,length) range proofs, 4-way: several full v5 clean vectors
+ * (bounded at 256 ranges each) fit with room for chain churn. 32 KiB
+ * non-paged per user UAT. */
+#define AGXW_USER_UAT_READ_RANGE_CERTIFICATE_CAPACITY 1024u
 
 struct _AGXW_USER_UAT_STATE {
     PAGXW_ADAPTER Adapter;
@@ -34,6 +39,14 @@ struct _AGXW_USER_UAT_STATE {
     struct agxw_wc_page_certificate_table WcPageCertificateTable;
     SIZE_T WcPageCertificateBytes;
     BOOLEAN WcPageCertificateKeyValid;
+    /* Exact whole-range census proofs (all pages WC direct, none shadow,
+     * none unmapped, none writeback). The key adds the adapter-wide
+     * allocation-shadow publish generation, so a page that becomes a shadow
+     * owner retires every certified range even without a local PTE write. */
+    struct agxw_read_range_certificate_key ReadRangeCertificateKey;
+    struct agxw_read_range_certificate_table ReadRangeCertificateTable;
+    SIZE_T ReadRangeCertificateBytes;
+    BOOLEAN ReadRangeCertificateKeyValid;
     ULONG Pasid;
     ULONG ReferenceCount;
     BOOLEAN Configured;
@@ -94,6 +107,28 @@ static VOID AgxwUserUatInvalidateWcCertificateLocked(
         AgxwDiagnosticsCountersEnabled(State->Adapter)) {
         (VOID)InterlockedIncrement64(
             &State->Adapter->WcBindingCertificateInvalidations);
+    }
+}
+
+static VOID AgxwUserUatInvalidateReadRangeCertificateLocked(
+    PAGXW_USER_UAT_STATE State)
+{
+    BOOLEAN invalidated;
+
+    if (State == NULL || State->Adapter == NULL)
+        return;
+    invalidated = State->ReadRangeCertificateKeyValid ||
+                  State->ReadRangeCertificateTable.live != 0u;
+    agxw_read_range_certificate_table_reset(
+        &State->ReadRangeCertificateTable);
+    RtlZeroMemory(
+        &State->ReadRangeCertificateKey,
+        sizeof(State->ReadRangeCertificateKey));
+    State->ReadRangeCertificateKeyValid = FALSE;
+    if (invalidated &&
+        AgxwDiagnosticsCountersEnabled(State->Adapter)) {
+        (VOID)InterlockedIncrement64(
+            &State->Adapter->ReadRangeCertificateInvalidations);
     }
 }
 
@@ -1083,6 +1118,7 @@ static VOID AgxwFreeUserUatState(_Inout_ PAGXW_USER_UAT_STATE State)
         return;
     AgxwUserUatInvalidateReadRetentionLocked(State);
     AgxwUserUatInvalidateWcCertificateLocked(State);
+    AgxwUserUatInvalidateReadRangeCertificateLocked(State);
     if (State->WcPageCertificateTable.entries != NULL) {
         RtlZeroMemory(
             State->WcPageCertificateTable.entries,
@@ -1092,6 +1128,16 @@ static VOID AgxwFreeUserUatState(_Inout_ PAGXW_USER_UAT_STATE State)
             AGXW_USER_UAT_WC_CERTIFICATE_TAG);
         State->WcPageCertificateTable.entries = NULL;
         State->WcPageCertificateBytes = 0u;
+    }
+    if (State->ReadRangeCertificateTable.entries != NULL) {
+        RtlZeroMemory(
+            State->ReadRangeCertificateTable.entries,
+            State->ReadRangeCertificateBytes);
+        ExFreePoolWithTag(
+            State->ReadRangeCertificateTable.entries,
+            AGXW_USER_UAT_READ_RANGE_CERTIFICATE_TAG);
+        State->ReadRangeCertificateTable.entries = NULL;
+        State->ReadRangeCertificateBytes = 0u;
     }
     RtlZeroMemory(State, sizeof(*State));
     ExFreePoolWithTag(State, AGXW_USER_UAT_STATE_TAG);
@@ -1702,6 +1748,184 @@ NTSTATUS AgxwUserUatWcCertificatePublishPageLocked(
 }
 
 _Use_decl_annotations_
+NTSTATUS AgxwUserUatReadRangeCertificatePrepareLocked(
+    PAGXW_DEVICE Device,
+    enum agxw_read_range_certificate_match *MatchReason)
+{
+    PAGXW_USER_UAT_STATE state;
+    struct agxw_read_range_certificate_key requested_key;
+    struct agxw_read_range_certificate_entry *entries;
+    SIZE_T bytes;
+    NTSTATUS status;
+    int match = AGXW_READ_RANGE_CERTIFICATE_COLD;
+
+    if (MatchReason != NULL)
+        *MatchReason = AGXW_READ_RANGE_CERTIFICATE_INVALID;
+    if (Device == NULL || Device->Magic != AGXW_DEVICE_MAGIC ||
+        Device->SystemDevice || Device->UserUatState == NULL ||
+        Device->Adapter == NULL || MatchReason == NULL ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_PARAMETER;
+    state = Device->UserUatState;
+    RtlZeroMemory(&requested_key, sizeof(requested_key));
+    status = AgxwUserUatWcCertificateKeyLocked(
+        Device, &requested_key.binding);
+    if (!NT_SUCCESS(status)) {
+        *MatchReason = status == STATUS_NOT_FOUND
+                           ? AGXW_READ_RANGE_CERTIFICATE_BINDING_CHANGED
+                           : AGXW_READ_RANGE_CERTIFICATE_UAT_CHANGED;
+        AgxwUserUatInvalidateReadRangeCertificateLocked(state);
+        return status;
+    }
+    /* DeviceLock is held for the whole read-set sync; the shadow map only
+     * mutates under it, so this snapshot is stable for the submit. */
+    requested_key.shadow_lookup_generation =
+        Device->Adapter->AllocationShadowLookupGeneration;
+    if (state->ReadRangeCertificateKeyValid) {
+        match = agxw_read_range_certificate_key_match(
+            &state->ReadRangeCertificateKey, &requested_key,
+            MatchReason);
+        if (match != AGXW_READ_RANGE_CERTIFICATE_MATCH)
+            AgxwUserUatInvalidateReadRangeCertificateLocked(state);
+    }
+    if (state->ReadRangeCertificateTable.entries == NULL) {
+        bytes = (SIZE_T)AGXW_USER_UAT_READ_RANGE_CERTIFICATE_CAPACITY *
+                sizeof(*entries);
+        entries =
+            (struct agxw_read_range_certificate_entry *)ExAllocatePool2(
+                POOL_FLAG_NON_PAGED, bytes,
+                AGXW_USER_UAT_READ_RANGE_CERTIFICATE_TAG);
+        if (entries == NULL)
+            return STATUS_INSUFFICIENT_RESOURCES;
+        if (agxw_read_range_certificate_table_init(
+                &state->ReadRangeCertificateTable, entries,
+                AGXW_USER_UAT_READ_RANGE_CERTIFICATE_CAPACITY) !=
+            AGXW_DIRECT_BINDING_OK) {
+            ExFreePoolWithTag(
+                entries, AGXW_USER_UAT_READ_RANGE_CERTIFICATE_TAG);
+            return STATUS_INVALID_DEVICE_STATE;
+        }
+        state->ReadRangeCertificateBytes = bytes;
+    }
+    state->ReadRangeCertificateKey = requested_key;
+    state->ReadRangeCertificateKeyValid = TRUE;
+    *MatchReason = (enum agxw_read_range_certificate_match)match;
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwUserUatReadRangeCertificateReplayRangeLocked(
+    PAGXW_DEVICE Device,
+    const struct agxw_submit_read_range *Range,
+    PAGXW_DIRECT_FLUSH_RUN FlushRun,
+    uint64_t *PageCount)
+{
+    PAGXW_USER_UAT_STATE state;
+    uint64_t first;
+    uint64_t end;
+    uint64_t bound_pages;
+    uint64_t certified_pages = 0u;
+    NTSTATUS status;
+    int result;
+
+    if (PageCount != NULL)
+        *PageCount = 0u;
+    if (Device == NULL || Device->Magic != AGXW_DEVICE_MAGIC ||
+        Device->SystemDevice || Device->UserUatState == NULL ||
+        Device->Adapter == NULL || Range == NULL || FlushRun == NULL ||
+        PageCount == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_PARAMETER;
+    state = Device->UserUatState;
+    if (!state->ReadRangeCertificateKeyValid ||
+        state->ReadRangeCertificateTable.entries == NULL)
+        return STATUS_NOT_FOUND;
+    /* Same bounds arithmetic the exact census uses; a range it would refuse
+     * is a range this certificate must refuse. */
+    status = AgxwUserUatWcCertificateRangeBounds(
+        Range, &first, &end, &bound_pages);
+    if (!NT_SUCCESS(status))
+        return STATUS_NOT_FOUND;
+    result = agxw_read_range_certificate_lookup(
+        &state->ReadRangeCertificateTable, Range->gpu_va, Range->length,
+        &certified_pages);
+    if (result == AGXW_DIRECT_BINDING_NOT_FOUND)
+        return STATUS_NOT_FOUND;
+    if (result != AGXW_DIRECT_BINDING_OK ||
+        certified_pages != bound_pages) {
+        /* An entry disagreeing with its own derivable page cover is not a
+         * miss; it is corruption, and the table can no longer be trusted. */
+        AgxwUserUatInvalidateReadRangeCertificateLocked(state);
+        return STATUS_DATA_ERROR;
+    }
+    status = AgxwDirectFlushRunNoteReplayedWriteCombined(
+        Device->Adapter, FlushRun, certified_pages);
+    if (!NT_SUCCESS(status))
+        return status;
+    *PageCount = certified_pages;
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwUserUatReadRangeCertificatePublishRangeLocked(
+    PAGXW_DEVICE Device,
+    const struct agxw_submit_read_range *Range,
+    uint64_t PageCount, BOOLEAN *Inserted)
+{
+    PAGXW_USER_UAT_STATE state;
+    uint64_t first;
+    uint64_t end;
+    uint64_t bound_pages;
+    NTSTATUS status;
+    int inserted = 0;
+    int result;
+
+    if (Inserted != NULL)
+        *Inserted = FALSE;
+    if (Device == NULL || Device->Magic != AGXW_DEVICE_MAGIC ||
+        Device->SystemDevice || Device->UserUatState == NULL ||
+        Range == NULL || Inserted == NULL || PageCount == 0u ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_PARAMETER;
+    state = Device->UserUatState;
+    if (!state->ReadRangeCertificateKeyValid ||
+        state->ReadRangeCertificateTable.entries == NULL)
+        return STATUS_INVALID_DEVICE_STATE;
+    /* Only a range the replay path can later re-derive is worth keeping,
+     * and the census page count must equal that derivation exactly. */
+    status = AgxwUserUatWcCertificateRangeBounds(
+        Range, &first, &end, &bound_pages);
+    if (!NT_SUCCESS(status) || bound_pages != PageCount)
+        return STATUS_NOT_SUPPORTED;
+    result = agxw_read_range_certificate_publish(
+        &state->ReadRangeCertificateTable, Range->gpu_va, Range->length,
+        PageCount, &inserted);
+    if (result == AGXW_DIRECT_BINDING_STALE) {
+        AgxwUserUatInvalidateReadRangeCertificateLocked(state);
+        return STATUS_DATA_ERROR;
+    }
+    if (result != AGXW_DIRECT_BINDING_OK)
+        return STATUS_INVALID_DEVICE_STATE;
+    *Inserted = inserted != 0;
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+uint32_t AgxwUserUatReadRangeCertificateOccupancyLocked(
+    PAGXW_DEVICE Device)
+{
+    PAGXW_USER_UAT_STATE state;
+
+    if (Device == NULL || Device->Magic != AGXW_DEVICE_MAGIC ||
+        Device->SystemDevice || Device->UserUatState == NULL ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return 0u;
+    state = Device->UserUatState;
+    return state->ReadRangeCertificateKeyValid
+               ? state->ReadRangeCertificateTable.live
+               : 0u;
+}
+
+_Use_decl_annotations_
 NTSTATUS AgxwUserUatReadRetentionLookupLocked(
     PAGXW_DEVICE Device,
     const struct agxw_submit_read_range *Ranges,
@@ -1977,6 +2201,7 @@ VOID AgxwNoteUserUatProcessPageTableMutationLocked(
             continue;
         AgxwUserUatInvalidateReadRetentionLocked(state);
         AgxwUserUatInvalidateWcCertificateLocked(state);
+        AgxwUserUatInvalidateReadRangeCertificateLocked(state);
         state->PageTableMutationGeneration++;
         if (state->PageTableMutationGeneration == 0u)
             state->PageTableMutationGeneration = 1u;

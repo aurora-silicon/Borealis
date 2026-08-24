@@ -2717,6 +2717,37 @@ paging_diagnostics:
                    diagnostics.wc_binding_certificate_range_misses,
                    diagnostics.wc_binding_certificate_eligibility_rejects);
         }
+        if (diagnostics.version >= 136u) {
+            /* hit_pages against SUBMIT_PERF_READ pages is the fraction of
+             * the read-set census replayed in O(1) per range. full_hits
+             * counts submits whose declared walk was skipped entirely.
+             * shadow_epoch_miss counts table retirements forced by a new
+             * allocation-shadow owner (the census reruns exactly once). */
+            printf("READ_RANGE_CERT lookup=%" PRIu64
+                   " hit=%" PRIu64
+                   " hit_pages=%" PRIu64
+                   " miss=%" PRIu64
+                   " publish=%" PRIu64
+                   " publish_fail=%" PRIu64
+                   " invalidate=%" PRIu64
+                   " shadow_epoch_miss=%" PRIu64
+                   " submit_hits=%" PRIu64
+                   " full_hits=%" PRIu64
+                   " stale_drop=%" PRIu64
+                   " occupancy_hw=%" PRIu64 "\n",
+                   diagnostics.read_range_certificate_lookups,
+                   diagnostics.read_range_certificate_hits,
+                   diagnostics.read_range_certificate_hit_pages,
+                   diagnostics.read_range_certificate_misses,
+                   diagnostics.read_range_certificate_publishes,
+                   diagnostics.read_range_certificate_publish_failures,
+                   diagnostics.read_range_certificate_invalidations,
+                   diagnostics.read_range_certificate_shadow_epoch_misses,
+                   diagnostics.read_range_certificate_submit_hits,
+                   diagnostics.read_range_certificate_full_submit_hits,
+                   diagnostics.read_range_certificate_stale_drops,
+                   diagnostics.read_range_certificate_occupancy_high_water);
+        }
         printf("CREATE_ALLOC_ENTRY_REASON 0x%02" PRIx32
                " (1=null_args 2=stopping 4=not_started 8=no_hardware"
                " 16=no_firmware 32=no_uat 64=no_pool 128=bad_flags)\n",

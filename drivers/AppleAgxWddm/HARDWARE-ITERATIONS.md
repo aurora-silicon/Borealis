@@ -3772,3 +3772,79 @@ inside the A407 completion and no longer passes the phase counter.
   `4FC1FEAAF4B26A714B9C58D2C8C617DB661798619D4D768F3DFEDBC16BEB1F60`;
   CAT
   `04666AFF808607836C43EA482A234C986B1993ECEAE2B84F200119291D4B5C09`.
+
+## 0.1.830 -- O(1) read-set range certification above the per-page WC replay
+
+- Date: 2026-08-23.
+- Motivation: live v135 diagnostics on the 0.1.829 package measured declared
+  read-set synchronization as the largest single submit component at about
+  1.07 ms/submit (SUBMIT_PERF_READ ticks=15,420,592 over 602 calls), walking
+  1,846 pages per submit to find only 330 shadow pages in the whole capture.
+  Even a full per-page WC replay still pays three hash probes per 16-KiB page
+  per submit; the read set itself is stable across submits.
+- Change: add a persistent per-UAT read-set RANGE certificate above the
+  0.1.827 per-page WC certificate. After the exact census proves a declared
+  v5 clean range entirely WC-direct (zero shadow, unmapped, and writeback
+  pages, no staged maintenance), the range's exact (gpu_va, length) and its
+  census page count are retained in a 1,024-entry four-way table. A warm
+  submit replays a certified range in O(1): no per-page UAT walk, shadow
+  lookup, classification, or dedup feed. Authority is the exact WC binding
+  key (VM identity, mapping generation, process identity and generation,
+  binding mutation generation, opposite-cache-class conflict generation, VM
+  ID) PLUS the adapter-wide allocation-shadow publish generation, so a page
+  that becomes a shadow owner retires every certified range even without a
+  local PTE write; on that specific miss reason the per-page WC replay also
+  sits out one submit so the exact census re-proves and re-publishes every
+  range under the new shadow generation. Hits still execute the single local
+  WC publication barrier. Any miss, stale entry, integrity disagreement, or
+  key mismatch takes the unchanged exact per-page walk; no certificate
+  failure can fail a submission.
+- Diagnostics: contract v136 appends the read_range_certificate_* census
+  (lookups, hits, hit_pages, misses, publishes, publish_failures,
+  invalidations, shadow_epoch_misses, submit_hits, full_submit_hits,
+  stale_drops, occupancy_high_water); the probe prints it as
+  READ_RANGE_CERT. hit_pages against SUBMIT_PERF_READ pages is the fraction
+  of the census replayed in O(1); full_hits counts submits whose declared
+  walk was skipped entirely.
+- Verification before deployment: normal and ASan/UBSan host suites passed
+  (direct-binding 184 checks including the new range-certificate authority
+  and cache suites; contract layout pins v136 at 13,208 bytes), strict ARM64
+  `/O2 /W4 /WX` compile/link, kernel-safety (79 sources), packed-store,
+  queue/TDR stack, and linked-stack gates passed; the maximum linked chain
+  remained `0x1c80`. The diagnostics (AGX_GPU_DIAG=2) package was built and
+  embed-signed; the guest was unreachable, so the MakeCat catalog step is
+  pending the next guest boot (rerun the package build or
+  tools/gputriage/make-catalog-on-guest.sh against the same stage).
+- Hardware result: rejected after a cold GPU-enabled boot. The exact v136
+  record captured 1,116 completed submissions before GPU progress stopped for
+  about 1.48 seconds. Windows invoked TDR once; retained ASC restart failed at
+  stage 21 with `0xc0000483`, then paging, completion, and mailbox poison
+  latched, `FIRMWARE_DOWN` reached five, DWM restarted once in `udwm.dll` with
+  `0xc00001ad`, and four later D3DKMT calls returned device-removed
+  `0x88760870`. Submit admission itself remained clean: 1,144 SubmitCommand
+  entries, zero submit failures, 1,116 kicks with zero kick timeout/failure,
+  and 1,116 completion notifications before the terminal fence.
+- Performance result before the failure: the certificate did remove the
+  intended walk cost. It hit 5,825 of 13,608 ranges and replayed 1,262,882 of
+  1,642,860 pages in O(1), with zero stale drops, publish failures, or shadow
+  epoch misses. Declared read synchronization fell from about 1.07 ms/submit
+  to 0.183 ms/submit. The speedup is real, but the implementation is not safe
+  enough to ship until the missing authority/lifetime condition is found and
+  fixed.
+- Platform discriminator: all ten CPUs were idle when captured, and the
+  current boot log contains no EL2 `IPI-STALL` report. This is a GPU execution
+  failure, not the independent reciprocal Fast-IPI deadlock.
+- Packaging defect: this was not a one-variable package. It also replaced the
+  working 0.1.829 patched DXVK pair (`9E50D527...` / `2ED684E5...`) with
+  functionally different binaries (`2869F4EF...` / `84F22E96...`). Removing
+  Authenticode and hashing `.text` and `.rdata` confirms real code changes;
+  Triton and Honeykrisp are code-identical. The next iteration must preserve
+  the exact working 0.1.829 user-mode bytes while fixing the KMD certificate,
+  so hardware tests isolate one change.
+- Preserved evidence:
+  `build/gputriage/logs-20260823-205423-readset830-poison-live/` and the exact
+  v136 paging-diagnostics capture taken at 20:54 local time.
+- Package SHA-256: KMD
+  `598883D569B30D34D17EB9047D4497B73783DBDC862C531ED2DD423042DD2314`;
+  INF
+  `30C65BEC4FD1F154D0E271313D8AA1B3BE51F11646E27AE04D4D4F808A882F2C`.
