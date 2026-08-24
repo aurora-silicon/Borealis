@@ -569,6 +569,12 @@ static NTSTATUS AgxwQuerySegment4(PAGXW_ADAPTER Adapter,
     RtlZeroMemory(local, sizeof(*local));
     local->Flags.CpuVisible = 1;
     local->Flags.Use64KBPages = 1;
+    /* This segment is the preferred target for ordinary application BOs.
+     * LocalBudgetGroup classifies its usage, but does not enroll it as an
+     * application allocation target. Without ApplicationTarget, the 0.1.840
+     * hardware gate reached DxgkDdiCreateAllocation successfully and VidMm
+     * then rejected all 422 D3DKMTCreateAllocation2 calls with E_INVALIDARG. */
+    local->Flags.ApplicationTarget = 1;
     local->Flags.LocalBudgetGroup = 1;
     local->BaseAddress.QuadPart = (LONGLONG)
         Adapter->BackingPoolPartition.vidmm_local_base;
