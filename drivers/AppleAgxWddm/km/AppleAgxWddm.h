@@ -847,6 +847,7 @@ typedef struct _AGXW_ADOPT_DONOR_LATCH {
 #define AGXW_SUBMIT_TRANSACTION_TAG 'TSGA'
 #define AGXW_SUBMIT_PUBLICATION_TAG 'LSGA'
 #define AGXW_SUBMIT_RESOLUTION_TAG 'RSGA'
+#define AGXW_SUBMIT_OWNER_TAG 'OSGA'
 
 #define AGXW_DISPLAY_ALLOCATION_TRACE_MAGIC 0x54414441u /* 'ADAT', LE */
 #define AGXW_DISPLAY_ALLOCATION_TRACE_VERSION 1u
@@ -3462,7 +3463,7 @@ typedef struct _AGXW_ADAPTER {
     /* Append-only v133 submit-scoped translation/ownership resolution. The
      * storage is optional reusable scratch. A losing concurrent submit or a
      * provisioning failure takes the unchanged exact path. */
-    struct agxw_submit_resolution_storage *SubmitResolutionScratch;
+    struct agxw_submit_resolution_scratch *SubmitResolutionScratch;
     volatile LONG64 SubmitResolutionScratchEpoch;
     volatile LONG64 SubmitUatWalkCacheHits;
     volatile LONG64 SubmitUatWalkCacheMisses;
@@ -4230,6 +4231,12 @@ NTSTATUS AgxwValidateAllocationRemoveReadyLocked(
 NTSTATUS AgxwLookupAllocationShadowPhysicalLocked(
     PAGXW_ADAPTER Adapter, uint64_t PhysicalAddress,
     AGXW_ALLOCATION **AllocationOut, SIZE_T *PageIndexOut);
+NTSTATUS AgxwLookupAllocationShadowPhysicalCachedLocked(
+    PAGXW_ADAPTER Adapter, uint64_t PhysicalAddress,
+    _Inout_opt_ struct agxw_submit_resolution_cache *ResolutionCache,
+    _In_opt_ const struct agxw_submit_va_resolution *Resolution,
+    _In_opt_ const struct agxw_submit_resolution_token *Token,
+    AGXW_ALLOCATION **AllocationOut, SIZE_T *PageIndexOut);
 
 /* Batched source->shadow sync for a run of consecutive pages. One mapping per
  * run instead of one per page, which is what keeps MmUnmapReservedMapping's
@@ -4334,6 +4341,13 @@ NTSTATUS AgxwReferenceAllocationShadowPhysicalForSubmissionLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ uint64_t PhysicalAddress,
     _Out_ PAGXW_SUBMISSION_SHADOW_REFERENCE Reference);
+NTSTATUS AgxwReferenceAllocationShadowPhysicalForSubmissionCachedLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ uint64_t PhysicalAddress,
+    _Inout_opt_ struct agxw_submit_resolution_cache *ResolutionCache,
+    _In_opt_ const struct agxw_submit_va_resolution *Resolution,
+    _In_opt_ const struct agxw_submit_resolution_token *Token,
+    _Out_ PAGXW_SUBMISSION_SHADOW_REFERENCE Reference);
 VOID AgxwDereferenceAllocationShadowForSubmissionLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _Inout_ PAGXW_SUBMISSION_SHADOW_REFERENCE Reference);
@@ -4348,6 +4362,14 @@ NTSTATUS AgxwReadRetentionSnapshotVisitPhysicalLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _Inout_ PAGXW_READ_RETENTION_SNAPSHOT Snapshot,
     _In_ uint64_t PhysicalAddress,
+    _Out_opt_ BOOLEAN *RetainedNewAllocation);
+NTSTATUS AgxwReadRetentionSnapshotVisitPhysicalCachedLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _Inout_ PAGXW_READ_RETENTION_SNAPSHOT Snapshot,
+    _In_ uint64_t PhysicalAddress,
+    _Inout_opt_ struct agxw_submit_resolution_cache *ResolutionCache,
+    _In_opt_ const struct agxw_submit_va_resolution *Resolution,
+    _In_opt_ const struct agxw_submit_resolution_token *Token,
     _Out_opt_ BOOLEAN *RetainedNewAllocation);
 BOOLEAN AgxwReadRetentionSnapshotMatchesLocked(
     _In_ const AGXW_READ_RETENTION_SNAPSHOT *Snapshot,
@@ -4918,6 +4940,13 @@ NTSTATUS AgxwQueueSubmitBackingRetainWritebackPhysicalLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _Inout_ PAGXW_SUBMIT_BACKING Backing,
     _In_ uint64_t PhysicalAddress);
+NTSTATUS AgxwQueueSubmitBackingRetainWritebackPhysicalCachedLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _Inout_ PAGXW_SUBMIT_BACKING Backing,
+    _In_ uint64_t PhysicalAddress,
+    _Inout_opt_ struct agxw_submit_resolution_cache *ResolutionCache,
+    _In_opt_ const struct agxw_submit_va_resolution *Resolution,
+    _In_opt_ const struct agxw_submit_resolution_token *Token);
 BOOLEAN AgxwQueueSubmitBackingHasWritebackLocked(
     _In_ const AGXW_SUBMIT_BACKING *Backing);
 VOID AgxwQueueSubmitBackingSetFullscreenDiagnosticLocked(

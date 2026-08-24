@@ -59,7 +59,7 @@ static void test_exact_epoch_key_and_lifetime(void)
 
     agxw_submit_resolution_storage_reset(&storage);
     check(agxw_submit_resolution_cache_begin(
-              &cache, &storage, 7u, vm, 11u, ttbat, 3u) ==
+              &cache, &storage, NULL, 7u, vm, 11u, ttbat, 3u) ==
               AGXW_SUBMIT_RESOLUTION_HIT,
           "begin exact locked epoch");
     value = mapped(UINT64_C(0x10000), UINT64_C(0x800000), UINT64_C(0x403));
@@ -89,7 +89,7 @@ static void test_exact_epoch_key_and_lifetime(void)
               AGXW_SUBMIT_RESOLUTION_ERR_ARGUMENT,
           "ended DeviceLock epoch cannot resolve");
     check(agxw_submit_resolution_cache_begin(
-              &cache, &storage, 8u, vm, 11u, ttbat, 3u) ==
+              &cache, &storage, NULL, 8u, vm, 11u, ttbat, 3u) ==
               AGXW_SUBMIT_RESOLUTION_HIT &&
               agxw_submit_resolution_lookup(
                   &cache, vm, 11u, ttbat, 3u,
@@ -124,7 +124,7 @@ static void test_translation_and_raw_unmapped(void)
 
     agxw_submit_resolution_storage_reset(&storage);
     check(agxw_submit_resolution_cache_begin(
-              &cache, &storage, 9u, vm, 21u, ttbat, 7u) ==
+              &cache, &storage, NULL, 9u, vm, 21u, ttbat, 7u) ==
               AGXW_SUBMIT_RESOLUTION_HIT,
           "begin translation epoch");
     published = mapped(
@@ -174,7 +174,7 @@ static void test_insertion_reservation(void)
 
     agxw_submit_resolution_storage_reset(&storage);
     check(agxw_submit_resolution_cache_begin(
-              &cache, &storage, 31u, vm, 17u, ttbat, 5u) ==
+              &cache, &storage, NULL, 31u, vm, 17u, ttbat, 5u) ==
               AGXW_SUBMIT_RESOLUTION_HIT,
           "begin insertion-reservation epoch");
     value = mapped(
@@ -220,7 +220,7 @@ static void test_insertion_reservation(void)
           "failed publication leaves the slot reservable");
     agxw_submit_resolution_cache_end(&cache);
     check(agxw_submit_resolution_cache_begin(
-              &cache, &storage, 32u, vm, 17u, ttbat, 5u) ==
+              &cache, &storage, NULL, 32u, vm, 17u, ttbat, 5u) ==
               AGXW_SUBMIT_RESOLUTION_HIT &&
               agxw_submit_resolution_publish(
                   &cache, &value, &reservation) ==
@@ -240,7 +240,7 @@ static void test_lazy_direct_class(void)
 
     agxw_submit_resolution_storage_reset(&storage);
     check(agxw_submit_resolution_cache_begin(
-              &cache, &storage, 10u, vm, 22u, ttbat, 2u) ==
+              &cache, &storage, NULL, 10u, vm, 22u, ttbat, 2u) ==
               AGXW_SUBMIT_RESOLUTION_HIT,
           "begin class epoch");
     value = mapped(
@@ -304,6 +304,194 @@ static void test_lazy_direct_class(void)
           "conflicting cache class fails closed");
 }
 
+static void test_lazy_owner_resolution(void)
+{
+    static struct agxw_submit_resolution_storage storage;
+    static struct agxw_submit_owner_storage owner_storage;
+    struct agxw_submit_resolution_cache cache = {0};
+    struct agxw_submit_va_resolution value;
+    struct agxw_submit_va_resolution found;
+    struct agxw_submit_resolution_token token;
+    struct agxw_submit_resolution_token invalid_token = {0};
+    struct agxw_submit_owner_resolution owner = {0};
+    struct agxw_submit_owner_resolution found_owner;
+    const uintptr_t vm = (uintptr_t)UINT64_C(0x87650000);
+    const uint64_t ttbat = UINT64_C(0xb4000000);
+
+    agxw_submit_resolution_storage_reset(&storage);
+    check(agxw_submit_resolution_cache_begin(
+              &cache, &storage, &owner_storage,
+              33u, vm, 23u, ttbat, 4u) ==
+              AGXW_SUBMIT_RESOLUTION_HIT,
+          "begin owner-proof epoch");
+    value = mapped(
+        UINT64_C(0x44000), UINT64_C(0xa00000), UINT64_C(0x4c3));
+    check(reserve_and_publish(&cache, &value, &token) ==
+              AGXW_SUBMIT_RESOLUTION_HIT &&
+              agxw_submit_resolution_lookup(
+                  &cache, vm, 23u, ttbat, 4u, value.gpu_va,
+                  &found, &token) == AGXW_SUBMIT_RESOLUTION_HIT,
+          "publish translation before resolving owner");
+    check(agxw_submit_resolution_lookup_owner(
+              &cache, &found, &token, &found_owner) ==
+              AGXW_SUBMIT_RESOLUTION_MISS && cache.owner_misses == 1u,
+          "first owner consumer requires the live shadow registry");
+    owner.allocation_identity = (uintptr_t)UINT64_C(0x12345678);
+    owner.page_index = 17u;
+    owner.generation = UINT64_C(0xabcdef);
+    owner.kind = AGXW_SUBMIT_OWNER_SHADOW;
+    check(agxw_submit_resolution_publish_owner(
+              &cache, &found, &token, &owner) ==
+              AGXW_SUBMIT_RESOLUTION_HIT && cache.owner_publishes == 1u,
+          "exact shadow-owner proof publishes into the VA slot");
+    check(agxw_submit_resolution_lookup_owner(
+              &cache, &value, &token, &found_owner) ==
+              AGXW_SUBMIT_RESOLUTION_HIT &&
+              found_owner.allocation_identity == owner.allocation_identity &&
+              found_owner.page_index == owner.page_index &&
+              found_owner.generation == owner.generation &&
+              found_owner.kind == AGXW_SUBMIT_OWNER_SHADOW &&
+              cache.owner_hits == 1u,
+          "later consumer reuses the exact owner proof without a second hash");
+    check(agxw_submit_resolution_publish_direct_class(
+              &cache, &value, &token,
+              AGXW_DIRECT_CACHE_WRITECOMBINED) ==
+              AGXW_SUBMIT_RESOLUTION_ERR_STALE,
+          "shadow ownership cannot coexist with a direct cache class");
+    owner.kind = AGXW_SUBMIT_OWNER_DIRECT;
+    owner.allocation_identity = 0u;
+    owner.page_index = 0u;
+    owner.generation = UINT64_C(0x44556677);
+    check(agxw_submit_resolution_publish_owner(
+              &cache, &value, &token, &owner) ==
+              AGXW_SUBMIT_RESOLUTION_ERR_STALE,
+          "conflicting direct owner proof fails closed");
+    check(agxw_submit_resolution_lookup_owner(
+              &cache, &value, &invalid_token, &found_owner) ==
+              AGXW_SUBMIT_RESOLUTION_MISS && cache.owner_bypasses == 1u,
+          "uncached translation keeps the exact owner path");
+    value = mapped(
+        UINT64_C(0x48000), UINT64_C(0xa04000), UINT64_C(0x4c3));
+    check(reserve_and_publish(&cache, &value, &token) ==
+              AGXW_SUBMIT_RESOLUTION_HIT &&
+              agxw_submit_resolution_publish_owner(
+                  &cache, &value, &token, &owner) ==
+                  AGXW_SUBMIT_RESOLUTION_HIT &&
+              agxw_submit_resolution_lookup_owner(
+                  &cache, &value, &token, &found_owner) ==
+                  AGXW_SUBMIT_RESOLUTION_HIT &&
+              found_owner.kind == AGXW_SUBMIT_OWNER_DIRECT &&
+              found_owner.generation == owner.generation,
+          "direct owner proof reuses the same slot without shadow identity");
+    check(agxw_submit_resolution_publish_direct_class(
+              &cache, &value, &token,
+              AGXW_DIRECT_CACHE_WRITEBACK) ==
+              AGXW_SUBMIT_RESOLUTION_HIT,
+          "direct ownership remains compatible with exact cache class proof");
+    agxw_submit_resolution_cache_end(&cache);
+    check(agxw_submit_resolution_cache_begin(
+              &cache, &storage, &owner_storage,
+              34u, vm, 23u, ttbat, 4u) ==
+              AGXW_SUBMIT_RESOLUTION_HIT &&
+              agxw_submit_resolution_lookup_owner(
+                  &cache, &value, &token, &found_owner) ==
+                  AGXW_SUBMIT_RESOLUTION_ERR_STALE,
+          "owner proof cannot survive a DeviceLock epoch");
+    check(reserve_and_publish(&cache, &value, &token) ==
+              AGXW_SUBMIT_RESOLUTION_HIT &&
+              agxw_submit_resolution_lookup_owner(
+                  &cache, &value, &token, &found_owner) ==
+                  AGXW_SUBMIT_RESOLUTION_MISS,
+          "reusing a VA slot in a new epoch clears its old owner proof");
+}
+
+static void test_owner_storage_absence(void)
+{
+    static struct agxw_submit_resolution_storage storage;
+    struct agxw_submit_resolution_cache cache = {0};
+    struct agxw_submit_va_resolution value;
+    struct agxw_submit_va_resolution found;
+    struct agxw_submit_resolution_token token;
+    struct agxw_submit_owner_resolution owner = {0};
+    struct agxw_submit_owner_resolution found_owner;
+    const uintptr_t vm = (uintptr_t)UINT64_C(0x24680000);
+    const uint64_t ttbat = UINT64_C(0xd8000000);
+
+    check(sizeof(storage) ==
+              AGXW_SUBMIT_RESOLUTION_CACHE_CAPACITY *
+                  sizeof(struct agxw_submit_va_entry),
+          "optional owner slots do not enlarge established VA scratch");
+    agxw_submit_resolution_storage_reset(&storage);
+    check(agxw_submit_resolution_cache_begin(
+              &cache, &storage, NULL, 35u, vm, 24u, ttbat, 6u) ==
+              AGXW_SUBMIT_RESOLUTION_HIT,
+          "begin translation epoch without optional owner storage");
+    value = mapped(
+        UINT64_C(0x50000), UINT64_C(0xb00000), UINT64_C(0x4c3));
+    check(reserve_and_publish(&cache, &value, &token) ==
+              AGXW_SUBMIT_RESOLUTION_HIT &&
+              agxw_submit_resolution_lookup(
+                  &cache, vm, 24u, ttbat, 6u, value.gpu_va,
+                  &found, &token) == AGXW_SUBMIT_RESOLUTION_HIT &&
+              found.physical == value.physical,
+          "owner allocation failure leaves the VA translation cache active");
+    check(agxw_submit_resolution_lookup_owner(
+              &cache, &found, &token, &found_owner) ==
+              AGXW_SUBMIT_RESOLUTION_MISS &&
+              cache.owner_bypasses == 1u,
+          "missing owner storage requests the exact ownership path");
+    owner.kind = AGXW_SUBMIT_OWNER_DIRECT;
+    owner.generation = 9u;
+    check(agxw_submit_resolution_publish_owner(
+              &cache, &found, &token, &owner) ==
+              AGXW_SUBMIT_RESOLUTION_MISS,
+          "exact ownership remains non-caching when owner storage is absent");
+}
+
+static void test_owner_wrapper_fallbacks(void)
+{
+    struct agxw_submit_owner_resolution owner = {0};
+    unsigned int exact_lookups = 0u;
+
+    owner.kind = AGXW_SUBMIT_OWNER_DIRECT;
+    owner.generation = 40u;
+    check(agxw_submit_owner_cache_resolve_action(
+              AGXW_SUBMIT_RESOLUTION_HIT, &owner, 41u,
+              AGXW_SUBMIT_OWNER_SHADOW_NOT_APPLICABLE) ==
+              AGXW_SUBMIT_OWNER_CACHE_EXACT,
+          "a later shadow publication demotes a direct proof to exact lookup");
+    exact_lookups++;
+
+    owner.kind = AGXW_SUBMIT_OWNER_SHADOW;
+    owner.allocation_identity = (uintptr_t)UINT64_C(0x55667788);
+    owner.page_index = 5u;
+    owner.generation = 72u;
+    check(agxw_submit_owner_cache_resolve_action(
+              AGXW_SUBMIT_RESOLUTION_HIT, &owner, 41u,
+              AGXW_SUBMIT_OWNER_SHADOW_STALE) ==
+              AGXW_SUBMIT_OWNER_CACHE_EXACT,
+          "a changed shadow record generation demotes to exact lookup");
+    exact_lookups++;
+    check(exact_lookups == 2u,
+          "both wrapper revalidation-stale paths execute exact resolution");
+
+    check(agxw_submit_owner_cache_resolve_action(
+              AGXW_SUBMIT_RESOLUTION_HIT, &owner, 41u,
+              AGXW_SUBMIT_OWNER_SHADOW_INVALID) ==
+              AGXW_SUBMIT_OWNER_CACHE_ERROR,
+          "a contradictory shadow record remains fail-closed");
+    check(agxw_submit_owner_cache_resolve_action(
+              AGXW_SUBMIT_RESOLUTION_ERR_STALE, &owner, 41u,
+              AGXW_SUBMIT_OWNER_SHADOW_NOT_APPLICABLE) ==
+              AGXW_SUBMIT_OWNER_CACHE_RETRY,
+          "a stale translation token remains a whole-epoch retry");
+    check(agxw_submit_owner_cache_resolve_action(
+              AGXW_SUBMIT_RESOLUTION_MISS, &owner, 41u,
+              AGXW_SUBMIT_OWNER_SHADOW_NOT_APPLICABLE) ==
+              AGXW_SUBMIT_OWNER_CACHE_EXACT,
+          "an ordinary owner miss retains exact wrapper resolution");
+}
+
 static void test_probe_and_load_bounds(void)
 {
     static struct agxw_submit_resolution_storage storage;
@@ -316,7 +504,7 @@ static void test_probe_and_load_bounds(void)
 
     agxw_submit_resolution_storage_reset(&storage);
     check(agxw_submit_resolution_cache_begin(
-              &cache, &storage, 13u, (uintptr_t)1u, 1u,
+              &cache, &storage, NULL, 13u, (uintptr_t)1u, 1u,
               UINT64_C(0xc0000000), 1u) ==
               AGXW_SUBMIT_RESOLUTION_HIT,
           "begin bounded-probe epoch");
@@ -367,6 +555,9 @@ int main(void)
     test_translation_and_raw_unmapped();
     test_insertion_reservation();
     test_lazy_direct_class();
+    test_lazy_owner_resolution();
+    test_owner_storage_absence();
+    test_owner_wrapper_fallbacks();
     test_probe_and_load_bounds();
     printf("agxw-submit-resolution: %d checks passed\n", checks);
     return 0;

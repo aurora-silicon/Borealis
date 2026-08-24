@@ -955,6 +955,15 @@ VOID AgxwSubmitScratchRelease(PAGXW_ADAPTER Adapter)
         Adapter->SubmitScratchPublication = NULL;
     }
     if (Adapter->SubmitResolutionScratch != NULL) {
+        if (Adapter->SubmitResolutionScratch->owner_storage != NULL) {
+            RtlZeroMemory(
+                Adapter->SubmitResolutionScratch->owner_storage,
+                sizeof(*Adapter->SubmitResolutionScratch->owner_storage));
+            ExFreePoolWithTag(
+                Adapter->SubmitResolutionScratch->owner_storage,
+                AGXW_SUBMIT_OWNER_TAG);
+            Adapter->SubmitResolutionScratch->owner_storage = NULL;
+        }
         RtlZeroMemory(
             Adapter->SubmitResolutionScratch,
             sizeof(*Adapter->SubmitResolutionScratch));
@@ -1001,14 +1010,23 @@ VOID AgxwSubmitScratchProvision(PAGXW_ADAPTER Adapter)
     /* Optional optimization storage. Its absence does not withdraw the five
      * established scratch buffers or change submission behavior. */
     Adapter->SubmitResolutionScratch =
-        (struct agxw_submit_resolution_storage *)ExAllocatePool2(
+        (struct agxw_submit_resolution_scratch *)ExAllocatePool2(
             POOL_FLAG_PAGED, sizeof(*Adapter->SubmitResolutionScratch),
             AGXW_SUBMIT_RESOLUTION_TAG);
     if (Adapter->SubmitResolutionScratch != NULL) {
         /* Stamps make per-submit reset O(1), but the first epoch still needs
          * a known-empty table. Pool contents are not implicitly zeroed. */
         agxw_submit_resolution_storage_reset(
-            Adapter->SubmitResolutionScratch);
+            &Adapter->SubmitResolutionScratch->resolution);
+        /* Ownership reuse is independently optional. A failure here keeps
+         * the established VA translation cache fully enabled. Owner slots do
+         * not need a bulk reset: publishing a current-stamp VA clears its
+         * corresponding owner slot before that slot can be observed. */
+        Adapter->SubmitResolutionScratch->owner_storage =
+            (struct agxw_submit_owner_storage *)ExAllocatePool2(
+                POOL_FLAG_PAGED,
+                sizeof(*Adapter->SubmitResolutionScratch->owner_storage),
+                AGXW_SUBMIT_OWNER_TAG);
     }
 }
 
@@ -2107,8 +2125,9 @@ static NTSTATUS AgxwSubmitApplyShadowRangePolicyLocked(
              * every processor. Runs are flushed as soon as the allocation or
              * the page index stops being consecutive, so nothing is deferred
              * past the point the per-page path would have done it. */
-            status = AgxwLookupAllocationShadowPhysicalLocked(
-                Adapter, physical, &owner, &owner_page);
+            status = AgxwLookupAllocationShadowPhysicalCachedLocked(
+                Adapter, physical, Adapter->SubmitActiveResolutionCache,
+                &resolution, &token, &owner, &owner_page);
             if (NT_SUCCESS(status)) {
                 if (run_owner == owner &&
                     run_pages != 0u &&
@@ -2916,7 +2935,11 @@ static NTSTATUS AgxwSubmitResolutionBeginLocked(
             next_stamp = 1;
         }
         if (agxw_submit_resolution_cache_begin(
-                &Epoch->Cache, Storage, (uint64_t)next_stamp,
+                &Epoch->Cache, Storage,
+                Adapter->SubmitResolutionScratch != NULL
+                    ? Adapter->SubmitResolutionScratch->owner_storage
+                    : NULL,
+                (uint64_t)next_stamp,
                 vm_identity, mapping_generation, Source->ttbat_physical,
                 Source->vm_id) != AGXW_SUBMIT_RESOLUTION_HIT)
             return STATUS_INVALID_DEVICE_STATE;
@@ -2987,6 +3010,16 @@ static VOID AgxwSubmitResolutionEndLocked(
             cache->direct_class_slot_validations);
         AGXW_ADD_VA_STAT(
             SubmitVaCacheExactClassifies, cache->exact_classifies);
+        AGXW_ADD_VA_STAT(
+            SubmitOwnershipCacheHits, cache->owner_hits);
+        AGXW_ADD_VA_STAT(
+            SubmitOwnershipCacheMisses, cache->owner_misses);
+        AGXW_ADD_VA_STAT(
+            SubmitOwnershipCacheStale, cache->owner_stale);
+        AGXW_ADD_VA_STAT(
+            SubmitOwnershipCacheOverflows, cache->owner_bypasses);
+        AGXW_ADD_VA_STAT(
+            SubmitResolutionCacheBypassPages, cache->owner_bypasses);
 #undef AGXW_ADD_VA_STAT
         AgxwSubmitPerfMaximum64(
             &Adapter->SubmitVaCacheMaxProbe,
@@ -3130,6 +3163,7 @@ static NTSTATUS AgxwSubmitRetainWritebackRangeLocked(
     _Inout_ PAGXW_SUBMIT_BACKING Backing,
     uint64_t GpuVa, uint64_t Length,
     _Inout_ struct ntasi_agx_uat_walk_cache *WalkCache,
+    _Inout_opt_ struct agxw_submit_resolution_cache *ResolutionCache,
     _Inout_opt_ uint64_t *VisitedPages)
 {
     const uint64_t page_mask = NTASI_AGX_UAT_PAGE_SIZE - 1u;
@@ -3178,8 +3212,9 @@ static NTSTATUS AgxwSubmitRetainWritebackRangeLocked(
          * before publication unless the live leaf grants GPU write access. */
         if ((ntasi_agx_uat_perm_gpu(leaf) & NTASI_AGX_UAT_PERM_W) == 0u)
             return STATUS_ACCESS_DENIED;
-        status = AgxwQueueSubmitBackingRetainWritebackPhysicalLocked(
-            Adapter, Backing, physical);
+        status = AgxwQueueSubmitBackingRetainWritebackPhysicalCachedLocked(
+            Adapter, Backing, physical, ResolutionCache,
+            &resolution, &token);
         if (!NT_SUCCESS(status))
             return status;
         if (current > UINT64_MAX - NTASI_AGX_UAT_PAGE_SIZE)
@@ -3247,7 +3282,7 @@ static NTSTATUS AgxwSubmitRetainAttachmentsWritebackLocked(
                 status = AgxwSubmitRetainWritebackRangeLocked(
                     Adapter, Source, Backing,
                     set->items[attachment_index].address, length,
-                    WalkCache,
+                    WalkCache, ResolutionCache,
                     measure ? &visited_pages : NULL);
                 if (!NT_SUCCESS(status)) {
                     result = status;
@@ -3874,8 +3909,10 @@ static NTSTATUS AgxwSubmitBuildReadSnapshotRangeLocked(
             if ((ntasi_agx_uat_perm_gpu(leaf) &
                  NTASI_AGX_UAT_PERM_R) == 0u)
                 return STATUS_ACCESS_DENIED;
-            status = AgxwReadRetentionSnapshotVisitPhysicalLocked(
-                Adapter, Snapshot, physical, &retained_new);
+            status = AgxwReadRetentionSnapshotVisitPhysicalCachedLocked(
+                Adapter, Snapshot, physical,
+                Adapter->SubmitActiveResolutionCache,
+                &resolution, &token, &retained_new);
             if (!NT_SUCCESS(status))
                 return status;
             if (retained_new && AgxwDiagnosticsCountersEnabled(Adapter)) {
@@ -7333,7 +7370,9 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
             adapter->SubmitScratchTransaction;
         publication =
             (PAGXW_SUBMIT_PUBLICATION)adapter->SubmitScratchPublication;
-        resolution_storage = adapter->SubmitResolutionScratch;
+        resolution_storage = adapter->SubmitResolutionScratch != NULL
+                                 ? &adapter->SubmitResolutionScratch->resolution
+                                 : NULL;
         /* Reused, so this replaces the zeroing ExAllocatePool2 used to do. */
         RtlZeroMemory(cmdbuf, cmdbuf_capacity);
         RtlZeroMemory(preflight, sizeof(*preflight));

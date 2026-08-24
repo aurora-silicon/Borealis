@@ -6247,6 +6247,18 @@ NTSTATUS AgxwQueueSubmitBackingRetainWritebackPhysicalLocked(
     PAGXW_ADAPTER Adapter, PAGXW_SUBMIT_BACKING Backing,
     uint64_t PhysicalAddress)
 {
+    return AgxwQueueSubmitBackingRetainWritebackPhysicalCachedLocked(
+        Adapter, Backing, PhysicalAddress, NULL, NULL, NULL);
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwQueueSubmitBackingRetainWritebackPhysicalCachedLocked(
+    PAGXW_ADAPTER Adapter, PAGXW_SUBMIT_BACKING Backing,
+    uint64_t PhysicalAddress,
+    struct agxw_submit_resolution_cache *ResolutionCache,
+    const struct agxw_submit_va_resolution *Resolution,
+    const struct agxw_submit_resolution_token *Token)
+{
     AGXW_SUBMISSION_SHADOW_REFERENCE reference;
     uint64_t physical;
     uint32_t slot;
@@ -6271,8 +6283,8 @@ NTSTATUS AgxwQueueSubmitBackingRetainWritebackPhysicalLocked(
         }
     }
     RtlZeroMemory(&reference, sizeof(reference));
-    status = AgxwReferenceAllocationShadowPhysicalForSubmissionLocked(
-        Adapter, physical, &reference);
+    status = AgxwReferenceAllocationShadowPhysicalForSubmissionCachedLocked(
+        Adapter, physical, ResolutionCache, Resolution, Token, &reference);
     if (status == STATUS_NOT_FOUND)
         return STATUS_SUCCESS;
     if (!NT_SUCCESS(status))

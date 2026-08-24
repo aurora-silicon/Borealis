@@ -158,6 +158,7 @@ void agxw_submit_resolution_storage_reset(
 int agxw_submit_resolution_cache_begin(
     struct agxw_submit_resolution_cache *cache,
     struct agxw_submit_resolution_storage *storage,
+    struct agxw_submit_owner_storage *owner_storage,
     uint64_t stamp, uintptr_t vm_identity, uint64_t mapping_generation,
     uint64_t ttbat_physical, uint32_t vm_id)
 {
@@ -167,6 +168,7 @@ int agxw_submit_resolution_cache_begin(
         return AGXW_SUBMIT_RESOLUTION_ERR_ARGUMENT;
     memset(cache, 0, sizeof(*cache));
     cache->storage = storage;
+    cache->owner_storage = owner_storage;
     cache->stamp = stamp;
     cache->vm_identity = vm_identity;
     cache->mapping_generation = mapping_generation;
@@ -267,6 +269,10 @@ int agxw_submit_resolution_publish(
     if (entry->stamp == cache->stamp)
         return AGXW_SUBMIT_RESOLUTION_ERR_STALE;
     entry->value = *resolution;
+    if (cache->owner_storage != NULL) {
+        memset(&cache->owner_storage->owners[token->slot], 0,
+               sizeof(cache->owner_storage->owners[token->slot]));
+    }
     entry->stamp = cache->stamp;
     cache->count++;
     cache->translation_publishes++;
@@ -326,6 +332,10 @@ int agxw_submit_resolution_publish_direct_class(
         return AGXW_SUBMIT_RESOLUTION_ERR_STALE;
     if (entry == NULL)
         return AGXW_SUBMIT_RESOLUTION_MISS;
+    if (cache->owner_storage != NULL &&
+        cache->owner_storage->owners[token->slot].kind ==
+        AGXW_SUBMIT_OWNER_SHADOW)
+        return AGXW_SUBMIT_RESOLUTION_ERR_STALE;
     if (entry->value.direct_cache_class_valid != 0u &&
         entry->value.direct_cache_class != (uint8_t)cache_class)
         return AGXW_SUBMIT_RESOLUTION_ERR_STALE;
@@ -334,5 +344,113 @@ int agxw_submit_resolution_publish_direct_class(
         entry->value.direct_cache_class_valid = 1u;
         cache->direct_class_publishes++;
     }
+    return AGXW_SUBMIT_RESOLUTION_HIT;
+}
+
+static int agxw_submit_owner_validate(
+    const struct agxw_submit_owner_resolution *owner)
+{
+    if (owner == NULL)
+        return AGXW_SUBMIT_RESOLUTION_ERR_ARGUMENT;
+    if (owner->kind == AGXW_SUBMIT_OWNER_DIRECT) {
+        return owner->allocation_identity == 0u &&
+                       owner->page_index == 0u
+                   ? AGXW_SUBMIT_RESOLUTION_HIT
+                   : AGXW_SUBMIT_RESOLUTION_ERR_ARGUMENT;
+    }
+    if (owner->kind == AGXW_SUBMIT_OWNER_SHADOW) {
+        return owner->allocation_identity != 0u && owner->generation != 0u
+                   ? AGXW_SUBMIT_RESOLUTION_HIT
+                   : AGXW_SUBMIT_RESOLUTION_ERR_ARGUMENT;
+    }
+    return AGXW_SUBMIT_RESOLUTION_ERR_ARGUMENT;
+}
+
+int agxw_submit_resolution_lookup_owner(
+    struct agxw_submit_resolution_cache *cache,
+    const struct agxw_submit_va_resolution *resolution,
+    const struct agxw_submit_resolution_token *token,
+    struct agxw_submit_owner_resolution *owner)
+{
+    const struct agxw_submit_va_entry *entry;
+    const struct agxw_submit_owner_resolution *cached_owner;
+
+    if (owner != NULL)
+        memset(owner, 0, sizeof(*owner));
+    if (cache == NULL || cache->storage == NULL || cache->stamp == 0u ||
+        resolution == NULL || owner == NULL ||
+        resolution->walk_status != NTASI_AGX_UAT_OK)
+        return AGXW_SUBMIT_RESOLUTION_ERR_ARGUMENT;
+    if (cache->owner_storage == NULL) {
+        cache->owner_bypasses++;
+        return AGXW_SUBMIT_RESOLUTION_MISS;
+    }
+    if (token == NULL || token->valid == 0u) {
+        cache->owner_bypasses++;
+        return AGXW_SUBMIT_RESOLUTION_MISS;
+    }
+    entry = agxw_submit_resolution_token_entry(cache, resolution, token);
+    if (entry == NULL) {
+        cache->owner_stale++;
+        return AGXW_SUBMIT_RESOLUTION_ERR_STALE;
+    }
+    cached_owner = &cache->owner_storage->owners[token->slot];
+    if (cached_owner->kind == AGXW_SUBMIT_OWNER_UNKNOWN) {
+        cache->owner_misses++;
+        return AGXW_SUBMIT_RESOLUTION_MISS;
+    }
+    if (agxw_submit_owner_validate(cached_owner) !=
+            AGXW_SUBMIT_RESOLUTION_HIT ||
+        (cached_owner->kind == AGXW_SUBMIT_OWNER_SHADOW &&
+         entry->value.direct_cache_class_valid != 0u)) {
+        cache->owner_stale++;
+        return AGXW_SUBMIT_RESOLUTION_ERR_STALE;
+    }
+    *owner = *cached_owner;
+    cache->owner_hits++;
+    return AGXW_SUBMIT_RESOLUTION_HIT;
+}
+
+int agxw_submit_resolution_publish_owner(
+    struct agxw_submit_resolution_cache *cache,
+    const struct agxw_submit_va_resolution *resolution,
+    const struct agxw_submit_resolution_token *token,
+    const struct agxw_submit_owner_resolution *owner)
+{
+    struct agxw_submit_va_entry *entry;
+    struct agxw_submit_owner_resolution *cached_owner;
+
+    if (cache == NULL || cache->storage == NULL || cache->stamp == 0u ||
+        resolution == NULL || resolution->walk_status != NTASI_AGX_UAT_OK ||
+        agxw_submit_owner_validate(owner) != AGXW_SUBMIT_RESOLUTION_HIT)
+        return AGXW_SUBMIT_RESOLUTION_ERR_ARGUMENT;
+    if (cache->owner_storage == NULL)
+        return AGXW_SUBMIT_RESOLUTION_MISS;
+    if (token == NULL || token->valid == 0u)
+        return AGXW_SUBMIT_RESOLUTION_MISS;
+    entry = agxw_submit_resolution_token_entry(cache, resolution, token);
+    if (entry == NULL) {
+        cache->owner_stale++;
+        return AGXW_SUBMIT_RESOLUTION_ERR_STALE;
+    }
+    cached_owner = &cache->owner_storage->owners[token->slot];
+    if (owner->kind == AGXW_SUBMIT_OWNER_SHADOW &&
+        entry->value.direct_cache_class_valid != 0u) {
+        cache->owner_stale++;
+        return AGXW_SUBMIT_RESOLUTION_ERR_STALE;
+    }
+    if (cached_owner->kind != AGXW_SUBMIT_OWNER_UNKNOWN) {
+        if (cached_owner->kind != owner->kind ||
+            cached_owner->allocation_identity !=
+                owner->allocation_identity ||
+            cached_owner->page_index != owner->page_index ||
+            cached_owner->generation != owner->generation) {
+            cache->owner_stale++;
+            return AGXW_SUBMIT_RESOLUTION_ERR_STALE;
+        }
+        return AGXW_SUBMIT_RESOLUTION_HIT;
+    }
+    *cached_owner = *owner;
+    cache->owner_publishes++;
     return AGXW_SUBMIT_RESOLUTION_HIT;
 }

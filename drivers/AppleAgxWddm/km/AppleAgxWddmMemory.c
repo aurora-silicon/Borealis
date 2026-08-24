@@ -5167,10 +5167,176 @@ NTSTATUS AgxwLookupAllocationShadowPhysicalLocked(
     PAGXW_ADAPTER Adapter, uint64_t PhysicalAddress,
     AGXW_ALLOCATION **AllocationOut, SIZE_T *PageIndexOut)
 {
-    if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+    return AgxwLookupAllocationShadowPhysicalCachedLocked(
+        Adapter, PhysicalAddress, NULL, NULL, NULL,
+        AllocationOut, PageIndexOut);
+}
+
+static NTSTATUS AgxwSubmissionShadowOwnerValidateLocked(
+    PAGXW_ADAPTER Adapter, uint64_t PhysicalAddress,
+    const struct agxw_submit_owner_resolution *Owner,
+    PAGXW_ALLOCATION *AllocationOut, SIZE_T *PageIndexOut)
+{
+    PAGXW_ALLOCATION allocation;
+    PAGXW_ALLOCATION_FALLBACK_RECORD record;
+    uint64_t physical;
+
+    if (AllocationOut != NULL)
+        *AllocationOut = NULL;
+    if (PageIndexOut != NULL)
+        *PageIndexOut = 0u;
+    if (Adapter == NULL || PhysicalAddress == 0u || Owner == NULL ||
+        AllocationOut == NULL || PageIndexOut == NULL ||
+        Owner->kind != AGXW_SUBMIT_OWNER_SHADOW ||
+        Owner->allocation_identity == 0u || Owner->generation == 0u)
         return STATUS_INVALID_PARAMETER;
-    return AgxwFindAllocationShadowPhysicalLocked(
-        Adapter, PhysicalAddress, AllocationOut, PageIndexOut);
+    physical = PhysicalAddress &
+               ~(uint64_t)(NTASI_AGX_BO_UAT_PAGE_SIZE - 1u);
+    allocation = (PAGXW_ALLOCATION)Owner->allocation_identity;
+    if (!AgxwAllocationValid(allocation, Adapter) ||
+        Owner->page_index >= allocation->ShadowPageCount)
+        return STATUS_RETRY;
+    record = AgxwMemoryFallbackAtLocked(allocation, Owner->page_index);
+    if (record == NULL || record->Lookup.Allocation != allocation ||
+        record->Lookup.PageIndex != Owner->page_index ||
+        record->Lookup.PhysicalAddress != physical ||
+        record->Lookup.Generation != Owner->generation)
+        return STATUS_RETRY;
+    if (record->State != 2u || record->Allocation != allocation ||
+        record->PageIndex != Owner->page_index ||
+        record->Backing.PhysicalPages == NULL ||
+        record->Backing.PhysicalPages[0] != physical ||
+        record->Page.bound == 0u ||
+        record->Page.source_count != NTASI_AGX_BO_SHADOW_MAX_SUBPAGES)
+        return STATUS_INVALID_DEVICE_STATE;
+    *AllocationOut = allocation;
+    *PageIndexOut = Owner->page_index;
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwLookupAllocationShadowPhysicalCachedLocked(
+    PAGXW_ADAPTER Adapter, uint64_t PhysicalAddress,
+    struct agxw_submit_resolution_cache *ResolutionCache,
+    const struct agxw_submit_va_resolution *Resolution,
+    const struct agxw_submit_resolution_token *Token,
+    AGXW_ALLOCATION **AllocationOut, SIZE_T *PageIndexOut)
+{
+    struct agxw_submit_owner_resolution owner;
+    PAGXW_ALLOCATION allocation = NULL;
+    SIZE_T page_index = 0u;
+    uint64_t physical;
+    NTSTATUS status;
+    int cache_result;
+    enum agxw_submit_owner_cache_action cache_action;
+    enum agxw_submit_owner_shadow_validation shadow_validation;
+    BOOLEAN owner_publication_allowed = TRUE;
+
+    if (AllocationOut != NULL)
+        *AllocationOut = NULL;
+    if (PageIndexOut != NULL)
+        *PageIndexOut = 0u;
+    if (Adapter == NULL || PhysicalAddress == 0u ||
+        AllocationOut == NULL || PageIndexOut == NULL ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_PARAMETER;
+    physical = PhysicalAddress &
+               ~(uint64_t)(NTASI_AGX_BO_UAT_PAGE_SIZE - 1u);
+    RtlZeroMemory(&owner, sizeof(owner));
+    if (ResolutionCache != NULL && ResolutionCache->storage != NULL) {
+        if (Resolution == NULL || Token == NULL ||
+            Resolution->walk_status != NTASI_AGX_UAT_OK ||
+            Resolution->physical != physical)
+            return STATUS_INVALID_PARAMETER;
+        cache_result = agxw_submit_resolution_lookup_owner(
+            ResolutionCache, Resolution, Token, &owner);
+        shadow_validation = AGXW_SUBMIT_OWNER_SHADOW_NOT_APPLICABLE;
+        status = STATUS_SUCCESS;
+        if (cache_result == AGXW_SUBMIT_RESOLUTION_HIT &&
+            owner.kind == AGXW_SUBMIT_OWNER_SHADOW) {
+            status = AgxwSubmissionShadowOwnerValidateLocked(
+                Adapter, physical, &owner, AllocationOut, PageIndexOut);
+            shadow_validation = NT_SUCCESS(status)
+                                    ? AGXW_SUBMIT_OWNER_SHADOW_VALID
+                                    : status == STATUS_RETRY
+                                          ? AGXW_SUBMIT_OWNER_SHADOW_STALE
+                                          : AGXW_SUBMIT_OWNER_SHADOW_INVALID;
+        }
+        cache_action = agxw_submit_owner_cache_resolve_action(
+            cache_result, &owner,
+            Adapter->AllocationShadowLookupGeneration,
+            shadow_validation);
+        if (cache_action == AGXW_SUBMIT_OWNER_CACHE_DIRECT)
+            return STATUS_NOT_FOUND;
+        if (cache_action == AGXW_SUBMIT_OWNER_CACHE_SHADOW)
+            return STATUS_SUCCESS;
+        if (cache_action == AGXW_SUBMIT_OWNER_CACHE_RETRY)
+            return STATUS_RETRY;
+        if (cache_action == AGXW_SUBMIT_OWNER_CACHE_ERROR) {
+            return cache_result == AGXW_SUBMIT_RESOLUTION_HIT &&
+                           owner.kind == AGXW_SUBMIT_OWNER_SHADOW
+                       ? status
+                       : STATUS_INVALID_DEVICE_STATE;
+        }
+        if (cache_result == AGXW_SUBMIT_RESOLUTION_HIT) {
+            /* Only a generation-qualified proof that became stale is
+             * demoted to the exact registry. Contradictions and malformed
+             * cache results were handled above and remain fail-closed. */
+            ResolutionCache->owner_stale++;
+            owner_publication_allowed = FALSE;
+            cache_result = AGXW_SUBMIT_RESOLUTION_MISS;
+        }
+    }
+    status = AgxwFindAllocationShadowPhysicalLocked(
+        Adapter, physical, &allocation, &page_index);
+    if (status == STATUS_NOT_FOUND) {
+        if (owner_publication_allowed && ResolutionCache != NULL &&
+            ResolutionCache->storage != NULL) {
+            owner.generation = Adapter->AllocationShadowLookupGeneration;
+            owner.kind = AGXW_SUBMIT_OWNER_DIRECT;
+            cache_result = agxw_submit_resolution_publish_owner(
+                ResolutionCache, Resolution, Token, &owner);
+            if (cache_result == AGXW_SUBMIT_RESOLUTION_ERR_STALE)
+                return STATUS_RETRY;
+            if (cache_result != AGXW_SUBMIT_RESOLUTION_HIT &&
+                cache_result != AGXW_SUBMIT_RESOLUTION_MISS)
+                return STATUS_INVALID_DEVICE_STATE;
+        }
+        return STATUS_NOT_FOUND;
+    }
+    if (!NT_SUCCESS(status))
+        return status;
+    {
+        PAGXW_ALLOCATION_FALLBACK_RECORD record =
+            AgxwMemoryFallbackAtLocked(allocation, page_index);
+
+        /* AgxwFindAllocationShadowPhysicalLocked already validated the live
+         * shadow binding. Only capture the generation-qualified identity
+         * needed by a later cache hit; the consumer retains its unchanged
+         * full record validation. */
+        if (record == NULL || record->Lookup.Allocation != allocation ||
+            record->Lookup.PageIndex != page_index ||
+            record->Lookup.PhysicalAddress != physical ||
+            record->Lookup.Generation == 0u)
+            return STATUS_INVALID_DEVICE_STATE;
+        owner.allocation_identity = (uintptr_t)allocation;
+        owner.page_index = page_index;
+        owner.generation = record->Lookup.Generation;
+        owner.kind = AGXW_SUBMIT_OWNER_SHADOW;
+    }
+    *AllocationOut = allocation;
+    *PageIndexOut = page_index;
+    if (owner_publication_allowed && ResolutionCache != NULL &&
+        ResolutionCache->storage != NULL) {
+        cache_result = agxw_submit_resolution_publish_owner(
+            ResolutionCache, Resolution, Token, &owner);
+        if (cache_result == AGXW_SUBMIT_RESOLUTION_ERR_STALE)
+            return STATUS_RETRY;
+        if (cache_result != AGXW_SUBMIT_RESOLUTION_HIT &&
+            cache_result != AGXW_SUBMIT_RESOLUTION_MISS)
+            return STATUS_INVALID_DEVICE_STATE;
+    }
+    return STATUS_SUCCESS;
 }
 
 /* Does this page need a source->shadow copy right now?
@@ -6307,6 +6473,21 @@ NTSTATUS AgxwReadRetentionSnapshotVisitPhysicalLocked(
     uint64_t PhysicalAddress,
     BOOLEAN *RetainedNewAllocation)
 {
+    return AgxwReadRetentionSnapshotVisitPhysicalCachedLocked(
+        Adapter, Snapshot, PhysicalAddress, NULL, NULL, NULL,
+        RetainedNewAllocation);
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwReadRetentionSnapshotVisitPhysicalCachedLocked(
+    PAGXW_ADAPTER Adapter,
+    PAGXW_READ_RETENTION_SNAPSHOT Snapshot,
+    uint64_t PhysicalAddress,
+    struct agxw_submit_resolution_cache *ResolutionCache,
+    const struct agxw_submit_va_resolution *Resolution,
+    const struct agxw_submit_resolution_token *Token,
+    BOOLEAN *RetainedNewAllocation)
+{
     PAGXW_ALLOCATION allocation;
     PAGXW_ALLOCATION_FALLBACK_RECORD record;
     SIZE_T page_index;
@@ -6324,8 +6505,9 @@ NTSTATUS AgxwReadRetentionSnapshotVisitPhysicalLocked(
         return STATUS_INVALID_PARAMETER;
     physical = PhysicalAddress &
                ~(uint64_t)(NTASI_AGX_BO_UAT_PAGE_SIZE - 1u);
-    status = AgxwFindAllocationShadowPhysicalLocked(
-        Adapter, physical, &allocation, &page_index);
+    status = AgxwLookupAllocationShadowPhysicalCachedLocked(
+        Adapter, physical, ResolutionCache, Resolution, Token,
+        &allocation, &page_index);
     if (status == STATUS_NOT_FOUND)
         return STATUS_SUCCESS;
     if (!NT_SUCCESS(status))
@@ -6502,6 +6684,18 @@ NTSTATUS AgxwReferenceAllocationShadowPhysicalForSubmissionLocked(
     PAGXW_ADAPTER Adapter, uint64_t PhysicalAddress,
     PAGXW_SUBMISSION_SHADOW_REFERENCE Reference)
 {
+    return AgxwReferenceAllocationShadowPhysicalForSubmissionCachedLocked(
+        Adapter, PhysicalAddress, NULL, NULL, NULL, Reference);
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwReferenceAllocationShadowPhysicalForSubmissionCachedLocked(
+    PAGXW_ADAPTER Adapter, uint64_t PhysicalAddress,
+    struct agxw_submit_resolution_cache *ResolutionCache,
+    const struct agxw_submit_va_resolution *Resolution,
+    const struct agxw_submit_resolution_token *Token,
+    PAGXW_SUBMISSION_SHADOW_REFERENCE Reference)
+{
     PAGXW_ALLOCATION allocation;
     PAGXW_ALLOCATION_FALLBACK_RECORD record;
     struct ntasi_agx_bo_shadow_page *page;
@@ -6517,8 +6711,9 @@ NTSTATUS AgxwReferenceAllocationShadowPhysicalForSubmissionLocked(
         return STATUS_INVALID_PARAMETER;
     physical = PhysicalAddress &
                ~(uint64_t)(NTASI_AGX_BO_UAT_PAGE_SIZE - 1u);
-    status = AgxwFindAllocationShadowPhysicalLocked(
-        Adapter, physical, &allocation, &page_index);
+    status = AgxwLookupAllocationShadowPhysicalCachedLocked(
+        Adapter, physical, ResolutionCache, Resolution, Token,
+        &allocation, &page_index);
     if (!NT_SUCCESS(status))
         return status;
     record = AgxwMemoryFallbackAtLocked(allocation, page_index);
