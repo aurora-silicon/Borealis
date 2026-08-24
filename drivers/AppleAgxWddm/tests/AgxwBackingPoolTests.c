@@ -62,7 +62,12 @@ int main(void)
     uint32_t bitmap[4] = {0};
     struct agxw_backing_pool_v1 output;
     struct agxw_backing_pool_v1 *header;
+    struct agxw_backing_pool_v1_partition partition;
+    struct agxw_backing_pool_v1_partition valid_partition;
+    struct agxw_backing_pool_v1_partition unchanged_partition;
     struct agxw_backing_pool_zone_stats stats;
+    uint64_t physical = 0u;
+    uint32_t alignment_index;
     int result;
 
     make_valid(page);
@@ -144,6 +149,100 @@ int main(void)
               NULL, 128u, 0u, 64u, &stats) ==
               AGXW_BACKING_POOL_ERR_ARGUMENT,
           "NULL bitmap rejected");
+
+    make_valid(page);
+    header = (struct agxw_backing_pool_v1 *)page;
+    for (alignment_index = 0u; alignment_index < 4u; alignment_index++) {
+        uint32_t expected_gap_pages = (4u - alignment_index) & 3u;
+
+        header->data_base = UINT64_C(0x10000000000) +
+                            ((uint64_t)alignment_index <<
+                             AGXW_BACKING_POOL_V1_PAGE_SHIFT);
+        check(agxw_backing_pool_v1_partition_local(
+                  header, AGXW_BACKING_POOL_LOCAL_SEGMENT_SIZE,
+                  5808u, &partition) == AGXW_BACKING_POOL_OK,
+              "native-aligned AGBP creates the private local segment");
+        check((partition.vidmm_local_base & UINT64_C(0xffff)) == 0u &&
+                  partition.vidmm_local_size == UINT64_C(0x10000000) &&
+                  partition.alignment_gap_page_count == expected_gap_pages,
+              "VidMm range starts on a 64 KiB placement boundary");
+        check(partition.kmd_cached_page_count == 32768u &&
+                  partition.vidmm_local_page_count == 16384u &&
+                  partition.kmd_noncached_page_count ==
+                      16384u - expected_gap_pages &&
+                  partition.kmd_noncached_page_count >= 5808u,
+              "partition retains cached backing and four DCP donors");
+        check(partition.kmd_cached_base + partition.kmd_cached_size ==
+                      partition.alignment_gap_base &&
+                  partition.alignment_gap_base +
+                          partition.alignment_gap_size ==
+                      partition.vidmm_local_base &&
+                  partition.vidmm_local_base +
+                          partition.vidmm_local_size ==
+                      partition.kmd_noncached_base &&
+                  partition.kmd_cached_page_count +
+                          partition.alignment_gap_page_count +
+                          partition.vidmm_local_page_count +
+                          partition.kmd_noncached_page_count ==
+                      AGXW_BACKING_POOL_V1_PAGE_COUNT,
+              "physical owners cover AGBP once without overlap");
+        physical = 0u;
+        check(agxw_backing_pool_local_physical(
+                  &partition, UINT64_C(0x10000), UINT64_C(0x10000),
+                  UINT64_C(0x10000), &physical) == AGXW_BACKING_POOL_OK &&
+                  physical == partition.vidmm_local_base +
+                                  UINT64_C(0x10000),
+              "local segment offset resolves to the exact physical run");
+        physical = 0u;
+        check(agxw_backing_pool_local_transfer_physical(
+                  &partition,
+                  partition.vidmm_local_base + UINT64_C(0x20000),
+                  UINT64_C(0x3000), UINT64_C(0x5000), &physical) ==
+                      AGXW_BACKING_POOL_OK &&
+                  physical == partition.vidmm_local_base +
+                                  UINT64_C(0x23000),
+              "absolute paging address resolves with allocation offset");
+        valid_partition = partition;
+    }
+
+    memset(&partition, 0xa5, sizeof(partition));
+    unchanged_partition = partition;
+    check(agxw_backing_pool_v1_partition_local(
+              header, AGXW_BACKING_POOL_LOCAL_SEGMENT_SIZE + UINT64_C(0x4000),
+              5808u, &partition) == AGXW_BACKING_POOL_ERR_ARGUMENT &&
+              memcmp(&partition, &unchanged_partition, sizeof(partition)) == 0,
+          "misaligned local size publishes no partial partition");
+    check(agxw_backing_pool_v1_partition_local(
+              header, UINT64_C(0x2c000000), 5808u, &partition) ==
+                  AGXW_BACKING_POOL_ERR_RESOURCE &&
+              memcmp(&partition, &unchanged_partition, sizeof(partition)) == 0,
+          "local range cannot consume the DCP reserve");
+    physical = UINT64_MAX;
+    check(agxw_backing_pool_local_physical(
+              &unchanged_partition, 0u, UINT64_C(0x10000),
+              UINT64_C(0x10000), &physical) != AGXW_BACKING_POOL_OK &&
+              physical == UINT64_MAX,
+          "invalid partition publishes no physical address");
+    check(agxw_backing_pool_local_physical(
+              &valid_partition, AGXW_BACKING_POOL_LOCAL_SEGMENT_SIZE,
+              UINT64_C(0x10000), UINT64_C(0x10000), &physical) !=
+                  AGXW_BACKING_POOL_OK,
+          "local translation rejects a range past segment end");
+    physical = UINT64_MAX;
+    check(agxw_backing_pool_local_transfer_physical(
+              &valid_partition,
+              valid_partition.vidmm_local_base - UINT64_C(0x1000),
+              0u, UINT64_C(0x1000), &physical) != AGXW_BACKING_POOL_OK &&
+              physical == UINT64_MAX,
+          "paging address below local base publishes no physical address");
+    check(agxw_backing_pool_local_transfer_physical(
+              &valid_partition,
+              valid_partition.vidmm_local_base +
+                  AGXW_BACKING_POOL_LOCAL_SEGMENT_SIZE - UINT64_C(0x1000),
+              UINT64_C(0x1000), UINT64_C(0x1000), &physical) !=
+                  AGXW_BACKING_POOL_OK &&
+              physical == UINT64_MAX,
+          "paging offset cannot cross the local segment end");
 
     printf("agxw-backing-pool: PASS (%d checks)\n", g_checks);
     return 0;

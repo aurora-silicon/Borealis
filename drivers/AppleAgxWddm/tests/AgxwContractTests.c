@@ -42,10 +42,10 @@ static void test_layout(void)
     check(sizeof(struct agxw_sync) == 16, "agxw_sync is 16 bytes");
     check(sizeof(struct agxw_submit_private) == 24, "submit_private is 24 bytes");
     check(sizeof(struct agxw_escape_header) == 24, "escape_header is 24 bytes");
-    check(sizeof(struct agxw_paging_diagnostics) == 13248,
-          "paging diagnostics v137 is 13248 bytes");
-    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 137,
-          "paging diagnostics version 136");
+    check(sizeof(struct agxw_paging_diagnostics) == 13328,
+          "paging diagnostics v138 is 13328 bytes");
+    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 138,
+          "paging diagnostics version 138");
     check(sizeof(struct agxw_visibility_event) == 24,
           "visibility event is 24 bytes");
     check(offsetof(struct agxw_paging_diagnostics,
@@ -228,6 +228,16 @@ static void test_layout(void)
               offsetof(struct agxw_paging_diagnostics,
                    read_range_certificate_occupancy_high_water) == 13200,
           "read-range certificate census v136 tail offsets");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   read_retention_range_certificate_lookups) == 13208 &&
+              offsetof(struct agxw_paging_diagnostics,
+                   read_retention_range_certificate_stale_drops) == 13240,
+          "read-retention certificate census v137 tail offsets");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   local_segment_eligible_allocation_count) == 13248 &&
+              offsetof(struct agxw_paging_diagnostics,
+                   local_segment_range_rejects) == 13320,
+          "native local segment census v138 tail offsets");
     check(AGXW_DISPLAY_DIRECT_V3_DIAGNOSTICS_BYTES == 488u,
           "AppleDisplay DV3D snapshot is 488 bytes");
     /* v108 appended the first-frame publication gate census. */

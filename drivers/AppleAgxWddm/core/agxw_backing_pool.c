@@ -176,3 +176,129 @@ int agxw_backing_pool_zone_stats(
     *out_stats = stats;
     return AGXW_BACKING_POOL_OK;
 }
+
+int agxw_backing_pool_v1_partition_local(
+    const struct agxw_backing_pool_v1 *validated_header,
+    uint64_t requested_local_size,
+    uint32_t minimum_kmd_noncached_pages,
+    struct agxw_backing_pool_v1_partition *out_partition)
+{
+    struct agxw_backing_pool_v1_partition partition = {0};
+    const uint64_t native_mask = AGXW_BACKING_POOL_V1_PAGE_SIZE - 1u;
+    const uint64_t local_mask =
+        AGXW_BACKING_POOL_LOCAL_SEGMENT_ALIGNMENT - 1u;
+    const uint32_t cached_pages = AGXW_BACKING_POOL_V1_PAGE_COUNT / 2u;
+    uint64_t data_end;
+    uint64_t upper_base;
+    uint64_t local_base;
+    uint64_t local_end;
+    uint64_t minimum_tail_size;
+    uint64_t gap_size;
+
+    if (validated_header == NULL || out_partition == NULL ||
+        requested_local_size == 0u || minimum_kmd_noncached_pages == 0u ||
+        (requested_local_size & local_mask) != 0u)
+        return AGXW_BACKING_POOL_ERR_ARGUMENT;
+    if (validated_header->signature != AGXW_BACKING_POOL_V1_SIGNATURE ||
+        validated_header->version != AGXW_BACKING_POOL_V1_VERSION ||
+        validated_header->structure_size != AGXW_BACKING_POOL_V1_STRUCT_SIZE ||
+        validated_header->data_size != AGXW_BACKING_POOL_V1_DATA_SIZE ||
+        validated_header->page_shift != AGXW_BACKING_POOL_V1_PAGE_SHIFT ||
+        validated_header->page_count != AGXW_BACKING_POOL_V1_PAGE_COUNT ||
+        (validated_header->data_base & native_mask) != 0u ||
+        !agxw_backing_pool_add(validated_header->data_base,
+                               validated_header->data_size, &data_end))
+        return AGXW_BACKING_POOL_ERR_GEOMETRY;
+
+    upper_base = validated_header->data_base +
+                 ((uint64_t)cached_pages << AGXW_BACKING_POOL_V1_PAGE_SHIFT);
+    if (upper_base > UINT64_MAX - local_mask)
+        return AGXW_BACKING_POOL_ERR_GEOMETRY;
+    local_base = (upper_base + local_mask) & ~local_mask;
+    gap_size = local_base - upper_base;
+    if ((gap_size & native_mask) != 0u ||
+        !agxw_backing_pool_add(local_base, requested_local_size, &local_end))
+        return AGXW_BACKING_POOL_ERR_GEOMETRY;
+    minimum_tail_size = (uint64_t)minimum_kmd_noncached_pages *
+                        AGXW_BACKING_POOL_V1_PAGE_SIZE;
+    if (local_end > data_end || minimum_tail_size > data_end - local_end)
+        return AGXW_BACKING_POOL_ERR_RESOURCE;
+
+    partition.kmd_cached_base = validated_header->data_base;
+    partition.kmd_cached_size =
+        (uint64_t)cached_pages * AGXW_BACKING_POOL_V1_PAGE_SIZE;
+    partition.alignment_gap_base = upper_base;
+    partition.alignment_gap_size = gap_size;
+    partition.vidmm_local_base = local_base;
+    partition.vidmm_local_size = requested_local_size;
+    partition.kmd_noncached_base = local_end;
+    partition.kmd_noncached_size = data_end - local_end;
+    partition.kmd_cached_first_page = 0u;
+    partition.kmd_cached_page_count = cached_pages;
+    partition.alignment_gap_first_page = cached_pages;
+    partition.alignment_gap_page_count =
+        (uint32_t)(gap_size >> AGXW_BACKING_POOL_V1_PAGE_SHIFT);
+    partition.vidmm_local_first_page =
+        cached_pages + partition.alignment_gap_page_count;
+    partition.vidmm_local_page_count =
+        (uint32_t)(requested_local_size >> AGXW_BACKING_POOL_V1_PAGE_SHIFT);
+    partition.kmd_noncached_first_page =
+        partition.vidmm_local_first_page + partition.vidmm_local_page_count;
+    partition.kmd_noncached_page_count =
+        AGXW_BACKING_POOL_V1_PAGE_COUNT -
+        partition.kmd_noncached_first_page;
+    *out_partition = partition;
+    return AGXW_BACKING_POOL_OK;
+}
+
+int agxw_backing_pool_local_physical(
+    const struct agxw_backing_pool_v1_partition *partition,
+    uint64_t segment_offset,
+    uint64_t length,
+    uint64_t alignment,
+    uint64_t *physical_address)
+{
+    uint64_t physical;
+
+    if (partition == NULL || physical_address == NULL || length == 0u ||
+        alignment == 0u || (alignment & (alignment - 1u)) != 0u ||
+        (segment_offset & (alignment - 1u)) != 0u ||
+        (length & (alignment - 1u)) != 0u ||
+        partition->vidmm_local_size == 0u ||
+        segment_offset > partition->vidmm_local_size ||
+        length > partition->vidmm_local_size - segment_offset ||
+        partition->vidmm_local_base > UINT64_MAX - segment_offset)
+        return AGXW_BACKING_POOL_ERR_ARGUMENT;
+    physical = partition->vidmm_local_base + segment_offset;
+    if ((physical & (alignment - 1u)) != 0u)
+        return AGXW_BACKING_POOL_ERR_GEOMETRY;
+    *physical_address = physical;
+    return AGXW_BACKING_POOL_OK;
+}
+
+int agxw_backing_pool_local_transfer_physical(
+    const struct agxw_backing_pool_v1_partition *partition,
+    uint64_t segment_address,
+    uint64_t allocation_offset,
+    uint64_t length,
+    uint64_t *physical_address)
+{
+    uint64_t segment_offset;
+    uint64_t physical;
+
+    if (partition == NULL || physical_address == NULL || length == 0u ||
+        partition->vidmm_local_size == 0u ||
+        segment_address < partition->vidmm_local_base)
+        return AGXW_BACKING_POOL_ERR_ARGUMENT;
+    segment_offset = segment_address - partition->vidmm_local_base;
+    if (segment_offset > partition->vidmm_local_size ||
+        allocation_offset > partition->vidmm_local_size - segment_offset)
+        return AGXW_BACKING_POOL_ERR_ARGUMENT;
+    segment_offset += allocation_offset;
+    if (length > partition->vidmm_local_size - segment_offset ||
+        partition->vidmm_local_base > UINT64_MAX - segment_offset)
+        return AGXW_BACKING_POOL_ERR_ARGUMENT;
+    physical = partition->vidmm_local_base + segment_offset;
+    *physical_address = physical;
+    return AGXW_BACKING_POOL_OK;
+}

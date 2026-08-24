@@ -27,6 +27,11 @@ extern "C" {
     (AGXW_BACKING_POOL_V1_HEADER_SIZE + AGXW_BACKING_POOL_V1_DATA_SIZE)
 #define AGXW_BACKING_POOL_V1_PAGE_COUNT 65536u
 
+/* VidMm places allocations from a Use64KBPages segment on 64-KiB boundaries.
+ * AGX addresses that storage as four consecutive native 16-KiB leaves. */
+#define AGXW_BACKING_POOL_LOCAL_SEGMENT_ALIGNMENT UINT64_C(0x10000)
+#define AGXW_BACKING_POOL_LOCAL_SEGMENT_SIZE UINT64_C(0x10000000)
+
 #define AGXW_BACKING_POOL_V1_FLAG_RESERVED (UINT32_C(1) << 0)
 #define AGXW_BACKING_POOL_V1_FLAG_INSTALLED (UINT32_C(1) << 1)
 #define AGXW_BACKING_POOL_V1_FLAG_HEADER_SEALED (UINT32_C(1) << 2)
@@ -97,6 +102,27 @@ struct agxw_backing_pool_zone_stats {
     uint32_t largest_free_run;
 };
 
+/* One authenticated AGBP extent is split into disjoint physical owners before
+ * the KMD creates any CPU alias. The local range belongs only to VidMm. */
+struct agxw_backing_pool_v1_partition {
+    uint64_t kmd_cached_base;
+    uint64_t kmd_cached_size;
+    uint64_t alignment_gap_base;
+    uint64_t alignment_gap_size;
+    uint64_t vidmm_local_base;
+    uint64_t vidmm_local_size;
+    uint64_t kmd_noncached_base;
+    uint64_t kmd_noncached_size;
+    uint32_t kmd_cached_first_page;
+    uint32_t kmd_cached_page_count;
+    uint32_t alignment_gap_first_page;
+    uint32_t alignment_gap_page_count;
+    uint32_t vidmm_local_first_page;
+    uint32_t vidmm_local_page_count;
+    uint32_t kmd_noncached_first_page;
+    uint32_t kmd_noncached_page_count;
+};
+
 uint32_t agxw_backing_pool_crc32(const void *data, size_t length);
 
 /* Validate the complete 16-KiB header page, not merely its first 128 bytes.
@@ -116,6 +142,32 @@ int agxw_backing_pool_zone_stats(
     uint32_t first_page,
     uint32_t page_count,
     struct agxw_backing_pool_zone_stats *out_stats);
+
+/* Derive the local VidMm ownership range from a validated AGBP v1 header.
+ * Output is unchanged on failure. */
+int agxw_backing_pool_v1_partition_local(
+    const struct agxw_backing_pool_v1 *validated_header,
+    uint64_t requested_local_size,
+    uint32_t minimum_kmd_noncached_pages,
+    struct agxw_backing_pool_v1_partition *out_partition);
+
+/* Translate a segment-relative VidMm range to its exact AGBP physical range.
+ * Output is unchanged on failure. */
+int agxw_backing_pool_local_physical(
+    const struct agxw_backing_pool_v1_partition *partition,
+    uint64_t segment_offset,
+    uint64_t length,
+    uint64_t alignment,
+    uint64_t *physical_address);
+
+/* BuildPagingBuffer supplies SegmentAddress as segment BaseAddress plus
+ * placement offset. Add the allocation byte offset only after validating it. */
+int agxw_backing_pool_local_transfer_physical(
+    const struct agxw_backing_pool_v1_partition *partition,
+    uint64_t segment_address,
+    uint64_t allocation_offset,
+    uint64_t length,
+    uint64_t *physical_address);
 
 #if defined(__cplusplus)
 }

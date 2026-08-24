@@ -397,33 +397,10 @@ typedef struct _AGXW_ELASTIC_RECORD {
  *     healthy VidPn do not mean the GPU is being fed.
  * ------------------------------------------------------------------------- */
 
-/* AGBP v1 has one 1-GiB data extent but AGX uses two architecturally distinct
- * memory-attribute classes.  The lower half has one permanent Normal-cached
- * CPU mapping and the upper half has one permanent noncached CPU mapping.
- * No physical byte is present in both aliases. */
-/* 0.1.799 restores an even split after the allocation policy changed. The old
- * 12.5/87.5 split was measured when ordinary primaries incorrectly consumed
- * the noncached zone. On 0.1.798, only 4,458 noncached pages were leased while
- * the 8,187-page cached zone was full and 60,022 pages had escaped to runtime
- * contiguous allocations. A 23.611-second shell bracket added another 18,608
- * elastic pages and the first boot hit a 0x133 watchdog in Windows MM while
- * allocating one 272 KiB chunk. Half the 1 GiB carveout leaves 512 MiB for
- * DCP-only noncached storage, well above the measured 69.7 MiB live set and
- * four-donor reserve, while making runtime contiguous backing unnecessary. */
-#define AGXW_BACKING_POOL_CACHED_PAGE_COUNT \
-    (AGXW_BACKING_POOL_V1_PAGE_COUNT / 2u)
-#define AGXW_BACKING_POOL_NONCACHED_FIRST_PAGE \
-    AGXW_BACKING_POOL_CACHED_PAGE_COUNT
-#define AGXW_BACKING_POOL_NONCACHED_PAGE_COUNT \
-    (AGXW_BACKING_POOL_V1_PAGE_COUNT - \
-     AGXW_BACKING_POOL_CACHED_PAGE_COUNT)
-_Static_assert(
-    AGXW_BACKING_POOL_CACHED_PAGE_COUNT != 0u &&
-        AGXW_BACKING_POOL_NONCACHED_PAGE_COUNT != 0u &&
-        AGXW_BACKING_POOL_CACHED_PAGE_COUNT +
-                AGXW_BACKING_POOL_NONCACHED_PAGE_COUNT ==
-            AGXW_BACKING_POOL_V1_PAGE_COUNT,
-    "AGBP cache-class partition geometry");
+/* AGBP ownership is derived from the authenticated header before any data
+ * alias exists: 512 MiB cached KMD, a 0-48 KiB 64-KiB-alignment gap, 256 MiB
+ * VidMm local, then the roughly 256-MiB noncached KMD/DCP tail. No byte
+ * belongs to two owners or appears through conflicting ARM64 attributes. */
 
 /* DONOR RESERVE: the tail of the noncached zone that the one-way
  * cached->noncached SPILL may never consume.
@@ -448,8 +425,8 @@ _Static_assert(
     (4u * AGXW_SCANOUT_DONOR_NATIVE_PAGES)
 _Static_assert(
     AGXW_BACKING_POOL_DONOR_RESERVE_PAGES <
-        AGXW_BACKING_POOL_NONCACHED_PAGE_COUNT / 4u,
-    "donor reserve must stay a small fraction of the noncached zone");
+        AGXW_BACKING_POOL_V1_PAGE_COUNT / 8u,
+    "native local pilot must retain the four-donor tail");
 
 typedef struct _AGXW_INITDATA_ALLOCATION {
     AGXW_KERNEL_ALLOCATION Backing;
@@ -3545,6 +3522,20 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG64 ReadRetentionRangeCertificateMisses;
     volatile LONG64 ReadRetentionRangeCertificateStaleDrops;
 
+    /* Native-16K private-memory pilot. The authenticated AGBP partition is
+     * derived before any data mapping; VidMm exclusively owns its local span. */
+    struct agxw_backing_pool_v1_partition BackingPoolPartition;
+    volatile LONG64 LocalSegmentEligibleAllocationCount;
+    volatile LONG64 LocalSegmentEligibleAllocationBytes;
+    volatile LONG64 LocalSegmentNativeLeafPages;
+    volatile LONG64 LocalSegmentUnexpectedShadowPages;
+    volatile LONG64 LocalSegmentMixedNativePages;
+    volatile LONG64 LocalSegmentTransferOutBytes;
+    volatile LONG64 LocalSegmentTransferInBytes;
+    volatile LONG64 LocalSegmentTransferMapCount;
+    volatile LONG64 LocalSegmentTransferBusyRejects;
+    volatile LONG64 LocalSegmentRangeRejects;
+
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* ResetFromTimeout publishes RESET_ENTRY before taking its idle snapshot.
@@ -3779,8 +3770,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x5a110 for the v134 submit GPU-VA cache pointers and counters;
  * -> 0x5a170 for the v135 persistent WC certificate counters;
  * -> 0x5a1d0 for the v136 read-set range certificate counters;
- * -> 0x5a1f8 for the v137 retention range-reuse counters. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5a1f8u,
+ * -> 0x5a1f8 for the v137 retention range-reuse counters;
+ * -> 0x5a2a8 for the v138 native-local partition and counters. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5a2a8u,
                "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     (FIELD_OFFSET(AGXW_ADAPTER, PreemptAdmissionRundown) & 7u) == 0u,
@@ -4214,6 +4206,16 @@ VOID AgxwAbortAllocationLeafTransactionLocked(
     _Inout_opt_ PAGXW_ALLOCATION_LEAF_TRANSACTION Transaction);
 uint32_t AgxwAllocationLeafTransactionDirectValidCount(
     _In_opt_ PAGXW_ALLOCATION_LEAF_TRANSACTION Transaction);
+VOID AgxwAllocationLeafTransactionRangeDisposition(
+    _In_opt_ PAGXW_ALLOCATION_LEAF_TRANSACTION Transaction,
+    _In_reads_(GroupCount * NTASI_AGX_BO_SHADOW_MAX_SUBPAGES)
+        const struct agxw_dxgk_pte *SourceGroups,
+    _In_ uint32_t GroupCount,
+    _In_ uint64_t PhysicalBase,
+    _In_ uint64_t PhysicalSize,
+    _Out_ uint32_t *DirectNativePages,
+    _Out_ uint32_t *UnexpectedShadowPages,
+    _Out_ uint32_t *MixedNativePages);
 NTSTATUS AgxwInitializeAllocationFallbackPool(
     _Inout_ PAGXW_ADAPTER Adapter);
 VOID AgxwDestroyAllocationFallbackPool(

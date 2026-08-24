@@ -28,6 +28,7 @@ enum agxw_memory_result {
 
 /* WDDM segment masks use bit (segment_id - 1). */
 #define AGXW_APERTURE_SEGMENT_SET (1u << (AGXW_SEGMENT_APERTURE - 1u))
+#define AGXW_LOCAL_SEGMENT_SET (1u << (AGXW_SEGMENT_LOCAL - 1u))
 
 struct agxw_allocation_plan {
     uint64_t requested_size;
@@ -60,6 +61,9 @@ struct agxw_allocation_plan {
      * allocations keep eager backing because other devices or DDIs may need a
      * stable physical identity before the first GPU page-table update. */
     uint8_t sparse_shadow;
+    /* Private, non-shared BOs prefer native local backing. Aperture residency
+     * and sparse shadows remain available for eviction and fail-closed repair. */
+    uint8_t native_local;
 };
 
 /* Resolve an allocation wholly contained in one backing block to the exact

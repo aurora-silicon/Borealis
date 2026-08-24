@@ -157,14 +157,17 @@ NTSTATUS AgxwEscape(PAGXW_ADAPTER Adapter, const DXGKARG_ESCAPE *Escape)
          * exactly what the escape rule exists to prevent. */
         if (agxw_backing_pool_zone_stats(
                 (const uint32_t *)Adapter->BackingPoolBitmapBuffer,
-                Adapter->BackingPoolPageCount, 0u,
-                AGXW_BACKING_POOL_CACHED_PAGE_COUNT, &cached) !=
+                Adapter->BackingPoolPageCount,
+                Adapter->BackingPoolPartition.kmd_cached_first_page,
+                Adapter->BackingPoolPartition.kmd_cached_page_count,
+                &cached) !=
                 AGXW_BACKING_POOL_OK ||
             agxw_backing_pool_zone_stats(
                 (const uint32_t *)Adapter->BackingPoolBitmapBuffer,
                 Adapter->BackingPoolPageCount,
-                AGXW_BACKING_POOL_NONCACHED_FIRST_PAGE,
-                AGXW_BACKING_POOL_NONCACHED_PAGE_COUNT, &noncached) !=
+                Adapter->BackingPoolPartition.kmd_noncached_first_page,
+                Adapter->BackingPoolPartition.kmd_noncached_page_count,
+                &noncached) !=
                 AGXW_BACKING_POOL_OK) {
             AgxwEscapeSetStatus(header, AGXW_ESCAPE_ERR_IO);
             return STATUS_DEVICE_HARDWARE_ERROR;

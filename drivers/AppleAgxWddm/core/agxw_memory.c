@@ -265,6 +265,19 @@ int agxw_create_allocation_plan(
         allocation->reserved == 0u
             ? 1u
             : 0u;
+    /* Admit the Asahi/Honeykrisp default WC class first. A direct local WC
+     * leaf needs only the architecture write-buffer publication barrier at
+     * submit. Keep explicit WRITEBACK allocations in the aperture until the
+     * reserved-memory WB maintenance path has passed its own hardware gate;
+     * mapping the same PFNs through unproven cache attributes is not a safe
+     * prerequisite for eliminating the ordinary render-BO shadow traffic. */
+    plan.native_local =
+        plan.sparse_shadow != 0u && plan.cached == 0u ? 1u : 0u;
+    if (plan.native_local != 0u) {
+        plan.preferred_segment = AGXW_SEGMENT_LOCAL;
+        plan.supported_segment_set =
+            AGXW_LOCAL_SEGMENT_SET | AGXW_APERTURE_SEGMENT_SET;
+    }
 
     *out_plan = plan;
     return AGXW_MEMORY_OK;

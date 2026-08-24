@@ -780,21 +780,23 @@ static BOOLEAN AgxwBackingPoolCacheClass(
         ZoneData == NULL)
         return FALSE;
     if (CacheType == MmCached) {
-        *ZoneFirstPage = 0u;
-        *ZonePageCount = AGXW_BACKING_POOL_CACHED_PAGE_COUNT;
+        *ZoneFirstPage = Adapter->BackingPoolPartition.kmd_cached_first_page;
+        *ZonePageCount = Adapter->BackingPoolPartition.kmd_cached_page_count;
         *ZoneData = Adapter->BackingPoolData;
         return Adapter->BackingPoolData != NULL &&
                Adapter->BackingPoolCachedDataLength ==
-                   (SIZE_T)AGXW_BACKING_POOL_CACHED_PAGE_COUNT *
+                   (SIZE_T)*ZonePageCount *
                        NTASI_AGX_BO_UAT_PAGE_SIZE;
     }
     if (CacheType == MmNonCached) {
-        *ZoneFirstPage = AGXW_BACKING_POOL_NONCACHED_FIRST_PAGE;
-        *ZonePageCount = AGXW_BACKING_POOL_NONCACHED_PAGE_COUNT;
+        *ZoneFirstPage =
+            Adapter->BackingPoolPartition.kmd_noncached_first_page;
+        *ZonePageCount =
+            Adapter->BackingPoolPartition.kmd_noncached_page_count;
         *ZoneData = Adapter->BackingPoolNonCachedData;
         return Adapter->BackingPoolNonCachedData != NULL &&
                Adapter->BackingPoolNonCachedDataLength ==
-                   (SIZE_T)AGXW_BACKING_POOL_NONCACHED_PAGE_COUNT *
+                   (SIZE_T)*ZonePageCount *
                        NTASI_AGX_BO_UAT_PAGE_SIZE;
     }
     return FALSE;
@@ -846,8 +848,10 @@ static NTSTATUS AgxwBackingPoolLeaseLocked(
         BOOLEAN spilled = FALSE;
 
         if (CacheType == MmCached && AllowCachedSpill) {
-            ULONG spill_first = AGXW_BACKING_POOL_NONCACHED_FIRST_PAGE;
-            ULONG spill_pages = AGXW_BACKING_POOL_NONCACHED_PAGE_COUNT;
+            ULONG spill_first =
+                Adapter->BackingPoolPartition.kmd_noncached_first_page;
+            ULONG spill_pages =
+                Adapter->BackingPoolPartition.kmd_noncached_page_count;
             /* The cached->noncached spill may consume only the HEAD of the
              * noncached zone; its TAIL is reserved for scanout donors, which
              * need one CONTIGUOUS full-screen run in a zone that never grows
@@ -2439,7 +2443,7 @@ static NTSTATUS AgxwMemoryFallbackRecordsProvision(
             goto fail;
         if (EagerBacking) {
             if (block->PoolFirstPage >=
-                AGXW_BACKING_POOL_NONCACHED_FIRST_PAGE) {
+                Adapter->BackingPoolPartition.kmd_noncached_first_page) {
                 block->PoolCacheType = MmNonCached;
             }
             block->PoolPageCount = (ULONG)RecordCount;
@@ -2659,7 +2663,7 @@ static NTSTATUS AgxwMemoryFallbackPrepareSparseBackingLocked(
     Record->Backing.PageCount = 1u;
     Record->Backing.Size = NTASI_AGX_BO_UAT_PAGE_SIZE;
     Record->Backing.CacheType =
-        first_page >= AGXW_BACKING_POOL_NONCACHED_FIRST_PAGE
+        first_page >= Adapter->BackingPoolPartition.kmd_noncached_first_page
             ? MmNonCached
             : MmCached;
     if (agxw_shadow_backing_transition(
@@ -4061,6 +4065,7 @@ NTSTATUS AgxwAcquireBackingPool(
     const struct ntasi_agx_resource_range *Range)
 {
     struct agxw_backing_pool_v1 header;
+    struct agxw_backing_pool_v1_partition partition;
     PHYSICAL_ADDRESS physical;
     PHYSICAL_ADDRESS observed;
     PVOID header_mapping = NULL;
@@ -4068,12 +4073,8 @@ NTSTATUS AgxwAcquireBackingPool(
     PUCHAR noncached_mapping = NULL;
     PULONG bitmap = NULL;
     SIZE_T bitmap_bytes;
-    SIZE_T cached_bytes =
-        (SIZE_T)AGXW_BACKING_POOL_CACHED_PAGE_COUNT *
-        NTASI_AGX_BO_UAT_PAGE_SIZE;
-    SIZE_T noncached_bytes =
-        (SIZE_T)AGXW_BACKING_POOL_NONCACHED_PAGE_COUNT *
-        NTASI_AGX_BO_UAT_PAGE_SIZE;
+    SIZE_T cached_bytes = 0u;
+    SIZE_T noncached_bytes = 0u;
     ULONG scratch_index;
     NTSTATUS status;
     int result;
@@ -4089,6 +4090,10 @@ NTSTATUS AgxwAcquireBackingPool(
             (uint64_t)MAXLONGLONG - (Range->length - 1u))
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     if (InterlockedCompareExchange(&Adapter->BackingPoolReady, 0, 0) != 0) {
+        cached_bytes = (SIZE_T)
+            Adapter->BackingPoolPartition.kmd_cached_size;
+        noncached_bytes = (SIZE_T)
+            Adapter->BackingPoolPartition.kmd_noncached_size;
         if (Adapter->BackingPoolMapping == NULL ||
             Adapter->BackingPoolData == NULL ||
             Adapter->BackingPoolNonCachedData == NULL ||
@@ -4098,15 +4103,25 @@ NTSTATUS AgxwAcquireBackingPool(
             Adapter->BackingPoolNonCachedDataLength != noncached_bytes ||
             Adapter->BackingPoolHeader.reservation_base != Range->start ||
             Adapter->BackingPoolHeader.reservation_size != Range->length ||
+            Adapter->BackingPoolPartition.vidmm_local_size !=
+                AGXW_BACKING_POOL_LOCAL_SEGMENT_SIZE ||
             Adapter->AllocationFallbackRecords == NULL)
             return STATUS_INVALID_DEVICE_STATE;
         result = agxw_backing_pool_v1_validate(
             Adapter->BackingPoolMapping,
             (size_t)AGXW_BACKING_POOL_V1_HEADER_SIZE,
             Range->start, Range->length, &header);
-        return result == AGXW_BACKING_POOL_OK
-                   ? STATUS_SUCCESS
-                   : STATUS_DEVICE_CONFIGURATION_ERROR;
+        if (result != AGXW_BACKING_POOL_OK ||
+            agxw_backing_pool_v1_partition_local(
+                &header, AGXW_BACKING_POOL_LOCAL_SEGMENT_SIZE,
+                AGXW_BACKING_POOL_DONOR_RESERVE_PAGES,
+                &partition) != AGXW_BACKING_POOL_OK ||
+            RtlCompareMemory(
+                &partition, &Adapter->BackingPoolPartition,
+                sizeof(partition)) != sizeof(partition)) {
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
+        return STATUS_SUCCESS;
     }
 
     physical.QuadPart = (LONGLONG)Range->start;
@@ -4122,6 +4137,17 @@ NTSTATUS AgxwAcquireBackingPool(
         status = STATUS_DEVICE_CONFIGURATION_ERROR;
         goto fail;
     }
+    result = agxw_backing_pool_v1_partition_local(
+        &header, AGXW_BACKING_POOL_LOCAL_SEGMENT_SIZE,
+        AGXW_BACKING_POOL_DONOR_RESERVE_PAGES, &partition);
+    if (result != AGXW_BACKING_POOL_OK ||
+        partition.kmd_cached_size > (uint64_t)MAXSIZE_T ||
+        partition.kmd_noncached_size > (uint64_t)MAXSIZE_T) {
+        status = STATUS_DEVICE_CONFIGURATION_ERROR;
+        goto fail;
+    }
+    cached_bytes = (SIZE_T)partition.kmd_cached_size;
+    noncached_bytes = (SIZE_T)partition.kmd_noncached_size;
     observed = MmGetPhysicalAddress(header_mapping);
     if (observed.QuadPart < 0 ||
         (uint64_t)observed.QuadPart != Range->start) {
@@ -4131,11 +4157,10 @@ NTSTATUS AgxwAcquireBackingPool(
 
     /* The cache classes are disjoint physical ranges, so no PFN has the
      * architecturally forbidden cached/noncached CPU alias pair. */
-    physical.QuadPart = (LONGLONG)header.data_base;
+    physical.QuadPart = (LONGLONG)partition.kmd_cached_base;
     cached_mapping = (PUCHAR)MmMapIoSpaceEx(
         physical, cached_bytes, PAGE_READWRITE);
-    physical.QuadPart = (LONGLONG)(
-        header.data_base + cached_bytes);
+    physical.QuadPart = (LONGLONG)partition.kmd_noncached_base;
     noncached_mapping = (PUCHAR)MmMapIoSpaceEx(
         physical, noncached_bytes, PAGE_READWRITE | PAGE_NOCACHE);
     if (cached_mapping == NULL || noncached_mapping == NULL) {
@@ -4146,7 +4171,7 @@ NTSTATUS AgxwAcquireBackingPool(
      * their fixed physical partitions. */
     observed = MmGetPhysicalAddress(cached_mapping);
     if (observed.QuadPart < 0 ||
-        (uint64_t)observed.QuadPart != header.data_base) {
+        (uint64_t)observed.QuadPart != partition.kmd_cached_base) {
         status = STATUS_DEVICE_CONFIGURATION_ERROR;
         goto fail;
     }
@@ -4154,14 +4179,14 @@ NTSTATUS AgxwAcquireBackingPool(
         cached_mapping + cached_bytes - PAGE_SIZE);
     if (observed.QuadPart < 0 ||
         (uint64_t)observed.QuadPart !=
-            header.data_base + cached_bytes - PAGE_SIZE) {
+            partition.kmd_cached_base + cached_bytes - PAGE_SIZE) {
         status = STATUS_DEVICE_CONFIGURATION_ERROR;
         goto fail;
     }
     observed = MmGetPhysicalAddress(noncached_mapping);
     if (observed.QuadPart < 0 ||
         (uint64_t)observed.QuadPart !=
-            header.data_base + cached_bytes) {
+            partition.kmd_noncached_base) {
         status = STATUS_DEVICE_CONFIGURATION_ERROR;
         goto fail;
     }
@@ -4169,7 +4194,7 @@ NTSTATUS AgxwAcquireBackingPool(
         noncached_mapping + noncached_bytes - PAGE_SIZE);
     if (observed.QuadPart < 0 ||
         (uint64_t)observed.QuadPart !=
-            header.data_base + header.data_size - PAGE_SIZE) {
+            partition.kmd_noncached_base + noncached_bytes - PAGE_SIZE) {
         status = STATUS_DEVICE_CONFIGURATION_ERROR;
         goto fail;
     }
@@ -4187,6 +4212,7 @@ NTSTATUS AgxwAcquireBackingPool(
     RtlZeroMemory(bitmap, bitmap_bytes);
 
     Adapter->BackingPoolHeader = header;
+    Adapter->BackingPoolPartition = partition;
     Adapter->BackingPoolMapping = header_mapping;
     Adapter->BackingPoolData = cached_mapping;
     Adapter->BackingPoolNonCachedData = noncached_mapping;
@@ -4297,6 +4323,8 @@ fail_published:
                   sizeof(Adapter->BackingPoolBitmap));
     RtlZeroMemory(&Adapter->BackingPoolHeader,
                   sizeof(Adapter->BackingPoolHeader));
+    RtlZeroMemory(&Adapter->BackingPoolPartition,
+                  sizeof(Adapter->BackingPoolPartition));
     Adapter->BackingPoolMapping = NULL;
     Adapter->BackingPoolData = NULL;
     Adapter->BackingPoolNonCachedData = NULL;
@@ -4392,6 +4420,9 @@ NTSTATUS AgxwDestroyBackingPool(PAGXW_ADAPTER Adapter)
     RtlZeroMemory(
         &Adapter->BackingPoolHeader,
         sizeof(Adapter->BackingPoolHeader));
+    RtlZeroMemory(
+        &Adapter->BackingPoolPartition,
+        sizeof(Adapter->BackingPoolPartition));
     RtlZeroMemory(
         &Adapter->BackingPoolResource,
         sizeof(Adapter->BackingPoolResource));
@@ -4879,6 +4910,69 @@ uint32_t AgxwAllocationLeafTransactionDirectValidCount(
             count++;
     }
     return count;
+}
+
+_Use_decl_annotations_
+VOID AgxwAllocationLeafTransactionRangeDisposition(
+    PAGXW_ALLOCATION_LEAF_TRANSACTION Transaction,
+    const struct agxw_dxgk_pte *SourceGroups,
+    uint32_t GroupCount,
+    uint64_t PhysicalBase,
+    uint64_t PhysicalSize,
+    uint32_t *DirectNativePages,
+    uint32_t *UnexpectedShadowPages,
+    uint32_t *MixedNativePages)
+{
+    uint64_t physical_end = 0u;
+    uint32_t direct = 0u;
+    uint32_t unexpected = 0u;
+    uint32_t mixed = 0u;
+    uint32_t index;
+
+    if (DirectNativePages != NULL)
+        *DirectNativePages = 0u;
+    if (UnexpectedShadowPages != NULL)
+        *UnexpectedShadowPages = 0u;
+    if (MixedNativePages != NULL)
+        *MixedNativePages = 0u;
+    if (Transaction == NULL || SourceGroups == NULL ||
+        DirectNativePages == NULL || UnexpectedShadowPages == NULL ||
+        MixedNativePages == NULL || GroupCount == 0u ||
+        Transaction->PageCount != GroupCount || PhysicalSize == 0u ||
+        PhysicalBase > UINT64_MAX - PhysicalSize)
+        return;
+    physical_end = PhysicalBase + PhysicalSize;
+    for (index = 0u; index < GroupCount; index++) {
+        const struct agxw_dxgk_pte *source =
+            &SourceGroups[index * NTASI_AGX_BO_SHADOW_MAX_SUBPAGES];
+        uint32_t local_subpages = 0u;
+        uint32_t subpage;
+
+        for (subpage = 0u;
+             subpage < NTASI_AGX_BO_SHADOW_MAX_SUBPAGES; subpage++) {
+            if (source[subpage].valid && source[subpage].segment == 0u &&
+                source[subpage].page_address >= PhysicalBase &&
+                source[subpage].page_address < physical_end &&
+                PAGE_SIZE <= physical_end - source[subpage].page_address)
+                local_subpages++;
+        }
+        if (local_subpages == 0u)
+            continue;
+        if (local_subpages != NTASI_AGX_BO_SHADOW_MAX_SUBPAGES) {
+            mixed++;
+            continue;
+        }
+        if (Transaction->Page[index].Action ==
+                AGXW_LEAF_TRANSACTION_DIRECT &&
+            Transaction->Page[index].Valid) {
+            direct++;
+        } else {
+            unexpected++;
+        }
+    }
+    *DirectNativePages = direct;
+    *UnexpectedShadowPages = unexpected;
+    *MixedNativePages = mixed;
 }
 
 static VOID AgxwMemoryShadowLookupRemoveCommittedLocked(
@@ -7889,7 +7983,9 @@ typedef struct _AGXW_CDD_MAPPED_SPAN {
     PVOID Mapping;
     PUCHAR Bytes;
     SIZE_T ByteCount;
+    SIZE_T MappingByteCount;
     PMDL Mdl;
+    BOOLEAN IoSpaceMapping;
 } AGXW_CDD_MAPPED_SPAN, *PAGXW_CDD_MAPPED_SPAN;
 
 _Static_assert(
@@ -8713,12 +8809,110 @@ static NTSTATUS AgxwCddMapSpanLocked(
 static VOID AgxwCddUnmapSpan(
     PAGXW_CDD_ALIAS_MDL Storage, PAGXW_CDD_MAPPED_SPAN Span)
 {
-    if (Span != NULL && Span->Mapping != NULL && Span->Mdl != NULL)
-        MmUnmapLockedPages(Span->Mapping, Span->Mdl);
+    if (Span != NULL && Span->Mapping != NULL) {
+        if (Span->IoSpaceMapping) {
+            if (Span->MappingByteCount == 0u)
+                KeBugCheckEx(
+                    DRIVER_VERIFIER_DETECTED_VIOLATION,
+                    0x4157583au, (ULONG_PTR)Span, 0u, 0u);
+            MmUnmapIoSpace(Span->Mapping, Span->MappingByteCount);
+        } else if (Span->Mdl != NULL) {
+            MmUnmapLockedPages(Span->Mapping, Span->Mdl);
+        }
+    }
     if (Span != NULL)
         RtlZeroMemory(Span, sizeof(*Span));
     if (Storage != NULL)
         RtlZeroMemory(Storage, sizeof(*Storage));
+}
+
+/* Map at most one WDDM large page from the VidMm-owned local range. The range
+ * has no permanent KMD alias; this temporary mapping exists only for an actual
+ * residency transfer and uses the allocation's declared cache class. */
+static NTSTATUS AgxwMapLocalSpanLocked(
+    PAGXW_ADAPTER Adapter, const AGXW_ALLOCATION *Allocation,
+    uint64_t SegmentAddress, uint64_t AllocationOffset,
+    SIZE_T RequestedBytes, PAGXW_CDD_ALIAS_MDL Storage,
+    PAGXW_CDD_MAPPED_SPAN Span)
+{
+    uint64_t physical;
+    SIZE_T page_offset;
+    SIZE_T maximum_bytes;
+    SIZE_T page_count;
+    SIZE_T mapping_bytes;
+    PPFN_NUMBER pfns;
+    SIZE_T index;
+    PHYSICAL_ADDRESS mapping_physical;
+
+    if (Adapter == NULL || Allocation == NULL || Storage == NULL ||
+        Span == NULL || RequestedBytes == 0u ||
+        AllocationOffset >= Allocation->Plan.allocation_size ||
+        (uint64_t)RequestedBytes >
+            Allocation->Plan.allocation_size - AllocationOffset)
+        return STATUS_INVALID_PARAMETER;
+    if (agxw_backing_pool_local_transfer_physical(
+            &Adapter->BackingPoolPartition, SegmentAddress,
+            AllocationOffset, (uint64_t)RequestedBytes, &physical) !=
+            AGXW_BACKING_POOL_OK ||
+        physical >= AGXW_PHYSICAL_ADDRESS_LIMIT ||
+        (uint64_t)RequestedBytes >
+            AGXW_PHYSICAL_ADDRESS_LIMIT - physical) {
+        if (AgxwDiagnosticsCountersEnabled(Adapter))
+            (VOID)InterlockedIncrement64(
+                &Adapter->LocalSegmentRangeRejects);
+        return STATUS_INVALID_ADDRESS;
+    }
+
+    page_offset = (SIZE_T)(physical & (PAGE_SIZE - 1u));
+    maximum_bytes =
+        (SIZE_T)AGXW_CDD_ALIAS_PAGE_CAPACITY * PAGE_SIZE - page_offset;
+    if (RequestedBytes > maximum_bytes)
+        RequestedBytes = maximum_bytes;
+    page_count =
+        (page_offset + RequestedBytes + PAGE_SIZE - 1u) / PAGE_SIZE;
+    if (page_count == 0u ||
+        page_count > (SIZE_T)AGXW_CDD_ALIAS_PAGE_CAPACITY)
+        return STATUS_INVALID_ADDRESS;
+
+    mapping_bytes = page_count * PAGE_SIZE;
+    mapping_physical.QuadPart = (LONGLONG)(
+        physical & ~(uint64_t)(PAGE_SIZE - 1u));
+    RtlZeroMemory(Storage, sizeof(*Storage));
+    RtlZeroMemory(Span, sizeof(*Span));
+    Span->Mapping = MmMapIoSpaceEx(
+        mapping_physical, mapping_bytes,
+        Allocation->Plan.cached != 0u
+            ? PAGE_READWRITE
+            : PAGE_READWRITE | PAGE_WRITECOMBINE);
+    if (Span->Mapping == NULL)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    MmInitializeMdl(&Storage->Mdl, Span->Mapping, (ULONG)mapping_bytes);
+    Storage->Mdl.MdlFlags |=
+        MDL_PAGES_LOCKED | MDL_MAPPED_TO_SYSTEM_VA;
+    Storage->Mdl.MappedSystemVa = Span->Mapping;
+    pfns = MmGetMdlPfnArray(&Storage->Mdl);
+    for (index = 0u; index < page_count; index++) {
+        uint64_t page_physical =
+            (physical & ~(uint64_t)(PAGE_SIZE - 1u)) +
+            (uint64_t)index * PAGE_SIZE;
+
+        if (page_physical >= AGXW_PHYSICAL_ADDRESS_LIMIT) {
+            MmUnmapIoSpace(Span->Mapping, mapping_bytes);
+            RtlZeroMemory(Span, sizeof(*Span));
+            RtlZeroMemory(Storage, sizeof(*Storage));
+            return STATUS_INVALID_ADDRESS;
+        }
+        pfns[index] = (PFN_NUMBER)(page_physical >> PAGE_SHIFT);
+    }
+    Span->Bytes = (PUCHAR)Span->Mapping + page_offset;
+    Span->ByteCount = RequestedBytes;
+    Span->MappingByteCount = mapping_bytes;
+    Span->Mdl = &Storage->Mdl;
+    Span->IoSpaceMapping = TRUE;
+    if (AgxwDiagnosticsCountersEnabled(Adapter))
+        (VOID)InterlockedIncrement64(
+            &Adapter->LocalSegmentTransferMapCount);
+    return STATUS_SUCCESS;
 }
 
 typedef struct _AGXW_CDD_APERTURE_BATCH {
@@ -9123,7 +9317,8 @@ static BOOLEAN AgxwCddFormatsByteCompatible(
 static NTSTATUS AgxwPagingTransferSideBegin(
     PAGXW_ADAPTER Adapter, const AGXW_ALLOCATION *Allocation,
     UINT SegmentId, LARGE_INTEGER SegmentAddress, MDL *Mdl, UINT MdlOffset,
-    uint64_t AllocationOffset, SIZE_T RequestedBytes,
+    SIZE_T TransferProgress, uint64_t AllocationOffset,
+    SIZE_T RequestedBytes,
     PAGXW_CDD_ALIAS_MDL Storage, PAGXW_CDD_MAPPED_SPAN Span,
     PUCHAR *Bytes, SIZE_T *Available)
 {
@@ -9144,6 +9339,9 @@ static NTSTATUS AgxwPagingTransferSideBegin(
             return STATUS_INSUFFICIENT_RESOURCES;
         mdl_bytes = MmGetMdlByteCount(Mdl);
         skip = (SIZE_T)MdlOffset * PAGE_SIZE;
+        if (skip > mdl_bytes || TransferProgress > mdl_bytes - skip)
+            return STATUS_INVALID_ADDRESS;
+        skip += TransferProgress;
         if (skip >= mdl_bytes)
             return STATUS_INVALID_ADDRESS;
         *Bytes = base + skip;
@@ -9153,7 +9351,22 @@ static NTSTATUS AgxwPagingTransferSideBegin(
         return STATUS_SUCCESS;
     }
 
-    if (SegmentId != AGXW_SEGMENT_APERTURE || SegmentAddress.QuadPart < 0)
+    if (SegmentAddress.QuadPart < 0)
+        return STATUS_NOT_SUPPORTED;
+
+    if (SegmentId == AGXW_SEGMENT_LOCAL) {
+        NTSTATUS status = AgxwMapLocalSpanLocked(
+            Adapter, Allocation, (uint64_t)SegmentAddress.QuadPart,
+            AllocationOffset, RequestedBytes, Storage, Span);
+
+        if (!NT_SUCCESS(status))
+            return status;
+        *Bytes = Span->Bytes;
+        *Available = Span->ByteCount;
+        return STATUS_SUCCESS;
+    }
+
+    if (SegmentId != AGXW_SEGMENT_APERTURE)
         return STATUS_NOT_SUPPORTED;
 
     {
@@ -9208,6 +9421,16 @@ NTSTATUS AgxwMemoryPagingTransferLocked(
      * transfer.  Normal rendering never enters this path; readback through a
      * GPU copy targets a CPU-visible staging allocation whose completion is
      * already published eagerly. */
+    if (Args->Transfer.Source.SegmentId != 0u) {
+        if (InterlockedCompareExchange(
+                &allocation->SubmissionReferenceCount, 0, 0) != 0) {
+            if (Args->Transfer.Source.SegmentId == AGXW_SEGMENT_LOCAL &&
+                AgxwDiagnosticsCountersEnabled(Adapter))
+                (VOID)InterlockedIncrement64(
+                    &Adapter->LocalSegmentTransferBusyRejects);
+            return STATUS_DEVICE_BUSY;
+        }
+    }
     if (Args->Transfer.Source.SegmentId == AGXW_SEGMENT_APERTURE) {
         SIZE_T first_page =
             (SIZE_T)((uint64_t)Args->Transfer.TransferOffset /
@@ -9218,14 +9441,6 @@ NTSTATUS AgxwMemoryPagingTransferLocked(
             1u + (transfer_end - 1u) / NTASI_AGX_BO_UAT_PAGE_SIZE);
         SIZE_T page_index;
 
-        /* Do not publish a page while firmware may still be writing its
-         * native backing.  DeviceLock stabilizes the allocation ledger but
-         * SubmissionReferenceCount is the write-lifetime authority.  VidMm
-         * can retry this transfer after the exact terminal releases it. */
-        if (InterlockedCompareExchange(
-                &allocation->SubmissionReferenceCount, 0, 0) != 0) {
-            return STATUS_DEVICE_BUSY;
-        }
         if (end_page > allocation->ShadowPageCount)
             return STATUS_INVALID_ADDRESS;
         for (page_index = first_page; page_index < end_page; page_index++) {
@@ -9265,7 +9480,7 @@ NTSTATUS AgxwMemoryPagingTransferLocked(
             Adapter, allocation, Args->Transfer.Source.SegmentId,
             Args->Transfer.Source.SegmentAddress,
             Args->Transfer.Source.pMdl, Args->Transfer.MdlOffset,
-            offset, chunk, &source_storage, &source_span,
+            moved, offset, chunk, &source_storage, &source_span,
             &source_bytes, &source_available);
         if (!NT_SUCCESS(status))
             break;
@@ -9273,7 +9488,7 @@ NTSTATUS AgxwMemoryPagingTransferLocked(
             Adapter, allocation, Args->Transfer.Destination.SegmentId,
             Args->Transfer.Destination.SegmentAddress,
             Args->Transfer.Destination.pMdl, Args->Transfer.MdlOffset,
-            offset, chunk, &destination_storage, &destination_span,
+            moved, offset, chunk, &destination_storage, &destination_span,
             &destination_bytes, &destination_available);
         if (!NT_SUCCESS(status)) {
             AgxwCddUnmapSpan(&source_storage, &source_span);
@@ -9289,7 +9504,19 @@ NTSTATUS AgxwMemoryPagingTransferLocked(
             status = STATUS_INVALID_BUFFER_SIZE;
             break;
         }
+        if (allocation->Plan.cached != 0u &&
+            Args->Transfer.Source.SegmentId != 0u) {
+            KeFlushIoBuffers(source_span.Mdl, FALSE, TRUE);
+            KeFlushIoBuffers(source_span.Mdl, TRUE, TRUE);
+        }
+        if (allocation->Plan.cached != 0u &&
+            Args->Transfer.Destination.SegmentId != 0u)
+            KeFlushIoBuffers(destination_span.Mdl, TRUE, TRUE);
+        KeMemoryBarrier();
         RtlCopyMemory(destination_bytes, source_bytes, chunk);
+        if (allocation->Plan.cached != 0u &&
+            Args->Transfer.Destination.SegmentId != 0u)
+            KeFlushIoBuffers(destination_span.Mdl, FALSE, TRUE);
         KeMemoryBarrier();
         AgxwCddUnmapSpan(&destination_storage, &destination_span);
         AgxwCddUnmapSpan(&source_storage, &source_span);
@@ -9302,6 +9529,14 @@ NTSTATUS AgxwMemoryPagingTransferLocked(
         (VOID)InterlockedExchange(
             &Adapter->PagingTransferLastStatus, (LONG)status);
     (VOID)InterlockedIncrement(&Adapter->PagingTransferCount);
+    if (NT_SUCCESS(status) && AgxwDiagnosticsCountersEnabled(Adapter)) {
+        if (Args->Transfer.Source.SegmentId == AGXW_SEGMENT_LOCAL)
+            (VOID)InterlockedExchangeAdd64(
+                &Adapter->LocalSegmentTransferOutBytes, (LONG64)moved);
+        if (Args->Transfer.Destination.SegmentId == AGXW_SEGMENT_LOCAL)
+            (VOID)InterlockedExchangeAdd64(
+                &Adapter->LocalSegmentTransferInBytes, (LONG64)moved);
+    }
     return status;
 }
 
@@ -12242,14 +12477,13 @@ NTSTATUS AgxwCloseAllocation(
  * AccessedPhysically bit AFTER creation.  dxgkrnl asks this DDI first, and
  * applies the change only if the miniport agrees.
  *
- * Every answer this driver can give is decided by adapter topology, not by the
- * individual allocation: CONTRACT.md SS5.3 defines exactly ONE memory segment,
- * AGXW_SEGMENT_APERTURE, an aperture over system memory behind the UAT,
- * because the part has no VRAM.  With one segment there is no second place an
- * allocation could be moved to, so:
+ * Segment admission is an immutable per-allocation decision. The first
+ * native-local gate admits only WC private BOs, while explicit writeback,
+ * shared, imported, display, and page-table allocations remain aperture-only.
+ * Therefore:
  *
- *   - the only representable SupportedSegmentSet is the aperture's own bit;
- *   - the only representable preferred segment is the aperture itself;
+ *   - SupportedSegmentSet must equal the allocation plan;
+ *   - the preferred segment and direction must equal the allocation plan;
  *   - AccessedPhysically is decided once, at CreateAllocation, from the
  *     allocation plan.  Flipping it afterwards would invalidate residency and
  *     patch-location decisions that have already been made against the old
@@ -12260,13 +12494,9 @@ NTSTATUS AgxwCloseAllocation(
  * failure mode worth avoiding here -- VidMm would believe the allocation had
  * moved and page against a segment that does not exist.
  *
- * The allocation handle is deliberately NOT dereferenced.  DXGKARG_
- * VALIDATEUPDATEALLOCPROPERTY documents hAllocation only as "the driver open
- * allocation", which is the AgxwOpenAllocation cookie for a device-opened
- * allocation but the CreateAllocation handle for one that was never opened --
- * two different structures behind one untyped HANDLE.  Since the topology
- * above already determines the answer completely, guessing which type it is
- * would add a wrong-type dereference and buy nothing.
+ * AgxwAllocationFromDriverHandle recognizes both driver allocation cookies
+ * used by this miniport. The plan is immutable after creation, so the live
+ * handle's plan is the exact validator authority without a residency change.
  * ------------------------------------------------------------------------- */
 _Use_decl_annotations_
 NTSTATUS AgxwValidateUpdateAllocationProperty(
@@ -12274,24 +12504,27 @@ NTSTATUS AgxwValidateUpdateAllocationProperty(
     CONST DXGKARG_VALIDATEUPDATEALLOCPROPERTY *Args)
 {
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
-    /* WDDM segment ids are 1-based and the set is a bitmask over id-1. */
-    const UINT aperture_set = 1u << (AGXW_SEGMENT_APERTURE - 1u);
+    AGXW_ALLOCATION *allocation;
+    D3DDDI_SEGMENTPREFERENCE preferred = {0};
 
     if (adapter == NULL || Args == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
     (VOID)InterlockedIncrement(&adapter->ValidateUpdateAllocPropertyCount);
+    allocation = AgxwAllocationFromDriverHandle(
+        Args->hAllocation, adapter);
+    if (allocation == NULL)
+        goto refuse;
+    preferred.SegmentId0 = (UINT)allocation->Plan.preferred_segment;
+    preferred.Direction0 = allocation->Plan.primary != 0u ? 1u : 0u;
 
     if (Args->SetSupportedSegmentSet != 0u &&
-        Args->SupportedSegmentSet != aperture_set) {
+        Args->SupportedSegmentSet !=
+            allocation->Plan.supported_segment_set) {
         goto refuse;
     }
     if (Args->SetPreferredSegment != 0u &&
-        (Args->PreferredSegment.SegmentId0 != AGXW_SEGMENT_APERTURE ||
-         Args->PreferredSegment.SegmentId1 != 0u ||
-         Args->PreferredSegment.SegmentId2 != 0u ||
-         Args->PreferredSegment.SegmentId3 != 0u ||
-         Args->PreferredSegment.SegmentId4 != 0u)) {
+        Args->PreferredSegment.Value != preferred.Value) {
         goto refuse;
     }
     if (Args->SetAccessedPhysically != 0u) {
@@ -12724,6 +12957,13 @@ static NTSTATUS AgxwCreateAllocationImpl(
     info->hAllocation = allocation;
 
     if (AgxwDiagnosticsCountersEnabled(adapter)) {
+        if (plan.native_local != 0u) {
+            (VOID)InterlockedIncrement64(
+                &adapter->LocalSegmentEligibleAllocationCount);
+            (VOID)InterlockedExchangeAdd64(
+                &adapter->LocalSegmentEligibleAllocationBytes,
+                (LONG64)plan.allocation_size);
+        }
         if (plan.cached != 0u) {
             (VOID)InterlockedIncrement64(
                 &adapter->CreateAllocationCachedCount);
@@ -13613,14 +13853,17 @@ VOID AgxwFillMemoryDiagnostics(
         Adapter->BackingPoolPageCount == AGXW_BACKING_POOL_V1_PAGE_COUNT &&
         agxw_backing_pool_zone_stats(
             (const uint32_t *)Adapter->BackingPoolBitmapBuffer,
-            Adapter->BackingPoolPageCount, 0u,
-            AGXW_BACKING_POOL_CACHED_PAGE_COUNT, &cached) ==
+            Adapter->BackingPoolPageCount,
+            Adapter->BackingPoolPartition.kmd_cached_first_page,
+            Adapter->BackingPoolPartition.kmd_cached_page_count,
+            &cached) ==
             AGXW_BACKING_POOL_OK &&
         agxw_backing_pool_zone_stats(
             (const uint32_t *)Adapter->BackingPoolBitmapBuffer,
             Adapter->BackingPoolPageCount,
-            AGXW_BACKING_POOL_NONCACHED_FIRST_PAGE,
-            AGXW_BACKING_POOL_NONCACHED_PAGE_COUNT, &noncached) ==
+            Adapter->BackingPoolPartition.kmd_noncached_first_page,
+            Adapter->BackingPoolPartition.kmd_noncached_page_count,
+            &noncached) ==
             AGXW_BACKING_POOL_OK) {
         Diagnostics->backing_pool_cached_used_pages = cached.used_pages;
         Diagnostics->backing_pool_cached_free_pages = cached.free_pages;

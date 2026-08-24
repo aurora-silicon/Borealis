@@ -469,9 +469,9 @@ static NTSTATUS AgxwQueryPageTableLevelDesc(PAGXW_ADAPTER Adapter,
 /* ---------------------------------------------------------------------------
  * DXGKQAITYPE_QUERYSEGMENT4
  *
- * One segment, and it is CPU-visible. That single bit is what lets the D3D
- * UMD's pfnResourceMap return a direct pointer instead of staging a copy
- * (CONTRACT.md SS12.3).
+ * Segment 1 is the system-memory aperture. Segment 2 is a CPU-visible,
+ * firmware-reserved AGBP local carveout whose 64-KiB placements are four
+ * directly representable 16-KiB AGX leaves.
  * ------------------------------------------------------------------------- */
 
 static NTSTATUS AgxwQuerySegment4(PAGXW_ADAPTER Adapter,
@@ -480,6 +480,7 @@ static NTSTATUS AgxwQuerySegment4(PAGXW_ADAPTER Adapter,
     const DXGK_QUERYSEGMENTIN4 *in;
     DXGK_QUERYSEGMENTOUT4 *out;
     DXGK_SEGMENTDESCRIPTOR4 *seg;
+    DXGK_SEGMENTDESCRIPTOR4 *local;
     BYTE *suppliedDescriptors;
     UINT suppliedCount;
     SIZE_T suppliedStride;
@@ -550,6 +551,32 @@ static NTSTATUS AgxwQuerySegment4(PAGXW_ADAPTER Adapter,
     seg->Flags.Use64KBPages = 1;
     seg->Size = Adapter->ApertureSegmentSize;
     seg->CommitLimit = Adapter->ApertureSegmentSize;
+
+    if (InterlockedCompareExchange(&Adapter->BackingPoolReady, 0, 0) == 0 ||
+        Adapter->BackingPoolPartition.vidmm_local_size !=
+            AGXW_BACKING_POOL_LOCAL_SEGMENT_SIZE ||
+        (Adapter->BackingPoolPartition.vidmm_local_base &
+         (AGXW_WDDM_LARGE_PAGE_SIZE - 1u)) != 0u ||
+        Adapter->BackingPoolPartition.vidmm_local_base >
+            (uint64_t)MAXLONGLONG ||
+        Adapter->BackingPoolPartition.vidmm_local_size >
+            (uint64_t)MAXSIZE_T) {
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    local = (DXGK_SEGMENTDESCRIPTOR4 *)(
+        suppliedDescriptors +
+        ((AGXW_SEGMENT_LOCAL - 1u) * suppliedStride));
+    RtlZeroMemory(local, sizeof(*local));
+    local->Flags.CpuVisible = 1;
+    local->Flags.Use64KBPages = 1;
+    local->Flags.LocalBudgetGroup = 1;
+    local->BaseAddress.QuadPart = (LONGLONG)
+        Adapter->BackingPoolPartition.vidmm_local_base;
+    local->CpuTranslatedAddress.QuadPart = (LONGLONG)
+        Adapter->BackingPoolPartition.vidmm_local_base;
+    local->Size = (SIZE_T)Adapter->BackingPoolPartition.vidmm_local_size;
+    /* CommitLimit applies only to aperture segments. */
+    local->CommitLimit = 0u;
 
     /*
      * PAGING BUFFER SEGMENT -- 0 means system memory, and 0 is correct here.
@@ -3688,6 +3715,40 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
             read_retention_range_certificate_stale_drops,
             ReadRetentionRangeCertificateStaleDrops);
 #undef AGXW_COPY_V137_U64
+#define AGXW_COPY_V138_U64(Field, Member)                                \
+        diagnostics.Field = (uint64_t)InterlockedCompareExchange64(      \
+            &Adapter->Member, 0, 0)
+        AGXW_COPY_V138_U64(
+            local_segment_eligible_allocation_count,
+            LocalSegmentEligibleAllocationCount);
+        AGXW_COPY_V138_U64(
+            local_segment_eligible_allocation_bytes,
+            LocalSegmentEligibleAllocationBytes);
+        AGXW_COPY_V138_U64(
+            local_segment_native_leaf_pages,
+            LocalSegmentNativeLeafPages);
+        AGXW_COPY_V138_U64(
+            local_segment_unexpected_shadow_pages,
+            LocalSegmentUnexpectedShadowPages);
+        AGXW_COPY_V138_U64(
+            local_segment_mixed_native_pages,
+            LocalSegmentMixedNativePages);
+        AGXW_COPY_V138_U64(
+            local_segment_transfer_out_bytes,
+            LocalSegmentTransferOutBytes);
+        AGXW_COPY_V138_U64(
+            local_segment_transfer_in_bytes,
+            LocalSegmentTransferInBytes);
+        AGXW_COPY_V138_U64(
+            local_segment_transfer_map_count,
+            LocalSegmentTransferMapCount);
+        AGXW_COPY_V138_U64(
+            local_segment_transfer_busy_rejects,
+            LocalSegmentTransferBusyRejects);
+        AGXW_COPY_V138_U64(
+            local_segment_range_rejects,
+            LocalSegmentRangeRejects);
+#undef AGXW_COPY_V138_U64
         /* v52: exact AGBP bitmap census and last CreateAllocation failure. */
         AgxwFillMemoryDiagnostics(Adapter, diagnosticsOutput);
         /* v51: adoption counters + the on-demand read of the latched

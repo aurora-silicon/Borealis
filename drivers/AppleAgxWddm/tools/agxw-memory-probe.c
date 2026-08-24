@@ -2748,6 +2748,28 @@ paging_diagnostics:
                    diagnostics.read_range_certificate_stale_drops,
                    diagnostics.read_range_certificate_occupancy_high_water);
         }
+        if (diagnostics.version >= 138u) {
+            printf("LOCAL_SEGMENT eligible=%" PRIu64
+                   "/%" PRIu64
+                   " direct_native=%" PRIu64
+                   " unexpected_shadow=%" PRIu64
+                   " mixed_native=%" PRIu64
+                   " transfer_out=%" PRIu64
+                   " transfer_in=%" PRIu64
+                   " transfer_maps=%" PRIu64
+                   " busy_reject=%" PRIu64
+                   " range_reject=%" PRIu64 "\n",
+                   diagnostics.local_segment_eligible_allocation_count,
+                   diagnostics.local_segment_eligible_allocation_bytes,
+                   diagnostics.local_segment_native_leaf_pages,
+                   diagnostics.local_segment_unexpected_shadow_pages,
+                   diagnostics.local_segment_mixed_native_pages,
+                   diagnostics.local_segment_transfer_out_bytes,
+                   diagnostics.local_segment_transfer_in_bytes,
+                   diagnostics.local_segment_transfer_map_count,
+                   diagnostics.local_segment_transfer_busy_rejects,
+                   diagnostics.local_segment_range_rejects);
+        }
         printf("CREATE_ALLOC_ENTRY_REASON 0x%02" PRIx32
                " (1=null_args 2=stopping 4=not_started 8=no_hardware"
                " 16=no_firmware 32=no_uat 64=no_pool 128=bad_flags)\n",

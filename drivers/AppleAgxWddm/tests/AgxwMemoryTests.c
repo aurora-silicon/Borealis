@@ -188,6 +188,10 @@ static void test_allocation_policy(void)
     check(p.vm_private == 1, "VM_PRIVATE is retained in the plan");
     check(p.sparse_shadow == 1,
           "ordinary VM-private BO defers physical shadow backing");
+    check(p.native_local == 0 &&
+              p.preferred_segment == AGXW_SEGMENT_APERTURE &&
+              p.supported_segment_set == AGXW_APERTURE_SEGMENT_SET,
+          "writeback private BO remains aperture-only for the first gate");
 
     allocation = make_allocation(AGXW_PAGE_SIZE, AGXW_ALLOC_NO_CPU_MAP);
     check(plan(NULL, 0, 0, &allocation, &p) == AGXW_MEMORY_OK,
@@ -202,6 +206,11 @@ static void test_allocation_policy(void)
           "non-WRITEBACK VM-private BO is accepted as WC");
     check(p.cached == 0 && p.shadow_cached == 1 && p.sparse_shadow == 1,
           "ordinary source is WC while sparse fallback remains cached");
+    check(p.native_local == 1 &&
+              p.preferred_segment == AGXW_SEGMENT_LOCAL &&
+              p.supported_segment_set ==
+                  (AGXW_LOCAL_SEGMENT_SET | AGXW_APERTURE_SEGMENT_SET),
+          "write-combined private BO prefers local with aperture fallback");
 
     allocation = make_allocation(AGXW_PAGE_SIZE, 0);
     allocation.align_log2 = 0;
@@ -232,25 +241,32 @@ static void test_sparse_shadow_policy(void)
     allocation = make_allocation(
         AGXW_PAGE_SIZE, AGXW_ALLOC_WRITEBACK | AGXW_ALLOC_VM_PRIVATE);
     check(plan(NULL, 0, 0, &allocation, &p) == AGXW_MEMORY_OK &&
-              p.sparse_shadow == 1,
-          "private render allocation uses sparse fallback backing");
+              p.sparse_shadow == 1 && p.native_local == 0,
+          "writeback private allocation retains sparse aperture fallback");
+
+    allocation = make_allocation(
+        AGXW_PAGE_SIZE, AGXW_ALLOC_VM_PRIVATE);
+    check(plan(NULL, 0, 0, &allocation, &p) == AGXW_MEMORY_OK &&
+              p.sparse_shadow == 1 && p.native_local == 1,
+          "write-combined private allocation enters native local memory");
 
     allocation = make_allocation(AGXW_PAGE_SIZE, AGXW_ALLOC_WRITEBACK);
     check(plan(NULL, 0, 0, &allocation, &p) == AGXW_MEMORY_OK &&
-              p.sparse_shadow == 0,
+              p.sparse_shadow == 0 && p.native_local == 0 &&
+              p.preferred_segment == AGXW_SEGMENT_APERTURE,
           "non-VM-private allocation keeps eager fallback backing");
 
     allocation = make_allocation(AGXW_PAGE_SIZE, 0);
     check(plan(NULL, 0, 0, &allocation, &p) == AGXW_MEMORY_OK &&
               p.cached == 0 && p.shadow_cached == 1 &&
-              p.sparse_shadow == 0,
+              p.sparse_shadow == 0 && p.native_local == 0,
           "eager ordinary source is WC and fallback stays cached");
 
     allocation = make_allocation(
         AGXW_PAGE_SIZE, AGXW_ALLOC_WRITEBACK | AGXW_ALLOC_SHAREABLE);
     check(plan(&resource, sizeof(resource), 1, &allocation, &p) ==
               AGXW_MEMORY_OK &&
-              p.sparse_shadow == 0,
+              p.sparse_shadow == 0 && p.native_local == 0,
           "shared and imported allocation keeps eager fallback backing");
 
     allocation = make_allocation(

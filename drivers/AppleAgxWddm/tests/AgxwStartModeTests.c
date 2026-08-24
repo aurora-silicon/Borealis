@@ -123,7 +123,8 @@ static void test_probe_record(void)
     check(r.reported_page_size == 16384, "record echoes a 16 KiB page");
     check(r.reported_wddm_version == 0x2000u,
           "record echoes WDDM 2.0 caps revision");
-    check(r.reported_segment_count == 1, "record echoes one segment");
+    check(r.reported_segment_count == 2,
+          "record reports aperture plus native local segment");
 
     agxw_probe_note_query(&r, AGXW_PROBE_QAI_DRIVERCAPS);
     check(r.qai_types_requested == (1u << AGXW_PROBE_QAI_DRIVERCAPS),

@@ -153,7 +153,7 @@ _Static_assert(sizeof(struct agxw_adapter_identity) == 48, "sizeof adapter_ident
  * public paging failure actionable without logging or registry I/O from the
  * paging callback. */
 #define AGXW_PAGING_DIAGNOSTICS_MAGIC   0x44504741u /* 'AGPD' */
-#define AGXW_PAGING_DIAGNOSTICS_VERSION 137u
+#define AGXW_PAGING_DIAGNOSTICS_VERSION 138u
 
 /* v96: small crash-resilient event rings for the first desktop frames.  A
  * compositor can fill several full-screen buffers before its first flip is
@@ -2847,6 +2847,20 @@ struct agxw_paging_diagnostics {
     uint64_t read_retention_range_certificate_hit_pages;
     uint64_t read_retention_range_certificate_misses;
     uint64_t read_retention_range_certificate_stale_drops;
+
+    /* v138: native-granule private BO placement. UnexpectedShadowPages and
+     * MixedNativePages are fail-the-iteration counters. Transfers are
+     * residency work and must remain absent from steady submission. */
+    uint64_t local_segment_eligible_allocation_count;
+    uint64_t local_segment_eligible_allocation_bytes;
+    uint64_t local_segment_native_leaf_pages;
+    uint64_t local_segment_unexpected_shadow_pages;
+    uint64_t local_segment_mixed_native_pages;
+    uint64_t local_segment_transfer_out_bytes;
+    uint64_t local_segment_transfer_in_bytes;
+    uint64_t local_segment_transfer_map_count;
+    uint64_t local_segment_transfer_busy_rejects;
+    uint64_t local_segment_range_rejects;
 };
 
 /* Why AgxwCreateAllocation refused at stage AGXW_CREATE_ALLOCATION_FAILURE_ENTRY
@@ -2895,7 +2909,13 @@ _Static_assert(offsetof(struct agxw_paging_diagnostics,
                         read_retention_range_certificate_stale_drops) ==
                    13240,
                "paging_diagnostics.read_retention_range_certificate_tail");
-_Static_assert(sizeof(struct agxw_paging_diagnostics) == 13248,
+_Static_assert(offsetof(struct agxw_paging_diagnostics,
+                        local_segment_eligible_allocation_count) == 13248,
+               "paging_diagnostics.local_segment_start");
+_Static_assert(offsetof(struct agxw_paging_diagnostics,
+                        local_segment_range_rejects) == 13320,
+               "paging_diagnostics.local_segment_tail");
+_Static_assert(sizeof(struct agxw_paging_diagnostics) == 13328,
                "sizeof paging_diagnostics");
 
 /* Why an AGXW_ALLOC_ADOPT_EXISTING CreateAllocation was refused (v51
@@ -3355,13 +3375,12 @@ int agxw_handle_is_plausible(uint32_t handle);
 #define AGXW_UMD_REGISTERED_INDEX_MASK                                        \
     ((1u << AGXW_UMD_INDEX_DX10) | (1u << AGXW_UMD_INDEX_DX11))
 
-/* Memory segments (CONTRACT.md SS5.3). WDDM segment ids are 1-based; 0 means
- * "no segment". There is exactly one segment on this part -- an aperture over
- * system memory behind the UAT -- because there is no VRAM. It is CPU-visible,
- * which is what lets a UMD's pfnResourceMap return a direct pointer instead of
- * staging a copy (SS12.3). */
+/* Memory segments (CONTRACT.md SS5.3). Segment 1 remains the system-memory
+ * aperture. Segment 2 is a disjoint firmware-reserved AGBP range whose VidMm
+ * placements are natively representable by AGX's 16-KiB leaves. */
 #define AGXW_SEGMENT_APERTURE 1u
-#define AGXW_SEGMENT_COUNT 1u
+#define AGXW_SEGMENT_LOCAL 2u
+#define AGXW_SEGMENT_COUNT 2u
 
 /* Node topology (CONTRACT.md SS5.3): one node, both 3D and compute, because
  * AGX sequences VDM and CDM as sub-queues inside a single command queue via

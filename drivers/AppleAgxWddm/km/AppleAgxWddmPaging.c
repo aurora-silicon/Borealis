@@ -1569,6 +1569,24 @@ BOOLEAN AgxwResolveGpuPhysicalAddressLocked(
         *PhysicalAddress = offset;
         return TRUE;
     }
+    if (Address->SegmentId == AGXW_SEGMENT_LOCAL) {
+        uint64_t local_physical = 0u;
+
+        if (agxw_backing_pool_local_physical(
+                &Adapter->BackingPoolPartition, offset, (uint64_t)Length,
+                (uint64_t)PAGE_SIZE, &local_physical) !=
+                AGXW_BACKING_POOL_OK ||
+            local_physical >= AGXW_PHYSICAL_ADDRESS_LIMIT ||
+            (uint64_t)Length >
+                AGXW_PHYSICAL_ADDRESS_LIMIT - local_physical) {
+            if (AgxwDiagnosticsCountersEnabled(Adapter))
+                (VOID)InterlockedIncrement64(
+                    &Adapter->LocalSegmentRangeRejects);
+            return FALSE;
+        }
+        *PhysicalAddress = local_physical;
+        return TRUE;
+    }
     if (Address->SegmentId != AGXW_SEGMENT_APERTURE ||
         Adapter->ApertureMappings == NULL ||
         offset >= (uint64_t)Adapter->ApertureSegmentSize ||
@@ -2510,6 +2528,37 @@ static NTSTATUS AgxwValidateAllocationRange(
     return STATUS_SUCCESS;
 }
 
+static VOID AgxwGetLocalLeafDisposition(
+    PAGXW_ADAPTER Adapter,
+    PAGXW_ALLOCATION_LEAF_TRANSACTION Transaction,
+    const struct agxw_dxgk_pte *SourceGroups,
+    uint32_t GroupCount,
+    LONG *DirectNativePages,
+    LONG *UnexpectedShadowPages,
+    LONG *MixedNativePages)
+{
+    uint32_t direct = 0u;
+    uint32_t unexpected = 0u;
+    uint32_t mixed = 0u;
+
+    if (DirectNativePages == NULL || UnexpectedShadowPages == NULL ||
+        MixedNativePages == NULL)
+        return;
+    *DirectNativePages = 0;
+    *UnexpectedShadowPages = 0;
+    *MixedNativePages = 0;
+    if (!AgxwDiagnosticsCountersEnabled(Adapter))
+        return;
+    AgxwAllocationLeafTransactionRangeDisposition(
+        Transaction, SourceGroups, GroupCount,
+        Adapter->BackingPoolPartition.vidmm_local_base,
+        Adapter->BackingPoolPartition.vidmm_local_size,
+        &direct, &unexpected, &mixed);
+    *DirectNativePages = (LONG)direct;
+    *UnexpectedShadowPages = (LONG)unexpected;
+    *MixedNativePages = (LONG)mixed;
+}
+
 static NTSTATUS AgxwPrepareLeafEntries64K(
     PAGXW_ADAPTER Adapter,
     const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *Update,
@@ -2520,7 +2569,10 @@ static NTSTATUS AgxwPrepareLeafEntries64K(
     uint64_t *Staged,
     uint32_t OutputCount,
     PAGXW_ALLOCATION_LEAF_TRANSACTION *TransactionOut,
-    LONG *ZeroCopyDelta)
+    LONG *ZeroCopyDelta,
+    LONG *LocalDirectDelta,
+    LONG *LocalUnexpectedDelta,
+    LONG *LocalMixedDelta)
 {
     uint32_t input_count;
     uint32_t input_index;
@@ -2530,8 +2582,16 @@ static NTSTATUS AgxwPrepareLeafEntries64K(
         *TransactionOut = NULL;
     if (ZeroCopyDelta != NULL)
         *ZeroCopyDelta = 0;
+    if (LocalDirectDelta != NULL)
+        *LocalDirectDelta = 0;
+    if (LocalUnexpectedDelta != NULL)
+        *LocalUnexpectedDelta = 0;
+    if (LocalMixedDelta != NULL)
+        *LocalMixedDelta = 0;
 
     if (TransactionOut == NULL || ZeroCopyDelta == NULL ||
+        LocalDirectDelta == NULL || LocalUnexpectedDelta == NULL ||
+        LocalMixedDelta == NULL ||
         OutputCount == 0u ||
         OutputCount % AGXW_UAT_PAGES_PER_WDDM_LARGE_PAGE != 0u) {
         return STATUS_INVALID_PARAMETER;
@@ -2608,6 +2668,10 @@ static NTSTATUS AgxwPrepareLeafEntries64K(
 
         if (!NT_SUCCESS(status))
             return status;
+        AgxwGetLocalLeafDisposition(
+            Adapter, *TransactionOut, Adapter->PagingLeafSourceGroups,
+            OutputCount, LocalDirectDelta, LocalUnexpectedDelta,
+            LocalMixedDelta);
     }
     *ZeroCopyDelta = zero_copy_delta;
     return STATUS_SUCCESS;
@@ -2624,15 +2688,23 @@ static NTSTATUS AgxwPrepareLeafEntries(
     uint64_t *Staged,
     uint32_t OutputCount,
     PAGXW_ALLOCATION_LEAF_TRANSACTION *TransactionOut,
-    LONG *ZeroCopyDelta)
+    LONG *ZeroCopyDelta,
+    LONG *LocalDirectDelta,
+    LONG *LocalUnexpectedDelta,
+    LONG *LocalMixedDelta)
 {
     uint32_t output_index;
     LONG zero_copy_delta = 0;
 
-    if (TransactionOut == NULL || ZeroCopyDelta == NULL)
+    if (TransactionOut == NULL || ZeroCopyDelta == NULL ||
+        LocalDirectDelta == NULL || LocalUnexpectedDelta == NULL ||
+        LocalMixedDelta == NULL)
         return STATUS_INVALID_PARAMETER;
     *TransactionOut = NULL;
     *ZeroCopyDelta = 0;
+    *LocalDirectDelta = 0;
+    *LocalUnexpectedDelta = 0;
+    *LocalMixedDelta = 0;
 
     for (output_index = 0; output_index < OutputCount; output_index++) {
         struct agxw_dxgk_pte *group =
@@ -2723,6 +2795,10 @@ static NTSTATUS AgxwPrepareLeafEntries(
             return status;
         zero_copy_delta = (LONG)
             AgxwAllocationLeafTransactionDirectValidCount(*TransactionOut);
+        AgxwGetLocalLeafDisposition(
+            Adapter, *TransactionOut, Adapter->PagingLeafSourceGroups,
+            OutputCount, LocalDirectDelta, LocalUnexpectedDelta,
+            LocalMixedDelta);
     }
     *ZeroCopyDelta = zero_copy_delta;
     return STATUS_SUCCESS;
@@ -3233,6 +3309,9 @@ static NTSTATUS AgxwUpdatePageTable(
     NTSTATUS status;
     LONG zero_copy_64k_delta = 0;
     LONG zero_copy_4k_delta = 0;
+    LONG local_direct_delta = 0;
+    LONG local_unexpected_delta = 0;
+    LONG local_mixed_delta = 0;
     uint32_t protection_reason =
         AGXW_UPDATE_PROTECTION_CANONICAL_NONE;
     uint32_t index;
@@ -3446,14 +3525,17 @@ static NTSTATUS AgxwUpdatePageTable(
                 Adapter, Update, has_plan, allow_allocationless_dma,
                 repeat, effective_driver_protection, staged, output_count,
                 &leaf_transaction,
-                &zero_copy_64k_delta);
+                &zero_copy_64k_delta, &local_direct_delta,
+                &local_unexpected_delta, &local_mixed_delta);
         } else {
             status = AgxwPrepareLeafEntries(
                 Adapter, Update, has_plan, allow_allocationless_dma,
                 use_paging_dma_twin ? paging_dma_twin_address : 0u,
                 repeat, effective_driver_protection,
                 staged, output_count,
-                &leaf_transaction, &zero_copy_4k_delta);
+                &leaf_transaction, &zero_copy_4k_delta,
+                &local_direct_delta, &local_unexpected_delta,
+                &local_mixed_delta);
         }
         if (!NT_SUCCESS(status)) {
             enum agxw_paging_update_detail detail =
@@ -3592,6 +3674,20 @@ static NTSTATUS AgxwUpdatePageTable(
     if (zero_copy_4k_delta != 0)
         (VOID)InterlockedExchangeAdd(
             &Adapter->ZcLeaf4KValidCount, zero_copy_4k_delta);
+    if (AgxwDiagnosticsCountersEnabled(Adapter)) {
+        if (local_direct_delta != 0)
+            (VOID)InterlockedExchangeAdd64(
+                &Adapter->LocalSegmentNativeLeafPages,
+                (LONG64)local_direct_delta);
+        if (local_unexpected_delta != 0)
+            (VOID)InterlockedExchangeAdd64(
+                &Adapter->LocalSegmentUnexpectedShadowPages,
+                (LONG64)local_unexpected_delta);
+        if (local_mixed_delta != 0)
+            (VOID)InterlockedExchangeAdd64(
+                &Adapter->LocalSegmentMixedNativePages,
+                (LONG64)local_mixed_delta);
+    }
 
     /* All fallible work is complete. VidMm's allocation is the persisted
      * canonical copy; AGX walks the physically contiguous hardware twin.

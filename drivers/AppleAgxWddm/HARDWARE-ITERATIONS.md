@@ -3910,3 +3910,39 @@ inside the A407 completion and no longer passes the phase counter.
   identity checks cannot be separated causally by this combined correction.
   The remaining measured sync and retention cost stays open for the next
   one-variable iterations.
+
+## 0.1.835 -- native AGBP local segment exposes a 16 KiB paging shape
+
+- Date: 2026-08-24.
+- Change: split the authenticated 1 GiB AGBP extent into physically disjoint
+  KMD cached, 256 MiB VidMm local, and KMD/DCP noncached regions. Advertise the
+  local region as a CPU-visible, 64-KiB-placement WDDM segment and prefer it
+  only for ordinary private WC Honeykrisp allocations. Aperture residency,
+  sparse allocation shadows, display, sharing, imported memory, and page
+  tables remain available as the fallback/correctness path.
+- Pre-deployment verification: normal and ASan/UBSan host suites passed; the
+  strict ARM64 `/O2 /W4 /WX` driver built and linked; package verification
+  pinned the exact accepted 0.1.834 user-mode stack.
+- Hardware result: rejected on the first cold boot with
+  `VIDEO_MEMORY_MANAGEMENT_INTERNAL` `0x10E`, subtype `0xB`. No LogonUI frame
+  appeared. This was a GPU/VidMm failure, not the independent IPI stall.
+- Halted-guest proof: bugcheck Arg2 is an exact
+  `DXGKARG_BUILDPAGINGBUFFER` whose operation is 11
+  (`UPDATE_PAGE_TABLE`). The request is CPU-virtual level 0, flags zero,
+  `hAllocation=NULL`, StartIndex zero, four PTEs, and FirstPteVA `0x02000000`.
+  Its four valid Segment0/NX PTEs name consecutive PFNs
+  `0x1035a9d4..0x1035a9d7`, exactly one 16-KiB-aligned native AGX leaf.
+- Driver proof: the crash-resilient adapter record at offset `0x47dc0` contains
+  internal `STATUS_INVALID_HANDLE`, operation 11, detail 17 (`LEAF_4K`). The
+  old paging-DMA classifier accepts only its previously measured 16-entry
+  64-KiB handleless shape, so `AgxwPrepareLeafEntries` rejected this new
+  four-entry shape despite it being directly representable. The generic
+  failure boundary converted that internal error to
+  `STATUS_GRAPHICS_ALLOCATION_BUSY`.
+- VidMm contract proof: exact target `dxgmms2.sys` 26100.9168 accepts success
+  or genuine `STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER` from this completion
+  path. Any other failure reaches bugcheck `0x10E/0xB`; an allocationless
+  update has no allocation fence on which VidMm could wait. The correction is
+  therefore to extend the existing process-owned paging-twin proof to this
+  exact one-native-leaf shape, not to return a different status, disable the
+  local segment, or admit arbitrary handleless memory.
