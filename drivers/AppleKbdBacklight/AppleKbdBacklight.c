@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only OR MIT */
-/* J414s keyboard backlight over fpwm0 and the PMGR ps_sio/ps_fpwm0 chain. */
+/* Apple keyboard backlight over a firmware-published FPWM/PMGR pair. */
 
 #include "AppleKbdBacklight.h"
 
@@ -34,6 +34,7 @@ AppleKblMapResource(
         return STATUS_INSUFFICIENT_RESOURCES;
 
     Target->Length = Descriptor->u.Memory.Length;
+    Target->PhysicalBase = Descriptor->u.Memory.Start.QuadPart;
     return STATUS_SUCCESS;
 }
 
@@ -45,19 +46,20 @@ AppleKblUnmapResource(
 {
     if (Target->Base != NULL) {
         MmUnmapIoSpace(Target->Base, Target->Length);
-        Target->Base = NULL;
-        Target->Length = 0u;
     }
+    Target->Base = NULL;
+    Target->Length = 0u;
+    Target->PhysicalBase = 0u;
 }
 
 static
 ULONG
 AppleKblReadPs(
-    _In_ PAPPLE_KBL_DEVICE_CONTEXT Context,
+    _In_ PAPPLE_KBL_MMIO Resource,
     _In_ ULONG Offset
     )
 {
-    return READ_REGISTER_ULONG((PULONG)(Context->Pmgr.Base + Offset));
+    return READ_REGISTER_ULONG((PULONG)(Resource->Base + Offset));
 }
 
 static
@@ -74,12 +76,12 @@ AppleKblWritePwm(
 static
 VOID
 AppleKblWritePs(
-    _In_ PAPPLE_KBL_DEVICE_CONTEXT Context,
+    _In_ PAPPLE_KBL_MMIO Resource,
     _In_ ULONG Offset,
     _In_ ULONG Value
     )
 {
-    WRITE_REGISTER_ULONG((PULONG)(Context->Pmgr.Base + Offset), Value);
+    WRITE_REGISTER_ULONG((PULONG)(Resource->Base + Offset), Value);
 }
 
 /*
@@ -90,13 +92,13 @@ AppleKblWritePs(
 static
 NTSTATUS
 AppleKblPowerDomainToMode(
-    _In_ PAPPLE_KBL_DEVICE_CONTEXT Context,
+    _In_ PAPPLE_KBL_MMIO Resource,
     _In_ ULONG Offset,
     _In_ UINT8 TargetMode,
     _Out_opt_ PULONG InitialValue
     )
 {
-    ULONG value = AppleKblReadPs(Context, Offset);
+    ULONG value = AppleKblReadPs(Resource, Offset);
     ULONG iteration;
 
     if (InitialValue != NULL)
@@ -110,11 +112,11 @@ AppleKblPowerDomainToMode(
         apple_pmgr_ps_target(value) == (TargetMode & 0xfu))
         return STATUS_SUCCESS;
 
-    AppleKblWritePs(Context, Offset,
+    AppleKblWritePs(Resource, Offset,
                     apple_pmgr_set_mode_value(value, TargetMode));
     for (iteration = 0u; iteration < APPLE_KBL_PMGR_POLL_ITERATIONS;
          iteration++) {
-        value = AppleKblReadPs(Context, Offset);
+        value = AppleKblReadPs(Resource, Offset);
         if (apple_pmgr_mode_reached(value, TargetMode))
             return STATUS_SUCCESS;
         if (apple_pmgr_parent_off(value))
@@ -279,6 +281,8 @@ AppleKblEvtPrepareHardware(
             target = &context->Pwm;
         else if (memoryIndex == 1u)
             target = &context->Pmgr;
+        else if (memoryIndex == 2u)
+            target = &context->PmgrParent;
         else {
             status = STATUS_DEVICE_CONFIGURATION_ERROR;
             goto Exit;
@@ -289,15 +293,20 @@ AppleKblEvtPrepareHardware(
         memoryIndex++;
     }
 
-    if (memoryIndex != APPLE_KBL_MEMORY_RESOURCE_COUNT ||
-        context->Pwm.Length < APPLE_KBL_FPWM_ON_CYCLES + 4u ||
-        context->Pmgr.Length < APPLE_KBL_T6020_PS_FPWM0_OFFSET + 4u) {
+    if (memoryIndex < APPLE_KBL_MIN_MEMORY_RESOURCE_COUNT ||
+        memoryIndex > APPLE_KBL_MAX_MEMORY_RESOURCE_COUNT ||
+        !apple_kbl_resource_layout(
+            context->Pwm.PhysicalBase, context->Pwm.Length,
+            context->Pmgr.PhysicalBase, context->Pmgr.Length,
+            context->PmgrParent.PhysicalBase, context->PmgrParent.Length,
+            &context->Platform)) {
         status = STATUS_DEVICE_CONFIGURATION_ERROR;
         goto Exit;
     }
     return STATUS_SUCCESS;
 
 Exit:
+    AppleKblUnmapResource(&context->PmgrParent);
     AppleKblUnmapResource(&context->Pmgr);
     AppleKblUnmapResource(&context->Pwm);
     return status;
@@ -313,7 +322,8 @@ AppleKblEvtReleaseHardware(
 
     UNREFERENCED_PARAMETER(ResourcesTranslated);
     context->PoweredOn = FALSE;
-    context->InitialFpwm0PsValid = FALSE;
+    context->InitialLeafPsValid = FALSE;
+    AppleKblUnmapResource(&context->PmgrParent);
     AppleKblUnmapResource(&context->Pmgr);
     AppleKblUnmapResource(&context->Pwm);
     return STATUS_SUCCESS;
@@ -326,28 +336,36 @@ AppleKblEvtD0Entry(
     )
 {
     PAPPLE_KBL_DEVICE_CONTEXT context = AppleKblGetDeviceContext(Device);
-    ULONG initialFpwm0;
+    PAPPLE_KBL_MMIO parentResource;
+    ULONG initialLeaf;
     NTSTATUS status;
 
     UNREFERENCED_PARAMETER(PreviousState);
 
-    if (context->Pwm.Base == NULL || context->Pmgr.Base == NULL)
+    if (context->Pwm.Base == NULL || context->Pmgr.Base == NULL ||
+        (context->Platform.ParentIsSeparateResource &&
+         context->PmgrParent.Base == NULL))
         return STATUS_DEVICE_NOT_READY;
 
-    /* Pinned chain, parent first: ps_sio, then ps_fpwm0.  The fabric parent
-     * ps_afnc2_lw1 is apple,always-on and is deliberately not touched. */
+    /* Raise a software-controlled parent first when the platform describes
+     * one.  Fabric parents marked always-on by firmware are not touched. */
+    if (context->Platform.HasParent) {
+        parentResource = context->Platform.ParentIsSeparateResource ?
+            &context->PmgrParent : &context->Pmgr;
+        status = AppleKblPowerDomainToMode(
+            parentResource, context->Platform.ParentPsOffset,
+            APPLE_PMGR_PS_ACTIVE, NULL);
+        if (!NT_SUCCESS(status))
+            return status;
+    }
     status = AppleKblPowerDomainToMode(
-        context, APPLE_KBL_T6020_PS_SIO_OFFSET, APPLE_PMGR_PS_ACTIVE, NULL);
-    if (!NT_SUCCESS(status))
-        return status;
-    status = AppleKblPowerDomainToMode(
-        context, APPLE_KBL_T6020_PS_FPWM0_OFFSET, APPLE_PMGR_PS_ACTIVE,
-        &initialFpwm0);
+        &context->Pmgr, context->Platform.LeafPsOffset, APPLE_PMGR_PS_ACTIVE,
+        &initialLeaf);
     if (!NT_SUCCESS(status))
         return status;
 
-    context->InitialFpwm0Ps = initialFpwm0;
-    context->InitialFpwm0PsValid = TRUE;
+    context->InitialLeafPs = initialLeaf;
+    context->InitialLeafPsValid = TRUE;
     context->PoweredOn = TRUE;
 
     /* Best effort: a brightness failure must not fail D0 entry, the device
@@ -372,12 +390,12 @@ AppleKblEvtD0Exit(
         /* Put ps_fpwm0 back the way firmware left it (usually power-gated)
          * so sleep does not leak the domain.  Best effort; ps_sio is shared
          * with the UART and is never lowered. */
-        if (context->InitialFpwm0PsValid &&
-            apple_pmgr_ps_target(context->InitialFpwm0Ps) !=
+        if (context->InitialLeafPsValid &&
+            apple_pmgr_ps_target(context->InitialLeafPs) !=
                 APPLE_PMGR_PS_ACTIVE) {
             (VOID)AppleKblPowerDomainToMode(
-                context, APPLE_KBL_T6020_PS_FPWM0_OFFSET,
-                apple_pmgr_ps_target(context->InitialFpwm0Ps), NULL);
+                &context->Pmgr, context->Platform.LeafPsOffset,
+                apple_pmgr_ps_target(context->InitialLeafPs), NULL);
         }
         context->PoweredOn = FALSE;
     }

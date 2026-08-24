@@ -1,11 +1,11 @@
 # Apple keyboard backlight (FPWM)
 
 Host-tested FPWM brightness core and an ARM64 KMDF driver for Apple Silicon
-internal keyboard backlights. Current target coverage is J414s. The backlight
-is channel 0 of the SoC fixed
-PWM block `fpwm0` — not an SMC key, not an MTP/DockChannel HID report — so
-this path is fully independent of the MTP input bring-up and needs no
-interrupt, DART, firmware, or coprocessor.
+internal keyboard backlights. The backlight is channel 0 of the board's fixed
+PWM block (`fpwm1` on the audited base chips, `fpwm0` on the audited Pro/Max
+chips) — not an SMC key and not an MTP/DockChannel HID report. This path is
+independent of MTP input and needs no interrupt, DART, firmware, or
+coprocessor.
 
 Status: host-tested and cross-compiled; **not hardware-proven**.  See
 `drivers/AppleKbdBacklight/README.md` for the mechanism evidence and the
@@ -13,21 +13,31 @@ first-hardware-run plan.
 
 ## Windows-visible contract
 
-`AppleKbdBacklight.inx` binds `ACPI\NTAS0051` (`\_SB.KBL0`, published by
-`integration/hardware/m2-pro/project-mu/KBL.asl`).  `_CRS` must publish
-exactly two memory resources, in this order, and no interrupt:
+`AppleKbdBacklight.inx` binds `ACPI\NTAS0051` (`\_SB.KBL0`). New `_CRS`
+tables publish two or three memory resources in this order, and no interrupt:
 
-1. `fpwm0` register block (`0x39b030000`, `0x4000` bytes): CTRL `+0x00`,
+1. Keyboard FPWM register block: CTRL `+0x00`,
    OFF_CYCLES `+0x18`, ON_CYCLES `+0x1c`.
-2. `pmgr_east` power-state page (`0x290280000`, `0x1000` bytes): `ps_sio`
-   `+0x1c0`, `ps_fpwm0` `+0x1e8`.
+2. The exact four-byte FPWM leaf power-state register.
+3. When the leaf has a software-controlled parent, that exact four-byte
+   parent power-state register.
+
+Publishing exact PS registers makes the driver chip-independent and avoids a
+real ambiguity found in the Asahi audit: T8103 and T8112 have the same FPWM
+and PMGR page addresses but different leaf offsets. Existing Aurora J414s
+firmware remains supported with its two-resource page contract
+(`0x39b030000`, `0x4000`; `0x290280000`, `0x1000`, offsets `0x1c0/0x1e8`).
+The production J614s/J616s M4 Pro/Max pair is also recognized
+(`0x429040000`, `0x4000`; `0x502280000`, `0x1000`, offsets `0x120/0x138`).
+Every other chip must use exact-register resources; unknown page pairs fail
+device start without touching MMIO.
 
 An unexpected interrupt or connection resource fails device start: the
 tables and the driver would disagree about the platform.
 
 ## Driver behavior
 
-- D0 entry raises the pinned PMGR chain `ps_sio -> ps_fpwm0` to ACTIVE with
+- D0 entry raises the firmware-described optional parent and FPWM leaf to ACTIVE with
   the exact m1n1 read-modify-write-poll sequence (shared `ApplePmgrCore`
   seam), bounded at 10000 polls.  Any failure (`DEV_DISABLE`, `PARENT_OFF`,
   timeout) fails D0 entry **before** the first FPWM register access, because
@@ -43,8 +53,8 @@ tables and the driver would disagree about the platform.
 - The boot brightness comes from the `DefaultBrightness` service parameter
   (INF default 128) so the very first hardware boot is visibly
   self-announcing.
-- D0 exit stops the PWM and restores `ps_fpwm0` to its pre-driver state.
-  `ps_sio` is never lowered: the UART and other SIO functions share it.
+- D0 exit stops the PWM and restores the FPWM leaf to its pre-driver state.
+  A shared parent such as `ps_sio` is never lowered.
 
 The brightness function keys (F5/F6) arrive as HID input on the MTP
 keyboard endpoint and are a separate, user-mode concern once MTP input
@@ -65,8 +75,7 @@ dependencies:
 drivers/AppleKbdBacklight/build-macos.sh
 ```
 
-The Visual Studio/WDK equivalent is `AppleKbdBacklight.vcxproj`.  Repo-level
-contract tests: `tests/test_j414s_kbd_backlight_contract.py`.
+The Visual Studio/WDK equivalent is `AppleKbdBacklight.vcxproj`.
 
 ## Provenance
 
@@ -81,3 +90,7 @@ contract tests: `tests/test_j414s_kbd_backlight_contract.py`.
 - Cross-generation corroboration: live macOS ADT `pwm0` node
   (`fpwm,s5l8920x`) with `kbd-backlight` child, `pwm-frequency` 24000000,
   `high-period + low-period = 960` cycles.
+- Cross-chip audit: current Asahi Apple DTS files for T8103, T8112, T600x,
+  T602x, T8122, T6030, T6031, and T8132; production Apple Device Trees for
+  J614s/J616s (T6040/T6041). M5 does not reuse an older page layout unless
+  firmware explicitly publishes exact PS registers.

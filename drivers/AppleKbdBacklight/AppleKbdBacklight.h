@@ -9,15 +9,18 @@
 #include "AppleKbdBacklightIoctl.h"
 
 /*
- * ACPI\NTAS0051 (\_SB.KBL0) publishes exactly two memory resources, in this
- * order, and nothing else:
- *   0: fpwm0 register block   (J414s: 0x39b030000, 0x4000)
- *   1: pmgr_east PS page      (J414s: 0x290280000, 0x1000)
+ * ACPI\NTAS0051 (\_SB.KBL0) publishes memory resources in this order:
+ *   0: the board's keyboard FPWM register block
+ *   1: the four-byte FPWM leaf PS register
+ *   2: the optional four-byte parent PS register
+ * Existing J414s and J614s/J616s firmware may instead publish the audited
+ * PMGR page as resource 1 and omit resource 2.
  * The driver maps only what ACPI hands it and never fabricates an address;
- * the PS register offsets inside window 1 are the pinned t602x-pmgr.dtsi
- * offsets carried by AppleKbdBacklightCore.h.
+ * the exact address pair selects audited PS offsets from
+ * AppleKbdBacklightCore.c.  Unknown or mismatched pairs fail device start.
  */
-#define APPLE_KBL_MEMORY_RESOURCE_COUNT 2u
+#define APPLE_KBL_MIN_MEMORY_RESOURCE_COUNT 2u
+#define APPLE_KBL_MAX_MEMORY_RESOURCE_COUNT 3u
 
 /* m1n1 pmgr.c poll budget: bounded iterations, 1us stall per iteration. */
 #define APPLE_KBL_PMGR_POLL_ITERATIONS 10000u
@@ -29,17 +32,20 @@
 typedef struct _APPLE_KBL_MMIO {
     PUCHAR Base;
     ULONG Length;
+    ULONGLONG PhysicalBase;
 } APPLE_KBL_MMIO, *PAPPLE_KBL_MMIO;
 
 typedef struct _APPLE_KBL_DEVICE_CONTEXT {
     APPLE_KBL_MMIO Pwm;
     APPLE_KBL_MMIO Pmgr;
+    APPLE_KBL_MMIO PmgrParent;
+    APPLE_KBL_PLATFORM_LAYOUT Platform;
     /* Current logical brightness, applied on entry to D0. */
     ULONG Brightness;
     /* PS snapshot of ps_fpwm0 before this driver's first power-up, so D0
      * exit can put the domain back instead of leaking it on. */
-    ULONG InitialFpwm0Ps;
-    BOOLEAN InitialFpwm0PsValid;
+    ULONG InitialLeafPs;
+    BOOLEAN InitialLeafPsValid;
     /* Set only after the PMGR chain has settled ACTIVE; every FPWM MMIO
      * access is gated on it. */
     BOOLEAN PoweredOn;
