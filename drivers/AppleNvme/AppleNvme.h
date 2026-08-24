@@ -16,6 +16,10 @@
 #define APPLE_NVME_MAILBOX_OFFSET       0x8000u
 #define APPLE_NVME_MAILBOX_REQUIRED     0x8840u
 #define APPLE_NVME_NVME_REQUIRED        0x28124u
+/* Mu publishes reg[9] from an ASC wrapper v6 `nvme-secure-bar` node as the
+ * fourth ACPI memory range.  Require the complete firmware-described BAR so
+ * a truncated resource can never be mistaken for this hardware contract. */
+#define APPLE_NVME_NVME_CTRL_REQUIRED   0x10000u
 #define APPLE_NVME_SART_V02_REQUIRED    0x80u
 #define APPLE_NVME_SART_V3_REQUIRED     0xc0u
 #define APPLE_NVME_PMGR_RESET_REQUIRED  0x4u
@@ -118,15 +122,18 @@ typedef struct _APPLE_NVME_ADAPTER {
     PUCHAR CpuBase;
     PUCHAR MailboxBase;
     PUCHAR NvmeBase;
+    PUCHAR NvmeCtrlBase;
     PUCHAR SartBase;
     PUCHAR PmgrPowerBase[APPLE_NVME_PMGR_DOMAIN_COUNT];
     /* Physical addresses, retained so bring-up can validate them pre-write. */
     ULONGLONG PmgrPowerPhysical[APPLE_NVME_PMGR_DOMAIN_COUNT];
     ULONG CpuLength;
     ULONG NvmeLength;
+    ULONG NvmeCtrlLength;
     ULONG SartLength;
     ULONG PmgrPowerLength[APPLE_NVME_PMGR_DOMAIN_COUNT];
     enum apple_nvme_profile Profile;
+    const struct ntasi_ans_pmgr_soc_layout *PmgrSoc;
     const struct ntasi_ans_hw *NvmeHw;
     const struct ntasi_asc_hw *AscHw;
     const struct ntasi_sart_params *SartParams;
@@ -250,6 +257,7 @@ typedef struct _APPLE_NVME_ADAPTER {
      * fingerprint mismatch is checkable offline instead of costing a boot. */
     ULONGLONG AscAperturePhysical;
     ULONGLONG NvmeAperturePhysical;
+    ULONGLONG NvmeCtrlAperturePhysical;
     ULONGLONG SartAperturePhysical;
     ULONG AccessRangeMemoryMask;
     ULONG PmgrWordUsable;

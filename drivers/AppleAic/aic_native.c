@@ -557,3 +557,14 @@ uint32_t ntasi_aic_native_translate_physical_to_published(
     }
     return physical_irq;
 }
+
+bool ntasi_aic_native_active_event_matches_token(
+    const struct ntasi_aic_native_layout *layout,
+    const struct ntasi_aic_native_active_event *active, uint32_t token)
+{
+    if (layout == NULL || active == NULL || !active->valid)
+        return false;
+    return active->raw_event == token ||
+           ntasi_aic_native_translate_physical_to_published(
+               layout, active->flat_irq) == token;
+}

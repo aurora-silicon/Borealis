@@ -36,6 +36,16 @@
 #define APPLE_MTP_INIT_PRODUCT_NAME            7U
 
 #define APPLE_MTP_COMMAND_RESET_INTERFACE      0x40U
+
+/*
+ * Interface power transitions use Apple's "method 2": a nine-byte message sent
+ * as a WillChange/HasChanged pair, mirroring setInterfacePowerWillChange and
+ * setInterfacePowerHasChanged.  Method 1 (four bytes, this field set to 1) is
+ * rejected by M5-era firmware before any other field is examined.
+ */
+#define APPLE_MTP_POWER_METHOD                 2U
+#define APPLE_MTP_POWER_PHASE_WILL_CHANGE      0U
+#define APPLE_MTP_POWER_PHASE_HAS_CHANGED      1U
 #define APPLE_MTP_COMMAND_SEND_FIRMWARE        0x95U
 #define APPLE_MTP_COMMAND_ENABLE_INTERFACE     0xb4U
 #define APPLE_MTP_COMMAND_ACK_GPIO             0xa1U
@@ -100,6 +110,8 @@ typedef struct _APPLE_MTP_CONTROL_COMMAND_VIEW {
     APPLE_MTP_CONTROL_COMMAND_KIND Kind;
     uint8_t TargetInterface;
     uint8_t ResetState;
+    uint8_t PowerPhase;
+    uint32_t PowerStatus;
     uint64_t FirmwareAddress;
     uint32_t FirmwareSize;
     uint32_t GpioReturnCode;
@@ -224,6 +236,8 @@ AppleMtpBuildResetInterfacePacket(
     uint8_t Sequence,
     uint8_t TargetInterface,
     uint8_t State,
+    uint8_t Phase,
+    uint32_t Status,
     uint8_t *Output,
     size_t OutputCapacity,
     size_t *OutputLength

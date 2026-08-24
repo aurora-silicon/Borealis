@@ -23,11 +23,17 @@
  * builds/parses the ACPI envelope bytes, aic_native.h decodes the same bytes
  * at HAL-runtime, and the two must never diverge.
  */
-#define NTASI_AIC2_CSRT_ALIAS_SIGNATURE UINT32_C(0x32494c41) /* "ALI2" */
-#define NTASI_AIC2_CSRT_ALIAS_VERSION UINT16_C(1)
-#define NTASI_AIC2_CSRT_ALIAS_HEADER_SIZE 16u
-#define NTASI_AIC2_CSRT_ALIAS_ENTRY_SIZE 8u
-#define NTASI_AIC2_CSRT_ALIAS_MAX_COUNT 64u
+/*
+ * Defined from the shared constants in aic_csrt_common.h rather than repeated
+ * here. The values are unchanged -- every byte these names have ever produced
+ * is the same byte -- but there is now one place to change, and AIC3 builds
+ * its tail from the same source.
+ */
+#define NTASI_AIC2_CSRT_ALIAS_SIGNATURE NTASI_CSRT_ALIAS_SIGNATURE
+#define NTASI_AIC2_CSRT_ALIAS_VERSION NTASI_CSRT_ALIAS_VERSION
+#define NTASI_AIC2_CSRT_ALIAS_HEADER_SIZE NTASI_CSRT_ALIAS_HEADER_SIZE
+#define NTASI_AIC2_CSRT_ALIAS_ENTRY_SIZE NTASI_CSRT_ALIAS_ENTRY_SIZE
+#define NTASI_AIC2_CSRT_ALIAS_MAX_COUNT NTASI_CSRT_ALIAS_MAX_COUNT
 
 struct ntasi_aic2_csrt_alias_entry_v1 {
     uint32_t published_gsiv;

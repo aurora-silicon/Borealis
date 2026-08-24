@@ -14,20 +14,31 @@ keyboard, multitouch surface, and actuator through this path rather than SPI.
 - Keyboard and actuator children remain independent when multitouch firmware,
   dimensions, or translation fails.
 
-No Apple firmware is committed. Firmware is selected by target data, parsed as
-a bounded `HIDF` v1 image, staged only in the resource supplied for that boot,
-and used only by the multitouch endpoint.
+No Apple firmware is committed. The installer or user must extract the
+machine-specific Multitouch CBOR container, place it on the Windows volume,
+and set the driver's `Parameters\\FirmwarePath` value when the generic
+`\\SystemRoot\\System32\\drivers\\tpmtfw.bin` name is not used. The driver
+parses it as a bounded `HIDF` v1 image, stages it only in the resource supplied
+for that boot, and uses it only by the multitouch endpoint.
 
 ## Platform contract
 
-ACPI supplies DockChannel IRQ/config/data resources, interrupt 677, optional
-firmware staging memory, and named GPIO connections for AFE/STM reset. The
-driver uses translated resources and validates target-provided GPIO identities;
-it does not contain target MMIO addresses or derive physical pins from names.
+ACPI supplies DockChannel IRQ/config/data resources, the platform interrupt,
+optional firmware staging memory, and ordered GPIO connections for AFE/STM
+reset. The driver uses translated resources and resolves the exact firmware
+names `afe-reset` and `stm-reset` the same way Asahi does; opaque INIT token
+values are echoed to firmware but are not treated as stable board IDs. It does
+not contain target MMIO addresses or derive physical pins from names.
 
 Before Windows starts the device, firmware or m1n1 must leave MTP/DART and the
 ASC running, release DockChannel ownership, preserve pending INIT messages, and
 retain the firmware-staging mapping.
+
+The package depends on Windows' inbox VHF/HID components (`vhf.sys` and
+`mshidkmdf.sys`). A full Windows installation binds the VHF children through
+`hidvhf.inf`. Setup's WinPE does not perform that child install, so the driver
+detects an otherwise unconfigured child, writes the same minimal service/class
+binding, and re-reports it once; an already bound child is never changed.
 
 ## Architecture
 

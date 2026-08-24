@@ -123,21 +123,57 @@ static void decode_payload(const uint8_t *p,
         v->reserved[i] = get_u32(p + 128 + i * 4);
 }
 
-int ntasi_aic3_csrt_build(uint8_t *table, size_t capacity,
-                          const struct ntasi_aic3_csrt_v1 *payload,
-                          size_t *table_length)
+/*
+ * The OEM Table ID is eight bytes and identifies WHICH SoC's geometry the
+ * table carries. It is not decorative: an AIC3 table is otherwise chip-neutral
+ * on the wire, so this is the only field a human dumping the table can read to
+ * tell a T6050 description from a T8142 one. Getting it wrong would produce a
+ * table that boots the wrong machine's register map.
+ */
+static void put_oem_table_id(uint8_t *table, uint32_t chip_id)
+{
+    const char *id;
+
+    switch (chip_id) {
+    case UINT32_C(0x8142):
+        id = "T814AIC3";
+        break;
+    default:
+        id = "T605AIC3";
+        break;
+    }
+    memcpy(table + ACPI_OEM_TABLE_ID_OFFSET, id, 8);
+}
+
+int ntasi_aic3_csrt_build_with_aliases(
+    uint8_t *table, size_t capacity, const struct ntasi_aic3_csrt_v1 *payload,
+    const struct ntasi_csrt_alias_entry_v1 *aliases, size_t alias_count,
+    size_t *table_length)
 {
     uint8_t *group;
     uint8_t *descriptor;
     uint8_t *vendor_data;
-    const uint32_t descriptor_length =
-        NTASI_CSRT_DESCRIPTOR_HEADER_SIZE + (uint32_t)sizeof(*payload);
-    const uint32_t group_length =
-        NTASI_CSRT_GROUP_HEADER_SIZE + descriptor_length;
+    size_t tail_length;
+    uint32_t descriptor_length;
+    uint32_t group_length;
+    uint32_t total_length;
+    size_t i;
 
     if (table == NULL || payload == NULL || table_length == NULL)
         return NTASI_CSRT_ERR_ARGUMENT;
-    if (capacity < NTASI_AIC3_CSRT_TABLE_SIZE)
+    if (alias_count > NTASI_CSRT_ALIAS_MAX_COUNT ||
+        (alias_count > 0 && aliases == NULL))
+        return NTASI_CSRT_ERR_ARGUMENT;
+    tail_length = alias_count == 0
+        ? (size_t)0
+        : (size_t)NTASI_CSRT_ALIAS_HEADER_SIZE +
+              alias_count * NTASI_CSRT_ALIAS_ENTRY_SIZE;
+    descriptor_length = NTASI_CSRT_DESCRIPTOR_HEADER_SIZE +
+                        (uint32_t)sizeof(*payload) + (uint32_t)tail_length;
+    group_length = NTASI_CSRT_GROUP_HEADER_SIZE + descriptor_length;
+    total_length = NTASI_CSRT_HEADER_SIZE + group_length;
+
+    if (capacity < total_length)
         return NTASI_CSRT_ERR_SIZE;
     if (payload->signature != NTASI_AIC3_CSRT_SIGNATURE ||
         payload->length != sizeof(*payload) ||
@@ -145,12 +181,12 @@ int ntasi_aic3_csrt_build(uint8_t *table, size_t capacity,
         payload->aic_version != 3)
         return NTASI_CSRT_ERR_PAYLOAD;
 
-    memset(table, 0, NTASI_AIC3_CSRT_TABLE_SIZE);
+    memset(table, 0, total_length);
     memcpy(table, "CSRT", 4);
-    put_u32(table + ACPI_LENGTH_OFFSET, NTASI_AIC3_CSRT_TABLE_SIZE);
+    put_u32(table + ACPI_LENGTH_OFFSET, total_length);
     table[ACPI_REVISION_OFFSET] = 0;
     memcpy(table + ACPI_OEM_ID_OFFSET, "NTASI ", 6);
-    memcpy(table + ACPI_OEM_TABLE_ID_OFFSET, "T605AIC3", 8);
+    put_oem_table_id(table, payload->chip_id);
     put_u32(table + ACPI_OEM_REVISION_OFFSET, 1);
     memcpy(table + ACPI_CREATOR_ID_OFFSET, "NTAS", 4);
     put_u32(table + ACPI_CREATOR_REVISION_OFFSET, 1);
@@ -173,23 +209,57 @@ int ntasi_aic3_csrt_build(uint8_t *table, size_t capacity,
     vendor_data = descriptor + NTASI_CSRT_DESCRIPTOR_HEADER_SIZE;
     encode_payload(vendor_data, payload);
 
+    if (alias_count > 0) {
+        uint8_t *tail = vendor_data + sizeof(*payload);
+
+        put_u32(tail + 0, NTASI_CSRT_ALIAS_SIGNATURE);
+        put_u16(tail + 4, NTASI_CSRT_ALIAS_VERSION);
+        put_u16(tail + 6, 0);
+        put_u32(tail + 8, (uint32_t)alias_count);
+        put_u32(tail + 12, 0);
+        for (i = 0; i < alias_count; ++i) {
+            uint8_t *entry = tail + NTASI_CSRT_ALIAS_HEADER_SIZE +
+                             i * NTASI_CSRT_ALIAS_ENTRY_SIZE;
+
+            put_u32(entry + 0, aliases[i].published_gsiv);
+            put_u32(entry + 4, aliases[i].physical_irq);
+        }
+    }
+
     table[ACPI_CHECKSUM_OFFSET] =
-        (uint8_t)(0u - ntasi_acpi_checksum(table, NTASI_AIC3_CSRT_TABLE_SIZE));
-    *table_length = NTASI_AIC3_CSRT_TABLE_SIZE;
+        (uint8_t)(0u - ntasi_acpi_checksum(table, total_length));
+    *table_length = total_length;
     return NTASI_CSRT_OK;
 }
 
-int ntasi_aic3_csrt_parse(const uint8_t *table, size_t table_length,
-                          struct ntasi_aic3_csrt_v1 *payload)
+int ntasi_aic3_csrt_build(uint8_t *table, size_t capacity,
+                          const struct ntasi_aic3_csrt_v1 *payload,
+                          size_t *table_length)
+{
+    return ntasi_aic3_csrt_build_with_aliases(table, capacity, payload, NULL,
+                                              0, table_length);
+}
+
+int ntasi_aic3_csrt_parse_with_aliases(
+    const uint8_t *table, size_t table_length,
+    struct ntasi_aic3_csrt_v1 *payload,
+    struct ntasi_csrt_alias_entry_v1 *aliases, size_t max_aliases,
+    size_t *alias_count)
 {
     const uint8_t *group;
     const uint8_t *descriptor;
+    const uint8_t *tail;
     uint32_t group_length;
     uint32_t descriptor_length;
+    size_t tail_length;
+    uint32_t count;
+    size_t i;
 
-    if (table == NULL || payload == NULL)
+    if (table == NULL || payload == NULL || alias_count == NULL)
         return NTASI_CSRT_ERR_ARGUMENT;
-    if (table_length != NTASI_AIC3_CSRT_TABLE_SIZE)
+    *alias_count = 0;
+    if (table_length < NTASI_AIC3_CSRT_TABLE_SIZE ||
+        table_length > NTASI_AIC3_CSRT_TABLE_MAX_SIZE)
         return NTASI_CSRT_ERR_SIZE;
     if (memcmp(table, "CSRT", 4) != 0 ||
         get_u32(table + ACPI_LENGTH_OFFSET) != table_length ||
@@ -199,8 +269,8 @@ int ntasi_aic3_csrt_parse(const uint8_t *table, size_t table_length,
         return NTASI_CSRT_ERR_CHECKSUM;
 
     group = table + NTASI_CSRT_HEADER_SIZE;
-    group_length = get_u32(group + 0);
-    if (group_length != table_length - NTASI_CSRT_HEADER_SIZE ||
+    group_length = (uint32_t)(table_length - NTASI_CSRT_HEADER_SIZE);
+    if (get_u32(group + 0) != group_length ||
         get_u32(group + 4) != NTASI_CSRT_VENDOR_ID ||
         get_u32(group + 8) != NTASI_CSRT_SUBVENDOR_ID ||
         get_u16(group + 12) != NTASI_CSRT_DEVICE_ID ||
@@ -210,13 +280,14 @@ int ntasi_aic3_csrt_parse(const uint8_t *table, size_t table_length,
         return NTASI_CSRT_ERR_ID;
 
     descriptor = group + NTASI_CSRT_GROUP_HEADER_SIZE;
-    descriptor_length = get_u32(descriptor + 0);
-    if (descriptor_length !=
-            NTASI_CSRT_DESCRIPTOR_HEADER_SIZE + sizeof(*payload) ||
+    descriptor_length = group_length - NTASI_CSRT_GROUP_HEADER_SIZE;
+    if (get_u32(descriptor + 0) != descriptor_length ||
         get_u16(descriptor + 4) != NTASI_CSRT_RESOURCE_TYPE_INTERRUPT ||
         get_u16(descriptor + 6) !=
             NTASI_CSRT_RESOURCE_SUBTYPE_CONTROLLER ||
-        get_u32(descriptor + 8) != NTASI_CSRT_CONTROLLER_UID)
+        get_u32(descriptor + 8) != NTASI_CSRT_CONTROLLER_UID ||
+        descriptor_length <
+            NTASI_CSRT_DESCRIPTOR_HEADER_SIZE + sizeof(*payload))
         return NTASI_CSRT_ERR_DESCRIPTOR;
 
     decode_payload(descriptor + NTASI_CSRT_DESCRIPTOR_HEADER_SIZE, payload);
@@ -225,5 +296,43 @@ int ntasi_aic3_csrt_parse(const uint8_t *table, size_t table_length,
         payload->abi_major != NTASI_AIC3_CSRT_ABI_MAJOR ||
         payload->aic_version != 3)
         return NTASI_CSRT_ERR_PAYLOAD;
+
+    tail_length = descriptor_length - NTASI_CSRT_DESCRIPTOR_HEADER_SIZE -
+                  sizeof(*payload);
+    if (tail_length == 0)
+        return NTASI_CSRT_OK; /* no alias section: fully backward compatible */
+
+    if (tail_length < NTASI_CSRT_ALIAS_HEADER_SIZE)
+        return NTASI_CSRT_ERR_ALIAS;
+    tail = descriptor + NTASI_CSRT_DESCRIPTOR_HEADER_SIZE + sizeof(*payload);
+    if (get_u32(tail + 0) != NTASI_CSRT_ALIAS_SIGNATURE ||
+        get_u16(tail + 4) != NTASI_CSRT_ALIAS_VERSION)
+        return NTASI_CSRT_ERR_ALIAS;
+    count = get_u32(tail + 8);
+    if (count > NTASI_CSRT_ALIAS_MAX_COUNT ||
+        tail_length != (size_t)NTASI_CSRT_ALIAS_HEADER_SIZE +
+                           (size_t)count * NTASI_CSRT_ALIAS_ENTRY_SIZE)
+        return NTASI_CSRT_ERR_ALIAS;
+    if (count > max_aliases)
+        return NTASI_CSRT_ERR_SIZE;
+    for (i = 0; i < count; ++i) {
+        const uint8_t *entry = tail + NTASI_CSRT_ALIAS_HEADER_SIZE +
+                               i * NTASI_CSRT_ALIAS_ENTRY_SIZE;
+
+        if (aliases != NULL) {
+            aliases[i].published_gsiv = get_u32(entry + 0);
+            aliases[i].physical_irq = get_u32(entry + 4);
+        }
+    }
+    *alias_count = count;
     return NTASI_CSRT_OK;
+}
+
+int ntasi_aic3_csrt_parse(const uint8_t *table, size_t table_length,
+                          struct ntasi_aic3_csrt_v1 *payload)
+{
+    size_t alias_count = 0;
+
+    return ntasi_aic3_csrt_parse_with_aliases(table, table_length, payload,
+                                              NULL, 0, &alias_count);
 }

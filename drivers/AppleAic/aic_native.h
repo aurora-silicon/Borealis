@@ -244,4 +244,13 @@ uint32_t ntasi_aic_native_translate_published_to_physical(
 uint32_t ntasi_aic_native_translate_physical_to_published(
     const struct ntasi_aic_native_layout *layout, uint32_t physical_irq);
 
+/*
+ * Windows returns the published GSIV to EndOfInterrupt, while older AIC HAL
+ * code expected the raw EVENT word.  Match either representation against the
+ * active record so aliased high lines are never left auto-masked forever.
+ */
+bool ntasi_aic_native_active_event_matches_token(
+    const struct ntasi_aic_native_layout *layout,
+    const struct ntasi_aic_native_active_event *active, uint32_t token);
+
 #endif

@@ -91,6 +91,7 @@
 #define NTASI_REGISTERED_LINE_STATE_FIRST_OFFSET UINT32_C(0x28)
 #define NTASI_REGISTERED_LINE_STATE_END_OFFSET UINT32_C(0x30)
 #define NTASI_REGISTERED_LINE_STATE_SIZE UINT32_C(56)
+#define NTASI_NT_26200_CARRIER_IPI_MIN UINT32_C(0)
 #define NTASI_NT_26200_CARRIER_STANDARD_MIN UINT32_C(32)
 #define NTASI_NT_26200_QEMU_STANDARD_MAX UINT32_C(288)
 #define NTASI_NT_26200_HARDWARE_STANDARD_MAX UINT32_C(1024)
@@ -220,6 +221,7 @@ static void NtasiRecord(ULONG Step)
 #define NTASI_GIC_GTDT_VIRTUAL_LINE UINT32_C(27)
 #define NTASI_TIMER_REFLECT_CALL_MAGIC UINT64_C(0x4e54414943)
 #define NTASI_TIMER_REFLECT_CALL_REPOST_V UINT64_C(0x101)
+#define NTASI_TIMER_REFLECT_CALL_CONTROLLER_READY UINT64_C(0x102)
 #define NTASI_TIMER_REFLECT_REPOST_STALE UINT64_C(0)
 #define NTASI_TIMER_REFLECT_REPOSTED UINT64_C(1)
 #define NTASI_TIMER_REFLECT_REPOST_ALREADY_UNREAD UINT64_C(2)
@@ -533,6 +535,27 @@ static ULONG NtasiReadU32(const volatile UCHAR *Address)
 {
     return (ULONG)Address[0] | ((ULONG)Address[1] << 8) |
            ((ULONG)Address[2] << 16) | ((ULONG)Address[3] << 24);
+}
+
+/*
+ * A hypervisor may own vector slot 0 while preserving the kernel vector table.
+ * Aurora m1n1 does this on T8142 with an HVC for absent EL1 sysregs.  The PE
+ * identity and function signatures below establish which kernel is running;
+ * this anchor therefore requires the unchanged trailing twelve bytes and
+ * allows slot 0 to be either the pinned instruction or an exception-generating
+ * HVC/SVC/SMC/BRK/HLT instruction (the 0xd4xxxxxx encoding class).
+ */
+static BOOLEAN NtasiVectorAnchorMatches(const volatile UCHAR *Vectors)
+{
+    ULONG First = NtasiReadU32(Vectors);
+
+    if (First != NtasiReadU32(gVectorSignature) &&
+        (First & UINT32_C(0xff000000)) != UINT32_C(0xd4000000)) {
+        return FALSE;
+    }
+    return NtasiBytesEqual(Vectors + sizeof(ULONG),
+                           gVectorSignature + sizeof(ULONG),
+                           sizeof(gVectorSignature) - sizeof(ULONG));
 }
 
 static ULONGLONG NtasiReadU64(const volatile UCHAR *Address)
@@ -1020,8 +1043,7 @@ NtasiResolvePinnedKernel(PNTASI_AIC_CONTEXT Context)
     gDynamicKernelResolved = FALSE;
 
     Vbar = _ReadStatusReg(ARM64_SYSREG(3, 0, 12, 0, 0));
-    if (!NtasiBytesEqual((volatile UCHAR *)(ULONG_PTR)Vbar, gVectorSignature,
-                         sizeof(gVectorSignature))) {
+    if (!NtasiVectorAnchorMatches((volatile UCHAR *)(ULONG_PTR)Vbar)) {
         return STATUS_NOT_SUPPORTED;
     }
 
@@ -1610,6 +1632,13 @@ static volatile LONG gNtasiLineTargetMask[NTASI_AIC_MAX_FLAT_IRQS];
 static volatile LONG gNtasiConnectedLineSeen[NTASI_AIC_BITMAP_WORDS];
 static volatile LONG gNtasiConnectedLines[NTASI_AIC_MAX_FLAT_IRQS];
 static volatile LONG gNtasiConnectedLineCount;
+/*
+ * Windows retains the carrier standard-line state array after handoff.  Late
+ * PnP can update an aliased GSIV there without calling the replacement
+ * SetLineState callback, so keep its validated bounds for reconciliation.
+ */
+static volatile INTERRUPT_LINE_STATE *gNtasiCarrierStandardStates;
+static ULONG gNtasiCarrierStandardStateCount;
 
 /*
  * EVENT reads auto-mask hardware sources.  These bitmaps distinguish that
@@ -1636,6 +1665,8 @@ static VOID NtasiResetLineAdmissionState(VOID)
     RtlZeroMemory((PVOID)gNtasiConnectedLines,
                   sizeof(gNtasiConnectedLines));
     InterlockedExchange(&gNtasiConnectedLineCount, 0);
+    gNtasiCarrierStandardStates = NULL;
+    gNtasiCarrierStandardStateCount = 0;
     RtlZeroMemory((PVOID)gNtasiHardwareLineActive,
                   sizeof(gNtasiHardwareLineActive));
     RtlZeroMemory((PVOID)gNtasiPriorityMasked,
@@ -2912,6 +2943,29 @@ AppleAicInitializeLocalUnit(PVOID InternalData, ULONG ProcessorNumber,
                   (LONG)(UINT32_C(1) << ProcessorNumber));
     NTASI_LOG(NTASI_STEP_LOCALUNIT_OK);
     NTASI_MARK(NTASI_STEP_LOCAL_UNIT_READY);
+    /*
+     * Firmware clears CONFIG.ENABLE at ExitBootServices.  Restore it before
+     * announcing readiness so the first clock interrupt can actually reach
+     * Windows; InitializeIoUnit repeats this idempotently as a backstop.
+     */
+    if (Context->Layout.has_global_config) {
+        volatile ULONG *EarlyConfiguration = NtasiMmio32(
+            Context, Context->Layout.global_config_address);
+
+        if (EarlyConfiguration != NULL) {
+            ULONG EarlyValue = READ_REGISTER_ULONG(EarlyConfiguration);
+            ULONG EnabledValue = ntasi_aic_native_enable_value(
+                &Context->Layout, EarlyValue);
+
+            if (EnabledValue != EarlyValue) {
+                WRITE_REGISTER_ULONG(EarlyConfiguration, EnabledValue);
+            }
+        }
+    }
+    /* Tell m1n1 this CPU can service the native controller.  On T8142 this is
+     * also the only reliable release edge for the startup interrupt carrier. */
+    (VOID)NtasiTimerReflectCall(
+        NTASI_TIMER_REFLECT_CALL_CONTROLLER_READY);
     return STATUS_SUCCESS;
 }
 
@@ -3615,6 +3669,50 @@ NtasiCaptureCarrierLineState(PNTASI_AIC_CONTEXT Context,
                      ((Priority & 0xf) << 16) | (FlatIrq & 0xffff));
 }
 
+static VOID
+NtasiRefreshCachedCarrierAliasStates(PNTASI_AIC_CONTEXT Context)
+{
+    ULONG Index;
+
+    if (Context == NULL || !Context->Initialized ||
+        !Context->CarrierRemoved || gNtasiCarrierStandardStates == NULL ||
+        gNtasiCarrierStandardStateCount == 0) {
+        return;
+    }
+    for (Index = 0; Index < Context->Layout.aliases.count; ++Index) {
+        const struct ntasi_aic_native_alias *Alias =
+            &Context->Layout.aliases.entries[Index];
+        INTERRUPT_LINE_STATE State;
+        INTERRUPT_LINE Line;
+        ULONG StateIndex;
+        BOOLEAN CachedEnabled;
+
+        if (Alias->published_gsiv <
+            NTASI_NT_26200_CARRIER_STANDARD_MIN) {
+            continue;
+        }
+        StateIndex = Alias->published_gsiv -
+                     NTASI_NT_26200_CARRIER_STANDARD_MIN;
+        if (StateIndex >= gNtasiCarrierStandardStateCount ||
+            !NtasiLineIsValid(Context, Alias->physical_irq)) {
+            continue;
+        }
+        RtlCopyMemory(
+            &State,
+            (const VOID *)&gNtasiCarrierStandardStates[StateIndex],
+            sizeof(State));
+        KeMemoryBarrier();
+        CachedEnabled = (State.Flags & NTASI_LINE_STATE_ENABLED) != 0;
+        if (CachedEnabled ==
+            NtasiLineIsEnabled(Context, Alias->physical_irq)) {
+            continue;
+        }
+        Line.UnitId = NTASI_AIC_UNIT_ID;
+        Line.Line = (LONG)Alias->published_gsiv;
+        NtasiCaptureCarrierLineState(Context, &Line, &State);
+    }
+}
+
 static NTSTATUS
 AppleAicCarrierSetLineState(PVOID InternalData, INTERRUPT_LINE *Line,
                              INTERRUPT_LINE_STATE *State)
@@ -4148,6 +4246,8 @@ static NTSTATUS NtasiFinishDeferredGicHandoff(PNTASI_AIC_CONTEXT Context)
     ULONG LineCount;
     ULONG MovedLineCount = 0;
     ULONG Index;
+    PVOID CarrierStateFirst;
+    PVOID CarrierStateEnd;
     BOOLEAN HasMsi;
 
     /*
@@ -4237,6 +4337,18 @@ static NTSTATUS NtasiFinishDeferredGicHandoff(PNTASI_AIC_CONTEXT Context)
          HighMin != NTASI_NT_26200_HARDWARE_STANDARD_MAX) ||
         HighMin >= Context->Layout.nr_irq ||
         (HasMsi && HighMin != NTASI_AIC2_T6020_CARRIER_MAX)) {
+        NTASI_MARK(NTASI_STEP_FIN_CARRIER_LINE);
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    CarrierStateFirst = NtasiRegisteredPointer(
+        CarrierStandardLines, NTASI_REGISTERED_LINE_STATE_FIRST_OFFSET);
+    CarrierStateEnd = NtasiRegisteredPointer(
+        CarrierStandardLines, NTASI_REGISTERED_LINE_STATE_END_OFFSET);
+    if (CarrierStateFirst == NULL || CarrierStateEnd == NULL ||
+        (ULONG_PTR)CarrierStateEnd < (ULONG_PTR)CarrierStateFirst ||
+        (ULONG_PTR)CarrierStateEnd - (ULONG_PTR)CarrierStateFirst !=
+            (ULONG_PTR)(HighMin - NTASI_NT_26200_CARRIER_STANDARD_MIN) *
+                sizeof(INTERRUPT_LINE_STATE)) {
         NTASI_MARK(NTASI_STEP_FIN_CARRIER_LINE);
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
@@ -4337,16 +4449,18 @@ static NTSTATUS NtasiFinishDeferredGicHandoff(PNTASI_AIC_CONTEXT Context)
         NtasiRegisteredU32(
             CachedIpiLines, NTASI_REGISTERED_LINE_CONTROLLER_ID_OFFSET) !=
             NTASI_AIC_UNIT_ID ||
+        NtasiRegisteredU32(CachedIpiLines,
+                           NTASI_REGISTERED_LINE_MIN_OFFSET) !=
+            NTASI_NT_26200_CARRIER_IPI_MIN ||
         (NtasiRegisteredU32(CachedIpiLines,
                             NTASI_REGISTERED_LINE_TYPE_OFFSET) !=
              InterruptLineSoftwareOnly &&
          NtasiRegisteredU32(CachedIpiLines,
                             NTASI_REGISTERED_LINE_TYPE_OFFSET) !=
              InterruptLineSoftwareOnlyProcessorLocal) ||
-        NtasiRegisteredU32(CachedIpiLines, NTASI_REGISTERED_LINE_MAX_OFFSET) -
-                NtasiRegisteredU32(CachedIpiLines,
-                                   NTASI_REGISTERED_LINE_MIN_OFFSET) <
-            4 ||
+        NtasiRegisteredU32(CachedIpiLines,
+                           NTASI_REGISTERED_LINE_MAX_OFFSET) <
+            NTASI_AIC_IPI_LINE_COUNT ||
         NtasiRegisteredU32(AicIpiLines, NTASI_REGISTERED_LINE_MIN_OFFSET) !=
             NTASI_AIC_LINE_FAST_IPI ||
         NtasiRegisteredU32(AicIpiLines, NTASI_REGISTERED_LINE_MAX_OFFSET) !=
@@ -4365,7 +4479,9 @@ static NTSTATUS NtasiFinishDeferredGicHandoff(PNTASI_AIC_CONTEXT Context)
      * The non-overlapping AIC hardware records were moved onto Unit 0 while
      * the controller was parked, before PnP froze its resource arbiters.  On
      * T6020 that includes both standard tails and the independent MSI bank.
-     * Move only the processor-local and IPI descriptors here.
+     * Move only the Apple processor-local descriptor here.  Preserve the
+     * carrier's mature software-only [0, 8) IPI descriptor and translate its
+     * conventional line numbers at the AIC callback boundary.
      */
     /*
      * Past this point the registered lists are edited in place, so a later
@@ -4379,8 +4495,7 @@ static NTSTATUS NtasiFinishDeferredGicHandoff(PNTASI_AIC_CONTEXT Context)
             Line, NTASI_REGISTERED_LINE_TYPE_OFFSET);
 
         NextLine = Line->Flink;
-        if (Type != InterruptLineProcessorLocal &&
-            Type != InterruptLineSoftwareOnlyProcessorLocal) {
+        if (Type != InterruptLineProcessorLocal) {
             continue;
         }
         Line->Blink->Flink = Line->Flink;
@@ -4394,7 +4509,7 @@ static NTSTATUS NtasiFinishDeferredGicHandoff(PNTASI_AIC_CONTEXT Context)
             NTASI_AIC_UNIT_ID;
         MovedLineCount += 1;
     }
-    if (MovedLineCount != 2) {
+    if (MovedLineCount != 1) {
         NTASI_MARK(NTASI_STEP_FIN_MOVE);
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
@@ -4417,7 +4532,11 @@ static NTSTATUS NtasiFinishDeferredGicHandoff(PNTASI_AIC_CONTEXT Context)
         NtasiRegisteredU32(Ours, NTASI_REGISTERED_CAPABILITIES_OFFSET) |
         NTASI_INTERRUPT_CAP_LINE_DISPATCH |
         NTASI_INTERRUPT_CAP_HAS_LOCAL_UNIT;
-    *SelectedIpiLines = AicIpiLines;
+    *SelectedIpiLines = CachedIpiLines;
+    gNtasiCarrierStandardStates =
+        (volatile INTERRUPT_LINE_STATE *)CarrierStateFirst;
+    gNtasiCarrierStandardStateCount =
+        HighMin - NTASI_NT_26200_CARRIER_STANDARD_MIN;
     Context->CarrierRemoved = TRUE;
     Context->DeferredCarrierHandoff = FALSE;
     KeMemoryBarrier();
@@ -4430,7 +4549,7 @@ static NTSTATUS NtasiFinishDeferredGicHandoff(PNTASI_AIC_CONTEXT Context)
         (NtasiRegisteredU32(
              Carrier, NTASI_REGISTERED_CAPABILITIES_OFFSET) &
          NTASI_INTERRUPT_CAP_GENERATE_MESSAGE) != 0 ||
-        *SelectedIpiLines != AicIpiLines ||
+        *SelectedIpiLines != CachedIpiLines ||
         Context->LookupController(NTASI_AIC_REGISTRATION_UNIT_ID) != NULL) {
         NTASI_MARK(NTASI_STEP_FIN_VERIFY);
         return STATUS_DEVICE_CONFIGURATION_ERROR;
@@ -4866,6 +4985,9 @@ static NTSTATUS AppleAicInitializeIoUnit(PVOID InternalData)
         Context->Initialized = FALSE;
         return Status;
     }
+    /* Idempotent backstop: m1n1 retires the startup carrier at IoUnit-ready. */
+    (VOID)NtasiTimerReflectCall(
+        NTASI_TIMER_REFLECT_CALL_CONTROLLER_READY);
     NTASI_LOG(NTASI_STEP_IOUNIT_OK);
     return STATUS_SUCCESS;
 }
@@ -4914,6 +5036,9 @@ AppleAicAcceptAndGetSource(PVOID InternalData, PLONG Line, PULONG Flags)
         Context->LastAcceptFatalReason = NTASI_ACCEPT_FATAL_EVENT_MAP;
         return InterruptBeginFatalError;
     }
+    /* Reconcile aliased late-PnP state before EVENT can auto-mask a newly
+     * asserted source. */
+    NtasiRefreshCachedCarrierAliasStates(Context);
 
     /* Reading EVENT acknowledges and masks a hardware IRQ. Read exactly once. */
     Raw = READ_REGISTER_ULONG(Event);
@@ -5227,7 +5352,9 @@ AppleAicAcceptAndGetSource(PVOID InternalData, PLONG Line, PULONG Flags)
         if ((ULONG)(Depth + 1) > Context->MaxActiveDepth) {
             Context->MaxActiveDepth = (ULONG)(Depth + 1);
         }
-        *Line = (LONG)(NTASI_AIC_LINE_FAST_IPI + IpiClass);
+        *Line = (LONG)(Context->CarrierRemoved
+                           ? NTASI_NT_26200_CARRIER_IPI_MIN + IpiClass
+                           : NTASI_AIC_LINE_FAST_IPI + IpiClass);
         NTASI_AIC_DIAG_SET(gNtasiAicAcceptLastLine, (ULONG)*Line);
         NTASI_AIC_DIAG_SET(gNtasiAicAcceptLastResult,
                            InterruptBeginLine);
@@ -5423,7 +5550,7 @@ AcceptLine:
 
 static struct ntasi_aic_native_active_event *
 NtasiFindActiveEvent(PNTASI_AIC_CONTEXT Context, ULONG Cpu, LONG Depth,
-                     ULONG RawEvent, PLONG MatchIndex)
+                     ULONG Token, PLONG MatchIndex)
 {
     LONG Index;
 
@@ -5436,7 +5563,8 @@ NtasiFindActiveEvent(PNTASI_AIC_CONTEXT Context, ULONG Cpu, LONG Depth,
         struct ntasi_aic_native_active_event *Active =
             &Context->Active[Cpu][Index];
 
-        if (Active->valid && Active->raw_event == RawEvent) {
+        if (ntasi_aic_native_active_event_matches_token(
+                &Context->Layout, Active, Token)) {
             *MatchIndex = Index;
             return Active;
         }
@@ -5464,12 +5592,13 @@ NtasiRemoveActiveEvent(PNTASI_AIC_CONTEXT Context, ULONG Cpu, LONG Depth,
     Context->ActiveDepth[Cpu] = Depth - 1;
 }
 
-static VOID AppleAicEndOfInterrupt(PVOID InternalData, ULONG RawEvent)
+static VOID AppleAicEndOfInterrupt(PVOID InternalData, ULONG Token)
 {
     PNTASI_AIC_CONTEXT Context = (PNTASI_AIC_CONTEXT)InternalData;
     struct ntasi_aic_native_active_event *Active;
     struct ntasi_aic_native_eoi_operation Operation;
     ULONG Cpu;
+    ULONG RawEvent;
     ULONG FlatIrq;
     LONG Depth;
     LONG MatchIndex;
@@ -5478,40 +5607,60 @@ static VOID AppleAicEndOfInterrupt(PVOID InternalData, ULONG RawEvent)
         return;
     }
     NTASI_AIC_DIAG_INC(gNtasiAicEoiCount);
-    NTASI_AIC_DIAG_SET(gNtasiAicEoiLastRaw, RawEvent);
-    NTASI_TRACE_EOI(RawEvent);
-    if (((RawEvent >> 16) & UINT32_C(0xff)) == 0) {
-        /*
-         * Type-0 timer/PMU values are processor-local FIQ identities, not AIC
-         * hardware EVENTs. Windows' architected timer/PMU path does not own a
-         * controller EOI for them. In particular, never let a local EOI pop
-         * the top hardware token of a nested peripheral interrupt or commit
-         * an unrelated Fast-IPI transport.
-         */
-        NTASI_AIC_DIAG_INC(gNtasiAicTimerEoiCount);
-        return;
-    }
+    NTASI_AIC_DIAG_SET(gNtasiAicEoiLastRaw, Token);
+    NTASI_TRACE_EOI(Token);
+
+    /*
+     * Windows returns the published GSIV from AcceptAndGetSource, not the raw
+     * AIC EVENT word.  Match the active stack before classifying a small token
+     * as processor-local: every normal GSIV also has a zero EVENT type byte.
+     * Testing that byte first used to swallow every hardware completion and
+     * leave its source auto-masked forever.
+     */
     Cpu = NtasiCurrentProcessor(Context);
-    if (Cpu >= NTASI_AIC_MAX_CPUS) {
-        return;
-    }
-    NTASI_AIC_DIAG_SET(gNtasiAicEoiLastCpu, Cpu);
-    Depth = Context->ActiveDepth[Cpu];
-    NTASI_AIC_DIAG_SET(gNtasiAicEoiLastDepth,
-                       Depth > 0 ? (ULONG)Depth : 0);
-    if (Depth <= 0 || Depth > (LONG)NTASI_AIC_MAX_ACTIVE_DEPTH) {
-        NTASI_AIC_DIAG_INC(gNtasiAicEoiNoDepthCount);
-        return;
-    }
-    NTASI_AIC_DIAG_SET(gNtasiAicEoiLastExpectedRaw,
-                       Context->Active[Cpu][Depth - 1].raw_event);
+    Depth = Cpu < NTASI_AIC_MAX_CPUS ? Context->ActiveDepth[Cpu] : 0;
     MatchIndex = -1;
-    Active = NtasiFindActiveEvent(Context, Cpu, Depth, RawEvent,
-                                  &MatchIndex);
+    Active = NtasiFindActiveEvent(Context, Cpu, Depth, Token, &MatchIndex);
     if (Active == NULL) {
+        /*
+         * Processor-local timer/PMU identities legitimately own no AIC line.
+         * Check them by value, never by the high byte of Token.
+         */
+        if (Token == NTASI_AIC_FIQ_GUEST_PHYS ||
+            Token == NTASI_AIC_FIQ_GUEST_VIRT ||
+            Token == NTASI_AIC_FIQ_CPU_PMU_P ||
+            NtasiLineIsProcessorLocal(Token)) {
+            NTASI_AIC_DIAG_INC(gNtasiAicTimerEoiCount);
+            return;
+        }
+        if (Cpu >= NTASI_AIC_MAX_CPUS) {
+            return;
+        }
+
+        /*
+         * Recover a real hardware line whose active token was lost.  EVENT
+         * reads auto-mask, and without this fallback no later callback is
+         * guaranteed to reopen the source.
+         */
+        FlatIrq = ntasi_aic_native_translate_published_to_physical(
+            &Context->Layout, Token);
+        if (NtasiLineIsValid(Context, FlatIrq)) {
+            (VOID)NtasiReleaseHardwareLine(FlatIrq);
+            (VOID)NtasiProgramLineAdmission(Context, FlatIrq, TRUE, TRUE);
+        }
+        if (Depth <= 0 || Depth > (LONG)NTASI_AIC_MAX_ACTIVE_DEPTH) {
+            NTASI_AIC_DIAG_INC(gNtasiAicEoiNoDepthCount);
+            return;
+        }
         NTASI_AIC_DIAG_INC(gNtasiAicEoiMismatchCount);
         return;
     }
+
+    RawEvent = Active->raw_event;
+    NTASI_AIC_DIAG_SET(gNtasiAicEoiLastCpu, Cpu);
+    NTASI_AIC_DIAG_SET(gNtasiAicEoiLastDepth, (ULONG)Depth);
+    NTASI_AIC_DIAG_SET(gNtasiAicEoiLastExpectedRaw,
+                       Context->Active[Cpu][Depth - 1].raw_event);
     NTASI_AIC_DIAG_SET(gNtasiAicEoiLastMatchIndex, (ULONG)MatchIndex);
     if (MatchIndex != Depth - 1) {
         NTASI_AIC_DIAG_INC(gNtasiAicEoiOutOfOrderCount);
@@ -5529,11 +5678,18 @@ static VOID AppleAicEndOfInterrupt(PVOID InternalData, ULONG RawEvent)
         NtasiRearmPendingWork(Context, Cpu);
         return;
     }
+
+    /* A matched non-hardware/non-IPI record owns a stack slot but no AIC line. */
+    if (((RawEvent >> 16) & UINT32_C(0xff)) !=
+            NTASI_AIC_EVENT_TYPE_HW) {
+        NtasiRemoveActiveEvent(Context, Cpu, Depth, MatchIndex);
+        NTASI_AIC_DIAG_INC(gNtasiAicTimerEoiCount);
+        return;
+    }
     /*
-     * The callback's second argument is the opaque acknowledge token emitted
-     * through AcceptAndGetSource's third argument, not the translated line.
-     * GIC writes this value back to ICC_EOIR; AIC uses it to match the active
-     * EVENT before re-enabling the auto-masked hardware source.
+     * Complete with the raw EVENT retained by the active stack.  Token may be
+     * a translated low GSIV and therefore cannot satisfy complete_event()'s
+     * generation/type validation.
      */
     FlatIrq = Active->flat_irq;
     if (ntasi_aic_native_complete_event(
@@ -5781,6 +5937,7 @@ static VOID AppleAicSetPriority(PVOID InternalData, ULONG Priority)
      * this CPU is armed for FIQ passthrough.
      */
     NtasiFiqOwnPstateF(Context, Cpu, NewPriority);
+    NtasiRefreshCachedCarrierAliasStates(Context);
     if (OldPriority == NewPriority) {
         return;
     }
@@ -6048,6 +6205,13 @@ AppleAicRequestInterrupt(PVOID InternalData, INTERRUPT_LINE *Line,
     IpiClass = FastIpi
         ? FlatIrq - NTASI_AIC_LINE_FAST_IPI
         : 0;
+    if (!FastIpi && Context->CarrierRemoved &&
+        FlatIrq >= NTASI_NT_26200_CARRIER_IPI_MIN &&
+        FlatIrq < NTASI_NT_26200_CARRIER_IPI_MIN +
+                      NTASI_AIC_IPI_LINE_COUNT) {
+        FastIpi = TRUE;
+        IpiClass = FlatIrq - NTASI_NT_26200_CARRIER_IPI_MIN;
+    }
     if (!FastIpi && (ULONG)Line->Line == 0 &&
         (Target->Target == InterruptTargetLogicalFlat ||
          Target->Target == InterruptTargetLogicalClustered)) {

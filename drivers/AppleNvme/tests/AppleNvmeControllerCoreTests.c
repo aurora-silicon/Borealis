@@ -40,6 +40,7 @@ struct fixture {
     uint32_t admin_cq_doorbells;
     uint32_t io_cq_doorbells;
     uint32_t interrupt_count;
+    bool forbid_legacy_controls;
     uint16_t completion_code;
     uint16_t completion_tag;
     uint32_t tcb_status;
@@ -74,6 +75,10 @@ static uint32_t fake_read32(void *opaque, uint32_t offset)
 
     check((offset & 3u) == 0 && offset < FAKE_MMIO_SIZE,
           "aligned in-range MMIO read");
+    check(!fixture->forbid_legacy_controls ||
+              (offset != NTASI_ANS_REG_LINEAR_SQ_CTRL &&
+               offset != NTASI_ANS_REG_UNKNOWN_CTRL),
+          "secure-BAR start never reads a deleted ANS2 control");
     if ((offset == NTASI_ANS_REG_CAP ||
          offset == NTASI_ANS_REG_CAP + 4u) &&
         fixture->enable_trace_count < ENABLE_TRACE_CAPACITY) {
@@ -117,6 +122,10 @@ static void fake_write32(void *opaque, uint32_t offset, uint32_t value)
 
     check((offset & 3u) == 0 && offset < FAKE_MMIO_SIZE,
           "aligned in-range MMIO write");
+    check(!fixture->forbid_legacy_controls ||
+              (offset != NTASI_ANS_REG_LINEAR_SQ_CTRL &&
+               offset != NTASI_ANS_REG_UNKNOWN_CTRL),
+          "secure-BAR start never writes a deleted ANS2 control");
     fixture->mmio[offset / sizeof(uint32_t)] = value;
 
     if (offset == NTASI_ANS_REG_CC) {
@@ -775,11 +784,47 @@ static void test_clean_stop(void)
           "CSTS.RDY clear at handoff");
 }
 
+static void test_secure_bar_io_queue_registration(void)
+{
+    struct fixture *fixture = &g_fixture;
+    int status;
+
+    fixture_reset(fixture);
+    fixture->forbid_legacy_controls = true;
+    status = ntasi_ans_controller_start_variant(
+        &fixture->controller, &g_ops, &ntasi_ans_hw_secure_bar, fixture,
+        NTASI_ANS_QUEUE_SLOTS, 16, &fixture->admin, &fixture->io);
+    check(status == NTASI_ANS_CONTROLLER_OK,
+          "secure-BAR controller start succeeds");
+    check(fixture->mmio[NTASI_ANS_REG_SECURE_IOQA / 4u] ==
+              ntasi_ans_aqa(NTASI_ANS_QUEUE_SLOTS),
+          "secure IOQA contains queue geometry");
+    check(read_mmio64(fixture, NTASI_ANS_REG_SECURE_IOCQ_ADDR) ==
+              fixture->io.completions_dma,
+          "secure IOCQ address is programmed low/high");
+    check(read_mmio64(fixture, NTASI_ANS_REG_SECURE_IOSQ_ADDR) ==
+              fixture->io.commands_dma,
+          "secure IOSQ address is programmed low/high");
+    check(fixture->mmio[NTASI_ANS_REG_NVMMU_NUM / 4u] == UINT32_C(0x3f),
+          "NVMMU slot count remains in the ANS aperture");
+
+    fixture_reset(fixture);
+    check(start_fixture(fixture) == NTASI_ANS_CONTROLLER_OK,
+          "legacy ANS2 controller start still succeeds");
+    check((fixture->mmio[NTASI_ANS_REG_LINEAR_SQ_CTRL / 4u] &
+           NTASI_ANS_LINEAR_SQ_EN) != 0,
+          "legacy ANS2 still enables linear SQ");
+    check(fixture->mmio[NTASI_ANS_REG_MAX_PEND_CMDS / 4u] ==
+              UINT32_C(0x00400040),
+          "legacy ANS2 still programs MAX_PEND_CMDS");
+}
+
 int main(void)
 {
     test_start_sequence();
     test_passive_start_defers_interrupt_synchronization();
     test_t8015_conventional_queues();
+    test_secure_bar_io_queue_registration();
     test_read_command();
     test_completion_acquire_ordering();
     test_interrupt_delayed_claim();

@@ -31,6 +31,8 @@ static void test_register_contract(void)
 
 static void test_platform_contract(void)
 {
+    APPLE_KBL_PLATFORM_LAYOUT layout;
+
     /* t602x-die0.dtsi fpwm0, t602x-dieX.dtsi pmgr_east, t602x-pmgr.dtsi
      * ps_sio/ps_fpwm0, t600x-j314-j316.dtsi led-controller. */
     check(APPLE_KBL_T6020_FPWM0_BASE == 0x39B030000ull, "fpwm0 base");
@@ -38,6 +40,76 @@ static void test_platform_contract(void)
     check(APPLE_KBL_T6020_PMGR_EAST_BASE == 0x290280000ull, "pmgr_east base");
     check(APPLE_KBL_T6020_PS_SIO_OFFSET == 0x1c0u, "ps_sio offset");
     check(APPLE_KBL_T6020_PS_FPWM0_OFFSET == 0x1e8u, "ps_fpwm0 offset");
+    check(APPLE_KBL_FPWM_SIZE == 0x4000u, "common fpwm size");
+    check(APPLE_KBL_PMGR_PS_WINDOW == 0x1000u, "common PMGR window");
+
+    check(apple_kbl_resource_layout(
+              0x39b030000ull, 0x4000u, 0x290280000ull, 0x1000u,
+              0u, 0u, &layout),
+          "legacy J414s page resolves");
+    check(layout.PwmBase == 0x39b030000ull &&
+              layout.LeafPsBase == 0x290280000ull &&
+              layout.ParentPsBase == 0x290280000ull &&
+              layout.ParentPsOffset == 0x1c0u &&
+              layout.LeafPsOffset == 0x1e8u && layout.HasParent &&
+              !layout.ParentIsSeparateResource,
+          "legacy J414s layout is exact");
+
+    check(apple_kbl_resource_layout(
+              0x429040000ull, 0x4000u, 0x502280000ull, 0x1000u,
+              0u, 0u, &layout),
+          "legacy M4 Pro page resolves");
+    check(layout.ParentPsOffset == 0x120u &&
+              layout.LeafPsOffset == 0x138u && layout.HasParent,
+          "M4 Pro PMGR offsets are selected");
+
+    check(apple_kbl_resource_layout(
+              0x235044000ull, 0x4000u, 0x23b7001e0ull, 4u,
+              0u, 0u, &layout),
+          "exact leaf-only resources resolve");
+    check(layout.LeafPsBase == 0x23b7001e0ull &&
+              layout.LeafPsOffset == 0u && !layout.HasParent,
+          "exact leaf needs no hardcoded offset");
+
+    check(apple_kbl_resource_layout(
+              0x235044000ull, 0x4000u, 0x23b7001d0ull, 4u,
+              0x23b7001b8ull, 4u, &layout),
+          "exact leaf-plus-parent resources resolve");
+    check(layout.LeafPsOffset == 0u && layout.ParentPsOffset == 0u &&
+              layout.HasParent && layout.ParentIsSeparateResource,
+          "exact parent needs no hardcoded offset");
+
+    /* T8103 and T8112 share the same FPWM/PMGR page bases but use different
+     * leaf offsets.  A generic page contract cannot identify either safely. */
+    check(!apple_kbl_resource_layout(
+              0x235044000ull, 0x4000u, 0x23b700000ull, 0x1000u,
+              0u, 0u, &layout),
+          "ambiguous M1/M2 page contract rejected");
+    check(!apple_kbl_resource_layout(
+              0x39b030000ull, 0x4000u, 0x502280000ull, 0x1000u,
+              0u, 0u, &layout),
+          "cross-chip address pair rejected");
+    check(layout.PwmBase == 0u && layout.LeafPsBase == 0u &&
+              layout.ParentPsBase == 0u &&
+              layout.ParentPsOffset == 0u && layout.LeafPsOffset == 0u &&
+              !layout.HasParent && !layout.ParentIsSeparateResource,
+          "unknown pair clears output");
+    check(!apple_kbl_resource_layout(
+              0x429040000ull, 0x1cu, 0x502280138ull, 4u,
+              0u, 0u, &layout),
+          "short PWM resource rejected");
+    check(!apple_kbl_resource_layout(
+              0x429040000ull, 0x4000u, 0x502280138ull, 4u,
+              0x502280120ull, 8u, &layout),
+          "non-register parent resource rejected");
+    check(!apple_kbl_resource_layout(
+              0x429040000ull, 0x4000u, 0x502280138ull, 4u,
+              0x502280138ull, 4u, &layout),
+          "leaf cannot also be its own parent");
+    check(!apple_kbl_resource_layout(
+              0x429040000ull, 0x4000u, 0x502280138ull, 4u,
+              0u, 0u, NULL),
+          "NULL layout rejected");
     check(APPLE_KBL_CLOCK_HZ == 24000000u, "24 MHz clkref");
     check(APPLE_KBL_PERIOD_NS == 40000u, "40000 ns period");
     check(APPLE_KBL_MAX_BRIGHTNESS == 255u, "max brightness");

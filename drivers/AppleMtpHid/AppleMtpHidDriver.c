@@ -55,6 +55,11 @@ AppleMtpLoadSettings(
     ULONG maxTimeMs;
     ULONG maxDistance;
     ULONG operationTimeoutMs;
+    UNICODE_STRING defaultFirmwarePath;
+    UNICODE_STRING configuredFirmwarePath;
+    UNICODE_STRING firmwareValueName;
+    WDFSTRING firmwareString = NULL;
+    WDF_OBJECT_ATTRIBUTES stringAttributes;
 
     Context->TapToClickFallback = TRUE;
     Context->ButtonDisabled = FALSE;
@@ -64,6 +69,13 @@ AppleMtpLoadSettings(
         (USHORT)APPLE_MTP_HID_TAP_MAX_DISTANCE_DEFAULT;
     Context->OperationTimeoutMs =
         APPLE_MTP_HID_OPERATION_TIMEOUT_MS_DEFAULT;
+    RtlInitUnicodeString(
+        &defaultFirmwarePath, APPLE_MTP_HID_FIRMWARE_PATH_DEFAULT);
+    NT_ASSERT(defaultFirmwarePath.Length < sizeof(Context->FirmwarePath));
+    RtlCopyMemory(Context->FirmwarePath, defaultFirmwarePath.Buffer,
+                  defaultFirmwarePath.Length);
+    Context->FirmwarePath[
+        defaultFirmwarePath.Length / sizeof(Context->FirmwarePath[0])] = L'\0';
     if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(
             Driver, KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &key)))
         return;
@@ -86,6 +98,33 @@ AppleMtpLoadSettings(
     if (operationTimeoutMs >= APPLE_MTP_HID_OPERATION_TIMEOUT_MS_MIN &&
         operationTimeoutMs <= APPLE_MTP_HID_OPERATION_TIMEOUT_MS_MAX)
         Context->OperationTimeoutMs = operationTimeoutMs;
+
+    /* Firmware is supplied by the installer/user and is board-specific.  A
+     * fixed-size driver-owned copy keeps the path valid after the registry
+     * objects are closed and refuses truncation or relative paths. */
+    WDF_OBJECT_ATTRIBUTES_INIT(&stringAttributes);
+    stringAttributes.ParentObject = Driver;
+    if (NT_SUCCESS(WdfStringCreate(
+            NULL, &stringAttributes, &firmwareString))) {
+        RtlInitUnicodeString(&firmwareValueName, L"FirmwarePath");
+        if (NT_SUCCESS(WdfRegistryQueryString(
+                key, &firmwareValueName, firmwareString))) {
+            WdfStringGetUnicodeString(
+                firmwareString, &configuredFirmwarePath);
+            if (configuredFirmwarePath.Buffer != NULL &&
+                configuredFirmwarePath.Length >= sizeof(WCHAR) &&
+                configuredFirmwarePath.Buffer[0] == L'\\' &&
+                configuredFirmwarePath.Length <
+                    sizeof(Context->FirmwarePath)) {
+                RtlCopyMemory(Context->FirmwarePath,
+                              configuredFirmwarePath.Buffer,
+                              configuredFirmwarePath.Length);
+                Context->FirmwarePath[
+                    configuredFirmwarePath.Length / sizeof(WCHAR)] = L'\0';
+            }
+        }
+        WdfObjectDelete(firmwareString);
+    }
     WdfRegistryClose(key);
 }
 
@@ -347,8 +386,10 @@ AppleMtpBootstrapReportId(
         return APPLE_MTP_COMMAND_ENABLE_INTERFACE;
     case AppleMtpBootstrapCommandFirmware:
         return APPLE_MTP_COMMAND_SEND_FIRMWARE;
-    case AppleMtpBootstrapCommandResetAssert:
-    case AppleMtpBootstrapCommandResetRelease:
+    case AppleMtpBootstrapCommandResetAssertWill:
+    case AppleMtpBootstrapCommandResetAssertHas:
+    case AppleMtpBootstrapCommandResetReleaseWill:
+    case AppleMtpBootstrapCommandResetReleaseHas:
         return APPLE_MTP_COMMAND_RESET_INTERFACE;
     default:
         return 0U;
@@ -409,13 +450,39 @@ AppleMtpSendBootstrapCommand(
             Endpoint->FirmwareLength, context->TxPacket,
             sizeof(context->TxPacket), &length);
         break;
-    case AppleMtpBootstrapCommandResetAssert:
-    case AppleMtpBootstrapCommandResetRelease:
+    case AppleMtpBootstrapCommandResetAssertWill:
+    case AppleMtpBootstrapCommandResetAssertHas:
+    case AppleMtpBootstrapCommandResetReleaseWill:
+    case AppleMtpBootstrapCommandResetReleaseHas: {
+        UCHAR state =
+            (Command == AppleMtpBootstrapCommandResetAssertWill ||
+             Command == AppleMtpBootstrapCommandResetAssertHas) ? 0U : 2U;
+        UCHAR phase =
+            (Command == AppleMtpBootstrapCommandResetAssertWill ||
+             Command == AppleMtpBootstrapCommandResetReleaseWill) ?
+                APPLE_MTP_POWER_PHASE_WILL_CHANGE :
+                APPLE_MTP_POWER_PHASE_HAS_CHANGED;
+
+        /*
+         * The device needs time to settle between announcing the move into
+         * state 2 and being told it has happened; sending HasChanged too early
+         * is rejected.  Stalling here is safe because bootstrap commands are
+         * issued at PASSIVE_LEVEL from the endpoint work item.
+         */
+        if (Command == AppleMtpBootstrapCommandResetReleaseHas) {
+            LARGE_INTEGER delay;
+
+            delay.QuadPart = -(LONGLONG)APPLE_MTP_POWER_SETTLE_MS * 10000LL;
+            KeReleaseSpinLock(&context->TransportLock, oldIrql);
+            KeDelayExecutionThread(KernelMode, FALSE, &delay);
+            KeAcquireSpinLock(&context->TransportLock, &oldIrql);
+        }
+
         mtpStatus = AppleMtpBuildResetInterfacePacket(
-            sequence, Endpoint->Interface,
-            Command == AppleMtpBootstrapCommandResetAssert ? 0U : 2U,
+            sequence, Endpoint->Interface, state, phase, 0U,
             context->TxPacket, sizeof(context->TxPacket), &length);
         break;
+    }
     default:
         mtpStatus = AppleMtpInvalidArgument;
         break;
@@ -991,6 +1058,17 @@ AppleMtpEvtInterruptIsr(
         AppleDockChannelSuccess || (flags & rxBit) == 0U)
         return FALSE;
 
+    /*
+     * DockChannel RX is level-triggered by the non-empty FIFO.  Acknowledge
+     * alone therefore reasserts the line before this DPC can run and may
+     * starve the only code that drains the FIFO.  Mask RX at the source while
+     * preserving every other channel and the TX state; the DPC owns the mask
+     * until it has consumed this batch.
+     */
+    flags = AppleMtpReadRegister(
+        &context->Irq, APPLE_DOCKCHANNEL_IRQ_MASK_OFFSET);
+    AppleMtpWriteRegister(
+        &context->Irq, APPLE_DOCKCHANNEL_IRQ_MASK_OFFSET, flags & ~rxBit);
     AppleMtpWriteRegister(
         &context->Irq, APPLE_DOCKCHANNEL_IRQ_FLAG_OFFSET, rxBit);
     context->InterruptCount++;
@@ -1008,6 +1086,9 @@ AppleMtpEvtInterruptDpc(
     PAPPLE_MTP_DEVICE_CONTEXT context = AppleMtpGetDeviceContext(device);
     ULONG available;
     ULONG budget;
+    ULONG mask;
+    uint32_t txBit;
+    uint32_t rxBit;
 
     UNREFERENCED_PARAMETER(AssociatedObject);
     if (InterlockedCompareExchange(&context->Active, 1, 1) == 0)
@@ -1033,6 +1114,21 @@ AppleMtpEvtInterruptDpc(
     }
     AppleMtpWriteRegister(
         &context->Config, APPLE_DOCKCHANNEL_CONFIG_RX_THRESH, 1U);
+
+    /*
+     * The ISR masked this level source before deferring.  Re-enable it only
+     * after the FIFO snapshot has been drained; bytes that arrived meanwhile
+     * leave RX_COUNT non-zero and assert a fresh interrupt immediately.
+     */
+    if (AppleDockChannelIrqBits(
+            APPLE_MTP_HID_DOCKCHANNEL_INDEX, &txBit, &rxBit) ==
+            AppleDockChannelSuccess &&
+        InterlockedCompareExchange(&context->Active, 1, 1) != 0) {
+        mask = AppleMtpReadRegister(
+            &context->Irq, APPLE_DOCKCHANNEL_IRQ_MASK_OFFSET);
+        AppleMtpWriteRegister(
+            &context->Irq, APPLE_DOCKCHANNEL_IRQ_MASK_OFFSET, mask | rxBit);
+    }
 }
 
 static void
@@ -1222,6 +1318,16 @@ AppleMtpEvtOperationTimeout(
     if (InterlockedCompareExchange(&context->Active, 1, 1) == 0)
         return;
 
+    /* VHF reports its child asynchronously.  Keep giving the passive-level
+     * work item a chance to bind an unconfigured WinPE child once it exists. */
+    for (index = 0; index < APPLE_MTP_HID_ENDPOINT_COUNT; index++) {
+        if (context->Endpoints[index].Vhf != NULL &&
+            !context->Endpoints[index].VhfChildSeeded) {
+            WdfWorkItemEnqueue(context->EndpointWorkItem);
+            break;
+        }
+    }
+
     KeAcquireSpinLock(&context->TransportLock, &oldIrql);
     for (index = 0; index < APPLE_MTP_HID_ENDPOINT_COUNT; index++) {
         PAPPLE_MTP_ENDPOINT endpoint = &context->Endpoints[index];
@@ -1258,77 +1364,30 @@ AppleMtpEvtOperationTimeout(
         WdfWorkItemEnqueue(context->EndpointWorkItem);
 }
 
-typedef struct _APPLE_MTP_GPIO_BINDING {
-    const UCHAR *Name;
-    size_t NameLength;
-    USHORT InitUnknown;
-    USHORT InitId;
-    ULONG ConnectionIndex;
-} APPLE_MTP_GPIO_BINDING;
-
-static const UCHAR gAppleMtpAfeReset[] = "afe-reset";
-static const UCHAR gAppleMtpStmReset[] = "stm-reset";
-/*
- * Exact J414s binding joins: the INIT unknown/ID tokens are from the live
- * 13.5 MTP stream, while the names and physical connection ordinals are
- * pinned against t602x-j414-j416.dtsi. All fields must match before the
- * corresponding ACPI GPIO connection can be opened.
- */
-static const APPLE_MTP_GPIO_BINDING gAppleMtpJ414sGpioBindings[] = {
-    { gAppleMtpAfeReset, sizeof(gAppleMtpAfeReset) - 1U,
-      1U, 0xa7U, 0U },
-    { gAppleMtpStmReset, sizeof(gAppleMtpStmReset) - 1U,
-      1U, 0xa8U, 1U }
-};
-
-static const APPLE_MTP_GPIO_BINDING *
-AppleMtpFindGpioBinding(
-    const APPLE_MTP_GPIO_REQUIREMENT *Requirement
-    )
-{
-    ULONG index;
-
-    if (Requirement == NULL || !Requirement->Present)
-        return NULL;
-    for (index = 0; index < RTL_NUMBER_OF(gAppleMtpJ414sGpioBindings);
-         index++) {
-        const APPLE_MTP_GPIO_BINDING *binding =
-            &gAppleMtpJ414sGpioBindings[index];
-
-        if (Requirement->Unknown == binding->InitUnknown &&
-            Requirement->Id == binding->InitId &&
-            Requirement->NameLength == binding->NameLength &&
-            RtlCompareMemory(
-                Requirement->Name, binding->Name,
-                binding->NameLength) == binding->NameLength)
-            return binding;
-    }
-    return NULL;
-}
-
 static NTSTATUS
 AppleMtpOpenGpioTarget(
     PAPPLE_MTP_DEVICE_CONTEXT Context,
     PAPPLE_MTP_GPIO_INTERFACE GpioInterface
     )
 {
-    const APPLE_MTP_GPIO_BINDING *binding;
     PAPPLE_MTP_GPIO_CONNECTION connection;
     WDF_OBJECT_ATTRIBUTES attributes;
     WDF_IO_TARGET_OPEN_PARAMS openParams;
     UNICODE_STRING path;
     WCHAR pathBuffer[RESOURCE_HUB_PATH_CHARS];
+    uint32_t connectionIndex;
     NTSTATUS status;
 
     if (!GpioInterface->Requirement.Present)
         return STATUS_SUCCESS;
     if (GpioInterface->Target != NULL)
         return STATUS_SUCCESS;
-    binding = AppleMtpFindGpioBinding(&GpioInterface->Requirement);
-    if (binding == NULL || binding->ConnectionIndex >=
-            APPLE_MTP_HID_GPIO_CONNECTION_COUNT)
+    if (AppleMtpGpioConnectionIndex(
+            &GpioInterface->Requirement, &connectionIndex) !=
+            AppleMtpBootstrapSuccess ||
+        connectionIndex >= APPLE_MTP_HID_GPIO_CONNECTION_COUNT)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
-    connection = &Context->GpioConnections[binding->ConnectionIndex];
+    connection = &Context->GpioConnections[connectionIndex];
     if (!connection->Present)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
 
@@ -1432,7 +1491,7 @@ AppleMtpLoadTrackpadFirmware(
         context->FirmwareStaging.DeviceAddress.QuadPart <= 0)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
 
-    RtlInitUnicodeString(&path, APPLE_MTP_HID_FIRMWARE_PATH);
+    RtlInitUnicodeString(&path, context->FirmwarePath);
     InitializeObjectAttributes(
         &attributes, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
         NULL, NULL);
@@ -1565,6 +1624,123 @@ AppleMtpPrepareEndpointResources(
     return !NT_SUCCESS(gpioStatus) ? gpioStatus : firmwareStatus;
 }
 
+/*
+ * Bind a VHF child in Windows Setup's WinPE, which matches hidvhf.inf but does
+ * not actually install it.  The full child instance path cannot be known in
+ * advance because PnP prefixes VhfInstanceId with a parent-derived hash, so
+ * enumerate the VHF children and match the stable suffix supplied to VHF.
+ *
+ * A normal Windows install already gives the child a Service value.  That is
+ * treated as authoritative and left untouched.
+ */
+_IRQL_requires_(PASSIVE_LEVEL)
+static BOOLEAN
+AppleMtpSeedVhfChildDevnode(
+    PAPPLE_MTP_ENDPOINT Endpoint
+    )
+{
+    static const WCHAR childEnumPath[] =
+        L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Enum\\VHF\\"
+        L"HID_DEVICE_SYSTEM_VHF";
+    static const WCHAR serviceValue[] = APPLE_MTP_HID_VHF_CHILD_SERVICE;
+    static const WCHAR classGuidValue[] = APPLE_MTP_HID_HID_CLASS_GUID;
+    DECLSPEC_ALIGN(8) UCHAR nameBuffer[512];
+    DECLSPEC_ALIGN(8) UCHAR valueBuffer[128];
+    UNICODE_STRING path;
+    UNICODE_STRING suffix;
+    OBJECT_ATTRIBUTES attributes;
+    HANDLE parentKey = NULL;
+    BOOLEAN seeded = FALSE;
+    ULONG subkeyIndex;
+    NTSTATUS status;
+
+    RtlInitUnicodeString(&suffix, Endpoint->VhfInstanceId);
+    if (suffix.Length == 0U)
+        return FALSE;
+
+    RtlInitUnicodeString(&path, childEnumPath);
+    InitializeObjectAttributes(
+        &attributes, &path, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL,
+        NULL);
+    status = ZwOpenKey(&parentKey, KEY_READ, &attributes);
+    if (!NT_SUCCESS(status))
+        return FALSE;
+
+    for (subkeyIndex = 0U; ; subkeyIndex++) {
+        PKEY_BASIC_INFORMATION basic = (PKEY_BASIC_INFORMATION)nameBuffer;
+        PKEY_VALUE_PARTIAL_INFORMATION partial =
+            (PKEY_VALUE_PARTIAL_INFORMATION)valueBuffer;
+        UNICODE_STRING childName;
+        UNICODE_STRING childSuffix;
+        UNICODE_STRING valueName;
+        OBJECT_ATTRIBUTES childAttributes;
+        HANDLE childKey = NULL;
+        ULONG resultLength = 0U;
+        ULONG configFlags = 0U;
+
+        status = ZwEnumerateKey(
+            parentKey, subkeyIndex, KeyBasicInformation, nameBuffer,
+            sizeof(nameBuffer), &resultLength);
+        if (!NT_SUCCESS(status))
+            break;
+        if (basic->NameLength < suffix.Length)
+            continue;
+
+        childSuffix.Buffer = &basic->Name[
+            (basic->NameLength - suffix.Length) / sizeof(WCHAR)];
+        childSuffix.Length = suffix.Length;
+        childSuffix.MaximumLength = suffix.Length;
+        if (RtlCompareUnicodeString(&childSuffix, &suffix, TRUE) != 0)
+            continue;
+
+        childName.Buffer = basic->Name;
+        childName.Length = (USHORT)basic->NameLength;
+        childName.MaximumLength = childName.Length;
+        InitializeObjectAttributes(
+            &childAttributes, &childName,
+            OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, parentKey, NULL);
+        status = ZwOpenKey(
+            &childKey, KEY_QUERY_VALUE | KEY_SET_VALUE, &childAttributes);
+        if (!NT_SUCCESS(status))
+            continue;
+
+        RtlInitUnicodeString(&valueName, L"Service");
+        if (NT_SUCCESS(ZwQueryValueKey(
+                childKey, &valueName, KeyValuePartialInformation,
+                valueBuffer, sizeof(valueBuffer), &resultLength)) &&
+            partial->Type == REG_SZ && partial->DataLength > sizeof(WCHAR)) {
+            Endpoint->VhfChildSeeded = TRUE;
+            ZwClose(childKey);
+            break;
+        }
+
+        status = ZwSetValueKey(
+            childKey, &valueName, 0U, REG_SZ, (PVOID)serviceValue,
+            (ULONG)sizeof(serviceValue));
+        if (NT_SUCCESS(status)) {
+            RtlInitUnicodeString(&valueName, L"ClassGUID");
+            status = ZwSetValueKey(
+                childKey, &valueName, 0U, REG_SZ, (PVOID)classGuidValue,
+                (ULONG)sizeof(classGuidValue));
+        }
+        if (NT_SUCCESS(status)) {
+            RtlInitUnicodeString(&valueName, L"ConfigFlags");
+            status = ZwSetValueKey(
+                childKey, &valueName, 0U, REG_DWORD, &configFlags,
+                (ULONG)sizeof(configFlags));
+        }
+        if (NT_SUCCESS(status)) {
+            Endpoint->VhfChildSeeded = TRUE;
+            seeded = TRUE;
+        }
+        ZwClose(childKey);
+        break;
+    }
+
+    ZwClose(parentKey);
+    return seeded;
+}
+
 VOID
 AppleMtpEvtEndpointWorkItem(
     WDFWORKITEM WorkItem
@@ -1573,6 +1749,25 @@ AppleMtpEvtEndpointWorkItem(
     WDFDEVICE device = (WDFDEVICE)WdfWorkItemGetParentObject(WorkItem);
     PAPPLE_MTP_DEVICE_CONTEXT context = AppleMtpGetDeviceContext(device);
     ULONG index;
+
+    for (index = 0; index < APPLE_MTP_HID_ENDPOINT_COUNT; index++) {
+        PAPPLE_MTP_ENDPOINT endpoint = &context->Endpoints[index];
+
+        if (endpoint->Vhf == NULL || endpoint->VhfChildSeeded)
+            continue;
+        if (AppleMtpSeedVhfChildDevnode(endpoint)) {
+            /* PnP only selected a function driver when the child was first
+             * reported.  Delete and recreate it once so the seeded binding is
+             * applied to the same stable instance ID. */
+            context->VhfChildrenSeeded++;
+            VhfDelete(endpoint->Vhf, TRUE);
+            endpoint->Vhf = NULL;
+            InterlockedExchange(&endpoint->VhfCreateStarted, 0);
+            MTP_LOG(DPFLTR_INFO_LEVEL,
+                    "interface=%u kind=%u bound WinPE VHF child\n",
+                    endpoint->Interface, endpoint->Kind);
+        }
+    }
 
     for (index = 1U; index < APPLE_MTP_MAX_INTERFACES; index++) {
         PAPPLE_MTP_GPIO_INTERFACE gpioInterface =
@@ -1838,6 +2033,7 @@ AppleMtpEvtReleaseHardware(
         }
         InterlockedExchange(
             &context->Endpoints[index].VhfCreateStarted, 0);
+        context->Endpoints[index].VhfChildSeeded = FALSE;
     }
     for (index = 1U; index < APPLE_MTP_MAX_INTERFACES; index++) {
         if (context->GpioInterfaces[index].Target != NULL) {

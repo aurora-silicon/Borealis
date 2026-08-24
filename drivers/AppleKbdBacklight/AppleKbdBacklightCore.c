@@ -5,6 +5,70 @@
 
 #define APPLE_KBL_NSEC_PER_SEC UINT64_C(1000000000)
 
+/*
+ * Legacy page contracts already emitted by Aurora Mu.  Keep address pairs
+ * exact: a partial match is unsafe because the same PMGR base can have a
+ * different FPWM leaf on another chip.  Other chips use the exact-register
+ * contract handled below.
+ */
+static const APPLE_KBL_PLATFORM_LAYOUT apple_kbl_legacy_layouts[] = {
+    /* M2 Pro/Max / T6020-T6022: fpwm0 below pmgr_east ps_sio. */
+    { APPLE_KBL_T6020_FPWM0_BASE, APPLE_KBL_T6020_PMGR_EAST_BASE,
+      APPLE_KBL_T6020_PMGR_EAST_BASE, APPLE_KBL_T6020_PS_SIO_OFFSET,
+      APPLE_KBL_T6020_PS_FPWM0_OFFSET, true, false },
+    /* M4 Pro/Max / T6040-T6041 (J614s/J616s): fpwm0 below ps_sio. */
+    { UINT64_C(0x429040000), UINT64_C(0x502280000),
+      UINT64_C(0x502280000), 0x120u, 0x138u, true, false },
+};
+
+bool apple_kbl_resource_layout(uint64_t pwm_base, uint32_t pwm_length,
+                               uint64_t leaf_base, uint32_t leaf_length,
+                               uint64_t parent_base, uint32_t parent_length,
+                               APPLE_KBL_PLATFORM_LAYOUT *layout)
+{
+    size_t i;
+
+    if (layout == NULL)
+        return false;
+    *layout = (APPLE_KBL_PLATFORM_LAYOUT){0};
+
+    if (pwm_base == 0u || leaf_base == 0u ||
+        pwm_length < APPLE_KBL_FPWM_ON_CYCLES + sizeof(uint32_t) ||
+        leaf_length == 0u)
+        return false;
+
+    /* Generic exact-register contract: leaf first, optional parent second. */
+    if (leaf_length == sizeof(uint32_t)) {
+        if (!((parent_base == 0u && parent_length == 0u) ||
+              (parent_base != 0u && parent_base != leaf_base &&
+               parent_length == sizeof(uint32_t))))
+            return false;
+        layout->PwmBase = pwm_base;
+        layout->LeafPsBase = leaf_base;
+        layout->ParentPsBase = parent_base;
+        layout->HasParent = parent_length != 0u;
+        layout->ParentIsSeparateResource = layout->HasParent;
+        return true;
+    }
+
+    /* A legacy page may not be combined with a separate parent resource. */
+    if (parent_base != 0u || parent_length != 0u)
+        return false;
+    for (i = 0u;
+         i < sizeof(apple_kbl_legacy_layouts) /
+                 sizeof(apple_kbl_legacy_layouts[0]);
+         i++) {
+        if (apple_kbl_legacy_layouts[i].PwmBase == pwm_base &&
+            apple_kbl_legacy_layouts[i].LeafPsBase == leaf_base &&
+            leaf_length >= apple_kbl_legacy_layouts[i].LeafPsOffset +
+                               sizeof(uint32_t)) {
+            *layout = apple_kbl_legacy_layouts[i];
+            return true;
+        }
+    }
+    return false;
+}
+
 bool apple_kbl_duty_ns_for_brightness(uint32_t period_ns, uint32_t brightness,
                                       uint32_t max_brightness,
                                       uint32_t *duty_ns)

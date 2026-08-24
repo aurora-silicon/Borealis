@@ -162,9 +162,13 @@ InferCrashDumpProfile(
     ranges = *ConfigInfo->AccessRanges;
     if (ranges == NULL || !ranges[0].RangeInMemory ||
         !ranges[2].RangeInMemory ||
-        (ULONGLONG)ranges[0].RangeStart.QuadPart !=
-            NTASI_ANS_T602X_ASC_BASE ||
         ranges[2].RangeLength < APPLE_NVME_SART_V3_REQUIRED)
+        return AppleNvmeProfileInvalid;
+    if ((ULONGLONG)ranges[0].RangeStart.QuadPart !=
+            NTASI_ANS_T602X_ASC_BASE &&
+        !(ConfigInfo->NumberOfAccessRanges > 3 &&
+          ranges[3].RangeInMemory &&
+          ranges[3].RangeLength >= APPLE_NVME_NVME_CTRL_REQUIRED))
         return AppleNvmeProfileInvalid;
     return AppleNvmeProfileModernSart3;
 }
@@ -330,13 +334,29 @@ MailboxWrite64(void *Opaque, uint32_t Offset, uint64_t Value)
                            Value);
 }
 
+static PUCHAR
+NvmeApertureFor(PAPPLE_NVME_ADAPTER Adapter, uint32_t Offset)
+{
+    BOOLEAN controllerRegister = Offset <= NTASI_ANS_REG_DB_IOCQ;
+
+    if (!controllerRegister && Adapter->NvmeHw != NULL &&
+        Adapter->NvmeHw->secure_io_queue_registers)
+        controllerRegister = Offset >= NTASI_ANS_REG_SECURE_IOSQ_ADDR &&
+                             Offset <= NTASI_ANS_REG_SECURE_IOQA +
+                                           sizeof(uint32_t);
+    if (controllerRegister && Adapter->NvmeCtrlBase != NULL)
+        return Adapter->NvmeCtrlBase;
+    return Adapter->NvmeBase;
+}
+
 static uint32_t
 NvmeRead32(void *Opaque, uint32_t Offset)
 {
     PAPPLE_NVME_ADAPTER adapter = Opaque;
     if (!AnsMmioPermitted(adapter, APPLE_NVME_MMIO_BLOCK_NVME, Offset))
         return 0;
-    return READ_REGISTER_ULONG((volatile ULONG *)(adapter->NvmeBase + Offset));
+    return READ_REGISTER_ULONG(
+        (volatile ULONG *)(NvmeApertureFor(adapter, Offset) + Offset));
 }
 
 static void
@@ -345,7 +365,17 @@ NvmeWrite32(void *Opaque, uint32_t Offset, uint32_t Value)
     PAPPLE_NVME_ADAPTER adapter = Opaque;
     if (!AnsMmioPermitted(adapter, APPLE_NVME_MMIO_BLOCK_NVME, Offset))
         return;
-    WRITE_REGISTER_ULONG((volatile ULONG *)(adapter->NvmeBase + Offset), Value);
+    WRITE_REGISTER_ULONG(
+        (volatile ULONG *)(NvmeApertureFor(adapter, Offset) + Offset), Value);
+}
+
+static uint64_t
+NvmeRead64(PAPPLE_NVME_ADAPTER Adapter, uint32_t Offset)
+{
+    if (!AnsMmioPermitted(Adapter, APPLE_NVME_MMIO_BLOCK_NVME, Offset))
+        return 0;
+    return READ_REGISTER_ULONG64(
+        (volatile ULONG64 *)(NvmeApertureFor(Adapter, Offset) + Offset));
 }
 
 static uint32_t
@@ -405,8 +435,7 @@ PmgrPreflight(
             word = READ_REGISTER_ULONG(
                 (volatile ULONG *)Adapter->PmgrPowerBase[index]);
         Words[index] = word;
-        if ((word & NTASI_ANS_PMGR_ACTUAL_MASK) ==
-            NTASI_ANS_PMGR_ACTUAL_ACTIVE)
+        if (ntasi_ans_pmgr_domain_is_active((uint32_t)word))
             activeMask |= 1u << index;
         if ((word & NTASI_ANS_PMGR_PARENT_OFF) != 0)
             parentOff |= 1u << index;
@@ -452,10 +481,17 @@ SampleAnsProbe(
     Probe->NvmeBootStatus = NvmeRead32(Adapter, NTASI_ANS_REG_BOOT_STATUS);
     Probe->NvmeCc = NvmeRead32(Adapter, NTASI_ANS_REG_CC);
     Probe->NvmeCsts = NvmeRead32(Adapter, NTASI_ANS_REG_CSTS);
-    Probe->NvmeLinearSqCtrl =
-        NvmeRead32(Adapter, NTASI_ANS_REG_LINEAR_SQ_CTRL);
-    Probe->NvmeUnknownCtrl = NvmeRead32(Adapter, NTASI_ANS_REG_UNKNOWN_CTRL);
-    Probe->NvmeMaxPendCmds = NvmeRead32(Adapter, NTASI_ANS_REG_MAX_PEND_CMDS);
+    if (Adapter->NvmeHw == NULL)
+        return;
+    if (Adapter->NvmeHw->linear_sq_ctrl_present)
+        Probe->NvmeLinearSqCtrl =
+            NvmeRead32(Adapter, NTASI_ANS_REG_LINEAR_SQ_CTRL);
+    if (Adapter->NvmeHw->prp_null_check_ctrl_present)
+        Probe->NvmeUnknownCtrl =
+            NvmeRead32(Adapter, NTASI_ANS_REG_UNKNOWN_CTRL);
+    if (Adapter->NvmeHw->max_pend_cmds_ctrl_present)
+        Probe->NvmeMaxPendCmds =
+            NvmeRead32(Adapter, NTASI_ANS_REG_MAX_PEND_CMDS);
 }
 
 /*
@@ -1713,34 +1749,31 @@ LogStartFailureTelemetry(
     INIT_TELEMETRY(registers, AppleNvmeTelemetryRegisters, 1);
     if (Adapter->PmgrDomainsActive && Adapter->NvmeBase != NULL &&
         Adapter->NvmeLength >= APPLE_NVME_NVME_REQUIRED) {
-        registers.cap = READ_REGISTER_ULONG64(
-            (volatile ULONG64 *)(Adapter->NvmeBase + NTASI_ANS_REG_CAP));
+        registers.cap = NvmeRead64(Adapter, NTASI_ANS_REG_CAP);
         registers.cc = NvmeRead32(Adapter, NTASI_ANS_REG_CC);
         registers.csts = NvmeRead32(Adapter, NTASI_ANS_REG_CSTS);
         registers.boot_status =
             NvmeRead32(Adapter, NTASI_ANS_REG_BOOT_STATUS);
         registers.aqa = NvmeRead32(Adapter, NTASI_ANS_REG_AQA);
-        registers.asq = READ_REGISTER_ULONG64(
-            (volatile ULONG64 *)(Adapter->NvmeBase + NTASI_ANS_REG_ASQ));
-        registers.acq = READ_REGISTER_ULONG64(
-            (volatile ULONG64 *)(Adapter->NvmeBase + NTASI_ANS_REG_ACQ));
+        registers.asq = NvmeRead64(Adapter, NTASI_ANS_REG_ASQ);
+        registers.acq = NvmeRead64(Adapter, NTASI_ANS_REG_ACQ);
         registers.db_asq = NvmeRead32(Adapter, NTASI_ANS_REG_DB_ASQ);
         registers.db_acq = NvmeRead32(Adapter, NTASI_ANS_REG_DB_ACQ);
         registers.db_iosq = NvmeRead32(Adapter, NTASI_ANS_REG_DB_IOSQ);
         registers.db_iocq = NvmeRead32(Adapter, NTASI_ANS_REG_DB_IOCQ);
-        registers.linear_sq_ctrl =
-            NvmeRead32(Adapter, NTASI_ANS_REG_LINEAR_SQ_CTRL);
+        if (Adapter->NvmeHw != NULL &&
+            Adapter->NvmeHw->linear_sq_ctrl_present)
+            registers.linear_sq_ctrl =
+                NvmeRead32(Adapter, NTASI_ANS_REG_LINEAR_SQ_CTRL);
         registers.db_linear_asq =
             NvmeRead32(Adapter, NTASI_ANS_REG_DB_LINEAR_ASQ);
         registers.db_linear_iosq =
             NvmeRead32(Adapter, NTASI_ANS_REG_DB_LINEAR_IOSQ);
         registers.nvmmu_num = NvmeRead32(Adapter, NTASI_ANS_REG_NVMMU_NUM);
-        registers.nvmmu_asq_base = READ_REGISTER_ULONG64(
-            (volatile ULONG64 *)(Adapter->NvmeBase +
-                                 NTASI_ANS_REG_NVMMU_ASQ_BASE));
-        registers.nvmmu_iosq_base = READ_REGISTER_ULONG64(
-            (volatile ULONG64 *)(Adapter->NvmeBase +
-                                 NTASI_ANS_REG_NVMMU_IOSQ_BASE));
+        registers.nvmmu_asq_base =
+            NvmeRead64(Adapter, NTASI_ANS_REG_NVMMU_ASQ_BASE);
+        registers.nvmmu_iosq_base =
+            NvmeRead64(Adapter, NTASI_ANS_REG_NVMMU_IOSQ_BASE);
         registers.nvmmu_tcb_inval =
             NvmeRead32(Adapter, NTASI_ANS_REG_NVMMU_TCB_INVAL);
         registers.nvmmu_tcb_stat =
@@ -2444,23 +2477,30 @@ StartHardware(
         stageCode = AppleNvmeStartPmgrValidate;
         status = ntasi_ans_pmgr_validate_layout(
             Adapter->PmgrPowerPhysical, APPLE_NVME_PMGR_DOMAIN_COUNT,
+            Adapter->PmgrSoc,
             &failedStep);
         if (status != NTASI_ANS_PMGR_LAYOUT_OK) {
             ANS_LOG("FATAL PMGR resource layout rejected: status=%d step=%u "
                     "domain=%s expected=%08llx%08llx actual=%08llx%08llx -- "
-                    "firmware _CRS does not describe the T602x pmgr_east "
+                    "firmware _CRS does not describe the selected %s "
                     "ANS domains; refusing to write any PMGR word\n",
                     status, failedStep,
                     failedStep < APPLE_NVME_PMGR_DOMAIN_COUNT ?
                         ntasi_ans_pmgr_power_sequence[failedStep].adt_name :
                         "n/a",
-                    (ULONGLONG)((NTASI_ANS_PMGR_T602X_EAST_BASE +
+                    Adapter->PmgrSoc != NULL ? Adapter->PmgrSoc->name :
+                        "unknown SoC",
+                    (ULONGLONG)(((Adapter->PmgrSoc != NULL ?
+                        Adapter->PmgrSoc->block_base : 0) +
                         (failedStep < APPLE_NVME_PMGR_DOMAIN_COUNT ?
-                         ntasi_ans_pmgr_power_sequence[failedStep].block_offset
+                         Adapter->PmgrSoc->offset[
+                             ntasi_ans_pmgr_power_sequence[failedStep].domain]
                          : 0)) >> 32),
-                    (ULONGLONG)((NTASI_ANS_PMGR_T602X_EAST_BASE +
+                    (ULONGLONG)(((Adapter->PmgrSoc != NULL ?
+                        Adapter->PmgrSoc->block_base : 0) +
                         (failedStep < APPLE_NVME_PMGR_DOMAIN_COUNT ?
-                         ntasi_ans_pmgr_power_sequence[failedStep].block_offset
+                         Adapter->PmgrSoc->offset[
+                             ntasi_ans_pmgr_power_sequence[failedStep].domain]
                          : 0)) & 0xffffffffu),
                     (ULONGLONG)(failedStep < APPLE_NVME_PMGR_DOMAIN_COUNT ?
                         Adapter->PmgrPowerPhysical[
@@ -2509,8 +2549,8 @@ StartHardware(
         stage = "PMGR-power-on-sequence";
         stageCode = AppleNvmeStartPmgrSequence;
         status = ntasi_ans_pmgr_power_on_sequence(
-            &pmgrResetOps, &pmgrSequenceOps, pmgr, APPLE_NVME_POLL_LIMIT,
-            &failedStep);
+            &pmgrResetOps, &pmgrSequenceOps, Adapter->PmgrSoc, pmgr,
+            APPLE_NVME_POLL_LIMIT, &failedStep);
         if (status != NTASI_ANS_PMGR_POWER_OK) {
             stageCode = PmgrStageCodeForStep(failedStep);
             Adapter->PmgrPreflightStatus = AppleNvmePmgrPreflightPowerOnFailed;
@@ -2552,6 +2592,10 @@ StartHardware(
                           &Adapter->PmgrPreflightParentOffMask);
         for (index = 0; index < APPLE_NVME_PMGR_DOMAIN_COUNT; ++index) {
             if ((Adapter->PmgrPreflightAfterMask & (1u << index)) != 0)
+                continue;
+            if (Adapter->PmgrSoc != NULL &&
+                Adapter->PmgrSoc->policy[index] ==
+                    NTASI_ANS_PMGR_POLICY_ABSENT)
                 continue;
             Adapter->PmgrPreflightStatus = AppleNvmePmgrPreflightNotActive;
             Adapter->PmgrPreflightFailedDomain = index;
@@ -3368,6 +3412,8 @@ MapResources(
     Adapter->AscAperturePhysical = (ULONGLONG)ranges[0].RangeStart.QuadPart;
     Adapter->NvmeAperturePhysical = (ULONGLONG)ranges[1].RangeStart.QuadPart;
     Adapter->SartAperturePhysical = (ULONGLONG)ranges[2].RangeStart.QuadPart;
+    Adapter->PmgrSoc =
+        ntasi_ans_pmgr_soc_for_asc_base(Adapter->AscAperturePhysical);
     Adapter->AccessRangeMemoryMask = 0;
     for (ULONG index = 0;
          index < ConfigInfo->NumberOfAccessRanges && index < 32u; ++index)
@@ -3506,6 +3552,28 @@ MapResources(
         Adapter, ConfigInfo->AdapterInterfaceType,
         ConfigInfo->SystemIoBusNumber, ranges[2].RangeStart,
         ranges[2].RangeLength, FALSE);
+    /* ASC wrapper v6 exposes the standard NVMe register file and secure I/O
+     * queue admission window in reg[9].  Mu carries it as _CRS range 3.  A
+     * legacy four-byte PMGR descriptor at the same index cannot pass this
+     * length gate, so the old and new firmware ABIs remain unambiguous. */
+    if (ConfigInfo->NumberOfAccessRanges > 3 &&
+        ranges[3].RangeInMemory &&
+        ranges[3].RangeLength >= APPLE_NVME_NVME_CTRL_REQUIRED) {
+        Adapter->NvmeCtrlAperturePhysical =
+            (ULONGLONG)ranges[3].RangeStart.QuadPart;
+        Adapter->NvmeCtrlLength = ranges[3].RangeLength;
+        Adapter->NvmeCtrlBase = StorPortGetDeviceBase(
+            Adapter, ConfigInfo->AdapterInterfaceType,
+            ConfigInfo->SystemIoBusNumber, ranges[3].RangeStart,
+            ranges[3].RangeLength, FALSE);
+        Adapter->NvmeHw = &ntasi_ans_hw_secure_bar;
+        ANS_LOG("_CRS: secure NVMe controller BAR r3=%08llx%08llx/+%lx "
+                "mapped=%u; selected split-BAR register contract\n",
+                (ULONGLONG)(Adapter->NvmeCtrlAperturePhysical >> 32),
+                (ULONGLONG)(Adapter->NvmeCtrlAperturePhysical & 0xffffffffu),
+                Adapter->NvmeCtrlLength,
+                Adapter->NvmeCtrlBase != NULL ? 1u : 0u);
+    }
     if (!Adapter->CrashDumpMode) {
         if (Adapter->PmgrResourcesPresent) {
             for (ULONG index = 0; index < APPLE_NVME_PMGR_DOMAIN_COUNT;
@@ -3594,30 +3662,22 @@ MapResources(
      * inputs it judged are published alongside it, because a verdict without
      * its inputs is one more boot.
      */
-    Adapter->Ans2DerivedPhysical =
-        NTASI_ANS_PMGR_T602X_EAST_BASE + NTASI_ANS_PMGR_OFFSET_ANS2;
-    /*
-     * The derivation and the domain table must not be able to drift apart:
-     * ANS2's table entry is the single source of the offset, and this is the
-     * address that entry describes.
-     */
-    NT_ASSERT(ntasi_ans_pmgr_power_sequence[NTASI_ANS_PMGR_DOMAIN_ANS2]
-                  .block_offset == NTASI_ANS_PMGR_OFFSET_ANS2);
+    Adapter->Ans2DerivedPhysical = Adapter->PmgrSoc != NULL ?
+        Adapter->PmgrSoc->block_base +
+            Adapter->PmgrSoc->offset[NTASI_ANS_PMGR_DOMAIN_ANS2] : 0;
     if (Adapter->Profile != AppleNvmeProfileModernSart3) {
         Adapter->Ans2DeriveStatus = AppleNvmeAns2DeriveWrongProfile;
     } else if (Adapter->PmgrResourcesPresent) {
         Adapter->Ans2DeriveStatus = AppleNvmeAns2DeriveUsedCrs;
-    } else if (Adapter->AscAperturePhysical != NTASI_ANS_T602X_ASC_BASE) {
+    } else if (Adapter->PmgrSoc == NULL) {
         Adapter->Ans2DeriveStatus = AppleNvmeAns2DeriveWrongSoc;
         ANS_LOG("PMGR ps_ans2 NOT derived (status=%lu wrong-soc): ASC aperture "
-                "%08llx%08llx is not the T602x ANS base %08llx%08llx, so the "
-                "compiled-in pmgr_east address cannot be assumed to describe "
-                "this SoC.  A halted coprocessor cannot be restarted here\n",
+                "%08llx%08llx matches no measured PMGR layout, so no power "
+                "word address can be assumed for this SoC.  A halted "
+                "coprocessor cannot be restarted here\n",
                 Adapter->Ans2DeriveStatus,
                 (ULONGLONG)(Adapter->AscAperturePhysical >> 32),
-                (ULONGLONG)(Adapter->AscAperturePhysical & 0xffffffffu),
-                (ULONGLONG)(NTASI_ANS_T602X_ASC_BASE >> 32),
-                (ULONGLONG)(NTASI_ANS_T602X_ASC_BASE & 0xffffffffu));
+                (ULONGLONG)(Adapter->AscAperturePhysical & 0xffffffffu));
     } else {
         STOR_PHYSICAL_ADDRESS pagePhysical;
 
@@ -3641,7 +3701,7 @@ MapResources(
          * four ANS domain words for free -- read-only evidence for whether a
          * parent domain is the thing holding ANS2 down.
          */
-        Adapter->PmgrPagePhysical = NTASI_ANS_PMGR_T602X_EAST_BASE;
+        Adapter->PmgrPagePhysical = Adapter->PmgrSoc->block_base;
         NT_ASSERT((Adapter->PmgrPagePhysical &
                    (APPLE_NVME_PMGR_PAGE_SIZE - 1u)) == 0);
         pagePhysical.QuadPart = (LONGLONG)Adapter->PmgrPagePhysical;
@@ -3704,12 +3764,17 @@ MapResources(
                 const struct ntasi_ans_pmgr_domain_step *step =
                     &ntasi_ans_pmgr_power_sequence[index];
 
+                if (Adapter->PmgrSoc->policy[step->domain] ==
+                    NTASI_ANS_PMGR_POLICY_ABSENT)
+                    continue;
                 Adapter->PmgrPowerBase[step->domain] =
-                    Adapter->PmgrPageBase + step->block_offset;
+                    Adapter->PmgrPageBase +
+                    Adapter->PmgrSoc->offset[step->domain];
                 Adapter->PmgrPowerLength[step->domain] =
                     APPLE_NVME_PMGR_RESET_REQUIRED;
                 Adapter->PmgrPowerPhysical[step->domain] =
-                    Adapter->PmgrPagePhysical + step->block_offset;
+                    Adapter->PmgrPagePhysical +
+                    Adapter->PmgrSoc->offset[step->domain];
             }
             /*
              * THE OFFSET, PROVEN RATHER THAN ASSUMED.  If the low 12 bits of
@@ -3719,7 +3784,8 @@ MapResources(
             Adapter->PmgrAns2VaOffset = (ULONG)
                 ((ULONG_PTR)Adapter->PmgrPowerBase[NTASI_ANS_PMGR_DOMAIN_ANS2] &
                  (APPLE_NVME_PMGR_PAGE_SIZE - 1u));
-            if (Adapter->PmgrAns2VaOffset == NTASI_ANS_PMGR_OFFSET_ANS2)
+            if (Adapter->PmgrAns2VaOffset ==
+                Adapter->PmgrSoc->offset[NTASI_ANS_PMGR_DOMAIN_ANS2])
                 Adapter->PmgrDeriveFlags |=
                     APPLE_NVME_PMGR_DERIVE_VA_OFFSET_OK;
             Adapter->PmgrAns2Derived = TRUE;
@@ -3742,7 +3808,8 @@ MapResources(
                         "StorPortGetDeviceBase",
                     Adapter->Ans2DeriveStatus,
                     Adapter->PmgrAns2VaOffset,
-                    (ULONG)NTASI_ANS_PMGR_OFFSET_ANS2,
+                    (ULONG)Adapter->PmgrSoc->offset[
+                        NTASI_ANS_PMGR_DOMAIN_ANS2],
                     (Adapter->PmgrDeriveFlags &
                      APPLE_NVME_PMGR_DERIVE_VA_OFFSET_OK) ?
                         "MATCHES" : "MISMATCH -- the wrong word would be hit",
@@ -3816,6 +3883,17 @@ ValidateApertures:
                 (PVOID)Adapter->SartBase, Adapter->ApertureMapFlags);
         return FALSE;
     }
+    if (Adapter->NvmeHw != NULL &&
+        Adapter->NvmeHw->secure_io_queue_registers &&
+        (Adapter->NvmeCtrlBase == NULL ||
+         ((ULONG_PTR)Adapter->NvmeCtrlBase >> 63) == 0)) {
+        ANS_LOG("FATAL secure-BAR register contract without a usable kernel "
+                "VA (physical=%08llx%08llx mapped=%p length=%lx)\n",
+                (ULONGLONG)(Adapter->NvmeCtrlAperturePhysical >> 32),
+                (ULONGLONG)(Adapter->NvmeCtrlAperturePhysical & 0xffffffffu),
+                (PVOID)Adapter->NvmeCtrlBase, Adapter->NvmeCtrlLength);
+        return FALSE;
+    }
     if ((Adapter->ApertureMapFlags &
          (APPLE_NVME_APERTURE_ASC_KERNEL_VA |
           APPLE_NVME_APERTURE_NVME_KERNEL_VA |
@@ -3885,6 +3963,8 @@ UnmapResources(
         StorPortFreeDeviceBase(Adapter, Adapter->CpuBase);
     if (Adapter->NvmeBase != NULL)
         StorPortFreeDeviceBase(Adapter, Adapter->NvmeBase);
+    if (Adapter->NvmeCtrlBase != NULL)
+        StorPortFreeDeviceBase(Adapter, Adapter->NvmeCtrlBase);
     if (Adapter->SartBase != NULL)
         StorPortFreeDeviceBase(Adapter, Adapter->SartBase);
     /*
@@ -3917,6 +3997,9 @@ UnmapResources(
     Adapter->CpuBase = NULL;
     Adapter->MailboxBase = NULL;
     Adapter->NvmeBase = NULL;
+    Adapter->NvmeCtrlBase = NULL;
+    Adapter->NvmeCtrlLength = 0;
+    Adapter->NvmeCtrlAperturePhysical = 0;
     Adapter->SartBase = NULL;
     Adapter->ResourcesMapped = FALSE;
 }

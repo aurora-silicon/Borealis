@@ -3,12 +3,13 @@
 #define NTASI_APPLE_KBD_BACKLIGHT_CORE_H
 
 /*
- * J414s keyboard-backlight FPWM contract, host-testable seam.
+ * Apple Silicon keyboard-backlight FPWM contract, host-testable seam.
  *
- * The MacBook Pro 14" (M2 Pro, J414s) internal keyboard backlight is a white
- * LED string driven by channel 0 of the SoC "fixed PWM" block fpwm0.  It is
- * not an SMC key and not an MTP/DockChannel HID report; it needs no
- * interrupt, no DART, no firmware, and no coprocessor.
+ * Apple Silicon internal keyboard backlights are white LED strings driven by
+ * channel 0 of one SoC "fixed PWM" block.  Base chips use fpwm1 while the
+ * Pro/Max chips audited here use fpwm0.  This is not an SMC key and not an
+ * MTP/DockChannel HID report; it needs no interrupt, no DART, no firmware,
+ * and no coprocessor.
  *
  * Provenance (every number below is anchored, per the repository's
  * verify-struct-offsets-not-headers rule):
@@ -62,13 +63,40 @@
      APPLE_KBL_FPWM_CTRL_UPDATE)
 #define APPLE_KBL_FPWM_CTRL_STOP 0u
 
-/* J414s platform facts (see provenance above; ACPI republishes these). */
+/* Resource sizes used by every audited FPWM/PMGR layout. */
+#define APPLE_KBL_FPWM_SIZE            0x4000u
+#define APPLE_KBL_PMGR_PS_WINDOW       0x1000u
+
+/* J414s compatibility names (see provenance above; ACPI republishes these). */
 #define APPLE_KBL_T6020_FPWM0_BASE      UINT64_C(0x39B030000)
-#define APPLE_KBL_T6020_FPWM_SIZE       0x4000u
+#define APPLE_KBL_T6020_FPWM_SIZE       APPLE_KBL_FPWM_SIZE
 #define APPLE_KBL_T6020_PMGR_EAST_BASE  UINT64_C(0x290280000)
-#define APPLE_KBL_T6020_PMGR_PS_WINDOW  0x1000u
+#define APPLE_KBL_T6020_PMGR_PS_WINDOW  APPLE_KBL_PMGR_PS_WINDOW
 #define APPLE_KBL_T6020_PS_SIO_OFFSET   0x1c0u
 #define APPLE_KBL_T6020_PS_FPWM0_OFFSET 0x1e8u
+
+/*
+ * New firmware should publish the leaf PS register as a four-byte resource
+ * and, when needed, the parent PS register as a second four-byte resource.
+ * That representation needs no chip ID or hardcoded offset.  The legacy
+ * two-resource J414s and J614s/J616s page contracts remain recognized by an
+ * exact address pair.  HasParent is false when no software-controlled parent
+ * is described; ParentIsSeparateResource distinguishes the generic contract.
+ */
+typedef struct APPLE_KBL_PLATFORM_LAYOUT {
+    uint64_t PwmBase;
+    uint64_t LeafPsBase;
+    uint64_t ParentPsBase;
+    uint32_t ParentPsOffset;
+    uint32_t LeafPsOffset;
+    bool HasParent;
+    bool ParentIsSeparateResource;
+} APPLE_KBL_PLATFORM_LAYOUT;
+
+bool apple_kbl_resource_layout(uint64_t pwm_base, uint32_t pwm_length,
+                               uint64_t leaf_base, uint32_t leaf_length,
+                               uint64_t parent_base, uint32_t parent_length,
+                               APPLE_KBL_PLATFORM_LAYOUT *layout);
 
 /* PWM parameters pinned by the J414s device tree and the live macOS ADT. */
 #define APPLE_KBL_CLOCK_HZ       24000000u

@@ -260,6 +260,14 @@ class AicHalHardwareContractTests(unittest.TestCase):
             "AppleAicInitializeLocalUnit",
             "AppleAicDelayedGicInitializeLocalUnit",
         )
+        io_start = cls.source.index(
+            "\nstatic NTSTATUS AppleAicInitializeIoUnit("
+        )
+        io_end = cls.source.index(
+            "\nstatic INTERRUPT_RESULT\nAppleAicAcceptAndGetSource(",
+            io_start,
+        )
+        cls.io_unit = cls.source[io_start:io_end]
         cls.prepare_ipi = function_body(
             cls.source, "NtasiPrepareFastIpi", "NtasiIssuePreparedFastIpi"
         )
@@ -285,6 +293,11 @@ class AicHalHardwareContractTests(unittest.TestCase):
         cls.capture_carrier = function_body(
             cls.source,
             "NtasiCaptureCarrierLineState",
+            "NtasiRefreshCachedCarrierAliasStates",
+        )
+        cls.refresh_carrier_aliases = function_body(
+            cls.source,
+            "NtasiRefreshCachedCarrierAliasStates",
             "AppleAicCarrierSetLineState",
         )
         cls.replay_carrier = function_body(
@@ -312,6 +325,21 @@ class AicHalHardwareContractTests(unittest.TestCase):
         set_line_start = cls.source.index("\nAppleAicSetLineState(", eoi_start)
         cls.accept = cls.source[accept_start:eoi_start]
         cls.eoi = cls.source[eoi_start:set_line_start]
+        cls.request_interrupt = function_body(
+            cls.source,
+            "AppleAicRequestInterrupt",
+            "AppleAicStartProcessor",
+        )
+        finish_handoff_start = cls.source.index(
+            "\nstatic NTSTATUS NtasiFinishDeferredGicHandoff("
+        )
+        finish_handoff_end = cls.source.index(
+            "\nstatic VOID\nNtasiRestoreAllCodeHooks(",
+            finish_handoff_start,
+        )
+        cls.finish_handoff = cls.source[
+            finish_handoff_start:finish_handoff_end
+        ]
 
     def test_local_unit_id_is_compact_mpidr_not_logical_index(self):
         self.assertIn("Mpidr = _ReadStatusReg", self.local_unit)
@@ -322,6 +350,37 @@ class AicHalHardwareContractTests(unittest.TestCase):
         self.assertIn("mpidr & UINT64_C(0x00ffffff)", self.target_source)
         self.assertIn("(mpidr >> 8) & UINT64_C(0xff000000)", self.target_source)
         self.assertNotIn("*LocalUnitId = ProcessorNumber", self.local_unit)
+
+    def test_hypervisor_vector_hook_preserves_the_pinned_identity_gate(self):
+        self.assertIn("NtasiVectorAnchorMatches", self.source)
+        self.assertIn(
+            "(First & UINT32_C(0xff000000)) != UINT32_C(0xd4000000)",
+            self.source,
+        )
+        self.assertIn(
+            "sizeof(gVectorSignature) - sizeof(ULONG)", self.source
+        )
+        self.assertIn(
+            "NtasiVectorAnchorMatches((volatile UCHAR *)(ULONG_PTR)Vbar)",
+            self.source,
+        )
+
+    def test_controller_readiness_is_announced_at_local_and_io_units(self):
+        ready = "NTASI_TIMER_REFLECT_CALL_CONTROLLER_READY"
+        self.assertIn("UINT64_C(0x102)", self.source)
+        self.assertIn(ready, self.local_unit)
+        self.assertIn("NtasiTimerReflectCall", self.local_unit)
+        self.assertIn(ready, self.io_unit)
+        self.assertIn("NtasiTimerReflectCall", self.io_unit)
+
+    def test_local_unit_restores_global_enable_before_readiness(self):
+        enable = self.local_unit.index("ntasi_aic_native_enable_value")
+        ready = self.local_unit.index(
+            "NTASI_TIMER_REFLECT_CALL_CONTROLLER_READY"
+        )
+        self.assertIn("Context->Layout.has_global_config", self.local_unit)
+        self.assertIn("WRITE_REGISTER_ULONG", self.local_unit)
+        self.assertLess(enable, ready)
 
     def test_hardware_build_is_the_default(self):
         self.assertIn(
@@ -722,11 +781,65 @@ class AicHalHardwareContractTests(unittest.TestCase):
         self.assertNotIn("active->valid = true", local)
         self.assertNotIn("raw_event = raw_event", local)
 
-    def test_controller_eoi_rejects_local_tokens_before_stack_access(self):
-        local_prefix = self.eoi[: self.eoi.index("Cpu = NtasiCurrentProcessor")]
-        self.assertIn("((RawEvent >> 16) & UINT32_C(0xff)) == 0", local_prefix)
-        self.assertIn("return;", local_prefix)
-        self.assertNotIn("NtasiFinishFastIpiTransport", local_prefix)
+    def test_controller_eoi_matches_stack_before_classifying_local_tokens(self):
+        current_cpu = self.eoi.index("Cpu = NtasiCurrentProcessor")
+        stack_match = self.eoi.index("NtasiFindActiveEvent", current_cpu)
+        unmatched = self.eoi.index("if (Active == NULL)", stack_match)
+        timer_check = self.eoi.index(
+            "Token == NTASI_AIC_FIQ_GUEST_PHYS", unmatched
+        )
+        self.assertLess(current_cpu, stack_match)
+        self.assertLess(stack_match, unmatched)
+        self.assertLess(unmatched, timer_check)
+        self.assertNotIn(
+            "((Token >> 16) & UINT32_C(0xff)) == 0",
+            self.eoi[:stack_match],
+        )
+
+    def test_native_handoff_reuses_windows_initialized_ipi_lines(self):
+        self.assertIn(
+            "*SelectedIpiLines = CachedIpiLines", self.finish_handoff
+        )
+        self.assertNotIn(
+            "*SelectedIpiLines = AicIpiLines", self.finish_handoff
+        )
+        self.assertIn(
+            "if (Type != InterruptLineProcessorLocal)", self.finish_handoff
+        )
+        self.assertIn("MovedLineCount != 1", self.finish_handoff)
+        self.assertIn(
+            "NTASI_NT_26200_CARRIER_IPI_MIN + IpiClass", self.accept
+        )
+        self.assertIn(
+            "IpiClass = FlatIrq - NTASI_NT_26200_CARRIER_IPI_MIN",
+            self.request_interrupt,
+        )
+
+    def test_late_pnp_alias_state_is_reconciled_from_carrier_cache(self):
+        self.assertIn(
+            "NTASI_REGISTERED_LINE_STATE_FIRST_OFFSET", self.finish_handoff
+        )
+        self.assertIn("sizeof(INTERRUPT_LINE_STATE)", self.finish_handoff)
+        self.assertIn("gNtasiCarrierStandardStates", self.finish_handoff)
+        self.assertIn(
+            "Context->Layout.aliases.entries[Index]",
+            self.refresh_carrier_aliases,
+        )
+        self.assertIn(
+            "NtasiCaptureCarrierLineState(Context, &Line, &State)",
+            self.refresh_carrier_aliases,
+        )
+        refresh = self.set_priority.index(
+            "NtasiRefreshCachedCarrierAliasStates(Context)"
+        )
+        early_return = self.set_priority.index(
+            "if (OldPriority == NewPriority)"
+        )
+        self.assertLess(refresh, early_return)
+        self.assertLess(
+            self.accept.index("NtasiRefreshCachedCarrierAliasStates(Context)"),
+            self.accept.index("READ_REGISTER_ULONG(Event)"),
+        )
 
     def test_forward_queue_has_exact_generation_ownership(self):
         self.assertIn("NTASI_AIC_FORWARD_CONTROL_GENERATION_MASK", self.source)
