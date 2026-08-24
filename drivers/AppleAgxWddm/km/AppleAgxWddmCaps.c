@@ -549,6 +549,11 @@ static NTSTATUS AgxwQuerySegment4(PAGXW_ADAPTER Adapter,
     /* VidMm may select its 64 KiB leaf format only when both allocation
      * alignment/size and the resident segment advertise this capability. */
     seg->Flags.Use64KBPages = 1;
+    /* Native render BOs may move between this aperture and the local memory
+     * segment. VidMm rejects a supported segment set that mixes a budgeted
+     * segment with one outside both budget groups, so classify the system
+     * memory aperture as non-local and the reserved memory segment as local. */
+    seg->Flags.NonLocalBudgetGroup = 1;
     seg->Size = Adapter->ApertureSegmentSize;
     seg->CommitLimit = Adapter->ApertureSegmentSize;
 
@@ -569,12 +574,6 @@ static NTSTATUS AgxwQuerySegment4(PAGXW_ADAPTER Adapter,
     RtlZeroMemory(local, sizeof(*local));
     local->Flags.CpuVisible = 1;
     local->Flags.Use64KBPages = 1;
-    /* This segment is the preferred target for ordinary application BOs.
-     * LocalBudgetGroup classifies its usage, but does not enroll it as an
-     * application allocation target. Without ApplicationTarget, the 0.1.840
-     * hardware gate reached DxgkDdiCreateAllocation successfully and VidMm
-     * then rejected all 422 D3DKMTCreateAllocation2 calls with E_INVALIDARG. */
-    local->Flags.ApplicationTarget = 1;
     local->Flags.LocalBudgetGroup = 1;
     local->BaseAddress.QuadPart = (LONGLONG)
         Adapter->BackingPoolPartition.vidmm_local_base;
