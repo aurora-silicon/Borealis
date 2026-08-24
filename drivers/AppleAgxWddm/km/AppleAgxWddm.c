@@ -126,6 +126,19 @@ static BOOLEAN AgxwApplicationRingPending(PAGXW_ADAPTER Adapter)
                &Adapter->ApplicationRingTail, 0, 0);
 }
 
+static BOOLEAN AgxwMailboxRuntimeFaulted(PAGXW_ADAPTER Adapter)
+{
+    return Adapter == NULL || !Adapter->FirmwareBooted ||
+           InterlockedCompareExchange(
+               &Adapter->MailboxOverflow, 0, 0) != 0 ||
+           InterlockedCompareExchange(
+               &Adapter->MailboxPoisoned, 0, 0) != 0 ||
+           InterlockedCompareExchange(
+               &Adapter->CompletionPoisoned, 0, 0) != 0 ||
+           InterlockedCompareExchange(
+               &Adapter->PagingPoisoned, 0, 0) != 0;
+}
+
 static NTSTATUS AgxwMailboxDrainRetainedApplication(
     PAGXW_ADAPTER Adapter)
 {
@@ -377,10 +390,15 @@ drain_again:
             &adapter->MailboxQuiescing, 0, 0) != 0 ||
         InterlockedCompareExchange(
             &adapter->MailboxBootPolling, 0, 0) != 0 ||
-        !adapter->Started || !adapter->FirmwareBooted ||
-        !adapter->RtkitInitialized ||
-        !adapter->AscCpuStarted ||
-        adapter->FirmwareState.transition_active != 0u) {
+        !agxw_mailbox_runtime_service_ready(
+            adapter->HardwarePrepared ? true : false,
+            adapter->FirmwareBooted ? true : false,
+            adapter->RtkitInitialized ? true : false,
+            adapter->AscCpuStarted ? true : false,
+            adapter->FirmwareState.transition_active != 0u,
+            adapter->InitdataGraphReady ? true : false,
+            adapter->InitdataPublished ? true : false,
+            adapter->EventChannelReady ? true : false)) {
         /* The synchronous RTKit boot owns HELLO and the complete EP0
          * handshake. In particular, never service a pre-boot replay if a
          * future interrupt-lifecycle change places one in the ring:
@@ -849,6 +867,7 @@ static NTSTATUS AgxwRollbackFailedFullStart(
     NTSTATUS displayStatus = STATUS_SUCCESS;
     NTSTATUS hardwareStatus = STATUS_SUCCESS;
     int stopResult = AGXW_HW_OK;
+    BOOLEAN mailboxClosed;
 
     if (Adapter == NULL)
         return STATUS_INVALID_PARAMETER;
@@ -863,7 +882,7 @@ static NTSTATUS AgxwRollbackFailedFullStart(
     (VOID)InterlockedExchange(&Adapter->PagingPoisoned, 1);
     (VOID)InterlockedExchange(&Adapter->CompletionPoisoned, 1);
     (VOID)InterlockedExchange(&Adapter->MailboxPoisoned, 1);
-    AgxwMailboxClose(Adapter);
+    mailboxClosed = AgxwMailboxAbortDrainAndClose(Adapter);
     KeMemoryBarrier();
 
     if (DisplayStartAttempted) {
@@ -875,7 +894,13 @@ static NTSTATUS AgxwRollbackFailedFullStart(
                 &Adapter->Display, APPLE_DISPLAY_VIDPN_TARGET_ID,
                 &displayInfo);
     }
-    if (Adapter->HardwareState.acquired_mask != 0u) {
+    if (!mailboxClosed) {
+        /* Runtime receive ownership can now begin before DCP StartDevice
+         * completes. Never unmap or power down AGX below a callback which did
+         * not acknowledge CLOSED; retain the hardware graph for a later
+         * fail-closed cleanup instead. */
+        hardwareStatus = STATUS_IO_TIMEOUT;
+    } else if (Adapter->HardwareState.acquired_mask != 0u) {
         stopResult = agxw_hardware_stop(&Adapter->HardwareState,
                                         &Adapter->HardwareOps);
         if (stopResult != AGXW_HW_OK) {
@@ -1626,6 +1651,41 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
         adapter->HardwarePrepared = TRUE;
         adapter->FirmwareBooted = TRUE;
 
+        /* Establish the fresh runtime epoch before receive service opens. A
+         * fault observed after this boundary belongs to this boot and must
+         * survive through the final StartDevice decision. */
+        (VOID)InterlockedExchange(&adapter->TdrDeferredAbandon, 0);
+        (VOID)InterlockedExchange(&adapter->TdrDmaQuiesced, 0);
+        (VOID)InterlockedExchange(&adapter->CompletionPoisoned, 0);
+        (VOID)InterlockedExchange(&adapter->MailboxPoisoned, 0);
+        (VOID)InterlockedExchange(&adapter->PagingPoisoned, 0);
+        KeMemoryBarrier();
+
+        /* The synchronous RTKit boot owner has returned and KickFW may now
+         * produce event doorbells. Transfer the receive path immediately:
+         * holding MailboxQuiescing until the independent DCP takeover finished
+         * let the ISR fill all 8,192 retry slots without admitting its PASSIVE
+         * consumer. Public submissions remain closed behind Started until the
+         * complete StartDevice transaction commits. Asahi likewise services
+         * RTKit receive traffic continuously once boot hands off to runtime. */
+        if (!agxw_mailbox_runtime_service_ready(
+                adapter->HardwarePrepared ? true : false,
+                adapter->FirmwareBooted ? true : false,
+                adapter->RtkitInitialized ? true : false,
+                adapter->AscCpuStarted ? true : false,
+                adapter->FirmwareState.transition_active != 0u,
+                adapter->InitdataGraphReady ? true : false,
+                adapter->InitdataPublished ? true : false,
+                adapter->EventChannelReady ? true : false)) {
+            startStatus = retainedRestart
+                ? AgxwRollbackFailedRetainedStart(
+                      adapter, STATUS_DEVICE_NOT_READY, FALSE)
+                : AgxwRollbackFailedFullStart(
+                      adapter, STATUS_DEVICE_NOT_READY, FALSE);
+            return startStatus;
+        }
+        AgxwMailboxOpen(adapter);
+
         /* A render-only AGX FDO plus a separate KMDOD was proven unusable:
          * LogonUI selected AGX while DWM remained on WARP.  FULL mode is now
          * one adapter.  The same translated resource transaction must carry
@@ -1707,11 +1767,18 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
             return startStatus;
         }
 
-        /* Already published before the display start, deliberately. Kept as
-         * an idempotent restatement so the successful-start path still reads
-         * as a complete statement of the adapter's terminal state. */
-        adapter->HardwarePrepared = TRUE;
-        adapter->FirmwareBooted = TRUE;
+        /* Runtime RX was active throughout DCP takeover. Never revive an AGX
+         * fault it found by restating FirmwareBooted or clearing a poison bit.
+         * Fail this still-private StartDevice transaction through the ordinary
+         * rollback instead. */
+        if (AgxwMailboxRuntimeFaulted(adapter)) {
+            startStatus = retainedRestart
+                ? AgxwRollbackFailedRetainedStart(
+                      adapter, STATUS_DEVICE_HARDWARE_ERROR, TRUE)
+                : AgxwRollbackFailedFullStart(
+                      adapter, STATUS_DEVICE_HARDWARE_ERROR, TRUE);
+            return startStatus;
+        }
         adapter->DisplayStarted = TRUE;
         /* Our interrupt routine starts forwarding to the display's the instant
          * the flag above is set, so this is the exact point at which the ISR
@@ -1769,14 +1836,18 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
                     &adapter->PnpRestartStatus, (LONG)startStatus);
             return startStatus;
         }
-        /* Either fresh firmware or the exact acknowledged RTKit sleep/wake
-         * contract, plus queue/context and display publication, is proven
-         * before any host-to-firmware producer is reopened. */
-        (VOID)InterlockedExchange(&adapter->TdrDeferredAbandon, 0);
-        (VOID)InterlockedExchange(&adapter->TdrDmaQuiesced, 0);
-        (VOID)InterlockedExchange(&adapter->CompletionPoisoned, 0);
-        (VOID)InterlockedExchange(&adapter->MailboxPoisoned, 0);
-        (VOID)InterlockedExchange(&adapter->PagingPoisoned, 0);
+        /* Catch a fault racing queue/display publication as part of this same
+         * private start epoch. No poison latch is cleared after runtime RX
+         * opens, so successful return cannot resurrect a failed firmware
+         * transport. */
+        if (AgxwMailboxRuntimeFaulted(adapter)) {
+            startStatus = retainedRestart
+                ? AgxwRollbackFailedRetainedStart(
+                      adapter, STATUS_DEVICE_HARDWARE_ERROR, TRUE)
+                : AgxwRollbackFailedFullStart(
+                      adapter, STATUS_DEVICE_HARDWARE_ERROR, TRUE);
+            return startStatus;
+        }
         (VOID)InterlockedExchange(
             &adapter->LifecycleRestartStage,
             AGXW_LIFECYCLE_RESTART_LIVE);
@@ -1819,7 +1890,6 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
                                       &fullStartResult);
         AgxwWriteProbeResult(
             adapter, &adapter->Probe, AGXW_DIAG_PERSIST_LIFECYCLE);
-        AgxwMailboxOpen(adapter);
         return STATUS_SUCCESS;
     }
 

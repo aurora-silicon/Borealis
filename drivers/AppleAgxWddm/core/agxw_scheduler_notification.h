@@ -120,6 +120,21 @@ static inline bool agxw_scheduler_dpc_mailbox_has_demand(
     return raw_head != raw_tail;
 }
 
+/* RTKit changes ownership before the public WDDM adapter does.  Once the AGX
+ * hardware transaction has published initdata and left its transition, the
+ * runtime mailbox owner must run even while an unrelated display transaction
+ * is still inside StartDevice.  Public command admission remains separately
+ * gated by Started. */
+static inline bool agxw_mailbox_runtime_service_ready(
+    bool hardware_prepared, bool firmware_booted, bool rtkit_initialized,
+    bool asc_cpu_started, bool transition_active, bool initdata_graph_ready,
+    bool initdata_published, bool event_channel_ready)
+{
+    return hardware_prepared && firmware_booted && rtkit_initialized &&
+           asc_cpu_started && !transition_active && initdata_graph_ready &&
+           initdata_published && event_channel_ready;
+}
+
 /* An application-doorbell or an accepted hardware submission is the complete
  * demand set for the application completion drain.  Raw mailbox messages are
  * converted to application entries by the mailbox worker before it calls the

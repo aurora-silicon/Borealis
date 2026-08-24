@@ -1316,6 +1316,22 @@ static void test_dpc_mailbox_and_completion_demand(void)
           "mailbox publication is current demand or a later DPC generation");
 }
 
+static void test_mailbox_runtime_ownership_precedes_public_start(void)
+{
+    check(agxw_mailbox_runtime_service_ready(
+              true, true, true, true, false, true, true, true),
+          "completed AGX boot transfers mailbox ownership before public start");
+    check(!agxw_mailbox_runtime_service_ready(
+               true, true, true, true, true, true, true, true) &&
+              !agxw_mailbox_runtime_service_ready(
+                  true, true, true, true, false, true, false, true) &&
+              !agxw_mailbox_runtime_service_ready(
+                  true, true, true, true, false, true, true, false) &&
+              !agxw_mailbox_runtime_service_ready(
+                  false, true, true, true, false, true, true, true),
+          "mailbox runtime refuses every incomplete AGX handoff");
+}
+
 static void test_rx_ring_discards_only_sampled_prefix(void)
 {
     _Alignas(uint32_t) uint8_t state[NTASI_AGX_CHANSTATE_SIZE] = {0};
@@ -1403,6 +1419,7 @@ int main(void)
     test_preempt_admission_epochs_define_exact_boundaries();
     test_preempt_terminal_waits_for_exact_dpc_generation();
     test_dpc_mailbox_and_completion_demand();
+    test_mailbox_runtime_ownership_precedes_public_start();
     test_rx_ring_discards_only_sampled_prefix();
     printf("AgxwCompletionTests: PASS (%u checks)\n", checks);
     return 0;
