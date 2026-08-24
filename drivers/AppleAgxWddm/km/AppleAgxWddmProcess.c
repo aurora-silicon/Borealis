@@ -91,7 +91,20 @@ static PAGXW_PROCESS AgxwProcessFindLocked(PAGXW_ADAPTER Adapter,
 
 static BOOLEAN AgxwProcessAdapterReady(const PAGXW_ADAPTER Adapter)
 {
-    return Adapter != NULL && !Adapter->Stopping && Adapter->Started &&
+    /* dxgkrnl can create its system DXGPROCESS while StartDevice is still
+     * finishing the combined adapter's display half.  At that point the AGX
+     * transaction has published HardwarePrepared/FirmwareBooted, the kernel
+     * UAT is live, and HardwareState.started authenticates the complete
+     * hardware graph, but Started remains false until display/queue
+     * publication completes.  Rejecting this allocationless identity object
+     * aborts StartAdapter with STATUS_DEVICE_NOT_READY and Code 43.
+     *
+     * Keep device, context, allocation, and submission admission behind their
+     * terminal Started gates.  CreateProcess only allocates the process
+     * identity and its private paging-DMA twin; it cannot submit work.  A
+     * failing StartDevice retracts HardwarePrepared/FirmwareBooted under the
+     * Stopping gate before rollback, so this remains closed during teardown. */
+    return Adapter != NULL && !Adapter->Stopping &&
            Adapter->HardwarePrepared && Adapter->FirmwareBooted &&
            Adapter->HardwareState.started != 0u &&
            Adapter->StartPolicy.create_devices != 0u && Adapter->Uat != NULL;
