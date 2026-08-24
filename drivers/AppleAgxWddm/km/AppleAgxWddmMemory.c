@@ -9611,6 +9611,678 @@ NTSTATUS AgxwMemoryPagingTransferLocked(
     return status;
 }
 
+typedef struct _AGXW_PAGING_VIRTUAL_WALK_CONTEXT {
+    PAGXW_ADAPTER Adapter;
+    uint32_t VmId;
+} AGXW_PAGING_VIRTUAL_WALK_CONTEXT,
+    *PAGXW_PAGING_VIRTUAL_WALK_CONTEXT;
+
+enum agxw_paging_virtual_backing_kind {
+    AGXW_PAGING_VIRTUAL_BACKING_LOCAL = 1,
+    AGXW_PAGING_VIRTUAL_BACKING_SHADOW = 2,
+    AGXW_PAGING_VIRTUAL_BACKING_DIRECT = 3,
+};
+
+typedef struct _AGXW_PAGING_VIRTUAL_SIDE {
+    enum agxw_paging_virtual_backing_kind Kind;
+    uint64_t PhysicalAddress;
+    PAGXW_ALLOCATION_FALLBACK_RECORD Shadow;
+} AGXW_PAGING_VIRTUAL_SIDE, *PAGXW_PAGING_VIRTUAL_SIDE;
+
+typedef struct _AGXW_PAGING_VIRTUAL_MAPPING {
+    AGXW_CDD_ALIAS_MDL Storage;
+    AGXW_CDD_MAPPED_SPAN Span;
+    PUCHAR Bytes;
+    SIZE_T ByteCount;
+    PAGXW_ALLOCATION_FALLBACK_RECORD Shadow;
+    BOOLEAN Write;
+} AGXW_PAGING_VIRTUAL_MAPPING, *PAGXW_PAGING_VIRTUAL_MAPPING;
+
+/* BuildPagingBuffer holds DeviceLock, so every page-table CPU twin and TTBAT
+ * slot stays live while this reader is in use. Keep the same authenticated
+ * read boundary as SubmitCommandVirtual: TTBAT comes from its stamped _CRS
+ * aperture and descendants only from the exact VM's retained UAT pages. */
+static int AgxwMemoryPagingVirtualRead64(
+    void *Context, uint64_t PhysicalAddress, uint64_t *Value)
+{
+    PAGXW_PAGING_VIRTUAL_WALK_CONTEXT context =
+        (PAGXW_PAGING_VIRTUAL_WALK_CONTEXT)Context;
+    PAGXW_ADAPTER adapter = context != NULL ? context->Adapter : NULL;
+    const struct ntasi_agx_resource_range *ttbs;
+    uint64_t cpu_cookie = 0u;
+    uint64_t offset;
+
+    if (adapter == NULL || Value == NULL)
+        return -1;
+    if (adapter->ApertureBases[NTASI_AGX_RESOURCE_TTBS] != NULL) {
+        ttbs = &adapter->ResourceInventory.ranges[
+            NTASI_AGX_RESOURCE_TTBS];
+        if (ttbs->start != 0u && PhysicalAddress >= ttbs->start) {
+            offset = PhysicalAddress - ttbs->start;
+            if (offset <= ttbs->length &&
+                sizeof(*Value) <= ttbs->length - offset) {
+                KeMemoryBarrier();
+                RtlCopyMemory(
+                    Value,
+                    (const UCHAR *)adapter->ApertureBases[
+                        NTASI_AGX_RESOURCE_TTBS] + (SIZE_T)offset,
+                    sizeof(*Value));
+                KeMemoryBarrier();
+                return 0;
+            }
+        }
+    }
+    if (!AgxwResolveUserUatCpuSpanLocked(
+            adapter, context->VmId, PhysicalAddress,
+            sizeof(*Value), &cpu_cookie) &&
+        !AgxwResolveGpuReadbackCpuSpanLocked(
+            adapter, PhysicalAddress, sizeof(*Value), &cpu_cookie))
+        return -1;
+    KeMemoryBarrier();
+    RtlCopyMemory(Value, (const void *)(ULONG_PTR)cpu_cookie, sizeof(*Value));
+    KeMemoryBarrier();
+    return 0;
+}
+
+static NTSTATUS AgxwMemoryPagingVirtualWalkLocked(
+    PAGXW_ADAPTER Adapter, uint32_t VmId, uint64_t VirtualAddress,
+    uint8_t RequiredPermissions,
+    struct ntasi_agx_uat_walk_cache *WalkCache,
+    uint64_t *PhysicalAddress)
+{
+    AGXW_PAGING_VIRTUAL_WALK_CONTEXT context;
+    const struct ntasi_agx_resource_range *ttbs;
+    uint64_t leaf = 0u;
+    int result;
+
+    if (PhysicalAddress != NULL)
+        *PhysicalAddress = 0u;
+    if (Adapter == NULL || VmId == 0u ||
+        VmId >= AGXW_VM_CONTEXT_COUNT || VirtualAddress == 0u ||
+        PhysicalAddress == NULL)
+        return STATUS_INVALID_PARAMETER;
+    ttbs = &Adapter->ResourceInventory.ranges[
+        NTASI_AGX_RESOURCE_TTBS];
+    if (ttbs->start == 0u ||
+        Adapter->ApertureBases[NTASI_AGX_RESOURCE_TTBS] == NULL)
+        return STATUS_INVALID_DEVICE_STATE;
+    context.Adapter = Adapter;
+    context.VmId = VmId;
+    result = ntasi_agx_uat_walk_cached(
+        &ntasi_agx_uat_params_g13g14,
+        AgxwMemoryPagingVirtualRead64, &context,
+        ttbs->start, VmId, VirtualAddress, WalkCache,
+        PhysicalAddress, &leaf);
+    if (result != NTASI_AGX_UAT_OK || *PhysicalAddress == 0u ||
+        *PhysicalAddress >= AGXW_PHYSICAL_ADDRESS_LIMIT)
+        return STATUS_INVALID_ADDRESS;
+    if ((ntasi_agx_uat_perm_gpu(leaf) & RequiredPermissions) !=
+        RequiredPermissions)
+        return STATUS_ACCESS_DENIED;
+    return STATUS_SUCCESS;
+}
+
+static BOOLEAN AgxwMemoryPagingVirtualRangeIsUser(
+    uint64_t VirtualAddress, uint64_t Size)
+{
+    uint64_t first_page;
+    uint64_t end;
+    uint64_t page_end;
+
+    if (VirtualAddress == 0u || Size == 0u ||
+        VirtualAddress > UINT64_MAX - Size)
+        return FALSE;
+    first_page = VirtualAddress &
+        ~(uint64_t)(AGXW_DIRECT_BINDING_PAGE_SIZE - 1u);
+    end = VirtualAddress + Size;
+    if (end > UINT64_MAX -
+                  (AGXW_DIRECT_BINDING_PAGE_SIZE - 1u))
+        return FALSE;
+    page_end = (end + AGXW_DIRECT_BINDING_PAGE_SIZE - 1u) &
+        ~(uint64_t)(AGXW_DIRECT_BINDING_PAGE_SIZE - 1u);
+    return page_end > first_page &&
+           agxw_va_range_is_user(
+               first_page, page_end - first_page) != 0;
+}
+
+/* Map a direct system-memory leaf only after the exact process/allocation UAT
+ * and direct-binding registries have both authenticated its physical address.
+ * This is not an arbitrary physical mapper. */
+static NTSTATUS AgxwMapPagingDirectPhysicalSpanLocked(
+    const AGXW_ALLOCATION *Allocation, uint64_t PhysicalAddress,
+    SIZE_T RequestedBytes, PAGXW_CDD_ALIAS_MDL Storage,
+    PAGXW_CDD_MAPPED_SPAN Span)
+{
+    SIZE_T page_offset;
+    SIZE_T page_count;
+    SIZE_T maximum_bytes;
+    PPFN_NUMBER pfns;
+    SIZE_T index;
+
+    if (Allocation == NULL || Storage == NULL || Span == NULL ||
+        RequestedBytes == 0u || PhysicalAddress == 0u ||
+        PhysicalAddress >= AGXW_PHYSICAL_ADDRESS_LIMIT ||
+        (uint64_t)RequestedBytes >
+            AGXW_PHYSICAL_ADDRESS_LIMIT - PhysicalAddress)
+        return STATUS_INVALID_PARAMETER;
+    page_offset = (SIZE_T)(PhysicalAddress & (PAGE_SIZE - 1u));
+    maximum_bytes =
+        (SIZE_T)AGXW_CDD_ALIAS_PAGE_CAPACITY * PAGE_SIZE - page_offset;
+    if (RequestedBytes > maximum_bytes)
+        RequestedBytes = maximum_bytes;
+    page_count =
+        (page_offset + RequestedBytes + PAGE_SIZE - 1u) / PAGE_SIZE;
+    if (page_count == 0u ||
+        page_count > (SIZE_T)AGXW_CDD_ALIAS_PAGE_CAPACITY)
+        return STATUS_INVALID_ADDRESS;
+
+    RtlZeroMemory(Storage, sizeof(*Storage));
+    RtlZeroMemory(Span, sizeof(*Span));
+    MmInitializeMdl(
+        &Storage->Mdl, NULL, (ULONG)(page_count * PAGE_SIZE));
+    Storage->Mdl.MdlFlags |= MDL_PAGES_LOCKED;
+    pfns = MmGetMdlPfnArray(&Storage->Mdl);
+    for (index = 0u; index < page_count; index++) {
+        uint64_t page_physical =
+            (PhysicalAddress & ~(uint64_t)(PAGE_SIZE - 1u)) +
+            (uint64_t)index * PAGE_SIZE;
+
+        if (page_physical >= AGXW_PHYSICAL_ADDRESS_LIMIT) {
+            RtlZeroMemory(Storage, sizeof(*Storage));
+            return STATUS_INVALID_ADDRESS;
+        }
+        pfns[index] = (PFN_NUMBER)(page_physical >> PAGE_SHIFT);
+    }
+    Span->Mapping = MmMapLockedPagesSpecifyCache(
+        &Storage->Mdl, KernelMode,
+        Allocation->Plan.cached != 0u ? MmCached : MmWriteCombined,
+        NULL, FALSE, NormalPagePriority | MdlMappingNoExecute);
+    if (Span->Mapping == NULL) {
+        RtlZeroMemory(Storage, sizeof(*Storage));
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    Span->Bytes = (PUCHAR)Span->Mapping + page_offset;
+    Span->ByteCount = RequestedBytes;
+    Span->Mdl = &Storage->Mdl;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS AgxwMemoryPagingVirtualResolveSideLocked(
+    PAGXW_ADAPTER Adapter, PAGXW_ALLOCATION Allocation,
+    HANDLE ProcessHandle, uint32_t VmId, HANDLE AllocationHandle,
+    uint64_t VirtualAddress, uint64_t AllocationPageOffset,
+    BOOLEAN Local, uint8_t RequiredPermissions,
+    struct ntasi_agx_uat_walk_cache *WalkCache,
+    uint64_t *LocalPhysicalBase,
+    BOOLEAN *LocalPhysicalBaseValid, PAGXW_PAGING_VIRTUAL_SIDE Side)
+{
+    enum agxw_direct_cache_class cache_class =
+        AGXW_DIRECT_CACHE_UNKNOWN;
+    enum agxw_direct_cache_class expected_class;
+    AGXW_ALLOCATION *shadow_allocation = NULL;
+    SIZE_T shadow_page = 0u;
+    uint64_t physical = 0u;
+    uint64_t registered_physical = 0u;
+    NTSTATUS status;
+
+    if (Adapter == NULL || Allocation == NULL || ProcessHandle == NULL ||
+        VmId == 0u || AllocationHandle == NULL || VirtualAddress == 0u ||
+        LocalPhysicalBase == NULL || LocalPhysicalBaseValid == NULL ||
+        Side == NULL ||
+        (VirtualAddress & (AGXW_DIRECT_BINDING_PAGE_SIZE - 1u)) != 0u ||
+        (AllocationPageOffset &
+         (AGXW_DIRECT_BINDING_PAGE_SIZE - 1u)) != 0u)
+        return STATUS_INVALID_PARAMETER;
+    RtlZeroMemory(Side, sizeof(*Side));
+    expected_class = Allocation->Plan.cached != 0u
+                         ? AGXW_DIRECT_CACHE_WRITEBACK
+                         : AGXW_DIRECT_CACHE_WRITECOMBINED;
+    status = AgxwMemoryPagingVirtualWalkLocked(
+        Adapter, VmId, VirtualAddress, RequiredPermissions,
+        WalkCache, &physical);
+    if (!NT_SUCCESS(status))
+        return status;
+    if ((physical & (AGXW_DIRECT_BINDING_PAGE_SIZE - 1u)) != 0u)
+        return STATUS_INVALID_ADDRESS;
+
+    if (Local) {
+        status = AgxwDirectBindingResolveAllocationLocked(
+            Adapter, ProcessHandle, AllocationHandle, VirtualAddress,
+            &registered_physical, &cache_class);
+        if (!NT_SUCCESS(status))
+            return status;
+        if (registered_physical != physical ||
+            cache_class != expected_class ||
+            physical < AllocationPageOffset)
+            return STATUS_INVALID_DEVICE_STATE;
+        if (!*LocalPhysicalBaseValid) {
+            uint64_t allocation_physical = 0u;
+
+            *LocalPhysicalBase = physical - AllocationPageOffset;
+            if (*LocalPhysicalBase <
+                    Adapter->BackingPoolPartition.vidmm_local_base ||
+                agxw_backing_pool_local_physical(
+                    &Adapter->BackingPoolPartition,
+                    *LocalPhysicalBase -
+                        Adapter->BackingPoolPartition.vidmm_local_base,
+                    Allocation->Plan.allocation_size,
+                    AGXW_DIRECT_BINDING_PAGE_SIZE,
+                    &allocation_physical) != AGXW_BACKING_POOL_OK ||
+                allocation_physical != *LocalPhysicalBase)
+                return STATUS_INVALID_ADDRESS;
+            *LocalPhysicalBaseValid = TRUE;
+        } else if (*LocalPhysicalBase >
+                       UINT64_MAX - AllocationPageOffset ||
+                   physical != *LocalPhysicalBase + AllocationPageOffset) {
+            return STATUS_INVALID_DEVICE_STATE;
+        }
+        if (physical < Adapter->BackingPoolPartition.vidmm_local_base ||
+            agxw_backing_pool_local_physical(
+                &Adapter->BackingPoolPartition,
+                physical -
+                    Adapter->BackingPoolPartition.vidmm_local_base,
+                AGXW_DIRECT_BINDING_PAGE_SIZE,
+                AGXW_DIRECT_BINDING_PAGE_SIZE,
+                &registered_physical) != AGXW_BACKING_POOL_OK ||
+            registered_physical != physical)
+            return STATUS_INVALID_ADDRESS;
+        Side->Kind = AGXW_PAGING_VIRTUAL_BACKING_LOCAL;
+        Side->PhysicalAddress = physical;
+        return STATUS_SUCCESS;
+    }
+
+    status = AgxwFindAllocationShadowPhysicalLocked(
+        Adapter, physical, &shadow_allocation, &shadow_page);
+    if (NT_SUCCESS(status)) {
+        PAGXW_ALLOCATION_FALLBACK_RECORD record;
+
+        if (shadow_allocation != Allocation ||
+            shadow_page != (SIZE_T)(
+                AllocationPageOffset / AGXW_DIRECT_BINDING_PAGE_SIZE))
+            return STATUS_INVALID_DEVICE_STATE;
+        record = AgxwMemoryFallbackAtLocked(Allocation, shadow_page);
+        if (record == NULL || record->State != 2u ||
+            record->Allocation != Allocation ||
+            record->PageIndex != shadow_page ||
+            record->Page.bound == 0u ||
+            record->Page.source_count !=
+                NTASI_AGX_BO_SHADOW_MAX_SUBPAGES ||
+            record->Backing.CpuAddress == NULL ||
+            record->Backing.Mdl == NULL ||
+            record->Backing.PhysicalPages == NULL ||
+            record->Backing.PhysicalPages[0] != physical ||
+            record->Alias.Mdl == NULL)
+            return STATUS_INVALID_DEVICE_STATE;
+        Side->Kind = AGXW_PAGING_VIRTUAL_BACKING_SHADOW;
+        Side->PhysicalAddress = physical;
+        Side->Shadow = record;
+        return STATUS_SUCCESS;
+    }
+    if (status != STATUS_NOT_FOUND)
+        return status;
+
+    status = AgxwDirectBindingResolveAllocationLocked(
+        Adapter, ProcessHandle, AllocationHandle, VirtualAddress,
+        &registered_physical, &cache_class);
+    if (!NT_SUCCESS(status))
+        return status;
+    if (registered_physical != physical || cache_class != expected_class)
+        return STATUS_INVALID_DEVICE_STATE;
+    if (physical >= Adapter->BackingPoolPartition.vidmm_local_base &&
+        physical - Adapter->BackingPoolPartition.vidmm_local_base <
+            Adapter->BackingPoolPartition.vidmm_local_size)
+        return STATUS_INVALID_DEVICE_STATE;
+    Side->Kind = AGXW_PAGING_VIRTUAL_BACKING_DIRECT;
+    Side->PhysicalAddress = physical;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS AgxwMemoryPagingVirtualMapSideLocked(
+    PAGXW_ADAPTER Adapter, PAGXW_ALLOCATION Allocation,
+    const AGXW_PAGING_VIRTUAL_SIDE *Side, SIZE_T PageOffset,
+    SIZE_T RequestedBytes, BOOLEAN Write,
+    PAGXW_PAGING_VIRTUAL_MAPPING Mapping)
+{
+    NTSTATUS status;
+
+    if (Adapter == NULL || Allocation == NULL || Side == NULL ||
+        Mapping == NULL || RequestedBytes == 0u ||
+        PageOffset >= AGXW_DIRECT_BINDING_PAGE_SIZE ||
+        RequestedBytes > AGXW_DIRECT_BINDING_PAGE_SIZE - PageOffset)
+        return STATUS_INVALID_PARAMETER;
+    RtlZeroMemory(Mapping, sizeof(*Mapping));
+    Mapping->Write = Write;
+    if (Side->Kind == AGXW_PAGING_VIRTUAL_BACKING_SHADOW) {
+        PAGXW_ALLOCATION_FALLBACK_RECORD record = Side->Shadow;
+
+        if (record == NULL || record->Allocation != Allocation)
+            return STATUS_INVALID_DEVICE_STATE;
+        /* Refresh CPU-authored system pages before reading or partially
+         * overwriting the native shadow. A GPU-dirty shadow is already the
+         * authoritative system-location image and intentionally skips gather. */
+        status = AgxwMemoryCopySourceToShadowPageLocked(
+            Adapter, Allocation, record->PageIndex);
+        if (!NT_SUCCESS(status))
+            return status;
+        KeFlushIoBuffers(record->Backing.Mdl, TRUE, TRUE);
+        KeMemoryBarrier();
+        Mapping->Bytes =
+            (PUCHAR)record->Backing.CpuAddress + PageOffset;
+        Mapping->ByteCount = RequestedBytes;
+        Mapping->Shadow = record;
+        return STATUS_SUCCESS;
+    }
+    if (Side->Kind == AGXW_PAGING_VIRTUAL_BACKING_LOCAL) {
+        status = AgxwMapLocalPhysicalSpanLocked(
+            Adapter, Allocation, Side->PhysicalAddress + PageOffset,
+            RequestedBytes, &Mapping->Storage, &Mapping->Span);
+    } else if (Side->Kind == AGXW_PAGING_VIRTUAL_BACKING_DIRECT) {
+        status = AgxwMapPagingDirectPhysicalSpanLocked(
+            Allocation, Side->PhysicalAddress + PageOffset,
+            RequestedBytes, &Mapping->Storage, &Mapping->Span);
+    } else {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    if (!NT_SUCCESS(status))
+        return status;
+    if (Allocation->Plan.cached != 0u && !Write)
+        KeFlushIoBuffers(Mapping->Span.Mdl, FALSE, TRUE);
+    if (Allocation->Plan.cached != 0u)
+        KeFlushIoBuffers(Mapping->Span.Mdl, TRUE, TRUE);
+    KeMemoryBarrier();
+    Mapping->Bytes = Mapping->Span.Bytes;
+    Mapping->ByteCount = Mapping->Span.ByteCount;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS AgxwMemoryPagingVirtualUnmapSideLocked(
+    PAGXW_ADAPTER Adapter, PAGXW_ALLOCATION Allocation,
+    PAGXW_PAGING_VIRTUAL_MAPPING Mapping)
+{
+    NTSTATUS status = STATUS_SUCCESS;
+
+    if (Adapter == NULL || Allocation == NULL || Mapping == NULL)
+        return STATUS_INVALID_PARAMETER;
+    if (Mapping->Write && Mapping->Shadow != NULL) {
+        PAGXW_ALLOCATION_FALLBACK_RECORD record = Mapping->Shadow;
+
+        KeFlushIoBuffers(record->Backing.Mdl, FALSE, TRUE);
+        KeMemoryBarrier();
+        status = AgxwMemoryCopyShadowBytesToSourcePageLocked(
+            Adapter, Allocation, record->PageIndex);
+        if (NT_SUCCESS(status) && record->Page.gpu_dirty != 0u) {
+            if (ntasi_agx_bo_shadow_complete_copy_out(&record->Page) !=
+                NTASI_AGX_BO_BACKING_OK) {
+                status = STATUS_INVALID_DEVICE_STATE;
+            } else {
+                (VOID)InterlockedDecrement(
+                    &Adapter->AllocationShadowDirtyPages);
+            }
+        }
+    } else if (Mapping->Write && Mapping->Span.Mdl != NULL) {
+        if (Allocation->Plan.cached != 0u)
+            KeFlushIoBuffers(Mapping->Span.Mdl, FALSE, TRUE);
+        else
+            KeFlushWriteBuffer();
+        KeMemoryBarrier();
+    }
+    AgxwCddUnmapSpan(&Mapping->Storage, &Mapping->Span);
+    RtlZeroMemory(Mapping, sizeof(*Mapping));
+    return status;
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwMemoryPagingTransferVirtualLocked(
+    PAGXW_ADAPTER Adapter, HANDLE ProcessHandle, uint32_t VmId,
+    const DXGK_BUILDPAGINGBUFFER_TRANSFERVIRTUAL *Transfer)
+{
+    PAGXW_ALLOCATION allocation;
+    uint64_t allocation_end;
+    uint64_t source_local_base = 0u;
+    uint64_t destination_local_base = 0u;
+    BOOLEAN source_local_base_valid = FALSE;
+    BOOLEAN destination_local_base_valid = FALSE;
+    BOOLEAN source_local;
+    BOOLEAN destination_local;
+    BOOLEAN identical_local = FALSE;
+    struct ntasi_agx_uat_walk_cache walk_cache;
+    uint64_t completed;
+    NTSTATUS status = STATUS_SUCCESS;
+
+    if (Adapter == NULL || ProcessHandle == NULL || VmId == 0u ||
+        VmId >= AGXW_VM_CONTEXT_COUNT || Transfer == NULL ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_PARAMETER;
+    if (Transfer->TransferSizeInBytes == 0u)
+        return STATUS_SUCCESS;
+    if (Transfer->SourceVirtualAddress == 0u ||
+        Transfer->DestinationVirtualAddress == 0u ||
+        !AgxwMemoryPagingVirtualRangeIsUser(
+            Transfer->SourceVirtualAddress,
+            Transfer->TransferSizeInBytes) ||
+        !AgxwMemoryPagingVirtualRangeIsUser(
+            Transfer->DestinationVirtualAddress,
+            Transfer->TransferSizeInBytes) ||
+        Transfer->Flags.Reserved != 0u ||
+        Transfer->AllocationOffsetInBytes >
+            UINT64_MAX - Transfer->TransferSizeInBytes ||
+        Transfer->SourceVirtualAddress >
+            UINT64_MAX - Transfer->TransferSizeInBytes ||
+        Transfer->DestinationVirtualAddress >
+            UINT64_MAX - Transfer->TransferSizeInBytes)
+        return STATUS_INVALID_ADDRESS;
+    allocation_end = Transfer->AllocationOffsetInBytes +
+        Transfer->TransferSizeInBytes;
+    allocation = AgxwAllocationFromDriverHandle(
+        Transfer->hAllocation, Adapter);
+    if (allocation == NULL)
+        return STATUS_INVALID_HANDLE;
+    if (allocation_end > allocation->Plan.allocation_size ||
+        allocation->Plan.native_local == 0u ||
+        (allocation->Plan.supported_segment_set &
+         AGXW_LOCAL_SEGMENT_SET) == 0u)
+        return STATUS_INVALID_ADDRESS;
+    if (InterlockedCompareExchange(
+            &allocation->DestroyPending, 0, 0) != 0)
+        return STATUS_DELETE_PENDING;
+    if (InterlockedCompareExchange(
+            &allocation->SubmissionReferenceCount, 0, 0) != 0 ||
+        InterlockedCompareExchange(
+            &allocation->DisplayReferenceCount, 0, 0) != 0 ||
+        InterlockedCompareExchange(
+            &allocation->ReadMappingReferenceCount, 0, 0) != 0)
+        return STATUS_DEVICE_BUSY;
+
+    switch (Transfer->TransferDirection) {
+    case DXGK_MEMORY_TRANSFER_LOCAL_TO_SYSTEM:
+        source_local = TRUE;
+        destination_local = FALSE;
+        break;
+    case DXGK_MEMORY_TRANSFER_SYSTEM_TO_LOCAL:
+        source_local = FALSE;
+        destination_local = TRUE;
+        break;
+    case DXGK_MEMORY_TRANSFER_LOCAL_TO_LOCAL:
+        source_local = TRUE;
+        destination_local = TRUE;
+        break;
+    default:
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (((uint64_t)Transfer->SourceVirtualAddress &
+         (AGXW_DIRECT_BINDING_PAGE_SIZE - 1u)) !=
+            (Transfer->AllocationOffsetInBytes &
+             (AGXW_DIRECT_BINDING_PAGE_SIZE - 1u)) ||
+        ((uint64_t)Transfer->DestinationVirtualAddress &
+         (AGXW_DIRECT_BINDING_PAGE_SIZE - 1u)) !=
+            (Transfer->AllocationOffsetInBytes &
+             (AGXW_DIRECT_BINDING_PAGE_SIZE - 1u)))
+        return STATUS_INVALID_ADDRESS;
+    RtlZeroMemory(&walk_cache, sizeof(walk_cache));
+
+    /* Validate every source and destination leaf before the first copy. VidMm
+     * can retry a refused paging operation; partial transfers are therefore
+     * forbidden. DeviceLock makes the second pass use the same UAT, binding,
+     * allocation-generation, and shadow-owner state. */
+    completed = 0u;
+    while (completed < Transfer->TransferSizeInBytes) {
+        AGXW_PAGING_VIRTUAL_SIDE source;
+        AGXW_PAGING_VIRTUAL_SIDE destination;
+        uint64_t allocation_position =
+            Transfer->AllocationOffsetInBytes + completed;
+        uint64_t page_offset = allocation_position &
+            (AGXW_DIRECT_BINDING_PAGE_SIZE - 1u);
+        uint64_t allocation_page_offset =
+            allocation_position - page_offset;
+        uint64_t source_page_va =
+            Transfer->SourceVirtualAddress + completed - page_offset;
+        uint64_t destination_page_va =
+            Transfer->DestinationVirtualAddress + completed - page_offset;
+        uint64_t chunk = AGXW_DIRECT_BINDING_PAGE_SIZE - page_offset;
+
+        if (chunk > Transfer->TransferSizeInBytes - completed)
+            chunk = Transfer->TransferSizeInBytes - completed;
+        status = AgxwMemoryPagingVirtualResolveSideLocked(
+            Adapter, allocation, ProcessHandle, VmId,
+            Transfer->hAllocation, source_page_va,
+            allocation_page_offset, source_local,
+            NTASI_AGX_UAT_PERM_R,
+            &walk_cache,
+            &source_local_base, &source_local_base_valid, &source);
+        if (!NT_SUCCESS(status))
+            return status;
+        status = AgxwMemoryPagingVirtualResolveSideLocked(
+            Adapter, allocation, ProcessHandle, VmId,
+            Transfer->hAllocation, destination_page_va,
+            allocation_page_offset, destination_local,
+            NTASI_AGX_UAT_PERM_W,
+            &walk_cache,
+            &destination_local_base, &destination_local_base_valid,
+            &destination);
+        if (!NT_SUCCESS(status))
+            return status;
+        completed += chunk;
+    }
+
+    if (source_local && destination_local) {
+        uint64_t source_physical = source_local_base +
+            Transfer->AllocationOffsetInBytes;
+        uint64_t destination_physical = destination_local_base +
+            Transfer->AllocationOffsetInBytes;
+
+        if (source_physical == destination_physical) {
+            identical_local = TRUE;
+        } else if (source_physical <
+                       destination_physical +
+                           Transfer->TransferSizeInBytes &&
+                   destination_physical <
+                       source_physical + Transfer->TransferSizeInBytes) {
+            /* Two independently mapped aliases can be copied retry-safely
+             * only when the physical ranges are disjoint. A partially
+             * completed overlapping move changes the remaining source for a
+             * VidMm retry, so refuse it without a transaction-sized staging
+             * buffer. */
+            return STATUS_NOT_SUPPORTED;
+        }
+    }
+
+    completed = identical_local ? Transfer->TransferSizeInBytes : 0u;
+    while (completed < Transfer->TransferSizeInBytes) {
+        AGXW_PAGING_VIRTUAL_SIDE source;
+        AGXW_PAGING_VIRTUAL_SIDE destination;
+        AGXW_PAGING_VIRTUAL_MAPPING source_mapping;
+        AGXW_PAGING_VIRTUAL_MAPPING destination_mapping;
+        uint64_t allocation_position =
+            Transfer->AllocationOffsetInBytes + completed;
+        SIZE_T page_offset = (SIZE_T)(allocation_position &
+            (AGXW_DIRECT_BINDING_PAGE_SIZE - 1u));
+        uint64_t allocation_page_offset =
+            allocation_position - page_offset;
+        uint64_t source_page_va =
+            Transfer->SourceVirtualAddress + completed - page_offset;
+        uint64_t destination_page_va =
+            Transfer->DestinationVirtualAddress + completed - page_offset;
+        SIZE_T chunk = (SIZE_T)(
+            AGXW_DIRECT_BINDING_PAGE_SIZE - page_offset);
+        NTSTATUS destination_status;
+        NTSTATUS source_status;
+
+        if ((uint64_t)chunk >
+            Transfer->TransferSizeInBytes - completed)
+            chunk = (SIZE_T)(Transfer->TransferSizeInBytes - completed);
+        status = AgxwMemoryPagingVirtualResolveSideLocked(
+            Adapter, allocation, ProcessHandle, VmId,
+            Transfer->hAllocation, source_page_va,
+            allocation_page_offset, source_local,
+            NTASI_AGX_UAT_PERM_R,
+            &walk_cache,
+            &source_local_base, &source_local_base_valid, &source);
+        if (!NT_SUCCESS(status))
+            break;
+        status = AgxwMemoryPagingVirtualResolveSideLocked(
+            Adapter, allocation, ProcessHandle, VmId,
+            Transfer->hAllocation, destination_page_va,
+            allocation_page_offset, destination_local,
+            NTASI_AGX_UAT_PERM_W,
+            &walk_cache,
+            &destination_local_base, &destination_local_base_valid,
+            &destination);
+        if (!NT_SUCCESS(status))
+            break;
+        status = AgxwMemoryPagingVirtualMapSideLocked(
+            Adapter, allocation, &source, page_offset, chunk,
+            FALSE, &source_mapping);
+        if (!NT_SUCCESS(status))
+            break;
+        status = AgxwMemoryPagingVirtualMapSideLocked(
+            Adapter, allocation, &destination, page_offset, chunk,
+            TRUE, &destination_mapping);
+        if (!NT_SUCCESS(status)) {
+            (VOID)AgxwMemoryPagingVirtualUnmapSideLocked(
+                Adapter, allocation, &source_mapping);
+            break;
+        }
+        if (source_mapping.ByteCount < chunk ||
+            destination_mapping.ByteCount < chunk) {
+            status = STATUS_INVALID_BUFFER_SIZE;
+        } else {
+            RtlMoveMemory(
+                destination_mapping.Bytes, source_mapping.Bytes, chunk);
+            KeMemoryBarrier();
+        }
+        destination_status = AgxwMemoryPagingVirtualUnmapSideLocked(
+            Adapter, allocation, &destination_mapping);
+        source_status = AgxwMemoryPagingVirtualUnmapSideLocked(
+            Adapter, allocation, &source_mapping);
+        if (NT_SUCCESS(status) && !NT_SUCCESS(destination_status))
+            status = destination_status;
+        if (NT_SUCCESS(status) && !NT_SUCCESS(source_status))
+            status = source_status;
+        if (!NT_SUCCESS(status))
+            break;
+        completed += chunk;
+    }
+
+    if (NT_SUCCESS(status))
+        (VOID)InterlockedAdd64(
+            &Adapter->PagingTransferBytes, (LONG64)completed);
+    else
+        (VOID)InterlockedExchange(
+            &Adapter->PagingTransferLastStatus, (LONG)status);
+    (VOID)InterlockedIncrement(&Adapter->PagingTransferCount);
+    if (NT_SUCCESS(status) && AgxwDiagnosticsCountersEnabled(Adapter)) {
+        if (source_local)
+            (VOID)InterlockedExchangeAdd64(
+                &Adapter->LocalSegmentTransferOutBytes,
+                (LONG64)completed);
+        if (destination_local)
+            (VOID)InterlockedExchangeAdd64(
+                &Adapter->LocalSegmentTransferInBytes,
+                (LONG64)completed);
+    }
+    return status;
+}
+
 _Use_decl_annotations_
 NTSTATUS AgxwMemoryPagingFillVirtualLocked(
     PAGXW_ADAPTER Adapter, HANDLE ProcessHandle,

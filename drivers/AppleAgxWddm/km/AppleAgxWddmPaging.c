@@ -3926,8 +3926,10 @@ UINT AgxwPagingClassifySystemContextLocked(
 }
 
 /* DeviceLock owns the live SystemContext registry and device lifetime. Return
- * only the exact process carried by a still-registered driver context. */
-static HANDLE AgxwPagingProcessFromSystemContextLocked(
+ * only the ordinary companion device carried by a still-registered paging
+ * context. Virtual paging aliases live in that device's process UAT; the
+ * adapter-global paging context deliberately has no process VM. */
+static PAGXW_DEVICE AgxwPagingDeviceFromSystemContextLocked(
     PAGXW_ADAPTER Adapter, PVOID Context)
 {
     PAGXW_CONTEXT context = (PAGXW_CONTEXT)Context;
@@ -3938,13 +3940,19 @@ static HANDLE AgxwPagingProcessFromSystemContextLocked(
     for (index = 0u; index < Adapter->PagingCtxRegCount; index++) {
         if (Adapter->PagingCtxReg[index].Context != Context)
             continue;
-        if (context->Magic != AGXW_CONTEXT_MAGIC ||
+        if (!Adapter->PagingCtxReg[index].IsCompanion ||
+            context->Magic != AGXW_CONTEXT_MAGIC ||
             context->Adapter != Adapter || !context->SystemContext ||
             context->Device == NULL ||
             context->Device->Magic != AGXW_DEVICE_MAGIC ||
-            context->Device->Adapter != Adapter)
+            context->Device->Adapter != Adapter ||
+            context->Device->SystemDevice ||
+            context->Device->KmdProcess == NULL ||
+            context->Device->VmId == 0u ||
+            context->Device->VmId >= AGXW_VM_CONTEXT_COUNT ||
+            Adapter->UserDevices[context->Device->VmId] != context->Device)
             return NULL;
-        return context->Device->KmdProcess;
+        return context->Device;
     }
     return NULL;
 }
@@ -4206,13 +4214,33 @@ NTSTATUS AgxwBuildPagingBuffer(
         status = AgxwMemoryPagingTransferLocked(
             adapter, pBuildPagingBuffer);
         break;
-    case DXGK_OPERATION_VIRTUAL_FILL:
-        status = AgxwMemoryPagingFillVirtualLocked(
-            adapter,
-            AgxwPagingProcessFromSystemContextLocked(
-                adapter, pBuildPagingBuffer->hSystemContext),
-            &pBuildPagingBuffer->FillVirtual);
+    case DXGK_OPERATION_VIRTUAL_TRANSFER:
+    {
+        PAGXW_DEVICE paging_device =
+            AgxwPagingDeviceFromSystemContextLocked(
+                adapter, pBuildPagingBuffer->hSystemContext);
+
+        status = paging_device != NULL
+                     ? AgxwMemoryPagingTransferVirtualLocked(
+                           adapter, paging_device->KmdProcess,
+                           paging_device->VmId,
+                           &pBuildPagingBuffer->TransferVirtual)
+                     : STATUS_INVALID_HANDLE;
         break;
+    }
+    case DXGK_OPERATION_VIRTUAL_FILL:
+    {
+        PAGXW_DEVICE paging_device =
+            AgxwPagingDeviceFromSystemContextLocked(
+                adapter, pBuildPagingBuffer->hSystemContext);
+
+        status = paging_device != NULL
+                     ? AgxwMemoryPagingFillVirtualLocked(
+                           adapter, paging_device->KmdProcess,
+                           &pBuildPagingBuffer->FillVirtual)
+                     : STATUS_INVALID_HANDLE;
+        break;
+    }
     case DXGK_OPERATION_DISCARD_CONTENT:
     case DXGK_OPERATION_NOTIFY_RESIDENCY:
         /* Nothing is cached outside the allocation's own pages, so there is

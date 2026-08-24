@@ -4114,6 +4114,12 @@ NTSTATUS AgxwMemoryPagingTransferLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ const DXGKARG_BUILDPAGINGBUFFER *Args);
 /* BuildPagingBuffer holds Adapter->DeviceLock across this call. */
+NTSTATUS AgxwMemoryPagingTransferVirtualLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ HANDLE ProcessHandle,
+    uint32_t VmId,
+    _In_ const DXGK_BUILDPAGINGBUFFER_TRANSFERVIRTUAL *Transfer);
+/* BuildPagingBuffer holds Adapter->DeviceLock across this call. */
 NTSTATUS AgxwMemoryPagingFillVirtualLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ HANDLE ProcessHandle,
