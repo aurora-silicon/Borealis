@@ -40,10 +40,15 @@ storage, or 4.99 MiB/submit, and shared VM publication named 420,675,584 bytes,
 or 5.28 MiB/submit. Those are the next structure-reuse targets after retention
 and final-sync plan validation.
 
-Idle is still active work. A fresh ten-second bracket produced two submits but
-1,481 scheduler-DPC generations (148.1/s), while the five-second WinUI bracket
-produced 1,762 generations (352.4/s, 23.18 per submit). Demand gating remains a
-power and CPU requirement, not cleanup.
+The idle DPC count is not a GPU-scheduler polling floor. The bracket recorded
+1,466 legacy vsync notifications, 1,468 scheduler notifications and 1,481 DPC
+generations. Probe launch overhead was outside the nominal ten-second sleep,
+so the printed 148.1/s was inflated; 1,466 notifications at the fixed 120-Hz
+mode account for 12.22 seconds and essentially the entire idle DPC stream.
+Only two scheduler notifications and 15 generations were not paired with a
+vsync. Preserve the required display DPC. Demand gating applies only to the
+proven non-vsync excess under active work: the WinUI bracket recorded 1,231
+vsync notifications, 1,307 scheduler notifications and 1,762 generations.
 
 The 4,190 submit entries and 4,014 completions quoted in commit `a1550aa` are
 not 0.1.837 evidence. The first wrapper run aborted on a stale probe ABI and
