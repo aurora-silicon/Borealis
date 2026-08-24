@@ -304,8 +304,11 @@ completion drain passes, 4,618 of them empty, for only 1,571 real submissions.
   census of every eligible page. Keep map, flush, and unmap telemetry separate
   until persistent aliases are proven worthwhile.
 - [ ] Replace the 4-KiB VidMm to 16-KiB AGX shadow architecture with the local
-  AGBP memory segment once current ownership has no remaining large hot-path
-  cost. Preserve elastic fallback for incompatible imports.
+  AGBP memory segment. 0.1.839 reached the new four-PTE handleless leaf but
+  rejected source PFNs unless they already coalesced, which WDDM does not
+  promise. The isolated 0.1.840 candidate removes only that false predicate
+  and keeps the process-owned twin plus exact fallback. Check this item only
+  after the native-leaf and copy-elimination counters pass the hardware gate.
 - [ ] Batch completion ring prepare/apply under one `DeviceLock`, notify
   dxgkrnl outside the lock, then reacquire once to commit the notified prefix.
   Never mark a terminal notified before `DxgkCbNotifyInterrupt` succeeds.

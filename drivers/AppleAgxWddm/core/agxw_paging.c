@@ -441,16 +441,11 @@ int agxw_paging_dma_twin_leaf_span_validate(
         }
     }
 
-    /* The four-entry form observed during the failed .835 boot already names
-     * one exact native page. Prove that fact before replacing its identity
-     * with the isolated twin; this exception must never become a general
-     * shadow for discontiguous Windows pages. */
-    if (entry_count == AGXW_PTE_GROUP_COALESCE_4K &&
-        agxw_pte_group_coalesce(
-            entries, AGXW_PTE_GROUP_COALESCE_4K, 0u, &encoded) != 0) {
-        return -1;
-    }
-
+    /* Source PFNs are identities to validate, not the hardware backing to
+     * encode. VidMm does not promise component 4-KiB pages are physically
+     * contiguous even when they describe one logical GPU page. The complete
+     * process-owned twin below is the representability proof for both
+     * measured entry counts. */
     for (index = 0u; index < entry_count;
          index += AGXW_PTE_GROUP_COALESCE_4K) {
         for (group_index = 0u;

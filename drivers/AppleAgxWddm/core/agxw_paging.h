@@ -161,10 +161,10 @@ int agxw_pte_group_coalesce(const struct agxw_dxgk_pte *group,
  * Validate VidMm's handleless paging-DMA mapping before the WDK wrapper
  * substitutes the process-owned contiguous hardware twin. Windows has
  * produced two measured forms: sixteen logical 4 KiB PTEs for a 64 KiB DMA
- * allocation, and four logical 4 KiB PTEs for a 16 KiB allocation. The latter
- * is safe only when VidMm itself supplied one native-aligned contiguous run;
- * admitting arbitrary four-PTE system memory here would hide a real UAT
- * representability failure.
+ * allocation, and four logical 4 KiB PTEs for a 16 KiB allocation. VidMm does
+ * not guarantee that either form's source PFNs are physically contiguous.
+ * The source fields and addresses remain individually validated, while the
+ * process-owned twin is the only physical run encoded into the AGX UAT.
  *
  * `entries` contain reconstructed byte addresses. `twin_physical_address`
  * names a complete 64 KiB per-process twin. Returns 0 only when the original

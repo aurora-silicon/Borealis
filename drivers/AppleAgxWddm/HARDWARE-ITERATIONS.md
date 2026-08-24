@@ -3973,14 +3973,23 @@ inside the A407 completion and no longer passes the phase counter.
   (`UPDATE_PAGE_TABLE`), detail 17 (`LEAF_4K`), flags zero, level zero,
   StartIndex zero, four entries, `hAllocation=NULL`, CPU-virtual update mode,
   and FirstPteVA `0x02000000`. `ZcLeaf4KValidCount` remained zero.
-- Root-cause boundary: the public failure is still the exact handleless
-  four-PTE classifier path, not local-segment transfer execution, AGX firmware,
-  display, or submission work. The 0.1.839 correction did not make
-  `AgxwPagingDmaTwinUpdateValidLocked` true for the runtime request, so leaf
-  preparation reached the unchanged missing-ownership refusal. The next
-  correction must capture and remove the exact false classifier predicate;
-  returning a different public failure status would only relabel the same
-  contract violation.
+- Dump proof: the unique adapter diagnostic sequence is present at dump file
+  offset `0x15078dbc`. The captured first PTE is valid Segment0/NX with page
+  size zero, read-only/zero/large clear, raw flags low `0x11`, and physical
+  byte address `0x100416e2000`. That address is 4-KiB aligned but has offset
+  `0x2000` within a 16-KiB granule. The four-PTE-only source
+  `agxw_pte_group_coalesce` therefore rejects this exact request before the
+  process twin can replace any source identity.
+- Root cause: the public failure is still the exact handleless four-PTE
+  classifier path, not local-segment transfer execution, AGX firmware,
+  display, or submission work. 0.1.839 required the four source PFNs to
+  coalesce before replacing them with the process-owned contiguous twin.
+  WDDM supplies the component 4-KiB entries for a larger GPU page but does not
+  promise physical contiguity. That source-coalescing test was the only new
+  four-PTE-only predicate. Its failure left `ZcLeaf4KValidCount` at zero and
+  sent leaf preparation through the unchanged missing-ownership refusal.
+  The next correction removes only that test; returning another public status
+  would relabel the same contract violation.
 - Recovery proof: `internal-storage-gpu-noacpi --no-gpu-initdata` booted with
   `ACPI\\NTAS0024\\0` absent and exposed the completed dump plus the durable
   driver record. This separates the deterministic GPU package failure from the

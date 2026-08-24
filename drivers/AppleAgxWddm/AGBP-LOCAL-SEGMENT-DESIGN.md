@@ -37,12 +37,25 @@ boundary then mislabeled that semantic failure as `ALLOCATION_BUSY`. There was
 no busy allocation: the request had no KMD allocation handle.
 
 The correction accepts exactly the two observed scheduler forms. It validates
-all four-PTE source fields and requires the new form itself to coalesce into
-one aligned native leaf before substituting the process-owned paging twin.
-The older 16-PTE form may remain physically discontiguous because each
-four-PTE group is replaced by the already proven contiguous twin. Every
-substituted group is encoded through the real UAT core before admission.
-Arbitrary handleless memory remains rejected.
+every source PTE field and byte address, but does not require the source PFNs
+to coalesce. WDDM supplies the component 4-KiB entries for a larger GPU page
+without promising physical contiguity. Both forms therefore replace the
+source identity with the complete process-owned paging twin, then encode every
+substituted group through the real UAT core. Exact count, flags, level,
+allocation absence, process ownership, virtual-address geometry, twin bounds,
+and uniform protection remain mandatory. Arbitrary handleless memory remains
+rejected.
+
+0.1.839 kept one invalid assumption from the 0.1.835 sample: its four source
+PFNs happened to form an aligned 16-KiB run, so the first correction required
+all future four-PTE sources to do the same. The completed .839 dump contains
+the next request's first physical byte address, `0x100416e2000`. It is valid
+and 4-KiB aligned, but sits at offset `0x2000` within a 16-KiB granule. The
+source coalescing predicate therefore rejects it regardless of the other three
+PTEs. Two cold boots failed before LogonUI with internal
+`STATUS_INVALID_HANDLE`, and the zero valid-leaf count proves rejection before
+substitution. 0.1.840 removes that one predicate and changes no segment,
+allocation, transfer, or submission policy.
 
 ## WDDM contract
 

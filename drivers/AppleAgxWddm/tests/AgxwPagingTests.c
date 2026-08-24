@@ -593,8 +593,9 @@ static void test_paging_dma_twin_leaf_spans(void)
     struct agxw_dxgk_pte entries[16];
     uint32_t index;
 
-    /* Exact .835 failure record: four contiguous PFNs for a native 16 KiB
-     * scheduler allocation, handleless at the WDK boundary. */
+    /* Exact .835 failure record. Its source happened to be contiguous, but
+     * the hardware mapping uses the process-owned twin and cannot rely on
+     * that incidental Windows PFN layout. */
     fill_group(entries, UINT64_C(0x1035a9d4000), 4u);
     for (index = 0u; index < 4u; index++)
         entries[index].no_execute = 1u;
@@ -620,17 +621,22 @@ static void test_paging_dma_twin_leaf_spans(void)
               entries, 4u, 4u, UINT64_C(0x02004000),
               twin, limit) == 0,
           "a nonzero aligned four-PTE logical span is accepted");
-    entries[2].page_address += 4096u;
+    /* Exact .839 first source PA is 0x2000 into a native granule. The other
+     * identities remain deliberately discontiguous because none is encoded. */
+    entries[0].page_address = UINT64_C(0x100416e2000);
+    entries[1].page_address = UINT64_C(0x100416f0000);
+    entries[2].page_address = UINT64_C(0x10041703000);
+    entries[3].page_address = UINT64_C(0x10041714000);
     check(agxw_paging_dma_twin_leaf_span_validate(
               entries, 4u, 4u, UINT64_C(0x02004000),
-              twin, limit) == -1,
-          "a discontiguous four-PTE exception is rejected");
+              twin, limit) == 0,
+          "discontiguous four-PTE source PFNs resolve through the twin");
 
     fill_group(entries, UINT64_C(0x501000), 4u);
     check(agxw_paging_dma_twin_leaf_span_validate(
               entries, 4u, 4u, UINT64_C(0x02004000),
-              twin, limit) == -1,
-          "a native-misaligned four-PTE run is rejected");
+              twin, limit) == 0,
+          "a merely 4-KiB-aligned source resolves through the native twin");
     fill_group(entries, UINT64_C(0x500000), 4u);
     entries[1].read_only = 1u;
     check(agxw_paging_dma_twin_leaf_span_validate(
