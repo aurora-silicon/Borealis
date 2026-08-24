@@ -153,7 +153,7 @@ _Static_assert(sizeof(struct agxw_adapter_identity) == 48, "sizeof adapter_ident
  * public paging failure actionable without logging or registry I/O from the
  * paging callback. */
 #define AGXW_PAGING_DIAGNOSTICS_MAGIC   0x44504741u /* 'AGPD' */
-#define AGXW_PAGING_DIAGNOSTICS_VERSION 136u
+#define AGXW_PAGING_DIAGNOSTICS_VERSION 137u
 
 /* v96: small crash-resilient event rings for the first desktop frames.  A
  * compositor can fill several full-screen buffers before its first flip is
@@ -600,6 +600,10 @@ enum agxw_tdr_recovery_stage {
     AGXW_TDR_RECOVERY_STAGE_ASC_WAIT_UAT = 20,
     AGXW_TDR_RECOVERY_STAGE_ASC_RESTART_FIRMWARE = 21,
     AGXW_TDR_RECOVERY_STAGE_ASC_FAIL_STOP = 22,
+    /* ResetFromTimeout found no scheduler-owned or firmware-pending work
+     * after closing submit admission.  RestartFromTimeout may leave this
+     * healthy epoch intact instead of poisoning an empty queue. */
+    AGXW_TDR_RECOVERY_STAGE_BENIGN_IDLE = 23,
 };
 
 enum agxw_lifecycle_restart_stage {
@@ -2833,6 +2837,16 @@ struct agxw_paging_diagnostics {
     uint64_t read_range_certificate_full_submit_hits;
     uint64_t read_range_certificate_stale_drops;
     uint64_t read_range_certificate_occupancy_high_water;
+
+    /* v137: the retention builder reuses the v136 all-WC-direct range proof.
+     * One hit proves that the range owns no allocation shadow, so it skips
+     * hit_pages UAT walks, physical-owner hashes, and per-page retention
+     * visits. A miss or authority change keeps the exact builder. */
+    uint64_t read_retention_range_certificate_lookups;
+    uint64_t read_retention_range_certificate_hits;
+    uint64_t read_retention_range_certificate_hit_pages;
+    uint64_t read_retention_range_certificate_misses;
+    uint64_t read_retention_range_certificate_stale_drops;
 };
 
 /* Why AgxwCreateAllocation refused at stage AGXW_CREATE_ALLOCATION_FAILURE_ENTRY
@@ -2873,7 +2887,15 @@ _Static_assert(offsetof(struct agxw_paging_diagnostics,
                         read_range_certificate_occupancy_high_water) ==
                    13200,
                "paging_diagnostics.read_range_certificate_tail");
-_Static_assert(sizeof(struct agxw_paging_diagnostics) == 13208,
+_Static_assert(offsetof(struct agxw_paging_diagnostics,
+                        read_retention_range_certificate_lookups) ==
+                   13208,
+               "paging_diagnostics.read_retention_range_certificate");
+_Static_assert(offsetof(struct agxw_paging_diagnostics,
+                        read_retention_range_certificate_stale_drops) ==
+                   13240,
+               "paging_diagnostics.read_retention_range_certificate_tail");
+_Static_assert(sizeof(struct agxw_paging_diagnostics) == 13248,
                "sizeof paging_diagnostics");
 
 /* Why an AGXW_ALLOC_ADOPT_EXISTING CreateAllocation was refused (v51

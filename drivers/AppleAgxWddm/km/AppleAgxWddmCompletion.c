@@ -4118,11 +4118,13 @@ NTSTATUS AgxwSubmitCommand(
      * no-fail DDI, so a packet arriving after closure is simply left to
      * dxgkrnl's device-removal transaction. */
     if (InterlockedCompareExchange(
-            &adapter->SubmitStopping, 0, 0) != 0)
+            &adapter->SubmitStopping, 0, 0) != 0 ||
+        !AgxwTdrSubmitAdmissionOpen(adapter))
         return STATUS_SUCCESS;
     (VOID)InterlockedIncrement(&adapter->SubmitInFlight);
     if (InterlockedCompareExchange(
-            &adapter->SubmitStopping, 0, 0) != 0) {
+            &adapter->SubmitStopping, 0, 0) != 0 ||
+        !AgxwTdrSubmitAdmissionOpen(adapter)) {
         (VOID)InterlockedDecrement(&adapter->SubmitInFlight);
         return STATUS_SUCCESS;
     }

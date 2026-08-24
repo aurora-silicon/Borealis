@@ -549,6 +549,159 @@ static void test_probe_and_load_bounds(void)
           "load cap preserves existing hits with bounded lookup");
 }
 
+static void test_publication_plan_exact_coverage(void)
+{
+    struct agxw_submit_publication_page pages[5];
+    struct agxw_submit_publication_plan plan;
+    uint32_t first = UINT32_MAX;
+    uint32_t count = UINT32_MAX;
+
+    check(agxw_submit_publication_plan_init(&plan, pages, 5u) ==
+              AGXW_SUBMIT_RESOLUTION_HIT,
+          "publication plan initializes bounded storage");
+    check(agxw_submit_publication_plan_append(
+              &plan, UINT64_C(0x100000000), UINT64_C(0x800000),
+              AGXW_DIRECT_CACHE_WRITEBACK) ==
+              AGXW_SUBMIT_RESOLUTION_HIT &&
+          agxw_submit_publication_plan_append(
+              &plan, UINT64_C(0x100004000), UINT64_C(0x804000),
+              AGXW_DIRECT_CACHE_WRITECOMBINED) ==
+              AGXW_SUBMIT_RESOLUTION_HIT &&
+          agxw_submit_publication_plan_append(
+              &plan, UINT64_C(0x100004000), UINT64_C(0x804000),
+              AGXW_DIRECT_CACHE_WRITECOMBINED) ==
+              AGXW_SUBMIT_RESOLUTION_HIT &&
+          agxw_submit_publication_plan_append(
+              &plan, UINT64_C(0x100008000), UINT64_C(0x808000),
+              AGXW_DIRECT_CACHE_WRITEBACK) ==
+              AGXW_SUBMIT_RESOLUTION_HIT &&
+          plan.count == 3u,
+          "ordered pages append and exact overlapping page covers deduplicate");
+    check(agxw_submit_publication_plan_seal(&plan) ==
+              AGXW_SUBMIT_RESOLUTION_HIT &&
+          agxw_submit_publication_plan_lookup_span(
+              &plan, UINT64_C(0x100000123), UINT64_C(0x9f00),
+              &first, &count) == AGXW_SUBMIT_RESOLUTION_HIT &&
+          first == 0u && count == 3u &&
+          pages[first + 1u].physical == UINT64_C(0x804000) &&
+          pages[first + 1u].cache_class ==
+              AGXW_DIRECT_CACHE_WRITECOMBINED,
+          "unaligned clean bytes resolve to their exact direct native pages");
+    check(agxw_submit_publication_plan_lookup_span(
+              &plan, UINT64_C(0x100008000), UINT64_C(0x8000),
+              &first, &count) == AGXW_SUBMIT_RESOLUTION_MISS &&
+          first == 0u && count == 0u,
+          "a clean span crossing an unrecorded page takes exact fallback");
+}
+
+static void test_publication_plan_fails_closed(void)
+{
+    struct agxw_submit_publication_page pages[2];
+    struct agxw_submit_publication_plan plan;
+    uint32_t first;
+    uint32_t count;
+
+    check(agxw_submit_publication_plan_init(&plan, pages, 2u) ==
+              AGXW_SUBMIT_RESOLUTION_HIT &&
+          agxw_submit_publication_plan_append(
+              &plan, UINT64_C(0x200004000), UINT64_C(0x900000),
+              AGXW_DIRECT_CACHE_WRITEBACK) ==
+              AGXW_SUBMIT_RESOLUTION_HIT,
+          "fallback plan accepts its first exact page");
+    check(agxw_submit_publication_plan_append(
+              &plan, UINT64_C(0x200004000), UINT64_C(0x904000),
+              AGXW_DIRECT_CACHE_WRITEBACK) ==
+              AGXW_SUBMIT_RESOLUTION_ERR_STALE &&
+          plan.valid == 0u,
+          "one VA cannot record two physical identities");
+    check(agxw_submit_publication_plan_seal(&plan) ==
+              AGXW_SUBMIT_RESOLUTION_ERR_ARGUMENT &&
+          agxw_submit_publication_plan_lookup_span(
+              &plan, UINT64_C(0x200004000), UINT64_C(0x100),
+              &first, &count) == AGXW_SUBMIT_RESOLUTION_ERR_ARGUMENT,
+          "a contradictory plan can never authorize publication");
+
+    check(agxw_submit_publication_plan_init(&plan, pages, 2u) ==
+              AGXW_SUBMIT_RESOLUTION_HIT &&
+          agxw_submit_publication_plan_append(
+              &plan, UINT64_C(0x200008000), UINT64_C(0x908000),
+              AGXW_DIRECT_CACHE_WRITEBACK) ==
+              AGXW_SUBMIT_RESOLUTION_HIT &&
+          agxw_submit_publication_plan_append(
+              &plan, UINT64_C(0x200004000), UINT64_C(0x904000),
+              AGXW_DIRECT_CACHE_WRITEBACK) ==
+              AGXW_SUBMIT_RESOLUTION_ERR_STALE,
+          "out-of-order ranges disable the compact replay path");
+
+    {
+        struct agxw_submit_publication_page hole_pages[3];
+
+        check(agxw_submit_publication_plan_init(
+                  &plan, hole_pages, 3u) ==
+                  AGXW_SUBMIT_RESOLUTION_HIT &&
+              agxw_submit_publication_plan_append(
+                  &plan, UINT64_C(0x300000000), UINT64_C(0xa00000),
+                  AGXW_DIRECT_CACHE_WRITEBACK) ==
+                  AGXW_SUBMIT_RESOLUTION_HIT &&
+              agxw_submit_publication_plan_append(
+                  &plan, UINT64_C(0x300008000), UINT64_C(0xa08000),
+                  AGXW_DIRECT_CACHE_WRITEBACK) ==
+                  AGXW_SUBMIT_RESOLUTION_HIT &&
+              agxw_submit_publication_plan_append(
+                  &plan, UINT64_C(0x30000c000), UINT64_C(0xa0c000),
+                  AGXW_DIRECT_CACHE_WRITEBACK) ==
+                  AGXW_SUBMIT_RESOLUTION_HIT &&
+              agxw_submit_publication_plan_seal(&plan) ==
+                  AGXW_SUBMIT_RESOLUTION_HIT &&
+              agxw_submit_publication_plan_lookup_span(
+                  &plan, UINT64_C(0x300000000), UINT64_C(0xc000),
+                  &first, &count) == AGXW_SUBMIT_RESOLUTION_MISS,
+              "an interior native-page hole forces the exact walk");
+    }
+}
+
+static void test_publication_authority_fallbacks(void)
+{
+    const struct agxw_submit_publication_authority captured = {
+        (uintptr_t)UINT64_C(0x12340000), 19u, 31u, 47u, 61u,
+    };
+    struct agxw_submit_publication_authority current = captured;
+
+    check(agxw_submit_publication_authority_matches(
+              &captured, &current) == AGXW_SUBMIT_RESOLUTION_HIT,
+          "the exact captured publication authority replays");
+    current.vm_identity = (uintptr_t)UINT64_C(0x56780000);
+    check(agxw_submit_publication_authority_matches(
+              &captured, &current) == AGXW_SUBMIT_RESOLUTION_MISS,
+          "a sibling UserUAT root forces the exact walk");
+    current = captured;
+    current.mapping_generation++;
+    check(agxw_submit_publication_authority_matches(
+              &captured, &current) == AGXW_SUBMIT_RESOLUTION_MISS,
+          "a changed leaf epoch forces the exact walk");
+    current = captured;
+    current.direct_binding_generation++;
+    check(agxw_submit_publication_authority_matches(
+              &captured, &current) == AGXW_SUBMIT_RESOLUTION_MISS,
+          "a changed allocation or cache class forces the exact walk");
+    current = captured;
+    current.pfn_conflict_generation++;
+    check(agxw_submit_publication_authority_matches(
+              &captured, &current) == AGXW_SUBMIT_RESOLUTION_MISS,
+          "a changed PFN alias class forces the exact walk");
+    current = captured;
+    current.shadow_lookup_generation++;
+    check(agxw_submit_publication_authority_matches(
+              &captured, &current) == AGXW_SUBMIT_RESOLUTION_MISS,
+          "a changed shadow owner forces the exact walk");
+    current = captured;
+    current.direct_binding_generation = 0u;
+    check(agxw_submit_publication_authority_matches(
+              &captured, &current) ==
+                  AGXW_SUBMIT_RESOLUTION_ERR_ARGUMENT,
+          "missing live provenance cannot authorize replay");
+}
+
 int main(void)
 {
     test_exact_epoch_key_and_lifetime();
@@ -559,6 +712,9 @@ int main(void)
     test_owner_storage_absence();
     test_owner_wrapper_fallbacks();
     test_probe_and_load_bounds();
+    test_publication_plan_exact_coverage();
+    test_publication_plan_fails_closed();
+    test_publication_authority_fallbacks();
     printf("agxw-submit-resolution: %d checks passed\n", checks);
     return 0;
 }

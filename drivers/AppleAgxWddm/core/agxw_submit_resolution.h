@@ -77,6 +77,61 @@ struct agxw_submit_resolution_token {
     uint8_t reserved[2];
 };
 
+/* Exact direct-page publication recorded by the locked retained-read walk.
+ * Entries are native-page aligned and strictly VA ordered. A later final-sync
+ * pass may consume them only under the same mapper, direct-binding, PFN-class,
+ * and shadow-ownership generations. */
+struct agxw_submit_publication_page {
+    uint64_t gpu_va;
+    uint64_t physical;
+    uint8_t cache_class;
+    uint8_t reserved[7];
+};
+
+struct agxw_submit_publication_plan {
+    struct agxw_submit_publication_page *pages;
+    uint32_t capacity;
+    uint32_t count;
+    uint8_t sealed;
+    uint8_t valid;
+    uint8_t reserved[6];
+};
+
+/* Every authority that can change the meaning of a captured direct page.
+ * vm_identity distinguishes sibling UserUAT roots owned by one process;
+ * mapping_generation pins the exact leaves and permissions. The remaining
+ * generations pin allocation/cache provenance, PFN alias conflicts, and the
+ * direct-versus-shadow ownership decision. */
+struct agxw_submit_publication_authority {
+    uintptr_t vm_identity;
+    uint64_t mapping_generation;
+    uint64_t direct_binding_generation;
+    uint64_t pfn_conflict_generation;
+    uint64_t shadow_lookup_generation;
+};
+
+int agxw_submit_publication_authority_matches(
+    const struct agxw_submit_publication_authority *captured,
+    const struct agxw_submit_publication_authority *current);
+
+int agxw_submit_publication_plan_init(
+    struct agxw_submit_publication_plan *plan,
+    struct agxw_submit_publication_page *pages,
+    uint32_t capacity);
+
+int agxw_submit_publication_plan_append(
+    struct agxw_submit_publication_plan *plan,
+    uint64_t gpu_va, uint64_t physical,
+    enum agxw_direct_cache_class cache_class);
+
+int agxw_submit_publication_plan_seal(
+    struct agxw_submit_publication_plan *plan);
+
+int agxw_submit_publication_plan_lookup_span(
+    const struct agxw_submit_publication_plan *plan,
+    uint64_t gpu_va, uint64_t length,
+    uint32_t *first_page, uint32_t *page_count);
+
 struct agxw_submit_resolution_storage {
     struct agxw_submit_va_entry
         va[AGXW_SUBMIT_RESOLUTION_CACHE_CAPACITY];

@@ -18,6 +18,7 @@ static void check(bool condition, const char *message)
 
 int main(void)
 {
+    struct agxw_tdr_idle_snapshot idle = {0};
     const uint32_t deferred = 13u;
     const uint32_t all_owners =
         AGXW_TDR_OWNER_MAILBOX_WORK |
@@ -80,6 +81,45 @@ int main(void)
               0u, 1u, 0u, 0u, 0u, 0u, 0u) ==
               AGXW_TDR_OWNER_COMPLETION_POLL_WORK,
           "independent completion-poll worker cannot escape TDR drain proof");
+    check(agxw_tdr_idle_blocker_mask(&idle) == 0u,
+          "a fully drained scheduler snapshot proves idle");
+    idle.submit_in_flight = 1u;
+    idle.accepted_submissions = 1u;
+    idle.submission_publications = 1u;
+    idle.fence_dependencies = 1u;
+    idle.preempt_held_submissions = 1u;
+    idle.transient_owners = 1u;
+    idle.queue_records = 1u;
+    idle.submission_owners = 1u;
+    idle.completion_fences = 1u;
+    idle.pending_backings = 1u;
+    idle.firmware_pending_submissions = 1u;
+    idle.legacy_notifications = 1u;
+    idle.preempt_notifications = 1u;
+    idle.application_ring_tail = 1u;
+    idle.mailbox_ring_tail = 1u;
+    idle.scheduler_dpc_requested = 1u;
+    idle.scheduler_notify_requested = 1u;
+    idle.preempt_transaction_busy = 1u;
+    idle.producer_poisoned = 1u;
+    check(agxw_tdr_idle_blocker_mask(&idle) ==
+              (AGXW_TDR_IDLE_BLOCK_SUBMIT |
+               AGXW_TDR_IDLE_BLOCK_ACCEPTED |
+               AGXW_TDR_IDLE_BLOCK_PUBLICATION |
+               AGXW_TDR_IDLE_BLOCK_DEPENDENCY |
+               AGXW_TDR_IDLE_BLOCK_TRANSIENT_OWNER |
+               AGXW_TDR_IDLE_BLOCK_QUEUE_LEDGER |
+               AGXW_TDR_IDLE_BLOCK_FIRMWARE_PENDING |
+               AGXW_TDR_IDLE_BLOCK_LEGACY |
+               AGXW_TDR_IDLE_BLOCK_PREEMPT |
+               AGXW_TDR_IDLE_BLOCK_APPLICATION_RING |
+               AGXW_TDR_IDLE_BLOCK_MAILBOX_RING |
+               AGXW_TDR_IDLE_BLOCK_DPC |
+               AGXW_TDR_IDLE_BLOCK_NOTIFY |
+               AGXW_TDR_IDLE_BLOCK_POISON),
+          "every live producer or ledger blocks an idle reset");
+    check(agxw_tdr_idle_blocker_mask(NULL) == UINT32_MAX,
+          "a missing snapshot cannot prove idle");
 
     if (failures != 0u) {
         fprintf(stderr, "AgxwTdrPolicyTests: %u/%u failed\n",

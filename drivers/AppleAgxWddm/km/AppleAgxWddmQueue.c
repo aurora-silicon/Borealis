@@ -21,6 +21,7 @@
 #include "agxw_completion.h"
 #include "agxw_dma_copy.h"
 #include "agxw_submit.h"
+#include "agxw_tdr_policy.h"
 
 #define AGXW_QUEUE_STATE_TAG 'SQGA'
 #define AGXW_QUEUE_RUNTIME_TAG 'RQGA'
@@ -6605,6 +6606,64 @@ NTSTATUS AgxwQueueSubmitBackingValidateReadsLocked(
 }
 
 _Use_decl_annotations_
+NTSTATUS AgxwQueueSubmitBackingPreparePublicationLocked(
+    PAGXW_ADAPTER Adapter, const AGXW_SUBMIT_BACKING *Backing,
+    PAGXW_SUBMIT_PUBLICATION_VIEW View)
+{
+    uintptr_t vm_identity = 0u;
+    uint64_t mapping_generation = 0u;
+    uint64_t direct_binding_generation;
+    uint64_t pfn_conflict_generation;
+    NTSTATUS status;
+
+    if (View != NULL)
+        RtlZeroMemory(View, sizeof(*View));
+    if (Adapter == NULL || Backing == NULL || View == NULL)
+        return STATUS_INVALID_PARAMETER;
+    if (Backing->ReadSnapshot == NULL || Backing->Device == NULL ||
+        Backing->Device->Adapter != Adapter)
+        return STATUS_NOT_FOUND;
+    status = AgxwUserUatSubmitEpochLocked(
+        Backing->Device, &vm_identity, &mapping_generation);
+    if (!NT_SUCCESS(status))
+        return status;
+    if (!AgxwReadRetentionSnapshotEpochMatchesLocked(
+            Backing->ReadSnapshot, vm_identity, mapping_generation,
+            Adapter->AllocationShadowLookupGeneration))
+        return STATUS_RETRY;
+    direct_binding_generation =
+        AgxwDirectBindingMutationGenerationLocked(
+            Adapter, Backing->Device->KmdProcess);
+    pfn_conflict_generation =
+        AgxwDirectBindingPfnConflictGenerationLocked(Adapter);
+    if (!AgxwReadRetentionSnapshotPublicationEpochMatchesLocked(
+            Backing->ReadSnapshot, vm_identity, mapping_generation,
+            direct_binding_generation, pfn_conflict_generation,
+            Adapter->AllocationShadowLookupGeneration))
+        return STATUS_NOT_FOUND;
+    View->Snapshot = Backing->ReadSnapshot;
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwQueueSubmitPublicationStageRangeLocked(
+    PAGXW_ADAPTER Adapter, const AGXW_SUBMIT_PUBLICATION_VIEW *View,
+    uint64_t GpuVa, uint64_t Length,
+    PAGXW_DIRECT_FLUSH_RUN FlushRun,
+    PAGXW_DIRECT_RANGE_PUBLICATION Publication)
+{
+    if (Publication != NULL)
+        RtlZeroMemory(Publication, sizeof(*Publication));
+    if (Adapter == NULL || View == NULL || View->Snapshot == NULL ||
+        FlushRun == NULL || Publication == NULL || GpuVa == 0u ||
+        Length == 0u)
+        return STATUS_INVALID_PARAMETER;
+    return AgxwReadRetentionSnapshotStagePublicationRangeLocked(
+        Adapter, View->Snapshot, GpuVa, Length,
+        FlushRun, Publication);
+}
+
+_Use_decl_annotations_
 NTSTATUS AgxwQueueSubmitBackingResetReadsLocked(
     PAGXW_ADAPTER Adapter, PAGXW_SUBMIT_BACKING Backing)
 {
@@ -7179,6 +7238,52 @@ static NTSTATUS AgxwQueueSubmissionPendingCounterLocked(
     if (result != NTASI_AGX_INITDATA_G14X_V13_5_OK || field == NULL)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     *Counter = (volatile LONG *)field;
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwQueueCaptureIdleLedgerLocked(
+    PAGXW_ADAPTER Adapter, struct agxw_tdr_idle_snapshot *Snapshot)
+{
+    PAGXW_QUEUE_BACKEND_STATE state;
+    volatile LONG *firmware_pending;
+    NTSTATUS status;
+    uint32_t index;
+
+    if (Adapter == NULL || Snapshot == NULL ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_PARAMETER;
+    state = Adapter->QueueBackendState;
+    if (state == NULL || !state->Enabled || state->Poisoned)
+        return STATUS_DEVICE_NOT_READY;
+
+    for (index = 0u; index < NTASI_AGX_QUEUE_MAX_SUBMISSIONS; index++) {
+        if (state->SubmissionStore.records[index].state !=
+            NTASI_AGX_QUEUE_RECORD_FREE)
+            Snapshot->queue_records++;
+        if (state->PendingBacking[index] != NULL)
+            Snapshot->pending_backings++;
+    }
+    for (index = 0u; index < NTASI_AGX_SUBMISSION_OWNER_MAX; index++) {
+        const struct ntasi_agx_submission_owner_record *owner =
+            &Adapter->CompletionStore.owners.records[index];
+        const struct agxw_completion_fence_owner *fence =
+            &Adapter->CompletionStore.fences[index];
+
+        if (owner->state != NTASI_AGX_SUBMISSION_OWNER_FREE)
+            Snapshot->submission_owners++;
+        if (fence->token != 0u || fence->queue_id != 0u ||
+            fence->queue_generation != 0u ||
+            fence->submission_fence_id != 0u || fence->published ||
+            fence->notification_in_progress || fence->scheduler_notified)
+            Snapshot->completion_fences++;
+    }
+    status = AgxwQueueSubmissionPendingCounterLocked(
+        Adapter, &firmware_pending);
+    if (!NT_SUCCESS(status))
+        return status;
+    Snapshot->firmware_pending_submissions =
+        (uint32_t)InterlockedCompareExchange(firmware_pending, 0, 0);
     return STATUS_SUCCESS;
 }
 

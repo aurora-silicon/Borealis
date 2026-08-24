@@ -313,10 +313,13 @@ int agxw_read_retention_contains(
 int agxw_read_retention_key_matches(
     uintptr_t cached_vm_identity,
     uint64_t cached_mapping_generation,
+    uint64_t cached_shadow_generation,
+    uint8_t cached_shadow_generation_bound,
     const void *cached_ranges,
     size_t cached_range_count,
     uintptr_t requested_vm_identity,
     uint64_t requested_mapping_generation,
+    uint64_t requested_shadow_generation,
     const void *requested_ranges,
     size_t requested_range_count,
     size_t range_size)
@@ -325,6 +328,7 @@ int agxw_read_retention_key_matches(
 
     if (cached_vm_identity == 0u || requested_vm_identity == 0u ||
         cached_mapping_generation == 0u ||
+        cached_shadow_generation_bound > 1u ||
         requested_mapping_generation == 0u || range_size == 0u ||
         cached_range_count != requested_range_count ||
         cached_range_count > SIZE_MAX / range_size ||
@@ -332,7 +336,9 @@ int agxw_read_retention_key_matches(
          (cached_ranges == NULL || requested_ranges == NULL)))
         return 0;
     if (cached_vm_identity != requested_vm_identity ||
-        cached_mapping_generation != requested_mapping_generation)
+        cached_mapping_generation != requested_mapping_generation ||
+        (cached_shadow_generation_bound != 0u &&
+         cached_shadow_generation != requested_shadow_generation))
         return 0;
     bytes = cached_range_count * range_size;
     return bytes == 0u ||

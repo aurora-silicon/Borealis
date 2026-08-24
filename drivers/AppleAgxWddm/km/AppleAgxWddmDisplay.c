@@ -1705,6 +1705,9 @@ static VOID AgxwDisplayPresentCompletion(
     slot->Completion = *Completion;
     KeMemoryBarrier();
     (VOID)InterlockedExchange(&slot->Ready, AGXW_DISPLAY_FLIP_READY);
+    /* This callback publishes only private flip-retirement work.  The
+     * PASSIVE worker sends any later MPO/VSync interrupt and queues that
+     * interrupt's matching scheduler DPC itself. */
     (void)AgxwCompletionQueueServiceDpc(adapter);
 }
 
@@ -3453,6 +3456,7 @@ static NTSTATUS AgxwDisplayQueueMpoPlaneDisable(
     KeMemoryBarrier();
     (VOID)InterlockedExchange(&slot->Ready, AGXW_DISPLAY_FLIP_READY);
     AgxwDisplayPublicationLeave(Adapter);
+    /* Slot publication is service demand, not a scheduler interrupt. */
     (VOID)AgxwCompletionQueueServiceDpc(Adapter);
     return STATUS_SUCCESS;
 }
@@ -3791,6 +3795,7 @@ NTSTATUS AgxwDisplayQueueFlipForBlt(
     KeMemoryBarrier();
     (VOID)InterlockedExchange(&slot->Ready, 1);
     (VOID)InterlockedIncrement(&Adapter->DisplayBltFlipQueuedCount);
+    /* Slot publication is service demand, not a scheduler interrupt. */
     (void)AgxwCompletionQueueServiceDpc(Adapter);
     return STATUS_SUCCESS;
 }
@@ -4098,6 +4103,7 @@ static NTSTATUS AgxwSetVidPnSourceAddressInternal(
     (VOID)InterlockedExchange64(
         &adapter->DisplaySetAddressAcceptedGeneration, generation);
     AgxwDisplayPublicationLeave(adapter);
+    /* Slot publication is service demand, not a scheduler interrupt. */
     (void)AgxwCompletionQueueServiceDpc(adapter);
     return AgxwTraceSetAddressResult(
         adapter, STATUS_SUCCESS, AGXW_SET_ADDRESS_ACCEPTED);

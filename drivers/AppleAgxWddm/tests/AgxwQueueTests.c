@@ -402,31 +402,52 @@ static void test_read_retention_cache_key(void)
 
     memcpy(requested, cached, sizeof(requested));
     check(agxw_read_retention_key_matches(
-              7u, 19u, cached, 2u, 7u, 19u, requested, 2u,
+              7u, 19u, 29u, 1u, cached, 2u,
+              7u, 19u, 29u, requested, 2u,
               sizeof(cached[0])) != 0,
-          "identical range vector and mapping epoch hit the cache");
+          "identical range vector and ownership epoch hit the cache");
     requested[1].length += UINT64_C(0x4000);
     check(agxw_read_retention_key_matches(
-              7u, 19u, cached, 2u, 7u, 19u, requested, 2u,
+              7u, 19u, 29u, 1u, cached, 2u,
+              7u, 19u, 29u, requested, 2u,
               sizeof(cached[0])) == 0,
           "range content change misses within one mapping epoch");
     memcpy(requested, cached, sizeof(requested));
     check(agxw_read_retention_key_matches(
-              7u, 19u, cached, 2u, 7u, 20u, requested, 2u,
+              7u, 19u, 29u, 1u, cached, 2u,
+              7u, 20u, 29u, requested, 2u,
               sizeof(cached[0])) == 0,
           "page-table mutation generation invalidates an exact vector");
     check(agxw_read_retention_key_matches(
-              7u, 19u, cached, 2u, 8u, 19u, requested, 2u,
+              7u, 19u, 29u, 1u, cached, 2u,
+              8u, 19u, 29u, requested, 2u,
               sizeof(cached[0])) == 0,
           "another VM cannot borrow an identical range vector");
     check(agxw_read_retention_key_matches(
-              7u, 19u, NULL, 0u, 7u, 19u, NULL, 0u,
+              7u, 19u, 29u, 1u, NULL, 0u,
+              7u, 19u, 29u, NULL, 0u,
               sizeof(cached[0])) != 0,
           "empty complete vectors reuse within the same VM epoch");
     check(agxw_read_retention_key_matches(
-              7u, 19u, cached, SIZE_MAX, 7u, 19u, requested,
-              SIZE_MAX, sizeof(cached[0])) == 0,
+              7u, 19u, 29u, 1u, cached, SIZE_MAX,
+              7u, 19u, 29u, requested, SIZE_MAX,
+              sizeof(cached[0])) == 0,
           "range byte overflow fails the cache key closed");
+    check(agxw_read_retention_key_matches(
+              7u, 19u, 29u, 1u, cached, 2u,
+              7u, 19u, 30u, requested, 2u,
+              sizeof(cached[0])) == 0,
+          "shadow ownership publication invalidates an exact vector");
+    check(agxw_read_retention_key_matches(
+              7u, 19u, 29u, 0u, cached, 2u,
+              7u, 19u, 30u, requested, 2u,
+              sizeof(cached[0])) != 0,
+          "an exact-walk snapshot ignores unrelated shadow publication");
+    check(agxw_read_retention_key_matches(
+              7u, 19u, 29u, 2u, cached, 2u,
+              7u, 19u, 29u, requested, 2u,
+              sizeof(cached[0])) == 0,
+          "malformed shadow-authority state fails the cache key closed");
 }
 
 static uint32_t get_u32le(const uint8_t *p)

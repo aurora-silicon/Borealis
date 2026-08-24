@@ -23,6 +23,8 @@
 #define AGXW_ALLOCATION_SOURCE_ALIAS_TAG 'SWGA'
 #define AGXW_ALLOCATION_READ_RETENTION_TAG 'DQGA'
 #define AGXW_READ_RETENTION_SNAPSHOT_TAG 'NQGA'
+#define AGXW_READ_PUBLICATION_PLAN_TAG 'PQGA'
+#define AGXW_READ_PUBLICATION_PLAN_MAX_PAGES 65536u
 /* BuildPagingBuffer cannot legally report ordinary memory exhaustion for a
  * CPU UPDATE_PAGE_TABLE.  Each accepted allocation therefore provisions one
  * fallback backing for every possible native leaf during CreateAllocation,
@@ -6274,8 +6276,13 @@ struct _AGXW_READ_RETENTION_SNAPSHOT {
     PAGXW_ADAPTER Adapter;
     uintptr_t VmIdentity;
     uint64_t MappingGeneration;
+    uint64_t ShadowGeneration;
+    struct agxw_submit_publication_authority PublicationAuthority;
     uint64_t VisitedPages;
     uint32_t RangeCount;
+    BOOLEAN ShadowGenerationBound;
+    SIZE_T PublicationBytes;
+    struct agxw_submit_publication_plan PublicationPlan;
     struct agxw_read_retention Retention;
     struct agxw_submit_read_range Ranges[1];
 };
@@ -6467,15 +6474,259 @@ NTSTATUS AgxwReadRetentionSnapshotCreateLocked(
 }
 
 _Use_decl_annotations_
+NTSTATUS AgxwReadRetentionSnapshotBeginPublicationPlanLocked(
+    PAGXW_READ_RETENTION_SNAPSHOT Snapshot,
+    uint64_t DirectBindingMutationGeneration,
+    uint64_t PfnConflictGeneration,
+    uint64_t ShadowLookupGeneration)
+{
+    struct agxw_submit_publication_page *pages;
+    uint64_t capacity64 = 0u;
+    uint32_t index;
+    SIZE_T bytes;
+
+    if (Snapshot == NULL || Snapshot->PublicationPlan.pages != NULL ||
+        Snapshot->Retention.active_submissions != 0u ||
+        DirectBindingMutationGeneration == 0u ||
+        PfnConflictGeneration == 0u)
+        return STATUS_INVALID_PARAMETER;
+    for (index = 0u; index < Snapshot->RangeCount; index++) {
+        const uint64_t page_mask = NTASI_AGX_BO_UAT_PAGE_SIZE - 1u;
+        uint64_t first;
+        uint64_t end;
+        uint64_t pages_in_range;
+
+        if (Snapshot->Ranges[index].length == 0u ||
+            Snapshot->Ranges[index].gpu_va >
+                UINT64_MAX - Snapshot->Ranges[index].length)
+            return STATUS_INVALID_PARAMETER;
+        first = Snapshot->Ranges[index].gpu_va & ~page_mask;
+        end = Snapshot->Ranges[index].gpu_va +
+              Snapshot->Ranges[index].length;
+        pages_in_range = ((end - 1u) & ~page_mask) /
+                             NTASI_AGX_BO_UAT_PAGE_SIZE -
+                         first / NTASI_AGX_BO_UAT_PAGE_SIZE + 1u;
+        if (pages_in_range > AGXW_READ_PUBLICATION_PLAN_MAX_PAGES ||
+            capacity64 > AGXW_READ_PUBLICATION_PLAN_MAX_PAGES -
+                             pages_in_range)
+            return STATUS_BUFFER_OVERFLOW;
+        capacity64 += pages_in_range;
+    }
+    if (capacity64 == 0u)
+        return STATUS_NOT_FOUND;
+    bytes = (SIZE_T)capacity64 * sizeof(*pages);
+    pages = (struct agxw_submit_publication_page *)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED | POOL_FLAG_UNINITIALIZED,
+        bytes, AGXW_READ_PUBLICATION_PLAN_TAG);
+    if (pages == NULL)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    if (agxw_submit_publication_plan_init(
+            &Snapshot->PublicationPlan, pages, (uint32_t)capacity64) !=
+        AGXW_SUBMIT_RESOLUTION_HIT) {
+        ExFreePoolWithTag(pages, AGXW_READ_PUBLICATION_PLAN_TAG);
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    Snapshot->PublicationBytes = bytes;
+    Snapshot->PublicationAuthority.vm_identity = Snapshot->VmIdentity;
+    Snapshot->PublicationAuthority.mapping_generation =
+        Snapshot->MappingGeneration;
+    Snapshot->PublicationAuthority.direct_binding_generation =
+        DirectBindingMutationGeneration;
+    Snapshot->PublicationAuthority.pfn_conflict_generation =
+        PfnConflictGeneration;
+    Snapshot->PublicationAuthority.shadow_lookup_generation =
+        ShadowLookupGeneration;
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+BOOLEAN AgxwReadRetentionSnapshotPublicationPlanBuildingLocked(
+    const AGXW_READ_RETENTION_SNAPSHOT *Snapshot)
+{
+    return Snapshot != NULL && Snapshot->PublicationPlan.pages != NULL &&
+           Snapshot->PublicationPlan.valid != 0u &&
+           Snapshot->PublicationPlan.sealed == 0u &&
+           Snapshot->Retention.active_submissions == 0u;
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwReadRetentionSnapshotRecordDirectPageLocked(
+    PAGXW_READ_RETENTION_SNAPSHOT Snapshot,
+    uint64_t GpuVa, uint64_t PhysicalAddress,
+    enum agxw_direct_cache_class CacheClass)
+{
+    int result;
+
+    if (!AgxwReadRetentionSnapshotPublicationPlanBuildingLocked(Snapshot))
+        return STATUS_INVALID_DEVICE_STATE;
+    result = agxw_submit_publication_plan_append(
+        &Snapshot->PublicationPlan, GpuVa, PhysicalAddress, CacheClass);
+    if (result == AGXW_SUBMIT_RESOLUTION_HIT)
+        return STATUS_SUCCESS;
+    return result == AGXW_SUBMIT_RESOLUTION_ERR_FULL
+               ? STATUS_BUFFER_OVERFLOW
+               : STATUS_DATA_ERROR;
+}
+
+_Use_decl_annotations_
+VOID AgxwReadRetentionSnapshotAbandonPublicationPlanLocked(
+    PAGXW_READ_RETENTION_SNAPSHOT Snapshot)
+{
+    if (Snapshot == NULL || Snapshot->Retention.active_submissions != 0u)
+        return;
+    if (Snapshot->PublicationPlan.pages != NULL) {
+        ExFreePoolWithTag(
+            Snapshot->PublicationPlan.pages,
+            AGXW_READ_PUBLICATION_PLAN_TAG);
+    }
+    Snapshot->PublicationBytes = 0u;
+    RtlZeroMemory(
+        &Snapshot->PublicationAuthority,
+        sizeof(Snapshot->PublicationAuthority));
+    RtlZeroMemory(
+        &Snapshot->PublicationPlan, sizeof(Snapshot->PublicationPlan));
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwReadRetentionSnapshotSealPublicationPlanLocked(
+    PAGXW_READ_RETENTION_SNAPSHOT Snapshot)
+{
+    if (!AgxwReadRetentionSnapshotPublicationPlanBuildingLocked(Snapshot))
+        return STATUS_INVALID_DEVICE_STATE;
+    return agxw_submit_publication_plan_seal(
+               &Snapshot->PublicationPlan) ==
+                   AGXW_SUBMIT_RESOLUTION_HIT
+               ? STATUS_SUCCESS
+               : STATUS_DATA_ERROR;
+}
+
+_Use_decl_annotations_
+BOOLEAN AgxwReadRetentionSnapshotPublicationEpochMatchesLocked(
+    const AGXW_READ_RETENTION_SNAPSHOT *Snapshot,
+    uintptr_t VmIdentity, uint64_t MappingGeneration,
+    uint64_t DirectBindingMutationGeneration,
+    uint64_t PfnConflictGeneration,
+    uint64_t ShadowLookupGeneration)
+{
+    struct agxw_submit_publication_authority current;
+
+    RtlZeroMemory(&current, sizeof(current));
+    current.vm_identity = VmIdentity;
+    current.mapping_generation = MappingGeneration;
+    current.direct_binding_generation = DirectBindingMutationGeneration;
+    current.pfn_conflict_generation = PfnConflictGeneration;
+    current.shadow_lookup_generation = ShadowLookupGeneration;
+    return Snapshot != NULL && Snapshot->PublicationPlan.pages != NULL &&
+           Snapshot->PublicationPlan.valid != 0u &&
+           Snapshot->PublicationPlan.sealed != 0u &&
+           Snapshot->Retention.active_submissions != 0u &&
+           agxw_submit_publication_authority_matches(
+               &Snapshot->PublicationAuthority, &current) ==
+               AGXW_SUBMIT_RESOLUTION_HIT;
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwReadRetentionSnapshotStagePublicationRangeLocked(
+    PAGXW_ADAPTER Adapter,
+    const AGXW_READ_RETENTION_SNAPSHOT *Snapshot,
+    uint64_t GpuVa, uint64_t Length,
+    PAGXW_DIRECT_FLUSH_RUN FlushRun,
+    PAGXW_DIRECT_RANGE_PUBLICATION Publication)
+{
+    uint32_t first_page = 0u;
+    uint32_t page_count = 0u;
+    uint32_t index;
+    int lookup;
+
+    if (Publication != NULL)
+        RtlZeroMemory(Publication, sizeof(*Publication));
+    if (Adapter == NULL || Snapshot == NULL || Snapshot->Adapter != Adapter ||
+        Snapshot->Retention.active_submissions == 0u || FlushRun == NULL ||
+        Publication == NULL)
+        return STATUS_INVALID_PARAMETER;
+    lookup = agxw_submit_publication_plan_lookup_span(
+        &Snapshot->PublicationPlan, GpuVa, Length,
+        &first_page, &page_count);
+    if (lookup == AGXW_SUBMIT_RESOLUTION_MISS)
+        return STATUS_NOT_FOUND;
+    if (lookup != AGXW_SUBMIT_RESOLUTION_HIT)
+        return STATUS_RETRY;
+    for (index = 0u; index < page_count; index++) {
+        const struct agxw_submit_publication_page *page =
+            &Snapshot->PublicationPlan.pages[first_page + index];
+        NTSTATUS status;
+
+        if (page->cache_class == AGXW_DIRECT_CACHE_WRITECOMBINED) {
+            status = AgxwDirectFlushRunAddWriteCombined(
+                Adapter, FlushRun, page->physical);
+            if (NT_SUCCESS(status) &&
+                FlushRun->WcCertificateDevice != NULL) {
+                BOOLEAN inserted = FALSE;
+                NTSTATUS certificate_status =
+                    AgxwUserUatWcCertificatePublishPageLocked(
+                        (PAGXW_DEVICE)FlushRun->WcCertificateDevice,
+                        page->gpu_va, page->physical, &inserted);
+
+                if (NT_SUCCESS(certificate_status)) {
+                    if (inserted)
+                        FlushRun->WcCertificatePublished = TRUE;
+                } else {
+                    /* Certificate population is optional. The retained plan
+                     * already proved this page under the same authority; keep
+                     * the publication and disable only later certificate
+                     * capture, exactly as the exact walk does. */
+                    FlushRun->WcCertificatePublishFailed = TRUE;
+                    FlushRun->WcCertificateDevice = NULL;
+                }
+            }
+        } else if (page->cache_class == AGXW_DIRECT_CACHE_WRITEBACK) {
+            status = InterlockedCompareExchange(
+                         &Adapter->TunableDirectFlushPolicy, 0, 0) != 0
+                         ? STATUS_SUCCESS
+                         : AgxwDirectFlushRunAdd(
+                               Adapter, FlushRun, page->physical);
+        } else {
+            return STATUS_INVALID_DEVICE_STATE;
+        }
+        if (!NT_SUCCESS(status))
+            return status;
+        Publication->Pages++;
+        if (page->cache_class == AGXW_DIRECT_CACHE_WRITEBACK)
+            Publication->WritebackPages++;
+        else
+            Publication->WriteCombinedPages++;
+    }
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwReadRetentionSnapshotBindShadowGenerationLocked(
+    PAGXW_READ_RETENTION_SNAPSHOT Snapshot, uint64_t ShadowGeneration)
+{
+    if (Snapshot == NULL || Snapshot->Adapter == NULL ||
+        Snapshot->Retention.active_submissions != 0u)
+        return STATUS_INVALID_PARAMETER;
+    if (Snapshot->ShadowGenerationBound) {
+        return Snapshot->ShadowGeneration == ShadowGeneration
+                   ? STATUS_SUCCESS
+                   : STATUS_RETRY;
+    }
+    Snapshot->ShadowGeneration = ShadowGeneration;
+    Snapshot->ShadowGenerationBound = TRUE;
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
 NTSTATUS AgxwReadRetentionSnapshotVisitPhysicalLocked(
     PAGXW_ADAPTER Adapter,
     PAGXW_READ_RETENTION_SNAPSHOT Snapshot,
     uint64_t PhysicalAddress,
-    BOOLEAN *RetainedNewAllocation)
+    BOOLEAN *RetainedNewAllocation,
+    BOOLEAN *ShadowOwned)
 {
     return AgxwReadRetentionSnapshotVisitPhysicalCachedLocked(
         Adapter, Snapshot, PhysicalAddress, NULL, NULL, NULL,
-        RetainedNewAllocation);
+        RetainedNewAllocation, ShadowOwned);
 }
 
 _Use_decl_annotations_
@@ -6486,7 +6737,8 @@ NTSTATUS AgxwReadRetentionSnapshotVisitPhysicalCachedLocked(
     struct agxw_submit_resolution_cache *ResolutionCache,
     const struct agxw_submit_va_resolution *Resolution,
     const struct agxw_submit_resolution_token *Token,
-    BOOLEAN *RetainedNewAllocation)
+    BOOLEAN *RetainedNewAllocation,
+    BOOLEAN *ShadowOwned)
 {
     PAGXW_ALLOCATION allocation;
     PAGXW_ALLOCATION_FALLBACK_RECORD record;
@@ -6498,6 +6750,8 @@ NTSTATUS AgxwReadRetentionSnapshotVisitPhysicalCachedLocked(
 
     if (RetainedNewAllocation != NULL)
         *RetainedNewAllocation = FALSE;
+    if (ShadowOwned != NULL)
+        *ShadowOwned = FALSE;
     if (Adapter == NULL || Snapshot == NULL ||
         Snapshot->Adapter != Adapter || PhysicalAddress == 0u ||
         Snapshot->Retention.active_submissions != 0u ||
@@ -6512,6 +6766,8 @@ NTSTATUS AgxwReadRetentionSnapshotVisitPhysicalCachedLocked(
         return STATUS_SUCCESS;
     if (!NT_SUCCESS(status))
         return status;
+    if (ShadowOwned != NULL)
+        *ShadowOwned = TRUE;
     record = AgxwMemoryFallbackAtLocked(allocation, page_index);
     if (record == NULL || record->State != 2u ||
         record->Allocation != allocation || record->PageIndex != page_index ||
@@ -6536,6 +6792,7 @@ _Use_decl_annotations_
 BOOLEAN AgxwReadRetentionSnapshotMatchesLocked(
     const AGXW_READ_RETENTION_SNAPSHOT *Snapshot,
     uintptr_t VmIdentity, uint64_t MappingGeneration,
+    uint64_t ShadowGeneration,
     const struct agxw_submit_read_range *Ranges,
     uint32_t RangeCount)
 {
@@ -6545,20 +6802,26 @@ BOOLEAN AgxwReadRetentionSnapshotMatchesLocked(
         return FALSE;
     return agxw_read_retention_key_matches(
                Snapshot->VmIdentity, Snapshot->MappingGeneration,
+               Snapshot->ShadowGeneration,
+               Snapshot->ShadowGenerationBound ? 1u : 0u,
                Snapshot->Ranges, Snapshot->RangeCount,
-               VmIdentity, MappingGeneration, Ranges, RangeCount,
+               VmIdentity, MappingGeneration, ShadowGeneration,
+               Ranges, RangeCount,
                sizeof(*Ranges)) != 0;
 }
 
 _Use_decl_annotations_
 BOOLEAN AgxwReadRetentionSnapshotEpochMatchesLocked(
     const AGXW_READ_RETENTION_SNAPSHOT *Snapshot,
-    uintptr_t VmIdentity, uint64_t MappingGeneration)
+    uintptr_t VmIdentity, uint64_t MappingGeneration,
+    uint64_t ShadowGeneration)
 {
     return Snapshot != NULL && VmIdentity != 0u &&
            MappingGeneration != 0u &&
            Snapshot->VmIdentity == VmIdentity &&
-           Snapshot->MappingGeneration == MappingGeneration;
+           Snapshot->MappingGeneration == MappingGeneration &&
+           (!Snapshot->ShadowGenerationBound ||
+            Snapshot->ShadowGeneration == ShadowGeneration);
 }
 
 _Use_decl_annotations_
@@ -6640,6 +6903,7 @@ VOID AgxwReadRetentionSnapshotReleaseLocked(
             0x4157583du, (ULONG_PTR)Snapshot,
             (ULONG_PTR)references, 1u);
     }
+    AgxwReadRetentionSnapshotAbandonPublicationPlanLocked(Snapshot);
     snapshot_bytes = FIELD_OFFSET(
         AGXW_READ_RETENTION_SNAPSHOT, Ranges) +
         (SIZE_T)Snapshot->RangeCount * sizeof(Snapshot->Ranges[0]);
@@ -6658,8 +6922,20 @@ _Use_decl_annotations_
 VOID AgxwReadRetentionSnapshotNoteVisitedPageLocked(
     PAGXW_READ_RETENTION_SNAPSHOT Snapshot)
 {
-    if (Snapshot != NULL && Snapshot->VisitedPages != UINT64_MAX)
-        Snapshot->VisitedPages++;
+    AgxwReadRetentionSnapshotNoteVisitedPagesLocked(Snapshot, 1u);
+}
+
+_Use_decl_annotations_
+VOID AgxwReadRetentionSnapshotNoteVisitedPagesLocked(
+    PAGXW_READ_RETENTION_SNAPSHOT Snapshot, uint64_t PageCount)
+{
+    if (Snapshot == NULL || PageCount == 0u ||
+        Snapshot->VisitedPages == UINT64_MAX)
+        return;
+    if (PageCount > UINT64_MAX - Snapshot->VisitedPages)
+        Snapshot->VisitedPages = UINT64_MAX;
+    else
+        Snapshot->VisitedPages += PageCount;
 }
 
 _Use_decl_annotations_

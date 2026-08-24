@@ -3011,6 +3011,127 @@ static BOOLEAN AgxwTdrTransientOwnersIdle(PAGXW_ADAPTER Adapter)
     return AgxwTdrTransientOwnerMask(Adapter) == 0u;
 }
 
+/* ResetFromTimeout can be requested for an accounting error after every KMD
+ * fence has already retired.  RESET_ENTRY closes all submit DDIs before this
+ * function runs.  DeviceLock then gives one exact snapshot of the queue,
+ * completion and firmware-pending ledgers.  Any live owner, ring entry,
+ * preemption transaction or unmatched interrupt/DPC generation refuses the
+ * benign path and falls through to the normal hardware no-DMA recovery.
+ *
+ * This is intentionally much stronger than the diagnostic fence census.  An
+ * empty published-fence array alone misses dependency-held packets, prepared
+ * queue owners, pending_submissions and a terminal whose NotifyDpc has not
+ * been acknowledged. */
+static BOOLEAN AgxwTryBenignIdleTdr(PAGXW_ADAPTER Adapter)
+{
+    struct agxw_tdr_idle_snapshot snapshot;
+    NTSTATUS status;
+    KIRQL old_irql;
+    LONG64 preempt_admission;
+    uint32_t blockers;
+
+    if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        !Adapter->Started || !Adapter->HardwarePrepared ||
+        !Adapter->FirmwareBooted || !Adapter->AscCpuStarted ||
+        !Adapter->RtkitInitialized ||
+        !Adapter->RtkitTransportState.rtkit.booted ||
+        Adapter->FirmwareState.started == 0u ||
+        InterlockedCompareExchange(
+            &Adapter->TdrInPlaceRecoveryStage, 0, 0) !=
+            AGXW_TDR_RECOVERY_STAGE_RESET_ENTRY)
+        return FALSE;
+
+    RtlZeroMemory(&snapshot, sizeof(snapshot));
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+
+    snapshot.submit_in_flight = (uint32_t)InterlockedCompareExchange(
+        &Adapter->SubmitInFlight, 0, 0);
+    snapshot.accepted_submissions =
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->AcceptedSubmissionCount, 0, 0);
+    snapshot.submission_publications =
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->SubmissionPublicationInFlight, 0, 0);
+    snapshot.fence_dependencies =
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->FenceDependencyPendingCount, 0, 0);
+    snapshot.preempt_held_submissions =
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->PreemptHeldSubmitCount, 0, 0);
+    snapshot.transient_owners = AgxwTdrTransientOwnerMask(Adapter);
+
+    status = AgxwQueueCaptureIdleLedgerLocked(Adapter, &snapshot);
+    if (!NT_SUCCESS(status))
+        snapshot.producer_poisoned = 1u;
+
+    KeAcquireSpinLock(&Adapter->LegacySchedulerLock, &old_irql);
+    snapshot.legacy_notifications = Adapter->LegacySchedulerCount;
+    snapshot.preempt_notifications = Adapter->PreemptNotificationCount;
+    KeReleaseSpinLock(&Adapter->LegacySchedulerLock, old_irql);
+
+    snapshot.application_ring_head =
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->ApplicationRingHead, 0, 0);
+    snapshot.application_ring_tail =
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->ApplicationRingTail, 0, 0);
+    snapshot.mailbox_ring_head =
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->MailboxRingHead, 0, 0);
+    snapshot.mailbox_ring_tail =
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->MailboxRingTail, 0, 0);
+    snapshot.scheduler_dpc_requested =
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->SchedulerDpcRequestGeneration, 0, 0);
+    snapshot.scheduler_dpc_acknowledged =
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->SchedulerDpcAckGeneration, 0, 0);
+    snapshot.scheduler_notify_requested =
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->SchedulerNotifyRequestGeneration, 0, 0);
+    snapshot.scheduler_notify_acknowledged =
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->SchedulerNotifyAckGeneration, 0, 0);
+    preempt_admission = InterlockedCompareExchange64(
+        &Adapter->PreemptAdmissionRundown, 0, 0);
+    snapshot.preempt_transaction_busy =
+        InterlockedCompareExchange(
+            &Adapter->PreemptTransactionState, 0, 0) !=
+                AGXW_PREEMPT_TRANSACTION_DRAINING ||
+        agxw_preempt_admission_is_closed((uint64_t)preempt_admission) ||
+        agxw_preempt_admission_references((uint64_t)preempt_admission) != 0u;
+    if (InterlockedCompareExchange(
+            &Adapter->PagingPoisoned, 0, 0) != 0 ||
+        InterlockedCompareExchange(
+            &Adapter->CompletionPoisoned, 0, 0) != 0 ||
+        InterlockedCompareExchange(
+            &Adapter->MailboxPoisoned, 0, 0) != 0)
+        snapshot.producer_poisoned = 1u;
+
+    blockers = agxw_tdr_idle_blocker_mask(&snapshot);
+    if (blockers == 0u &&
+        InterlockedCompareExchange(
+            &Adapter->TdrInPlaceRecoveryStage,
+            AGXW_TDR_RECOVERY_STAGE_BENIGN_IDLE,
+            AGXW_TDR_RECOVERY_STAGE_RESET_ENTRY) ==
+            AGXW_TDR_RECOVERY_STAGE_RESET_ENTRY) {
+        (void)InterlockedExchange(
+            &Adapter->TdrInPlaceRecoveryBoundaryStatus,
+            (LONG)STATUS_SUCCESS);
+        (void)InterlockedExchange(
+            &Adapter->TdrInPlaceRecoveryLastStatus,
+            (LONG)STATUS_SUCCESS);
+    } else {
+        blockers = blockers == 0u ? UINT32_MAX : blockers;
+    }
+    ExReleasePushLockExclusive(&Adapter->DeviceLock);
+    KeLeaveCriticalRegion();
+    KeMemoryBarrier();
+    return blockers == 0u;
+}
+
 static NTSTATUS AgxwPrepareInPlaceTdrBoundary(PAGXW_ADAPTER Adapter)
 {
     uint32_t attempt;
@@ -4195,13 +4316,18 @@ static NTSTATUS AgxwResetFromTimeout(const HANDLE hAdapter)
          * they retire the retained submission backing. */
         KeMemoryBarrier();
         AgxwPersistTdrPagingDiagnostics(adapter);
-        status = AgxwTryInPlaceTdrRecovery(adapter);
-        disposition = agxw_tdr_reset_disposition_make(
-            NT_SUCCESS(status) ? 1u : 0u,
-            status == STATUS_DEVICE_BUSY ? 1u : 0u,
-            (uint32_t)InterlockedCompareExchange(
-                &adapter->TdrInPlaceRecoveryStage, 0, 0),
-            AGXW_TDR_RECOVERY_STAGE_DEFERRED_OWNERS);
+        if (AgxwTryBenignIdleTdr(adapter)) {
+            status = STATUS_SUCCESS;
+            disposition = AGXW_TDR_RESET_CONTINUE_READY;
+        } else {
+            status = AgxwTryInPlaceTdrRecovery(adapter);
+            disposition = agxw_tdr_reset_disposition_make(
+                NT_SUCCESS(status) ? 1u : 0u,
+                status == STATUS_DEVICE_BUSY ? 1u : 0u,
+                (uint32_t)InterlockedCompareExchange(
+                    &adapter->TdrInPlaceRecoveryStage, 0, 0),
+                AGXW_TDR_RECOVERY_STAGE_DEFERRED_OWNERS);
+        }
     }
     if (adapter != NULL &&
         disposition == AGXW_TDR_RESET_PHYSICAL_STOP) {
@@ -4303,10 +4429,14 @@ static NTSTATUS AgxwRestartFromTimeout(const HANDLE hAdapter)
 {
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
     NTSTATUS status;
+    BOOLEAN benignIdle = FALSE;
     enum agxw_tdr_restart_disposition disposition =
         AGXW_TDR_RESTART_RETRY_HALT;
 
     if (adapter != NULL) {
+        benignIdle = InterlockedCompareExchange(
+            &adapter->TdrInPlaceRecoveryStage, 0, 0) ==
+            AGXW_TDR_RECOVERY_STAGE_BENIGN_IDLE;
         /* Restart helpers include power and retained-firmware transactions.
          * Snapshot entry first so an exception or fatal failure inside either
          * path cannot leave only a stale pre-v31 registry record. */
@@ -4317,6 +4447,16 @@ static NTSTATUS AgxwRestartFromTimeout(const HANDLE hAdapter)
             &adapter->TdrRecoveryRestartStatus, (LONG)STATUS_PENDING);
         KeMemoryBarrier();
         AgxwPersistTdrPagingDiagnostics(adapter);
+    }
+    if (adapter != NULL && benignIdle) {
+        (void)InterlockedExchange(
+            &adapter->TdrInPlaceRecoveryStage,
+            AGXW_TDR_RECOVERY_STAGE_LIVE);
+        (void)InterlockedExchange(
+            &adapter->TdrRecoveryRestartStatus, (LONG)STATUS_SUCCESS);
+        KeMemoryBarrier();
+        AgxwPersistTdrPagingDiagnostics(adapter);
+        return STATUS_SUCCESS;
     }
     /* A ResetFromTimeout synchronized inside a notification drain closes all
      * producers but cannot abandon that owner's ledger on the same stack.

@@ -200,10 +200,13 @@ int agxw_read_retention_contains(
 int agxw_read_retention_key_matches(
     uintptr_t cached_vm_identity,
     uint64_t cached_mapping_generation,
+    uint64_t cached_shadow_generation,
+    uint8_t cached_shadow_generation_bound,
     const void *cached_ranges,
     size_t cached_range_count,
     uintptr_t requested_vm_identity,
     uint64_t requested_mapping_generation,
+    uint64_t requested_shadow_generation,
     const void *requested_ranges,
     size_t requested_range_count,
     size_t range_size);

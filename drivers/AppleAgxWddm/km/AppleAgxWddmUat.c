@@ -1823,11 +1823,8 @@ NTSTATUS AgxwUserUatReadRangeCertificatePrepareLocked(
     return STATUS_SUCCESS;
 }
 
-_Use_decl_annotations_
-NTSTATUS AgxwUserUatReadRangeCertificateReplayRangeLocked(
-    PAGXW_DEVICE Device,
-    const struct agxw_submit_read_range *Range,
-    PAGXW_DIRECT_FLUSH_RUN FlushRun,
+static NTSTATUS AgxwUserUatReadRangeCertificateLookupRangeLocked(
+    PAGXW_DEVICE Device, const struct agxw_submit_read_range *Range,
     uint64_t *PageCount)
 {
     PAGXW_USER_UAT_STATE state;
@@ -1842,7 +1839,7 @@ NTSTATUS AgxwUserUatReadRangeCertificateReplayRangeLocked(
         *PageCount = 0u;
     if (Device == NULL || Device->Magic != AGXW_DEVICE_MAGIC ||
         Device->SystemDevice || Device->UserUatState == NULL ||
-        Device->Adapter == NULL || Range == NULL || FlushRun == NULL ||
+        Device->Adapter == NULL || Range == NULL ||
         PageCount == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_INVALID_PARAMETER;
     state = Device->UserUatState;
@@ -1867,12 +1864,42 @@ NTSTATUS AgxwUserUatReadRangeCertificateReplayRangeLocked(
         AgxwUserUatInvalidateReadRangeCertificateLocked(state);
         return STATUS_DATA_ERROR;
     }
+    *PageCount = certified_pages;
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwUserUatReadRangeCertificateReplayRangeLocked(
+    PAGXW_DEVICE Device,
+    const struct agxw_submit_read_range *Range,
+    PAGXW_DIRECT_FLUSH_RUN FlushRun,
+    uint64_t *PageCount)
+{
+    uint64_t certified_pages = 0u;
+    NTSTATUS status;
+
+    if (FlushRun == NULL)
+        return STATUS_INVALID_PARAMETER;
+    status = AgxwUserUatReadRangeCertificateLookupRangeLocked(
+        Device, Range, &certified_pages);
+    if (!NT_SUCCESS(status))
+        return status;
     status = AgxwDirectFlushRunNoteReplayedWriteCombined(
         Device->Adapter, FlushRun, certified_pages);
     if (!NT_SUCCESS(status))
         return status;
     *PageCount = certified_pages;
     return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwUserUatReadRangeCertificateProveDirectRangeLocked(
+    PAGXW_DEVICE Device,
+    const struct agxw_submit_read_range *Range,
+    uint64_t *PageCount)
+{
+    return AgxwUserUatReadRangeCertificateLookupRangeLocked(
+        Device, Range, PageCount);
 }
 
 _Use_decl_annotations_
@@ -1971,7 +1998,9 @@ NTSTATUS AgxwUserUatReadRetentionLookupLocked(
         return STATUS_NOT_FOUND;
     if (!AgxwReadRetentionSnapshotMatchesLocked(
             state->ReadRetentionCache, (uintptr_t)state,
-            state->PageTableMutationGeneration, Ranges, RangeCount))
+            state->PageTableMutationGeneration,
+            state->Adapter->AllocationShadowLookupGeneration,
+            Ranges, RangeCount))
         return STATUS_NOT_FOUND;
     AgxwReadRetentionSnapshotReferenceLocked(
         state->ReadRetentionCache);
@@ -2000,7 +2029,9 @@ NTSTATUS AgxwUserUatReadRetentionPublishLocked(
             state, Device->Adapter, Device->KmdProcess, Device->Pasid) ||
         !AgxwReadRetentionSnapshotMatchesLocked(
             Snapshot, (uintptr_t)state,
-            state->PageTableMutationGeneration, Ranges, RangeCount))
+            state->PageTableMutationGeneration,
+            state->Adapter->AllocationShadowLookupGeneration,
+            Ranges, RangeCount))
         return STATUS_RETRY;
     AgxwReadRetentionSnapshotReferenceLocked(Snapshot);
     old = state->ReadRetentionCache;
@@ -2026,7 +2057,8 @@ BOOLEAN AgxwUserUatReadRetentionSnapshotCurrentLocked(
                state, Device->Adapter, Device->KmdProcess, Device->Pasid) &&
            AgxwReadRetentionSnapshotEpochMatchesLocked(
                Snapshot, (uintptr_t)state,
-               state->PageTableMutationGeneration);
+               state->PageTableMutationGeneration,
+               state->Adapter->AllocationShadowLookupGeneration);
 }
 
 _Use_decl_annotations_

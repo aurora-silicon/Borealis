@@ -3393,10 +3393,12 @@ static NTSTATUS AgxwSubmitSyncDeclaredReadSetLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ const struct agxw_dma_copy_source *Source,
     _In_ const struct agxw_submit_private *Private,
+    _In_ const AGXW_SUBMIT_BACKING *Backing,
     _Out_ BOOLEAN *AllPagesMapped)
 {
     const struct agxw_submit_read_range *ranges;
     struct agxw_submit_shadow_perf perf;
+    AGXW_SUBMIT_PUBLICATION_VIEW publication_view;
     AGXW_DIRECT_FLUSH_RUN local_flush_run;
     PAGXW_DIRECT_FLUSH_RUN flush_run;
     PAGXW_DEVICE device = NULL;
@@ -3410,6 +3412,8 @@ static NTSTATUS AgxwSubmitSyncDeclaredReadSetLocked(
     BOOLEAN range_certificate_ready = FALSE;
     BOOLEAN range_certificate_any_hit = FALSE;
     BOOLEAN range_certificate_all_hit = TRUE;
+    BOOLEAN publication_prepare_attempted = FALSE;
+    BOOLEAN publication_ready = FALSE;
     BOOLEAN owns_flush_run;
     LARGE_INTEGER start;
     BOOLEAN measure;
@@ -3424,7 +3428,7 @@ static NTSTATUS AgxwSubmitSyncDeclaredReadSetLocked(
     if (AllPagesMapped != NULL)
         *AllPagesMapped = FALSE;
     if (Adapter == NULL || Source == NULL || Private == NULL ||
-        AllPagesMapped == NULL)
+        Backing == NULL || AllPagesMapped == NULL)
         return STATUS_INVALID_PARAMETER;
     if (Private->version != AGXW_SUBMIT_PRIVATE_VERSION_V3 &&
         Private->version != AGXW_SUBMIT_PRIVATE_VERSION_V4 &&
@@ -3445,6 +3449,7 @@ static NTSTATUS AgxwSubmitSyncDeclaredReadSetLocked(
         return STATUS_INVALID_PARAMETER;
     measure = AgxwDiagnosticsCountersEnabled(Adapter);
     RtlZeroMemory(&perf, sizeof(perf));
+    RtlZeroMemory(&publication_view, sizeof(publication_view));
     logical_signature_a = UINT64_C(0x243f6a8885a308d3) ^
         ((uint64_t)Source->vm_id << 32) ^ read_range_count;
     logical_signature_b = UINT64_C(0x13198a2e03707344) ^
@@ -3540,6 +3545,7 @@ static NTSTATUS AgxwSubmitSyncDeclaredReadSetLocked(
     }
 
     for (index = 0u; index < read_range_count; index++) {
+        AGXW_DIRECT_RANGE_PUBLICATION publication;
         uint64_t pages_before = perf.pages;
         uint64_t direct_before = perf.direct_pages;
         uint64_t shadow_before = perf.shadow_pages;
@@ -3547,6 +3553,7 @@ static NTSTATUS AgxwSubmitSyncDeclaredReadSetLocked(
         uint64_t writeback_before = perf.writeback_pages;
         uint64_t write_combined_before = perf.write_combined_pages;
         ULONG staged_before = flush_run->PageCount;
+        BOOLEAN publication_hit = FALSE;
 
         if (range_certificate_ready) {
             uint64_t range_pages = 0u;
@@ -3643,7 +3650,52 @@ static NTSTATUS AgxwSubmitSyncDeclaredReadSetLocked(
 
         if (certificate_ready)
             flush_run->WcCertificateDevice = device;
-        {
+        if (Private->version == AGXW_SUBMIT_PRIVATE_VERSION_V5 &&
+            agxw_submit_private_host_writes_released(Private)) {
+            NTSTATUS publication_status = STATUS_NOT_FOUND;
+
+            if (!publication_prepare_attempted) {
+                publication_status =
+                    AgxwQueueSubmitBackingPreparePublicationLocked(
+                        Adapter, Backing, &publication_view);
+                publication_prepare_attempted = TRUE;
+                publication_ready = NT_SUCCESS(publication_status);
+                if (!publication_ready &&
+                    publication_status != STATUS_NOT_FOUND) {
+                    flush_run->WcCertificateDevice = NULL;
+                    result = publication_status;
+                    break;
+                }
+            }
+            if (publication_ready) {
+                publication_status =
+                    AgxwQueueSubmitPublicationStageRangeLocked(
+                        Adapter, &publication_view,
+                        ranges[index].gpu_va, ranges[index].length,
+                        flush_run, &publication);
+            }
+
+            if (NT_SUCCESS(publication_status)) {
+                perf.pages += publication.Pages;
+                perf.direct_pages += publication.Pages;
+                perf.writeback_pages += publication.WritebackPages;
+                perf.write_combined_pages +=
+                    publication.WriteCombinedPages;
+                publication_hit = TRUE;
+                if (measure) {
+                    AgxwSubmitSignatureAdd(
+                        &perf.backing_signature_a,
+                        &perf.backing_signature_b,
+                        ranges[index].gpu_va ^ publication.Pages,
+                        ranges[index].length);
+                }
+            } else if (publication_status != STATUS_NOT_FOUND) {
+                flush_run->WcCertificateDevice = NULL;
+                result = publication_status;
+                break;
+            }
+        }
+        if (!publication_hit) {
             NTSTATUS status = AgxwSubmitApplyAdvisoryShadowRangeLocked(
                 Adapter, Source, ranges[index].gpu_va,
                 ranges[index].length, AGXW_SUBMIT_SHADOW_SYNC_TO_GPU,
@@ -3905,6 +3957,7 @@ static NTSTATUS AgxwSubmitBuildReadSnapshotRangeLocked(
         } else {
             NTSTATUS status;
             BOOLEAN retained_new = FALSE;
+            BOOLEAN shadow_owned = FALSE;
 
             if ((ntasi_agx_uat_perm_gpu(leaf) &
                  NTASI_AGX_UAT_PERM_R) == 0u)
@@ -3912,9 +3965,32 @@ static NTSTATUS AgxwSubmitBuildReadSnapshotRangeLocked(
             status = AgxwReadRetentionSnapshotVisitPhysicalCachedLocked(
                 Adapter, Snapshot, physical,
                 Adapter->SubmitActiveResolutionCache,
-                &resolution, &token, &retained_new);
+                &resolution, &token, &retained_new, &shadow_owned);
             if (!NT_SUCCESS(status))
                 return status;
+            if (!shadow_owned &&
+                AgxwReadRetentionSnapshotPublicationPlanBuildingLocked(
+                    Snapshot)) {
+                enum agxw_direct_cache_class cache_class =
+                    AGXW_DIRECT_CACHE_UNKNOWN;
+                NTSTATUS plan_status =
+                    AgxwSubmitDirectClassifyCachedLocked(
+                        Adapter, Source, current, &resolution, &token,
+                        &cache_class);
+
+                if (NT_SUCCESS(plan_status)) {
+                    plan_status =
+                        AgxwReadRetentionSnapshotRecordDirectPageLocked(
+                            Snapshot, current,
+                            physical & ~page_mask, cache_class);
+                }
+                if (!NT_SUCCESS(plan_status)) {
+                    /* The plan is optional. Exact final sync retains the same
+                     * failure semantics if provenance cannot be captured. */
+                    AgxwReadRetentionSnapshotAbandonPublicationPlanLocked(
+                        Snapshot);
+                }
+            }
             if (retained_new && AgxwDiagnosticsCountersEnabled(Adapter)) {
                 (VOID)InterlockedIncrement64(
                     &Adapter->SubmitPerfReadRetainRefs);
@@ -3948,6 +4024,7 @@ static NTSTATUS AgxwSubmitRetainDeclaredReadSetLocked(
     NTSTATUS result = STATUS_SUCCESS;
     NTSTATUS lookup_status;
     BOOLEAN legacy_fallback = FALSE;
+    BOOLEAN range_certificate_ready = FALSE;
     BOOLEAN snapshot_active = FALSE;
 
     if (Adapter == NULL || Device == NULL || Source == NULL ||
@@ -4045,15 +4122,98 @@ static NTSTATUS AgxwSubmitRetainDeclaredReadSetLocked(
     if (result == STATUS_INSUFFICIENT_RESOURCES) {
         legacy_fallback = TRUE;
     } else if (NT_SUCCESS(result)) {
+        if (Private->version == AGXW_SUBMIT_PRIVATE_VERSION_V5) {
+            NTSTATUS plan_status =
+                AgxwReadRetentionSnapshotBeginPublicationPlanLocked(
+                    snapshot,
+                    AgxwDirectBindingMutationGenerationLocked(
+                        Adapter, Device->KmdProcess),
+                    AgxwDirectBindingPfnConflictGenerationLocked(Adapter),
+                    Adapter->AllocationShadowLookupGeneration);
+
+            /* Capture is optional. Allocation pressure, missing provenance,
+             * or an oversized vector leaves retention intact and final sync
+             * on its unchanged exact path. */
+            AGXW_UNUSED(plan_status);
+        }
+        if (Private->version == AGXW_SUBMIT_PRIVATE_VERSION_V5 &&
+            agxw_submit_private_host_writes_released(Private) &&
+            (Private->flags & AGXW_SUBMIT_READ_SET_COMPLETE) != 0u &&
+            (Private->flags & AGXW_SUBMIT_CLEAN_SET_COMPLETE) != 0u &&
+            read_range_count != 0u) {
+            enum agxw_read_range_certificate_match match_reason =
+                AGXW_READ_RANGE_CERTIFICATE_INVALID;
+
+            range_certificate_ready = NT_SUCCESS(
+                AgxwUserUatReadRangeCertificatePrepareLocked(
+                    Device, Source->ttbat_physical, &match_reason));
+        }
         if (measure)
             (VOID)InterlockedIncrement64(
                 &Adapter->ReadRetentionCacheBuilds);
         for (index = 0u; index < read_range_count; index++) {
+            if (range_certificate_ready) {
+                uint64_t certified_pages = 0u;
+                NTSTATUS certificate_status =
+                    AgxwUserUatReadRangeCertificateProveDirectRangeLocked(
+                        Device, &ranges[index], &certified_pages);
+
+                if (measure) {
+                    (VOID)InterlockedIncrement64(
+                        &Adapter->
+                            ReadRetentionRangeCertificateLookups);
+                }
+                if (NT_SUCCESS(certificate_status)) {
+                    result =
+                        AgxwReadRetentionSnapshotBindShadowGenerationLocked(
+                            snapshot,
+                            Adapter->AllocationShadowLookupGeneration);
+                    if (!NT_SUCCESS(result))
+                        break;
+                    AgxwReadRetentionSnapshotNoteVisitedPagesLocked(
+                        snapshot, certified_pages);
+                    if (measure) {
+                        (VOID)InterlockedIncrement64(
+                            &Adapter->
+                                ReadRetentionRangeCertificateHits);
+                        (VOID)InterlockedExchangeAdd64(
+                            &Adapter->
+                                ReadRetentionRangeCertificateHitPages,
+                            (LONG64)certified_pages);
+                    }
+                    continue;
+                }
+                if (certificate_status == STATUS_NOT_FOUND) {
+                    if (measure) {
+                        (VOID)InterlockedIncrement64(
+                            &Adapter->
+                                ReadRetentionRangeCertificateMisses);
+                    }
+                } else {
+                    range_certificate_ready = FALSE;
+                    if (measure) {
+                        (VOID)InterlockedIncrement64(
+                            &Adapter->
+                                ReadRetentionRangeCertificateStaleDrops);
+                    }
+                }
+            }
             result = AgxwSubmitBuildReadSnapshotRangeLocked(
                 Adapter, Source, snapshot, ranges[index].gpu_va,
                 ranges[index].length, WalkCache);
             if (!NT_SUCCESS(result))
                 break;
+        }
+        if (NT_SUCCESS(result) &&
+            AgxwReadRetentionSnapshotPublicationPlanBuildingLocked(
+                snapshot)) {
+            NTSTATUS seal_status =
+                AgxwReadRetentionSnapshotSealPublicationPlanLocked(
+                    snapshot);
+
+            if (!NT_SUCCESS(seal_status))
+                AgxwReadRetentionSnapshotAbandonPublicationPlanLocked(
+                    snapshot);
         }
         if (result == STATUS_INSUFFICIENT_RESOURCES) {
             legacy_fallback = TRUE;
@@ -6110,12 +6270,14 @@ _Use_decl_annotations_
 BOOLEAN AgxwSubmitDrainGateAcquire(PAGXW_ADAPTER Adapter)
 {
     if (Adapter == NULL || InterlockedCompareExchange(
-            &Adapter->SubmitStopping, 0, 0) != 0)
+            &Adapter->SubmitStopping, 0, 0) != 0 ||
+        !AgxwTdrSubmitAdmissionOpen(Adapter))
         return FALSE;
     (void)InterlockedIncrement(&Adapter->SubmitInFlight);
     /* Pair the pre-increment test with stop's publish-then-drain sequence. */
     if (InterlockedCompareExchange(
-            &Adapter->SubmitStopping, 0, 0) != 0) {
+            &Adapter->SubmitStopping, 0, 0) != 0 ||
+        !AgxwTdrSubmitAdmissionOpen(Adapter)) {
         (void)InterlockedDecrement(&Adapter->SubmitInFlight);
         return FALSE;
     }
@@ -7136,6 +7298,7 @@ static NTSTATUS AgxwSubmitSyncAllInputsForGpuLocked(
     _In_ const AGXW_SUBMIT_CONTEXT_VIEW *View,
     _In_ const struct agxw_submit_private *Private,
     _In_ const struct ntasi_agx_submit_plan *Plan,
+    _In_ const AGXW_SUBMIT_BACKING *Backing,
     _Inout_ LONG *FailureStage,
     _Out_ uint64_t *FailureVa)
 {
@@ -7151,7 +7314,8 @@ static NTSTATUS AgxwSubmitSyncAllInputsForGpuLocked(
     NTSTATUS epoch_status;
 
     if (Adapter == NULL || Source == NULL || View == NULL ||
-        Private == NULL || Plan == NULL || FailureStage == NULL ||
+        Private == NULL || Plan == NULL || Backing == NULL ||
+        FailureStage == NULL ||
         FailureVa == NULL || Adapter->SubmitDirectFlushRun != NULL) {
         return STATUS_INVALID_PARAMETER;
     }
@@ -7172,7 +7336,7 @@ static NTSTATUS AgxwSubmitSyncAllInputsForGpuLocked(
     *FailureStage = 1001;
     source_start = AgxwPerfCounterStart(Adapter);
     status = AgxwSubmitSyncDeclaredReadSetLocked(
-        Adapter, Source, Private, &clean_set_all_mapped);
+        Adapter, Source, Private, Backing, &clean_set_all_mapped);
     AgxwFinalSyncPerfStop(
         Adapter, AGXW_FINAL_SYNC_PERF_DECLARED, source_start);
     cache = Adapter->SubmitActiveResolutionCache;
@@ -7934,7 +8098,7 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
     (void)AgxwSubmitPerfTransition(
         adapter, &perf_scope, AGXW_SUBMIT_PERF_PHASE_FINAL_SYNC);
     status = AgxwSubmitSyncAllInputsForGpuLocked(
-        adapter, &source, &view, submit_private, &preflight->plan,
+        adapter, &source, &view, submit_private, &preflight->plan, backing,
         &diag_stage, &diag_plan_failure_va);
     if (!NT_SUCCESS(status)) {
         if (fallback_gate_acquired)

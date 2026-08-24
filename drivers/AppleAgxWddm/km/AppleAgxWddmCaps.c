@@ -3669,6 +3669,25 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
             read_range_certificate_occupancy_high_water,
             ReadRangeCertificateOccupancyHighWater);
 #undef AGXW_COPY_V136_U64
+#define AGXW_COPY_V137_U64(Field, Member)                                \
+        diagnostics.Field = (uint64_t)InterlockedCompareExchange64(      \
+            &Adapter->Member, 0, 0)
+        AGXW_COPY_V137_U64(
+            read_retention_range_certificate_lookups,
+            ReadRetentionRangeCertificateLookups);
+        AGXW_COPY_V137_U64(
+            read_retention_range_certificate_hits,
+            ReadRetentionRangeCertificateHits);
+        AGXW_COPY_V137_U64(
+            read_retention_range_certificate_hit_pages,
+            ReadRetentionRangeCertificateHitPages);
+        AGXW_COPY_V137_U64(
+            read_retention_range_certificate_misses,
+            ReadRetentionRangeCertificateMisses);
+        AGXW_COPY_V137_U64(
+            read_retention_range_certificate_stale_drops,
+            ReadRetentionRangeCertificateStaleDrops);
+#undef AGXW_COPY_V137_U64
         /* v52: exact AGBP bitmap census and last CreateAllocation failure. */
         AgxwFillMemoryDiagnostics(Adapter, diagnosticsOutput);
         /* v51: adoption counters + the on-demand read of the latched

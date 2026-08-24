@@ -12,6 +12,151 @@ _Static_assert(
         AGXW_SUBMIT_RESOLUTION_CACHE_CAPACITY,
     "submit-resolution probe budget must fit storage");
 
+int agxw_submit_publication_authority_matches(
+    const struct agxw_submit_publication_authority *captured,
+    const struct agxw_submit_publication_authority *current)
+{
+    if (captured == NULL || current == NULL ||
+        captured->vm_identity == 0u || current->vm_identity == 0u ||
+        captured->mapping_generation == 0u ||
+        current->mapping_generation == 0u ||
+        captured->direct_binding_generation == 0u ||
+        current->direct_binding_generation == 0u ||
+        captured->pfn_conflict_generation == 0u ||
+        current->pfn_conflict_generation == 0u)
+        return AGXW_SUBMIT_RESOLUTION_ERR_ARGUMENT;
+    return captured->vm_identity == current->vm_identity &&
+                   captured->mapping_generation ==
+                       current->mapping_generation &&
+                   captured->direct_binding_generation ==
+                       current->direct_binding_generation &&
+                   captured->pfn_conflict_generation ==
+                       current->pfn_conflict_generation &&
+                   captured->shadow_lookup_generation ==
+                       current->shadow_lookup_generation
+               ? AGXW_SUBMIT_RESOLUTION_HIT
+               : AGXW_SUBMIT_RESOLUTION_MISS;
+}
+
+int agxw_submit_publication_plan_init(
+    struct agxw_submit_publication_plan *plan,
+    struct agxw_submit_publication_page *pages,
+    uint32_t capacity)
+{
+    if (plan == NULL || pages == NULL || capacity == 0u)
+        return AGXW_SUBMIT_RESOLUTION_ERR_ARGUMENT;
+    memset(plan, 0, sizeof(*plan));
+    plan->pages = pages;
+    plan->capacity = capacity;
+    plan->valid = 1u;
+    return AGXW_SUBMIT_RESOLUTION_HIT;
+}
+
+int agxw_submit_publication_plan_append(
+    struct agxw_submit_publication_plan *plan,
+    uint64_t gpu_va, uint64_t physical,
+    enum agxw_direct_cache_class cache_class)
+{
+    struct agxw_submit_publication_page *page;
+
+    if (plan == NULL || plan->pages == NULL || plan->capacity == 0u ||
+        plan->valid == 0u || plan->sealed != 0u || gpu_va == 0u ||
+        physical == 0u ||
+        (gpu_va & (AGXW_SUBMIT_RESOLUTION_PAGE_SIZE - 1u)) != 0u ||
+        (physical & (AGXW_SUBMIT_RESOLUTION_PAGE_SIZE - 1u)) != 0u ||
+        (cache_class != AGXW_DIRECT_CACHE_WRITEBACK &&
+         cache_class != AGXW_DIRECT_CACHE_WRITECOMBINED))
+        return AGXW_SUBMIT_RESOLUTION_ERR_ARGUMENT;
+    if (plan->count != 0u) {
+        page = &plan->pages[plan->count - 1u];
+        if (gpu_va < page->gpu_va) {
+            plan->valid = 0u;
+            return AGXW_SUBMIT_RESOLUTION_ERR_STALE;
+        }
+        if (gpu_va == page->gpu_va) {
+            if (physical != page->physical ||
+                cache_class !=
+                    (enum agxw_direct_cache_class)page->cache_class) {
+                plan->valid = 0u;
+                return AGXW_SUBMIT_RESOLUTION_ERR_STALE;
+            }
+            return AGXW_SUBMIT_RESOLUTION_HIT;
+        }
+    }
+    if (plan->count == plan->capacity) {
+        plan->valid = 0u;
+        return AGXW_SUBMIT_RESOLUTION_ERR_FULL;
+    }
+    page = &plan->pages[plan->count++];
+    page->gpu_va = gpu_va;
+    page->physical = physical;
+    page->cache_class = (uint8_t)cache_class;
+    return AGXW_SUBMIT_RESOLUTION_HIT;
+}
+
+int agxw_submit_publication_plan_seal(
+    struct agxw_submit_publication_plan *plan)
+{
+    if (plan == NULL || plan->pages == NULL || plan->capacity == 0u ||
+        plan->valid == 0u || plan->sealed != 0u)
+        return AGXW_SUBMIT_RESOLUTION_ERR_ARGUMENT;
+    plan->sealed = 1u;
+    return AGXW_SUBMIT_RESOLUTION_HIT;
+}
+
+int agxw_submit_publication_plan_lookup_span(
+    const struct agxw_submit_publication_plan *plan,
+    uint64_t gpu_va, uint64_t length,
+    uint32_t *first_page, uint32_t *page_count)
+{
+    const uint64_t page_mask = AGXW_SUBMIT_RESOLUTION_PAGE_SIZE - 1u;
+    uint64_t first;
+    uint64_t end;
+    uint64_t count64;
+    uint32_t low;
+    uint32_t high;
+
+    if (first_page != NULL)
+        *first_page = 0u;
+    if (page_count != NULL)
+        *page_count = 0u;
+    if (plan == NULL || plan->pages == NULL || plan->capacity == 0u ||
+        plan->valid == 0u || plan->sealed == 0u || gpu_va == 0u ||
+        length == 0u || gpu_va > UINT64_MAX - length ||
+        first_page == NULL || page_count == NULL)
+        return AGXW_SUBMIT_RESOLUTION_ERR_ARGUMENT;
+    first = gpu_va & ~page_mask;
+    end = gpu_va + length;
+    count64 = ((end - 1u) & ~page_mask) /
+                  AGXW_SUBMIT_RESOLUTION_PAGE_SIZE -
+              first / AGXW_SUBMIT_RESOLUTION_PAGE_SIZE + 1u;
+    if (count64 == 0u || count64 > UINT32_MAX)
+        return AGXW_SUBMIT_RESOLUTION_ERR_ARGUMENT;
+    low = 0u;
+    high = plan->count;
+    while (low < high) {
+        uint32_t middle = low + (high - low) / 2u;
+
+        if (plan->pages[middle].gpu_va < first)
+            low = middle + 1u;
+        else
+            high = middle;
+    }
+    if (low >= plan->count || plan->pages[low].gpu_va != first ||
+        count64 > (uint64_t)(plan->count - low))
+        return AGXW_SUBMIT_RESOLUTION_MISS;
+    /* Append already proved every immutable entry aligned and strictly
+     * increasing. With count64 entries between these exact endpoints, no
+     * interior VA can skip a native page. Coverage is therefore constant-time
+     * after the lower_bound; publication itself is the only linear pass. */
+    if (plan->pages[low + (uint32_t)count64 - 1u].gpu_va !=
+        first + (count64 - 1u) * AGXW_SUBMIT_RESOLUTION_PAGE_SIZE)
+        return AGXW_SUBMIT_RESOLUTION_MISS;
+    *first_page = low;
+    *page_count = (uint32_t)count64;
+    return AGXW_SUBMIT_RESOLUTION_HIT;
+}
+
 static uint64_t agxw_submit_resolution_hash(uint64_t value)
 {
     value ^= value >> 30;

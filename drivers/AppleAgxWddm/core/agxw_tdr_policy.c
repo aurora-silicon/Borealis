@@ -1,6 +1,52 @@
 /* SPDX-License-Identifier: MIT */
 #include "agxw_tdr_policy.h"
 
+uint32_t agxw_tdr_idle_blocker_mask(
+    const struct agxw_tdr_idle_snapshot *snapshot)
+{
+    uint32_t blockers = 0u;
+
+    if (snapshot == NULL)
+        return UINT32_MAX;
+    if (snapshot->submit_in_flight != 0u)
+        blockers |= AGXW_TDR_IDLE_BLOCK_SUBMIT;
+    if (snapshot->accepted_submissions != 0u)
+        blockers |= AGXW_TDR_IDLE_BLOCK_ACCEPTED;
+    if (snapshot->submission_publications != 0u)
+        blockers |= AGXW_TDR_IDLE_BLOCK_PUBLICATION;
+    if (snapshot->fence_dependencies != 0u ||
+        snapshot->preempt_held_submissions != 0u)
+        blockers |= AGXW_TDR_IDLE_BLOCK_DEPENDENCY;
+    if (snapshot->transient_owners != 0u)
+        blockers |= AGXW_TDR_IDLE_BLOCK_TRANSIENT_OWNER;
+    if (snapshot->queue_records != 0u ||
+        snapshot->submission_owners != 0u ||
+        snapshot->completion_fences != 0u ||
+        snapshot->pending_backings != 0u)
+        blockers |= AGXW_TDR_IDLE_BLOCK_QUEUE_LEDGER;
+    if (snapshot->firmware_pending_submissions != 0u)
+        blockers |= AGXW_TDR_IDLE_BLOCK_FIRMWARE_PENDING;
+    if (snapshot->legacy_notifications != 0u)
+        blockers |= AGXW_TDR_IDLE_BLOCK_LEGACY;
+    if (snapshot->preempt_notifications != 0u ||
+        snapshot->preempt_transaction_busy != 0u)
+        blockers |= AGXW_TDR_IDLE_BLOCK_PREEMPT;
+    if (snapshot->application_ring_head !=
+        snapshot->application_ring_tail)
+        blockers |= AGXW_TDR_IDLE_BLOCK_APPLICATION_RING;
+    if (snapshot->mailbox_ring_head != snapshot->mailbox_ring_tail)
+        blockers |= AGXW_TDR_IDLE_BLOCK_MAILBOX_RING;
+    if (snapshot->scheduler_dpc_requested !=
+        snapshot->scheduler_dpc_acknowledged)
+        blockers |= AGXW_TDR_IDLE_BLOCK_DPC;
+    if (snapshot->scheduler_notify_requested !=
+        snapshot->scheduler_notify_acknowledged)
+        blockers |= AGXW_TDR_IDLE_BLOCK_NOTIFY;
+    if (snapshot->producer_poisoned != 0u)
+        blockers |= AGXW_TDR_IDLE_BLOCK_POISON;
+    return blockers;
+}
+
 enum agxw_tdr_reset_disposition agxw_tdr_reset_disposition_make(
     uint32_t in_place_succeeded,
     uint32_t status_is_busy,

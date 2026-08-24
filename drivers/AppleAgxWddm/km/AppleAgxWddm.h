@@ -280,6 +280,7 @@ struct agxw_submit_transaction;
 struct agxw_completion_store;
 struct agxw_completion_transaction;
 struct agxw_completion_notification;
+struct agxw_tdr_idle_snapshot;
 struct ntasi_agx_event_channel_live;
 struct ntasi_agx_event_drain_buffer;
 
@@ -3537,7 +3538,31 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG64 ReadRangeCertificateStaleDrops;
     volatile LONG64 ReadRangeCertificateOccupancyHighWater;
 
+    /* Append-only v137 retention reuse of the v136 direct-range proof. */
+    volatile LONG64 ReadRetentionRangeCertificateLookups;
+    volatile LONG64 ReadRetentionRangeCertificateHits;
+    volatile LONG64 ReadRetentionRangeCertificateHitPages;
+    volatile LONG64 ReadRetentionRangeCertificateMisses;
+    volatile LONG64 ReadRetentionRangeCertificateStaleDrops;
+
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
+
+/* ResetFromTimeout publishes RESET_ENTRY before taking its idle snapshot.
+ * That stage is the admission close for every submit DDI, including deferred
+ * dependency and preemption workers.  Only the ordinary and recovered-live
+ * stages accept a new scheduler packet. */
+static __forceinline BOOLEAN AgxwTdrSubmitAdmissionOpen(
+    _In_opt_ PAGXW_ADAPTER Adapter)
+{
+    LONG stage;
+
+    if (Adapter == NULL)
+        return FALSE;
+    stage = InterlockedCompareExchange(
+        &Adapter->TdrInPlaceRecoveryStage, 0, 0);
+    return stage == AGXW_TDR_RECOVERY_STAGE_NONE ||
+           stage == AGXW_TDR_RECOVERY_STAGE_LIVE;
+}
 
 /* Take the firmware down and record where. Use INSTEAD OF assigning
  * FirmwareBooted = FALSE, so no path can retire the firmware anonymously. */
@@ -3753,8 +3778,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x5a050 for the v133 WC publication-path counters;
  * -> 0x5a110 for the v134 submit GPU-VA cache pointers and counters;
  * -> 0x5a170 for the v135 persistent WC certificate counters;
- * -> 0x5a1d0 for the v136 read-set range certificate counters. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5a1d0u,
+ * -> 0x5a1d0 for the v136 read-set range certificate counters;
+ * -> 0x5a1f8 for the v137 retention range-reuse counters. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5a1f8u,
                "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     (FIELD_OFFSET(AGXW_ADAPTER, PreemptAdmissionRundown) & 7u) == 0u,
@@ -4292,6 +4318,19 @@ typedef struct _AGXW_DIRECT_FLUSH_RUN {
     UCHAR Accounting;
 } AGXW_DIRECT_FLUSH_RUN, *PAGXW_DIRECT_FLUSH_RUN;
 
+typedef struct _AGXW_DIRECT_RANGE_PUBLICATION {
+    uint64_t Pages;
+    uint64_t WritebackPages;
+    uint64_t WriteCombinedPages;
+} AGXW_DIRECT_RANGE_PUBLICATION, *PAGXW_DIRECT_RANGE_PUBLICATION;
+
+/* DeviceLock-scoped proof. Prepare validates the complete publication
+ * authority once; the lock prevents every keyed generation from changing
+ * while the declared ranges replay through this immutable snapshot. */
+typedef struct _AGXW_SUBMIT_PUBLICATION_VIEW {
+    const AGXW_READ_RETENTION_SNAPSHOT *Snapshot;
+} AGXW_SUBMIT_PUBLICATION_VIEW, *PAGXW_SUBMIT_PUBLICATION_VIEW;
+
 typedef enum _AGXW_DIRECT_FLUSH_ACCOUNTING {
     AgxwDirectFlushAccountingReadSet = 0,
     AgxwDirectFlushAccountingVmPrivate = 1,
@@ -4362,7 +4401,8 @@ NTSTATUS AgxwReadRetentionSnapshotVisitPhysicalLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _Inout_ PAGXW_READ_RETENTION_SNAPSHOT Snapshot,
     _In_ uint64_t PhysicalAddress,
-    _Out_opt_ BOOLEAN *RetainedNewAllocation);
+    _Out_opt_ BOOLEAN *RetainedNewAllocation,
+    _Out_opt_ BOOLEAN *ShadowOwned);
 NTSTATUS AgxwReadRetentionSnapshotVisitPhysicalCachedLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _Inout_ PAGXW_READ_RETENTION_SNAPSHOT Snapshot,
@@ -4370,17 +4410,50 @@ NTSTATUS AgxwReadRetentionSnapshotVisitPhysicalCachedLocked(
     _Inout_opt_ struct agxw_submit_resolution_cache *ResolutionCache,
     _In_opt_ const struct agxw_submit_va_resolution *Resolution,
     _In_opt_ const struct agxw_submit_resolution_token *Token,
-    _Out_opt_ BOOLEAN *RetainedNewAllocation);
+    _Out_opt_ BOOLEAN *RetainedNewAllocation,
+    _Out_opt_ BOOLEAN *ShadowOwned);
+NTSTATUS AgxwReadRetentionSnapshotBeginPublicationPlanLocked(
+    _Inout_ PAGXW_READ_RETENTION_SNAPSHOT Snapshot,
+    uint64_t DirectBindingMutationGeneration,
+    uint64_t PfnConflictGeneration,
+    uint64_t ShadowLookupGeneration);
+BOOLEAN AgxwReadRetentionSnapshotPublicationPlanBuildingLocked(
+    _In_ const AGXW_READ_RETENTION_SNAPSHOT *Snapshot);
+NTSTATUS AgxwReadRetentionSnapshotRecordDirectPageLocked(
+    _Inout_ PAGXW_READ_RETENTION_SNAPSHOT Snapshot,
+    uint64_t GpuVa, uint64_t PhysicalAddress,
+    enum agxw_direct_cache_class CacheClass);
+VOID AgxwReadRetentionSnapshotAbandonPublicationPlanLocked(
+    _Inout_ PAGXW_READ_RETENTION_SNAPSHOT Snapshot);
+NTSTATUS AgxwReadRetentionSnapshotSealPublicationPlanLocked(
+    _Inout_ PAGXW_READ_RETENTION_SNAPSHOT Snapshot);
+BOOLEAN AgxwReadRetentionSnapshotPublicationEpochMatchesLocked(
+    _In_ const AGXW_READ_RETENTION_SNAPSHOT *Snapshot,
+    uintptr_t VmIdentity, uint64_t MappingGeneration,
+    uint64_t DirectBindingMutationGeneration,
+    uint64_t PfnConflictGeneration,
+    uint64_t ShadowLookupGeneration);
+NTSTATUS AgxwReadRetentionSnapshotStagePublicationRangeLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ const AGXW_READ_RETENTION_SNAPSHOT *Snapshot,
+    uint64_t GpuVa, uint64_t Length,
+    _Inout_ PAGXW_DIRECT_FLUSH_RUN FlushRun,
+    _Out_ PAGXW_DIRECT_RANGE_PUBLICATION Publication);
+NTSTATUS AgxwReadRetentionSnapshotBindShadowGenerationLocked(
+    _Inout_ PAGXW_READ_RETENTION_SNAPSHOT Snapshot,
+    _In_ uint64_t ShadowGeneration);
 BOOLEAN AgxwReadRetentionSnapshotMatchesLocked(
     _In_ const AGXW_READ_RETENTION_SNAPSHOT *Snapshot,
     _In_ uintptr_t VmIdentity,
     _In_ uint64_t MappingGeneration,
+    _In_ uint64_t ShadowGeneration,
     _In_reads_(RangeCount) const struct agxw_submit_read_range *Ranges,
     _In_ uint32_t RangeCount);
 BOOLEAN AgxwReadRetentionSnapshotEpochMatchesLocked(
     _In_ const AGXW_READ_RETENTION_SNAPSHOT *Snapshot,
     _In_ uintptr_t VmIdentity,
-    _In_ uint64_t MappingGeneration);
+    _In_ uint64_t MappingGeneration,
+    _In_ uint64_t ShadowGeneration);
 NTSTATUS AgxwReadRetentionSnapshotAcquireSubmissionLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _Inout_ PAGXW_READ_RETENTION_SNAPSHOT Snapshot);
@@ -4399,6 +4472,9 @@ uint64_t AgxwReadRetentionSnapshotVisitedPagesLocked(
     _In_ const AGXW_READ_RETENTION_SNAPSHOT *Snapshot);
 VOID AgxwReadRetentionSnapshotNoteVisitedPageLocked(
     _Inout_ PAGXW_READ_RETENTION_SNAPSHOT Snapshot);
+VOID AgxwReadRetentionSnapshotNoteVisitedPagesLocked(
+    _Inout_ PAGXW_READ_RETENTION_SNAPSHOT Snapshot,
+    _In_ uint64_t PageCount);
 uint32_t AgxwReadRetentionSnapshotAllocationCountLocked(
     _In_ const AGXW_READ_RETENTION_SNAPSHOT *Snapshot);
 BOOLEAN AgxwReadRetentionSnapshotContainsAllocationLocked(
@@ -4969,6 +5045,16 @@ NTSTATUS AgxwQueueSubmitBackingAdoptReadSnapshotLocked(
 NTSTATUS AgxwQueueSubmitBackingValidateReadsLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ const AGXW_SUBMIT_BACKING *Backing);
+NTSTATUS AgxwQueueSubmitBackingPreparePublicationLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ const AGXW_SUBMIT_BACKING *Backing,
+    _Out_ PAGXW_SUBMIT_PUBLICATION_VIEW View);
+NTSTATUS AgxwQueueSubmitPublicationStageRangeLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ const AGXW_SUBMIT_PUBLICATION_VIEW *View,
+    uint64_t GpuVa, uint64_t Length,
+    _Inout_ PAGXW_DIRECT_FLUSH_RUN FlushRun,
+    _Out_ PAGXW_DIRECT_RANGE_PUBLICATION Publication);
 NTSTATUS AgxwQueueSubmitBackingResetReadsLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _Inout_ PAGXW_SUBMIT_BACKING Backing);
@@ -5059,6 +5145,9 @@ int AgxwQueueCopyRetainedSubmissionRangeLocked(
  * entry.  Named ...Locked for consistency with its neighbours; it deliberately
  * takes no lock, because it runs on dxgkrnl's timeout callback. */
 VOID AgxwQueueCaptureTimeoutFenceCensusLocked(_In_opt_ PAGXW_ADAPTER Adapter);
+NTSTATUS AgxwQueueCaptureIdleLedgerLocked(
+    _In_ PAGXW_ADAPTER Adapter,
+    _Inout_ struct agxw_tdr_idle_snapshot *Snapshot);
 
 _IRQL_requires_(PASSIVE_LEVEL)
 uint32_t AgxwQueueCountRetainedSubmissionsLocked(
@@ -5335,6 +5424,10 @@ NTSTATUS AgxwUserUatReadRangeCertificateReplayRangeLocked(
     _Inout_ PAGXW_DEVICE Device,
     _In_ const struct agxw_submit_read_range *Range,
     _Inout_ PAGXW_DIRECT_FLUSH_RUN FlushRun,
+    _Out_ uint64_t *PageCount);
+NTSTATUS AgxwUserUatReadRangeCertificateProveDirectRangeLocked(
+    _Inout_ PAGXW_DEVICE Device,
+    _In_ const struct agxw_submit_read_range *Range,
     _Out_ uint64_t *PageCount);
 NTSTATUS AgxwUserUatReadRangeCertificatePublishRangeLocked(
     _Inout_ PAGXW_DEVICE Device,

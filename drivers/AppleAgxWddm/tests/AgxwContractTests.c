@@ -42,9 +42,9 @@ static void test_layout(void)
     check(sizeof(struct agxw_sync) == 16, "agxw_sync is 16 bytes");
     check(sizeof(struct agxw_submit_private) == 24, "submit_private is 24 bytes");
     check(sizeof(struct agxw_escape_header) == 24, "escape_header is 24 bytes");
-    check(sizeof(struct agxw_paging_diagnostics) == 13208,
-          "paging diagnostics v136 is 13208 bytes");
-    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 136,
+    check(sizeof(struct agxw_paging_diagnostics) == 13248,
+          "paging diagnostics v137 is 13248 bytes");
+    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 137,
           "paging diagnostics version 136");
     check(sizeof(struct agxw_visibility_event) == 24,
           "visibility event is 24 bytes");
