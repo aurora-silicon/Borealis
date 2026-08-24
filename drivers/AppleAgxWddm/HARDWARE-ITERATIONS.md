@@ -3946,3 +3946,42 @@ inside the A407 completion and no longer passes the phase counter.
   therefore to extend the existing process-owned paging-twin proof to this
   exact one-native-leaf shape, not to return a different status, disable the
   local segment, or admit arbitrary handleless memory.
+
+## 0.1.839 -- four-PTE paging-twin correction still rejected by VidMm
+
+- Date: 2026-08-24.
+- Change: retain the 256 MiB native AGBP VidMm segment and extend the
+  process-owned paging-DMA twin classifier from the established sixteen-PTE
+  form to the four-PTE/native-leaf form observed in 0.1.835. The portable
+  validator checks the complete request geometry, source PTEs, and substituted
+  twin encoding before any page-table state is published.
+- Pre-deployment verification: the normal and ASan/UBSan host matrices passed,
+  including the portable paging validator and backing-pool parity tests. The
+  strict ARM64 `/O2 /W4 /WX` build, package sealing, and artifact checks passed.
+  The signed KMD SHA-256 was
+  `E390055D16822A2B39AA4D1F696057B84683527430B4FD186C32E81F67C0EF36`;
+  the INF SHA-256 was
+  `EA6EDBB637E7F047CD088502E9D2C19FFE3CF244A26FB893125CCBCF194F8996`.
+- Hardware result: rejected. Two independent cold GPU-enabled boots failed
+  before SSH or LogonUI with `VIDEO_MEMORY_MANAGEMENT_INTERNAL` `0x10E`,
+  subtype `0xB`. Both reached a completed crash dump rather than an IPI stall.
+- Exact VidMm result: the persisted System event records arguments
+  `0xB`, `0xffffe209aac46f28`, `0xffffffffc01e0102`, and
+  `0xffffac8f0df56000`. Arg3 is
+  `STATUS_GRAPHICS_ALLOCATION_BUSY`. The synchronously flushed driver record
+  identifies the internal result as `STATUS_INVALID_HANDLE`: operation 11
+  (`UPDATE_PAGE_TABLE`), detail 17 (`LEAF_4K`), flags zero, level zero,
+  StartIndex zero, four entries, `hAllocation=NULL`, CPU-virtual update mode,
+  and FirstPteVA `0x02000000`. `ZcLeaf4KValidCount` remained zero.
+- Root-cause boundary: the public failure is still the exact handleless
+  four-PTE classifier path, not local-segment transfer execution, AGX firmware,
+  display, or submission work. The 0.1.839 correction did not make
+  `AgxwPagingDmaTwinUpdateValidLocked` true for the runtime request, so leaf
+  preparation reached the unchanged missing-ownership refusal. The next
+  correction must capture and remove the exact false classifier predicate;
+  returning a different public failure status would only relabel the same
+  contract violation.
+- Recovery proof: `internal-storage-gpu-noacpi --no-gpu-initdata` booted with
+  `ACPI\\NTAS0024\\0` absent and exposed the completed dump plus the durable
+  driver record. This separates the deterministic GPU package failure from the
+  independent interrupt workstream.
