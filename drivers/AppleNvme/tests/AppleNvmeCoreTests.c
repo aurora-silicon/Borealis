@@ -282,6 +282,47 @@ static void test_tcb_fill(void)
     check(tcb.length == 0xabcdu, "TCB length is the wire-format u16");
 }
 
+static void test_tcb_fill_no_data_command_has_no_direction(void)
+{
+    struct ntasi_ans_sqe c;
+    struct ntasi_ans_tcb tcb;
+
+    ntasi_ans_cmd_flush(&c, 1);
+    c.tag = 3;
+    check(c.prp1 == 0, "flush carries no data pointer");
+    ntasi_ans_tcb_fill(&tcb, &c, NTASI_ANS_DMA_FROM_DEVICE);
+    check(tcb.dma_flags == 0,
+          "PRP1 == 0 suppresses FROM_DEVICE on a no-data command");
+    ntasi_ans_tcb_fill(&tcb, &c, NTASI_ANS_DMA_TO_DEVICE);
+    check(tcb.dma_flags == 0,
+          "PRP1 == 0 suppresses TO_DEVICE on a no-data command");
+
+    ntasi_ans_cmd_rw(&c, NTASI_ANS_CMD_WRITE, 1, 0, 0, 0x3000ull, 0);
+    ntasi_ans_tcb_fill(&tcb, &c, NTASI_ANS_DMA_TO_DEVICE);
+    check(tcb.dma_flags == NTASI_ANS_TCB_DMA_TO_DEVICE,
+          "a command with a PRP retains its DMA direction");
+}
+
+static void test_secure_bar_hardware_contract(void)
+{
+    check(ntasi_ans_hw_secure_bar.submission_mode ==
+              NTASI_ANS_SUBMISSION_LINEAR_NVMMU,
+          "secure-BAR hardware is linear-NVMMU");
+    check(!ntasi_ans_hw_secure_bar.linear_sq_ctrl_present &&
+              !ntasi_ans_hw_secure_bar.prp_null_check_ctrl_present &&
+              !ntasi_ans_hw_secure_bar.max_pend_cmds_ctrl_present,
+          "secure-BAR hardware never touches deleted ANS2 controls");
+    check(ntasi_ans_hw_secure_bar.secure_io_queue_registers,
+          "secure-BAR hardware programs the queue-admission window");
+    check(NTASI_ANS_REG_SECURE_IOQA == NTASI_ANS_REG_MAX_PEND_CMDS,
+          "secure IOQA deliberately reuses the legacy register offset");
+    check(ntasi_ans_hw_t8103.linear_sq_ctrl_present &&
+              ntasi_ans_hw_t8103.prp_null_check_ctrl_present &&
+              ntasi_ans_hw_t8103.max_pend_cmds_ctrl_present &&
+              !ntasi_ans_hw_t8103.secure_io_queue_registers,
+          "older ANS2 hardware keeps its existing register contract");
+}
+
 /* ------------------------------------------------------------------ */
 /* CQ head/phase consumer state machine (nvme.c:153-154, 242-268, 282)  */
 /* ------------------------------------------------------------------ */
@@ -685,6 +726,11 @@ static const struct ntasi_ans_pmgr_sequence_ops sequence_seq_ops = {
     sequence_domain, sequence_begin, NULL,
 };
 
+static const struct ntasi_ans_pmgr_soc_layout *t602x_soc(void)
+{
+    return ntasi_ans_pmgr_soc_for_asc_base(NTASI_ANS_T602X_ASC_BASE);
+}
+
 static void init_sequence_model(struct pmgr_sequence_model *model,
                                 uint32_t value, int refuse)
 {
@@ -710,7 +756,7 @@ static void test_pmgr_sequence_executes_in_table_order(void)
         model.domains[i].value = NTASI_ANS_PMGR_ACTUAL_ACTIVE;
     /* ACTUAL is active but TARGET is not, so a corrective write is required. */
     check(ntasi_ans_pmgr_power_on_sequence(&sequence_ops, &sequence_seq_ops,
-                                           &model, 4, &failed) ==
+                                           t602x_soc(), &model, 4, &failed) ==
               NTASI_ANS_PMGR_POWER_OK,
           "cold sequence powers on all four domains");
     check(failed == NTASI_ANS_PMGR_DOMAIN_COUNT,
@@ -746,7 +792,7 @@ static void test_pmgr_sequence_already_active_is_a_noop(void)
                             NTASI_ANS_PMGR_TARGET_ACTIVE,
                         -1);
     check(ntasi_ans_pmgr_power_on_sequence(&sequence_ops, &sequence_seq_ops,
-                                           &model, 4, &failed) ==
+                                           t602x_soc(), &model, 4, &failed) ==
               NTASI_ANS_PMGR_POWER_OK,
           "already-active sequence succeeds");
     for (i = 0; i < NTASI_ANS_PMGR_DOMAIN_COUNT; ++i) {
@@ -774,7 +820,7 @@ static void test_pmgr_sequence_stale_control_still_corrected(void)
                             NTASI_ANS_PMGR_DEV_DISABLE,
                         -1);
     check(ntasi_ans_pmgr_power_on_sequence(&sequence_ops, &sequence_seq_ops,
-                                           &model, 4, &failed) ==
+                                           t602x_soc(), &model, 4, &failed) ==
               NTASI_ANS_PMGR_POWER_OK,
           "stale-control domains are corrected");
     check(model.domains[0].writes > 0,
@@ -798,7 +844,7 @@ static void test_pmgr_sequence_fails_closed_midway(void)
     model.domains[NTASI_ANS_PMGR_DOMAIN_APCIE_ST].value =
         NTASI_ANS_PMGR_ACTUAL_ACTIVE;
     check(ntasi_ans_pmgr_power_on_sequence(&sequence_ops, &sequence_seq_ops,
-                                           &model, 3, &failed) ==
+                                           t602x_soc(), &model, 3, &failed) ==
               NTASI_ANS_PMGR_POWER_ERR_TIMEOUT,
           "sequence reports the failing domain's timeout");
     check(failed == 1, "failed step is ANS2 at index 1");
@@ -819,11 +865,11 @@ static void test_pmgr_sequence_missing_resource_fails_closed(void)
 
     init_sequence_model(&model, NTASI_ANS_PMGR_ACTUAL_ACTIVE, -1);
     check(ntasi_ans_pmgr_power_on_sequence(&sequence_ops, &sequence_seq_ops,
-                                           NULL, 4, &failed) ==
+                                           t602x_soc(), NULL, 4, &failed) ==
               NTASI_ANS_PMGR_POWER_ERR_ARGUMENT,
           "NULL context fails closed");
     check(ntasi_ans_pmgr_power_on_sequence(&sequence_ops, &sequence_seq_ops,
-                                           &model, 0, &failed) ==
+                                           t602x_soc(), &model, 0, &failed) ==
               NTASI_ANS_PMGR_POWER_ERR_ARGUMENT,
           "zero poll limit fails closed");
 }
@@ -849,6 +895,7 @@ static void test_pmgr_layout_validation(void)
             NTASI_ANS_PMGR_T602X_EAST_BASE + step->block_offset;
     }
     check(ntasi_ans_pmgr_validate_layout(good, NTASI_ANS_PMGR_DOMAIN_COUNT,
+                                         t602x_soc(),
                                          &failed) ==
               NTASI_ANS_PMGR_LAYOUT_OK,
           "live-measured J414s PMGR addresses validate");
@@ -861,6 +908,7 @@ static void test_pmgr_layout_validation(void)
         bad[i] = good[i] - NTASI_ANS_PMGR_T602X_EAST_BASE +
                  UINT64_C(0x28e080000);
     check(ntasi_ans_pmgr_validate_layout(bad, NTASI_ANS_PMGR_DOMAIN_COUNT,
+                                         t602x_soc(),
                                          &failed) ==
               NTASI_ANS_PMGR_LAYOUT_ERR_BLOCK,
           "wrong pmgr block base (ps_dcs_09/10 aliases) is rejected");
@@ -868,6 +916,7 @@ static void test_pmgr_layout_validation(void)
     memcpy(bad, good, sizeof(bad));
     bad[NTASI_ANS_PMGR_DOMAIN_ANS2] += 1u;
     check(ntasi_ans_pmgr_validate_layout(bad, NTASI_ANS_PMGR_DOMAIN_COUNT,
+                                         t602x_soc(),
                                          &failed) ==
               NTASI_ANS_PMGR_LAYOUT_ERR_ALIGNMENT,
           "misaligned PMGR word is rejected");
@@ -876,6 +925,7 @@ static void test_pmgr_layout_validation(void)
     bad[NTASI_ANS_PMGR_DOMAIN_ANS2] =
         good[NTASI_ANS_PMGR_DOMAIN_APCIE_ST];
     check(ntasi_ans_pmgr_validate_layout(bad, NTASI_ANS_PMGR_DOMAIN_COUNT,
+                                         t602x_soc(),
                                          &failed) !=
               NTASI_ANS_PMGR_LAYOUT_OK,
           "duplicate/swapped PMGR addresses are rejected");
@@ -884,18 +934,83 @@ static void test_pmgr_layout_validation(void)
     bad[NTASI_ANS_PMGR_DOMAIN_APCIE_ST1_SYS] =
         NTASI_ANS_PMGR_T602X_EAST_BASE + UINT64_C(0x418);
     check(ntasi_ans_pmgr_validate_layout(bad, NTASI_ANS_PMGR_DOMAIN_COUNT,
+                                         t602x_soc(),
                                          &failed) ==
               NTASI_ANS_PMGR_LAYOUT_ERR_OFFSET,
           "right block but wrong offset (ps_apcie_gp_sys) is rejected");
     check(failed == 3, "offset failure reports the APCIE_ST1_SYS step");
 
     check(ntasi_ans_pmgr_validate_layout(NULL, NTASI_ANS_PMGR_DOMAIN_COUNT,
+                                         t602x_soc(),
                                          &failed) ==
               NTASI_ANS_PMGR_LAYOUT_ERR_ARGUMENT,
           "NULL address array fails closed");
-    check(ntasi_ans_pmgr_validate_layout(good, 3, &failed) ==
+    check(ntasi_ans_pmgr_validate_layout(good, 3, t602x_soc(), &failed) ==
               NTASI_ANS_PMGR_LAYOUT_ERR_ARGUMENT,
           "short address array fails closed");
+}
+
+static void test_pmgr_new_soc_layouts(void)
+{
+    const struct ntasi_ans_pmgr_soc_layout *t604x =
+        ntasi_ans_pmgr_soc_for_asc_base(NTASI_ANS_T604X_ASC_BASE);
+    const struct ntasi_ans_pmgr_soc_layout *t8142 =
+        ntasi_ans_pmgr_soc_for_asc_base(NTASI_ANS_T8142_ASC_BASE);
+    uint64_t addresses[NTASI_ANS_PMGR_DOMAIN_COUNT];
+    struct pmgr_sequence_model model;
+    unsigned int failed = 99;
+    unsigned int index;
+
+    check(t604x != NULL && t604x->block_base == UINT64_C(0x502280000),
+          "T6040/T6041 ASC fingerprint selects the production PMGR block");
+    check(t604x->offset[NTASI_ANS_PMGR_DOMAIN_APCIE_ST] == 0x108u &&
+              t604x->offset[NTASI_ANS_PMGR_DOMAIN_ANS2] == 0x370u &&
+              t604x->offset[NTASI_ANS_PMGR_DOMAIN_APCIE_ST_SYS] == 0x380u &&
+              t604x->offset[NTASI_ANS_PMGR_DOMAIN_APCIE_ST1_SYS] == 0x388u,
+          "J614s/J616s ps-groups offsets match Apple 25G83 ADT");
+    for (index = 0; index < NTASI_ANS_PMGR_DOMAIN_COUNT; ++index)
+        addresses[index] = t604x->block_base + t604x->offset[index];
+    check(ntasi_ans_pmgr_validate_layout(
+              addresses, NTASI_ANS_PMGR_DOMAIN_COUNT, t604x, &failed) ==
+              NTASI_ANS_PMGR_LAYOUT_OK,
+          "production T6040/T6041 PMGR addresses validate");
+    check(ntasi_ans_pmgr_validate_layout(
+              addresses, NTASI_ANS_PMGR_DOMAIN_COUNT, t602x_soc(), &failed) ==
+              NTASI_ANS_PMGR_LAYOUT_ERR_BLOCK,
+          "T6040 addresses are rejected under the T602x fingerprint");
+
+    check(t8142 != NULL &&
+              t8142->policy[NTASI_ANS_PMGR_DOMAIN_APCIE_ST_SYS] ==
+                  NTASI_ANS_PMGR_POLICY_ADVISORY &&
+              t8142->policy[NTASI_ANS_PMGR_DOMAIN_APCIE_ST1_SYS] ==
+                  NTASI_ANS_PMGR_POLICY_ABSENT,
+          "M5 layout preserves advisory and absent domain policy");
+    for (index = 0; index < NTASI_ANS_PMGR_DOMAIN_COUNT; ++index)
+        addresses[index] =
+            t8142->policy[index] == NTASI_ANS_PMGR_POLICY_ABSENT ? 0 :
+                t8142->block_base + t8142->offset[index];
+    check(ntasi_ans_pmgr_validate_layout(
+              addresses, NTASI_ANS_PMGR_DOMAIN_COUNT, t8142, &failed) ==
+              NTASI_ANS_PMGR_LAYOUT_OK,
+          "M5 layout accepts a truly absent fourth domain");
+
+    init_sequence_model(&model,
+                        NTASI_ANS_PMGR_ACTUAL_ACTIVE |
+                            NTASI_ANS_PMGR_TARGET_ACTIVE,
+                        -1);
+    check(ntasi_ans_pmgr_power_on_sequence(
+              &sequence_ops, &sequence_seq_ops, t8142, &model, 4, &failed) ==
+              NTASI_ANS_PMGR_POWER_OK,
+          "M5 power sequence skips non-required domains");
+    check(model.touch_count == 2 && model.begin_count == 2,
+          "M5 sequence touches only APCIE_ST and ANS");
+
+    check(ntasi_ans_pmgr_domain_is_active(UINT32_C(0x1000030f)),
+          "Linux auto-PM predicate accepts the measured M5 advisory word");
+    check(!ntasi_ans_pmgr_domain_is_active(UINT32_C(0x0000030f)),
+          "ACTIVE target without auto-PM does not open the MMIO gate");
+    check(ntasi_ans_pmgr_soc_for_asc_base(UINT64_C(0xdeadbeef)) == NULL,
+          "unknown ASC fingerprint resolves no PMGR layout");
 }
 
 int main(void)
@@ -912,6 +1027,8 @@ int main(void)
     test_cmd_flush();
     test_cmd_rw();
     test_tcb_fill();
+    test_tcb_fill_no_data_command_has_no_direction();
+    test_secure_bar_hardware_contract();
     test_cqe_ready_and_code();
     test_cq_state_init();
     test_cq_advance();
@@ -927,6 +1044,7 @@ int main(void)
     test_pmgr_sequence_fails_closed_midway();
     test_pmgr_sequence_missing_resource_fails_closed();
     test_pmgr_layout_validation();
+    test_pmgr_new_soc_layouts();
 
     printf("apple-nvme: ANS2 SQE/CQE/TCB + linear-SQ + NVMMU contract passed\n");
     return 0;

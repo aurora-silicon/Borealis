@@ -49,6 +49,8 @@ enum ntasi_ans_controller_substage {
     NTASI_ANS_SUBSTAGE_IDENTIFY_WAIT,
     NTASI_ANS_SUBSTAGE_ADMIN_COMMAND_WAIT,
     NTASI_ANS_SUBSTAGE_IO_COMMAND_WAIT,
+    /* Append only: offline telemetry decoders use these ordinals. */
+    NTASI_ANS_SUBSTAGE_SECURE_IO_QUEUE_PROGRAM,
 };
 
 typedef bool (*ntasi_ans_synchronized_routine)(void *context);

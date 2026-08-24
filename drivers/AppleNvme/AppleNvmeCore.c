@@ -6,6 +6,10 @@ const struct ntasi_ans_hw ntasi_ans_hw_t8015 = {
     .max_queue_depth = 16,
     .admin_queue_depth = 16,
     .io_command_stride = 128,
+    .linear_sq_ctrl_present = false,
+    .prp_null_check_ctrl_present = false,
+    .max_pend_cmds_ctrl_present = false,
+    .secure_io_queue_registers = false,
 };
 
 const struct ntasi_ans_hw ntasi_ans_hw_t8103 = {
@@ -13,6 +17,25 @@ const struct ntasi_ans_hw ntasi_ans_hw_t8103 = {
     .max_queue_depth = 64,
     .admin_queue_depth = 2,
     .io_command_stride = NTASI_ANS_SQE_SIZE,
+    .linear_sq_ctrl_present = true,
+    .prp_null_check_ctrl_present = true,
+    .max_pend_cmds_ctrl_present = true,
+    .secure_io_queue_registers = false,
+};
+
+/* ASC wrapper v6 with `nvme-secure-bar`.  This is the contract carried by
+ * T8142/M5 and by the production T6040/T6041 device trees: standard NVMe
+ * registers and queue admission live in the split controller aperture, while
+ * BOOT_STATUS and the NVMMU block remain in the ANS aperture. */
+const struct ntasi_ans_hw ntasi_ans_hw_secure_bar = {
+    .submission_mode = NTASI_ANS_SUBMISSION_LINEAR_NVMMU,
+    .max_queue_depth = 64,
+    .admin_queue_depth = 2,
+    .io_command_stride = NTASI_ANS_SQE_SIZE,
+    .linear_sq_ctrl_present = false,
+    .prp_null_check_ctrl_present = false,
+    .max_pend_cmds_ctrl_present = false,
+    .secure_io_queue_registers = true,
 };
 
 uint32_t ntasi_ans_pmgr_power_on_value(uint32_t current)
@@ -112,8 +135,82 @@ const struct ntasi_ans_pmgr_domain_step
      NTASI_ANS_PMGR_OFFSET_APCIE_ST1_SYS, "APCIE_ST1_SYS"},
 };
 
+static const struct ntasi_ans_pmgr_soc_layout ntasi_ans_pmgr_soc_layouts[] = {
+    {
+        "T602x", NTASI_ANS_T602X_ASC_BASE, NTASI_ANS_PMGR_T602X_EAST_BASE,
+        {
+            [NTASI_ANS_PMGR_DOMAIN_APCIE_ST] = NTASI_ANS_PMGR_OFFSET_APCIE_ST,
+            [NTASI_ANS_PMGR_DOMAIN_ANS2] = NTASI_ANS_PMGR_OFFSET_ANS2,
+            [NTASI_ANS_PMGR_DOMAIN_APCIE_ST_SYS] =
+                NTASI_ANS_PMGR_OFFSET_APCIE_ST_SYS,
+            [NTASI_ANS_PMGR_DOMAIN_APCIE_ST1_SYS] =
+                NTASI_ANS_PMGR_OFFSET_APCIE_ST1_SYS,
+        },
+        {
+            [NTASI_ANS_PMGR_DOMAIN_APCIE_ST] = NTASI_ANS_PMGR_POLICY_REQUIRED,
+            [NTASI_ANS_PMGR_DOMAIN_ANS2] = NTASI_ANS_PMGR_POLICY_REQUIRED,
+            [NTASI_ANS_PMGR_DOMAIN_APCIE_ST_SYS] = NTASI_ANS_PMGR_POLICY_REQUIRED,
+            [NTASI_ANS_PMGR_DOMAIN_APCIE_ST1_SYS] = NTASI_ANS_PMGR_POLICY_REQUIRED,
+        },
+        {"APCIE_ST", "ANS2", "APCIE_ST_SYS", "APCIE_ST1_SYS"},
+    },
+    {
+        "T6040/T6041", NTASI_ANS_T604X_ASC_BASE, NTASI_ANS_PMGR_T604X_BASE,
+        {
+            [NTASI_ANS_PMGR_DOMAIN_APCIE_ST] =
+                NTASI_ANS_PMGR_T604X_OFFSET_APCIE_ST,
+            [NTASI_ANS_PMGR_DOMAIN_ANS2] =
+                NTASI_ANS_PMGR_T604X_OFFSET_ANS,
+            [NTASI_ANS_PMGR_DOMAIN_APCIE_ST_SYS] =
+                NTASI_ANS_PMGR_T604X_OFFSET_APCIE_ST_SYS,
+            [NTASI_ANS_PMGR_DOMAIN_APCIE_ST1_SYS] =
+                NTASI_ANS_PMGR_T604X_OFFSET_APCIE_ST1_SYS,
+        },
+        {
+            [NTASI_ANS_PMGR_DOMAIN_APCIE_ST] = NTASI_ANS_PMGR_POLICY_REQUIRED,
+            [NTASI_ANS_PMGR_DOMAIN_ANS2] = NTASI_ANS_PMGR_POLICY_REQUIRED,
+            [NTASI_ANS_PMGR_DOMAIN_APCIE_ST_SYS] = NTASI_ANS_PMGR_POLICY_REQUIRED,
+            [NTASI_ANS_PMGR_DOMAIN_APCIE_ST1_SYS] = NTASI_ANS_PMGR_POLICY_REQUIRED,
+        },
+        {"APCIE_ST0", "ANS", "APCIE_SYS_ST0", "APCIE_SYS_ST1"},
+    },
+    {
+        "T8142", NTASI_ANS_T8142_ASC_BASE, NTASI_ANS_PMGR_T8142_BASE,
+        {
+            [NTASI_ANS_PMGR_DOMAIN_APCIE_ST] =
+                NTASI_ANS_PMGR_T8142_OFFSET_APCIE_ST,
+            [NTASI_ANS_PMGR_DOMAIN_ANS2] = NTASI_ANS_PMGR_T8142_OFFSET_ANS,
+            [NTASI_ANS_PMGR_DOMAIN_APCIE_ST_SYS] =
+                NTASI_ANS_PMGR_T8142_OFFSET_APCIE_ST_SYS,
+            [NTASI_ANS_PMGR_DOMAIN_APCIE_ST1_SYS] = 0,
+        },
+        {
+            [NTASI_ANS_PMGR_DOMAIN_APCIE_ST] = NTASI_ANS_PMGR_POLICY_REQUIRED,
+            [NTASI_ANS_PMGR_DOMAIN_ANS2] = NTASI_ANS_PMGR_POLICY_REQUIRED,
+            [NTASI_ANS_PMGR_DOMAIN_APCIE_ST_SYS] = NTASI_ANS_PMGR_POLICY_ADVISORY,
+            [NTASI_ANS_PMGR_DOMAIN_APCIE_ST1_SYS] = NTASI_ANS_PMGR_POLICY_ABSENT,
+        },
+        {"APCIE_ST", "ANS", "APCIE_SYS_ST", "(absent)"},
+    },
+};
+
+const struct ntasi_ans_pmgr_soc_layout *
+ntasi_ans_pmgr_soc_for_asc_base(uint64_t asc_base)
+{
+    unsigned int index;
+
+    for (index = 0;
+         index < sizeof(ntasi_ans_pmgr_soc_layouts) /
+                 sizeof(ntasi_ans_pmgr_soc_layouts[0]);
+         ++index)
+        if (ntasi_ans_pmgr_soc_layouts[index].asc_base == asc_base)
+            return &ntasi_ans_pmgr_soc_layouts[index];
+    return NULL;
+}
+
 int ntasi_ans_pmgr_validate_layout(const uint64_t *addresses,
                                    unsigned int count,
+                                   const struct ntasi_ans_pmgr_soc_layout *soc,
                                    unsigned int *failed_step)
 {
     unsigned int index;
@@ -121,7 +218,8 @@ int ntasi_ans_pmgr_validate_layout(const uint64_t *addresses,
 
     if (failed_step != NULL)
         *failed_step = 0;
-    if (addresses == NULL || count != NTASI_ANS_PMGR_DOMAIN_COUNT)
+    if (addresses == NULL || soc == NULL ||
+        count != NTASI_ANS_PMGR_DOMAIN_COUNT)
         return NTASI_ANS_PMGR_LAYOUT_ERR_ARGUMENT;
 
     for (index = 0; index < count; ++index) {
@@ -131,6 +229,11 @@ int ntasi_ans_pmgr_validate_layout(const uint64_t *addresses,
 
         if (failed_step != NULL)
             *failed_step = index;
+        if (soc->policy[step->domain] == NTASI_ANS_PMGR_POLICY_ABSENT) {
+            if (address != 0)
+                return NTASI_ANS_PMGR_LAYOUT_ERR_BLOCK;
+            continue;
+        }
         if (address == 0 ||
             (address & (NTASI_ANS_PMGR_WORD_SIZE - 1u)) != 0)
             return NTASI_ANS_PMGR_LAYOUT_ERR_ALIGNMENT;
@@ -140,14 +243,18 @@ int ntasi_ans_pmgr_validate_layout(const uint64_t *addresses,
          * base makes these offsets land on always-on DRAM controller
          * power-state registers, so "close enough" is not acceptable here.
          */
-        if ((address & ~UINT64_C(0xffff)) != NTASI_ANS_PMGR_T602X_EAST_BASE)
+        if ((address & ~UINT64_C(0xffff)) != soc->block_base)
             return NTASI_ANS_PMGR_LAYOUT_ERR_BLOCK;
-        if ((address - NTASI_ANS_PMGR_T602X_EAST_BASE) != step->block_offset)
+        if ((address - soc->block_base) != soc->offset[step->domain])
             return NTASI_ANS_PMGR_LAYOUT_ERR_OFFSET;
-        for (other = 0; other < index; ++other)
-            if (addresses[ntasi_ans_pmgr_power_sequence[other].domain] ==
-                address)
+        for (other = 0; other < index; ++other) {
+            enum ntasi_ans_pmgr_domain_id prior =
+                ntasi_ans_pmgr_power_sequence[other].domain;
+
+            if (soc->policy[prior] != NTASI_ANS_PMGR_POLICY_ABSENT &&
+                addresses[prior] == address)
                 return NTASI_ANS_PMGR_LAYOUT_ERR_DUPLICATE;
+        }
     }
     if (failed_step != NULL)
         *failed_step = count;
@@ -157,13 +264,14 @@ int ntasi_ans_pmgr_validate_layout(const uint64_t *addresses,
 int ntasi_ans_pmgr_power_on_sequence(
     const struct ntasi_ans_pmgr_reset_ops *ops,
     const struct ntasi_ans_pmgr_sequence_ops *sequence_ops,
+    const struct ntasi_ans_pmgr_soc_layout *soc,
     void *context, uint32_t poll_limit, unsigned int *failed_step)
 {
     unsigned int index;
 
     if (failed_step != NULL)
         *failed_step = 0;
-    if (ops == NULL || sequence_ops == NULL ||
+    if (ops == NULL || sequence_ops == NULL || soc == NULL ||
         sequence_ops->domain == NULL || poll_limit == 0)
         return NTASI_ANS_PMGR_POWER_ERR_ARGUMENT;
 
@@ -175,6 +283,12 @@ int ntasi_ans_pmgr_power_on_sequence(
 
         if (failed_step != NULL)
             *failed_step = index;
+        if (soc->policy[step->domain] != NTASI_ANS_PMGR_POLICY_REQUIRED) {
+            if (sequence_ops->done != NULL)
+                sequence_ops->done(context, step,
+                                   NTASI_ANS_PMGR_POWER_OK_SKIPPED);
+            continue;
+        }
         opaque = sequence_ops->domain(context, step->domain);
         if (opaque == NULL)
             return NTASI_ANS_PMGR_POWER_ERR_ARGUMENT;
@@ -386,10 +500,12 @@ void ntasi_ans_tcb_fill(struct ntasi_ans_tcb *tcb,
                         const struct ntasi_ans_sqe *sqe,
                         enum ntasi_ans_dma_direction direction)
 {
-    /* Linux apple.c:826-837. */
+    /* Linux apple.c:826-837 and m1n1 nvme.c:406-418. */
     *tcb = (struct ntasi_ans_tcb){0};
     tcb->opcode = sqe->opcode;
-    tcb->dma_flags = (uint8_t)direction;
+    /* A command with no PRP moves no data.  Declaring a DMA direction for
+     * PRP1 == 0 makes FLUSH fail on the newer controller generation. */
+    tcb->dma_flags = sqe->prp1 != 0 ? (uint8_t)direction : 0u;
     tcb->command_id = sqe->tag;
     tcb->length = (uint16_t)sqe->cdw12;
     tcb->prp1 = sqe->prp1;

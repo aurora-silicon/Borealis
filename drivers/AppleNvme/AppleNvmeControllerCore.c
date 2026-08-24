@@ -474,14 +474,19 @@ int ntasi_ans_controller_start_variant(
         if (fault_injected(controller, NTASI_ANS_OPERATION_MMIO_WRITE,
                            NTASI_ANS_REG_LINEAR_SQ_CTRL))
             return NTASI_ANS_CONTROLLER_ERR_FAULT_INJECTED;
-        value = read32(controller, NTASI_ANS_REG_LINEAR_SQ_CTRL);
-        write32(controller, NTASI_ANS_REG_LINEAR_SQ_CTRL,
-                value | NTASI_ANS_LINEAR_SQ_EN);
-        value = read32(controller, NTASI_ANS_REG_UNKNOWN_CTRL);
-        write32(controller, NTASI_ANS_REG_UNKNOWN_CTRL,
-                value & ~NTASI_ANS_UNKCTRL_PRP_NULL_CHECK);
-        write32(controller, NTASI_ANS_REG_MAX_PEND_CMDS,
-                ntasi_ans_max_pend_cmds(slots));
+        if (hw->linear_sq_ctrl_present) {
+            value = read32(controller, NTASI_ANS_REG_LINEAR_SQ_CTRL);
+            write32(controller, NTASI_ANS_REG_LINEAR_SQ_CTRL,
+                    value | NTASI_ANS_LINEAR_SQ_EN);
+        }
+        if (hw->prp_null_check_ctrl_present) {
+            value = read32(controller, NTASI_ANS_REG_UNKNOWN_CTRL);
+            write32(controller, NTASI_ANS_REG_UNKNOWN_CTRL,
+                    value & ~NTASI_ANS_UNKCTRL_PRP_NULL_CHECK);
+        }
+        if (hw->max_pend_cmds_ctrl_present)
+            write32(controller, NTASI_ANS_REG_MAX_PEND_CMDS,
+                    ntasi_ans_max_pend_cmds(slots));
         write32(controller, NTASI_ANS_REG_NVMMU_NUM,
                 ntasi_ans_nvmmu_num(slots));
     }
@@ -517,6 +522,31 @@ int ntasi_ans_controller_start_variant(
                       admin->tcbs_dma);
         write64_lo_hi(controller, NTASI_ANS_REG_NVMMU_IOSQ_BASE,
                       io->tcbs_dma);
+        if (hw->secure_io_queue_registers) {
+            /* Match the ordering used by Apple's SPTM path and m1n1: queue
+             * geometry, completion queue, then submission queue, with an
+             * ordering barrier after each low/high register write. */
+            controller->last_substage =
+                NTASI_ANS_SUBSTAGE_SECURE_IO_QUEUE_PROGRAM;
+            if (fault_injected(controller, NTASI_ANS_OPERATION_MMIO_WRITE,
+                               NTASI_ANS_REG_SECURE_IOQA))
+                return NTASI_ANS_CONTROLLER_ERR_FAULT_INJECTED;
+            write32(controller, NTASI_ANS_REG_SECURE_IOQA,
+                    ntasi_ans_aqa(slots));
+            dma_write_barrier(controller);
+            write32(controller, NTASI_ANS_REG_SECURE_IOCQ_ADDR,
+                    (uint32_t)io->completions_dma);
+            dma_write_barrier(controller);
+            write32(controller, NTASI_ANS_REG_SECURE_IOCQ_ADDR + 4u,
+                    (uint32_t)(io->completions_dma >> 32));
+            dma_write_barrier(controller);
+            write32(controller, NTASI_ANS_REG_SECURE_IOSQ_ADDR,
+                    (uint32_t)io->commands_dma);
+            dma_write_barrier(controller);
+            write32(controller, NTASI_ANS_REG_SECURE_IOSQ_ADDR + 4u,
+                    (uint32_t)(io->commands_dma >> 32));
+            dma_write_barrier(controller);
+        }
     }
 
     /*

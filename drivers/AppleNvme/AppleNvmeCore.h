@@ -138,6 +138,17 @@
 #define NTASI_ANS_PMGR_TARGET_MASK  0xfu
 #define NTASI_ANS_PMGR_TARGET_ACTIVE 0xfu
 
+/* Linux apple_pmgr_ps_is_active(): an auto-managed domain with an ACTIVE
+ * target is usable even while PS_ACTUAL reflects its current idle state. */
+static inline bool ntasi_ans_pmgr_domain_is_active(uint32_t word)
+{
+    if ((word & NTASI_ANS_PMGR_ACTUAL_MASK) == NTASI_ANS_PMGR_ACTUAL_ACTIVE)
+        return true;
+    return (word & NTASI_ANS_PMGR_TARGET_MASK) ==
+               NTASI_ANS_PMGR_TARGET_ACTIVE &&
+           (word & NTASI_ANS_PMGR_AUTO_ENABLE) != 0;
+}
+
 enum ntasi_ans_pmgr_reset_status {
     NTASI_ANS_PMGR_RESET_OK = 0,
     NTASI_ANS_PMGR_RESET_ERR_ARGUMENT = -1,
@@ -161,6 +172,7 @@ enum ntasi_ans_pmgr_power_status {
      * rather than both looking like an indistinguishable success.
      */
     NTASI_ANS_PMGR_POWER_OK_ALREADY_ACTIVE = 1,
+    NTASI_ANS_PMGR_POWER_OK_SKIPPED = 2,
     NTASI_ANS_PMGR_POWER_ERR_ARGUMENT = -20,
     NTASI_ANS_PMGR_POWER_ERR_TIMEOUT = -21,
 };
@@ -236,6 +248,40 @@ enum ntasi_ans_pmgr_domain_id {
 #define NTASI_ANS_PMGR_OFFSET_APCIE_ST1_SYS UINT64_C(0x410)
 #define NTASI_ANS_PMGR_WORD_SIZE            UINT64_C(4)
 
+/* Production 25G83 J614s/J616s ADT, resolved through /arm-io ranges.  Apple
+ * names the domains APCIE_ST0, ANS, APCIE_SYS_ST0 and APCIE_SYS_ST1. */
+#define NTASI_ANS_T604X_ASC_BASE                 UINT64_C(0x409600000)
+#define NTASI_ANS_PMGR_T604X_BASE                UINT64_C(0x502280000)
+#define NTASI_ANS_PMGR_T604X_OFFSET_APCIE_ST     UINT64_C(0x108)
+#define NTASI_ANS_PMGR_T604X_OFFSET_ANS          UINT64_C(0x370)
+#define NTASI_ANS_PMGR_T604X_OFFSET_APCIE_ST_SYS UINT64_C(0x380)
+#define NTASI_ANS_PMGR_T604X_OFFSET_APCIE_ST1_SYS UINT64_C(0x388)
+
+/* Live-measured T8142/J813 layout carried by M5-Dev. */
+#define NTASI_ANS_T8142_ASC_BASE                 UINT64_C(0x481600000)
+#define NTASI_ANS_PMGR_T8142_BASE                UINT64_C(0x380700000)
+#define NTASI_ANS_PMGR_T8142_OFFSET_ANS          UINT64_C(0x300)
+#define NTASI_ANS_PMGR_T8142_OFFSET_APCIE_ST     UINT64_C(0x410)
+#define NTASI_ANS_PMGR_T8142_OFFSET_APCIE_ST_SYS UINT64_C(0x520)
+
+enum ntasi_ans_pmgr_domain_policy {
+    NTASI_ANS_PMGR_POLICY_ABSENT = 0,
+    NTASI_ANS_PMGR_POLICY_ADVISORY = 1,
+    NTASI_ANS_PMGR_POLICY_REQUIRED = 2,
+};
+
+struct ntasi_ans_pmgr_soc_layout {
+    const char *name;
+    uint64_t asc_base;
+    uint64_t block_base;
+    uint64_t offset[NTASI_ANS_PMGR_DOMAIN_COUNT];
+    uint8_t policy[NTASI_ANS_PMGR_DOMAIN_COUNT];
+    const char *domain_name[NTASI_ANS_PMGR_DOMAIN_COUNT];
+};
+
+const struct ntasi_ans_pmgr_soc_layout *
+ntasi_ans_pmgr_soc_for_asc_base(uint64_t asc_base);
+
 struct ntasi_ans_pmgr_domain_step {
     enum ntasi_ans_pmgr_domain_id domain;
     /* ACPI _CRS ACCESS_RANGE index, per Mu AcpiPlatform.c's documented ABI. */
@@ -280,6 +326,7 @@ enum ntasi_ans_pmgr_layout_status {
  */
 int ntasi_ans_pmgr_validate_layout(const uint64_t *addresses,
                                    unsigned int count,
+                                   const struct ntasi_ans_pmgr_soc_layout *soc,
                                    unsigned int *failed_step);
 
 struct ntasi_ans_pmgr_sequence_ops {
@@ -301,6 +348,7 @@ struct ntasi_ans_pmgr_sequence_ops {
 int ntasi_ans_pmgr_power_on_sequence(
     const struct ntasi_ans_pmgr_reset_ops *ops,
     const struct ntasi_ans_pmgr_sequence_ops *sequence_ops,
+    const struct ntasi_ans_pmgr_soc_layout *soc,
     void *context, uint32_t poll_limit, unsigned int *failed_step);
 
 uint32_t ntasi_ans_pmgr_disable_value(uint32_t current);
@@ -340,10 +388,25 @@ struct ntasi_ans_hw {
     uint32_t max_queue_depth;
     uint32_t admin_queue_depth;
     uint32_t io_command_stride;
+    /* Register-presence is part of the silicon contract.  Accessing a
+     * register which this generation removed can raise a fabric abort. */
+    bool linear_sq_ctrl_present;
+    bool prp_null_check_ctrl_present;
+    bool max_pend_cmds_ctrl_present;
+    /* Newer ASC wrapper v6 parts admit I/O queues through the split secure
+     * NVMe controller BAR rather than the legacy ANS2 controls. */
+    bool secure_io_queue_registers;
 };
+
+/* Secure I/O queue registration window.  IOQA deliberately reuses the
+ * legacy MAX_PEND_CMDS offset, but the two contracts are mutually exclusive. */
+#define NTASI_ANS_REG_SECURE_IOSQ_ADDR 0x1200u
+#define NTASI_ANS_REG_SECURE_IOCQ_ADDR 0x1208u
+#define NTASI_ANS_REG_SECURE_IOQA      0x1210u
 
 extern const struct ntasi_ans_hw ntasi_ans_hw_t8015;
 extern const struct ntasi_ans_hw ntasi_ans_hw_t8103;
+extern const struct ntasi_ans_hw ntasi_ans_hw_secure_bar;
 
 /* ------------------------------------------------------------------ */
 /* Queue entry layouts (nvme.c:68-106, 119-121)                        */

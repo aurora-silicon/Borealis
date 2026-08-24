@@ -742,25 +742,28 @@ class AppleNvmeBootContractTests(unittest.TestCase):
         next nvme_init() releases has always been reset since it stopped.
 
         The word is not in _CRS on this firmware (Mu publishes it as _DSD), so
-        the driver derives it from the compiled-in, hardware-confirmed T602x
-        pmgr_east address rather than going without."""
-        self.assertIn("NTASI_ANS_PMGR_T602X_EAST_BASE + "
-                      "NTASI_ANS_PMGR_OFFSET_ANS2", self.source)
+        the driver derives it from the selected, hardware-confirmed SoC layout
+        rather than going without."""
+        self.assertIn("ntasi_ans_pmgr_soc_for_asc_base(", self.source)
+        self.assertIn("Adapter->PmgrSoc->block_base +\n"
+                      "            Adapter->PmgrSoc->offset["
+                      "NTASI_ANS_PMGR_DOMAIN_ANS2]", self.source)
         # Only ever the ANS2 word, and only when _CRS gave nothing. The gate
         # chain is a single if/else-if ladder, so scoping to it is exact.
         chain = self.source[
-            self.source.index("Adapter->Ans2DerivedPhysical =\n"):
+            self.source.index("Adapter->Ans2DerivedPhysical = "
+                              "Adapter->PmgrSoc"):
             self.source.index("Adapter->PmgrAns2Derived = TRUE;")]
         self.assertIn("Adapter->PmgrResourcesPresent) {", chain)
-        # The pmgr_east base is T602x-specific and a DERIVED address has no
-        # firmware value to validate against, so the ANS aperture firmware did
-        # publish is used as the SoC fingerprint. Without this the driver would
-        # write 0x2902801a8 on a T600x, whose ANS lives at 0x38F400000.
-        self.assertIn("Adapter->AscAperturePhysical != NTASI_ANS_T602X_ASC_BASE",
-                      chain)
+        # A DERIVED address has no firmware value to validate against, so the
+        # ANS aperture firmware did publish selects an exact SoC layout. An
+        # unknown fingerprint must resolve nothing rather than reusing T602x.
+        self.assertIn("Adapter->PmgrSoc == NULL", chain)
         core = (SOURCE.parent / "AppleNvmeCore.h").read_text(encoding="utf-8")
         self.assertIn("#define NTASI_ANS_T602X_ASC_BASE            "
                       "UINT64_C(0x347400000)", core)
+        self.assertIn("#define NTASI_ANS_T604X_ASC_BASE", core)
+        self.assertIn("UINT64_C(0x409600000)", core)
         # Deriving it opens the PMGR-word gate, which is what makes the reset
         # reachable at all.
         derive = self.source.index("Adapter->PmgrAns2Derived = TRUE;")
@@ -795,13 +798,18 @@ class AppleNvmeBootContractTests(unittest.TestCase):
                        "ConfigInfo->AdapterInterfaceType",
                        "MmMapIoSpace(fallbackPhysical"):
             index = self.code.index(mapper, self.code.index(
-                "Adapter->PmgrPagePhysical = NTASI_ANS_PMGR_T602X_EAST_BASE;"))
+                "Adapter->PmgrPagePhysical = Adapter->PmgrSoc->block_base;"))
             self.assertIn("APPLE_NVME_PMGR_PAGE_SIZE",
                           self.code[index:index + 320], mapper)
-        # The offsets come from the domain table, not from a second copy.
-        self.assertIn("Adapter->PmgrPageBase + step->block_offset", self.code)
+        # The offsets come from the selected SoC layout, not from a second
+        # hardcoded copy in the adapter.
+        self.assertIn("Adapter->PmgrPageBase +\n"
+                      "                    Adapter->PmgrSoc->offset[step->domain]",
+                      self.code)
         # And the resulting offset is verified rather than assumed.
-        self.assertIn("Adapter->PmgrAns2VaOffset == NTASI_ANS_PMGR_OFFSET_ANS2",
+        self.assertIn("Adapter->PmgrAns2VaOffset ==\n"
+                      "                Adapter->PmgrSoc->offset["
+                      "NTASI_ANS_PMGR_DOMAIN_ANS2]",
                       self.code)
         self.assertIn("APPLE_NVME_PMGR_DERIVE_VA_OFFSET_OK", self.code)
         # One mapping backs all four pointers, so it is released exactly once.
