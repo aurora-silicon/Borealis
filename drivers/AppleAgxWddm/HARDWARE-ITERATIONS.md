@@ -4148,3 +4148,41 @@ inside the A407 completion and no longer passes the phase counter.
   transfer mailbox ownership from synchronous boot polling to the runtime
   worker immediately when the AGX hardware transaction succeeds, while keeping
   public WDDM submission admission closed until the full StartDevice commit.
+
+## 0.1.844 -- early mailbox ownership fixed, virtual transfer unimplemented
+
+- Date: 2026-08-24.
+- Change: open the runtime RTKit receive worker as soon as the AGX hardware
+  transaction commits, before the independent DCP start. Retained-start
+  rollback now aborts, drains, and acknowledges that worker before sleeping
+  RTKit; a failed close keeps the mapped hardware awake and poisons recovery
+  instead of tearing resources out from under an active consumer.
+- Pre-deployment verification: normal and ASan/UBSan host matrices passed
+  twice, along with the strict ARM64 `/O2 /W4 /WX`, packed-store, stack, link,
+  catalog, package-sealing, and artifact checks. The signed KMD SHA-256 was
+  `F7C5BD1F501030BC7ACD246DFCD84771712FA2183FB7F7C4CE3199E94BAACCF7`;
+  the INF SHA-256 was
+  `EEDE92FD7B46748A1641D35E7E5A01A02366099E88B8DBED240E5DD16026BCCA`.
+- Hardware result: the mailbox correction crossed startup but the cold GPU
+  boot rendered no frame. Windows completed `VIDEO_MEMORY_MANAGEMENT_INTERNAL`
+  `0x10E`, subtype `0xB`; this was neither an IPI stall nor a display-path
+  freeze.
+- Exact crash proof: the live `.844` adapter recorded one paging failure with
+  internal `STATUS_NOT_SUPPORTED` and operation 8
+  (`DXGK_OPERATION_VIRTUAL_TRANSFER`). The original dxgmms2 stack supplied
+  public status `STATUS_GRAPHICS_ALLOCATION_BUSY` before calling
+  `KeBugCheckEx`.
+- Request proof: the captured `DXGKARG_BUILDPAGINGBUFFER` names one 24-MiB
+  allocation, offset zero, local-to-system direction, source GPU VA
+  `0x08000000`, destination GPU VA `0x02020000`, zero page-table addresses,
+  and 4-KiB component-page flags. The immediately preceding accepted
+  `UPDATE_PAGE_TABLE` populated that destination from system backing.
+- Root cause: the native-local segment makes VidMm use operation 8 to evict
+  an allocation through two GPU virtual aliases. The driver implemented legacy
+  segment/MDL `TRANSFER` and native-local `VIRTUAL_FILL`, but its default
+  paging branch rejected `VIRTUAL_TRANSFER`. The fail-closed boundary correctly
+  translated the internal refusal, and dxgmms2 correctly treated the missing
+  must-succeed transfer as fatal. The next iteration must execute the copy only
+  after proving both virtual aliases, the exact allocation-relative page, the
+  local AGBP range, and the system shadow or direct backing for the same live
+  process VM.
