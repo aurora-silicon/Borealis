@@ -1,4 +1,4 @@
-# GPU handoff - AppleAgxWddm, as of 0.1.828.0 (2026-08-23)
+# GPU handoff - AppleAgxWddm, as of 0.1.833.0 (2026-08-24)
 
 Target: J414s (M2 Pro MacBook Pro), profile `internal-storage`, driver
 `AppleAgxWddm` on `ACPI\NTAS0024`. Unified GPU + display miniport, WDDM 2.1.
@@ -6,6 +6,38 @@ Target: J414s (M2 Pro MacBook Pro), profile `internal-storage`, driver
 Everything below is measured on hardware unless it says otherwise. Tick values
 are the ARM generic timer at **24 MHz**, so 1 tick = 41.67 ns. Every number in
 this file has been converted for you.
+
+### Current operator state: 0.1.833 combines interval certificates and exact clearing
+
+0.1.833.0 is the sole-ranked GPU package and ran at `CM_PROB_NONE` with the
+exact live PE identity `SizeOfImage=0x10d000, CheckSum=0x10feb5`. The same boot
+loaded AIC HAL 1.0.0.11 with `SizeOfImage=0x74000, CheckSum=0x13db5` and SHA-256
+`b99051672fe3597d69c359f63ed24bc56491bf8133d9bb72753e92de01670bd9`.
+
+The version replaces exact-key read-range certificates with sorted, merged
+interval certificates. A certified containing interval now proves a smaller
+page-aligned request without another census. It also stops blanket-clearing
+complete CPU-authored AGX records before their serializers immediately zero
+and rewrite them; only firmware/GPU incremental-output objects retain the
+Asahi `array_empty` zero baseline.
+
+The live 50-second bracket completed 1,732 SubmitCommand calls, 1,710
+synchronized submissions and 1,195 exact presents/completions. There were zero
+TDR attempts, GPU faults, poison sites, submit failures, kick timeouts,
+firmware-down events, uncertain scanouts or abandoned presents. The second
+30-second window warmed the interval certificate to 5,316 hits across 10,981
+lookups (48.41%), covering 15,716 requested pages. Global materialization
+cleared only 93,516 bytes across 1,064 synchronized submits, or 87.89 bytes per
+submit. These optimizations remain enabled.
+
+The bracket was not workload-matched: the user interactively increased GPU
+load during the second half. The first 20-second interval averaged 3.173 ms per
+SubmitCommand and 1.982 ms per final synchronization. Its final-sync split was
+1.341 ms declared-source work, 0.475 ms redundant plan validation and 0.130 ms
+direct publication. The next 0.1.834 iteration combines the prepared immutable
+single-pass final-sync publication plan with bulk submit-owner retention, then
+remeasures these phases together. Evidence is under
+`build/gputriage/833-hardware/` in the hardware worktree.
 
 ### Current operator state: 0.1.828 removes repeated UAT table scans
 

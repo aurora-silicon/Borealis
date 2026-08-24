@@ -54,6 +54,19 @@ static void diag_bytes_add(uint64_t *total, uint64_t bytes)
     *total = *total > UINT64_MAX - bytes ? UINT64_MAX : *total + bytes;
 }
 
+static bool global_binding_needs_initial_zero(uint16_t role)
+{
+    /* WorkCommands, microsequences, barriers, InitBuffer, and Scene are
+     * complete records. Their serializers zero the exact record before
+     * writing fields, so clearing them here would write every byte twice.
+     * These three objects have no CPU serializer. Firmware or the GPU updates
+     * them incrementally and therefore requires the Asahi array_empty zero
+     * baseline before the ring can reference them. */
+    return role == NTASI_AGX_MEMORY_COMPUTE_TIMESTAMPS ||
+           role == NTASI_AGX_MEMORY_RENDER_TIMESTAMPS ||
+           role == NTASI_AGX_MEMORY_CONTROL_WORD;
+}
+
 static void put_u64le(uint8_t *p, uint64_t value)
 {
     volatile uint8_t *bytes = p;
@@ -847,13 +860,15 @@ int ntasi_agx_submission_materialize_ex(
         return rc;
 
     /* Every writer below was validated in the first deterministic pass.
-     * Linux's array_empty/new_default objects begin zeroed; make that contract
-     * explicit once for every submission-lifetime allocation. All later
-     * writers consume this zeroed baseline and write only their firmware
-     * records. The retained queue TPC generation is intentionally not part of
-     * vm[] and is cleared only when a fresh generation is allocated. */
+     * Linux's array_empty/new_default objects begin zeroed. Preserve that
+     * contract for GPU/FW output objects, while leaving complete CPU-authored
+     * records to their serializers' own exact zero-and-write pass. The
+     * retained queue TPC generation is intentionally not part of vm[] and is
+     * cleared only when a fresh generation is allocated. */
     start = diag_clock(diag);
     for (uint32_t i = 0; i < bindings->global_count; i++) {
+        if (!global_binding_needs_initial_zero(bindings->global[i].role))
+            continue;
         memset((void *)bindings->global[i].cpu_address, 0,
                (size_t)bindings->global[i].size);
         if (diag != NULL)

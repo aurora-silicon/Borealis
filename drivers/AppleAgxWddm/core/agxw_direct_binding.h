@@ -94,11 +94,14 @@ enum agxw_wc_binding_certificate_match {
 
 /* Persistent read-set RANGE certificate.
  *
- * One entry proves that the exact declared clean range [gpu_va, gpu_va+length)
- * was walked by the exact per-page census and every native page in it was a
+ * One entry proves that every native page in [gpu_va, gpu_va+length) was
+ * walked by the exact per-page census and was a
  * committed WRITE-COMBINED direct binding: zero shadow, zero unmapped, zero
- * writeback pages, and no staged cache maintenance. While the authority key
- * matches, a warm submit may replay that census outcome in O(1) per range --
+ * writeback pages, and no staged cache maintenance. The table keeps certified
+ * intervals sorted and coalesced. A later clean interval wholly contained by
+ * one entry therefore reuses the proof even when Honeykrisp split or merged
+ * its dirty intervals differently. While the authority key matches, a warm
+ * submit may replay that census outcome in O(log n) per range --
  * skipping the per-page UAT walk, shadow-owner lookup, direct-binding
  * classification, and dedup feed -- because every mechanism that could change
  * the outcome moves one of the key's generations:
@@ -111,8 +114,8 @@ enum agxw_wc_binding_certificate_match {
  *     entry, which moves shadow_lookup_generation even when the certified
  *     VM's own mapping did not change (cross-process shared surfaces).
  * The consuming submit still executes the single local WC publication barrier
- * for the replayed pages. Anything else -- a miss, a stale entry, a byte not
- * exactly covered, or any key mismatch -- takes the unchanged exact walk. */
+ * for the replayed pages. Anything else -- a gap, stale entry, malformed native
+ * page interval, or key mismatch -- takes the unchanged exact walk. */
 struct agxw_read_range_certificate_key {
     struct agxw_wc_binding_certificate_key binding;
     /* The exact hardware translation source used by the submit walker.
@@ -140,9 +143,9 @@ enum agxw_read_range_certificate_match {
 #define AGXW_READ_RANGE_CERTIFICATE_WAYS 4u
 
 struct agxw_read_range_certificate_entry {
-    uint64_t gpu_va;     /* exact first byte; nonzero */
-    uint64_t length;     /* exact byte count; nonzero */
-    uint64_t page_count; /* native pages the exact census visited */
+    uint64_t gpu_va;     /* native-page-aligned first byte; nonzero */
+    uint64_t length;     /* native-page-aligned certified interval */
+    uint64_t page_count; /* length / native page size */
     uint32_t last_used;
     uint32_t reserved;
 };
@@ -150,7 +153,7 @@ struct agxw_read_range_certificate_entry {
 struct agxw_read_range_certificate_table {
     struct agxw_read_range_certificate_entry *entries;
     uint32_t capacity;
-    uint32_t live;
+    uint32_t live;       /* packed sorted entries in [0, live) */
     uint32_t use_serial;
     uint32_t reserved;
 };

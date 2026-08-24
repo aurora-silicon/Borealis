@@ -118,23 +118,6 @@ int agxw_read_range_certificate_key_match(
     return reason;
 }
 
-static uint32_t agxw_read_range_certificate_bucket(
-    const struct agxw_read_range_certificate_table *table,
-    uint64_t gpu_va, uint64_t length)
-{
-    uint64_t mixed = gpu_va ^
-                     (length * UINT64_C(0x9e3779b97f4a7c15));
-    uint32_t buckets =
-        table->capacity / AGXW_READ_RANGE_CERTIFICATE_WAYS;
-
-    mixed ^= mixed >> 30;
-    mixed *= UINT64_C(0xbf58476d1ce4e5b9);
-    mixed ^= mixed >> 27;
-    mixed *= UINT64_C(0x94d049bb133111eb);
-    mixed ^= mixed >> 31;
-    return (uint32_t)mixed & (buckets - 1u);
-}
-
 static void agxw_read_range_certificate_touch(
     struct agxw_read_range_certificate_table *table,
     struct agxw_read_range_certificate_entry *entry)
@@ -145,24 +128,54 @@ static void agxw_read_range_certificate_touch(
         uint32_t index;
 
         /* Rebase the bounded recency clock without changing authority. */
-        for (index = 0u; index < table->capacity; index++) {
-            if (table->entries[index].gpu_va != 0u)
-                table->entries[index].last_used = 1u;
-        }
+        for (index = 0u; index < table->live; index++)
+            table->entries[index].last_used = 1u;
         serial = 2u;
     }
     table->use_serial = serial;
     entry->last_used = serial;
 }
 
-/* A certified range is identified by its exact BYTES, never by rounded page
- * cover: two declared ranges that round to the same pages are still distinct
- * proofs, because the census the entry replays was keyed the same way. */
-static int agxw_read_range_certificate_identity_valid(
-    uint64_t gpu_va, uint64_t length)
+static int agxw_read_range_certificate_interval_valid(
+    uint64_t gpu_va, uint64_t length, uint64_t *end,
+    uint64_t *page_count)
 {
-    return gpu_va != 0u && length != 0u &&
-           gpu_va <= UINT64_MAX - length;
+    if (end != NULL)
+        *end = 0u;
+    if (page_count != NULL)
+        *page_count = 0u;
+    if (gpu_va == 0u || length == 0u ||
+        (gpu_va & (AGXW_DIRECT_BINDING_PAGE_SIZE - 1u)) != 0u ||
+        (length & (AGXW_DIRECT_BINDING_PAGE_SIZE - 1u)) != 0u ||
+        gpu_va > UINT64_MAX - length)
+        return 0;
+    if (end != NULL)
+        *end = gpu_va + length;
+    if (page_count != NULL)
+        *page_count = length / AGXW_DIRECT_BINDING_PAGE_SIZE;
+    return 1;
+}
+
+/* Return the first packed entry whose start is greater than `gpu_va`. */
+static uint32_t agxw_read_range_certificate_upper_bound(
+    const struct agxw_read_range_certificate_table *table,
+    uint64_t gpu_va)
+{
+    uint32_t first = 0u;
+    uint32_t count = table->live;
+
+    while (count != 0u) {
+        uint32_t step = count / 2u;
+        uint32_t probe = first + step;
+
+        if (table->entries[probe].gpu_va <= gpu_va) {
+            first = probe + 1u;
+            count -= step + 1u;
+        } else {
+            count = step;
+        }
+    }
+    return first;
 }
 
 int agxw_read_range_certificate_table_init(
@@ -201,31 +214,34 @@ int agxw_read_range_certificate_lookup(
     struct agxw_read_range_certificate_table *table,
     uint64_t gpu_va, uint64_t length, uint64_t *page_count)
 {
-    uint32_t bucket;
-    uint32_t way;
+    struct agxw_read_range_certificate_entry *entry;
+    uint64_t request_end;
+    uint64_t request_pages;
+    uint64_t entry_end;
+    uint64_t entry_pages;
+    uint32_t upper;
 
     if (page_count != NULL)
         *page_count = 0u;
     if (table == NULL || table->entries == NULL ||
         table->capacity < AGXW_READ_RANGE_CERTIFICATE_WAYS * 2u ||
-        page_count == NULL ||
-        !agxw_read_range_certificate_identity_valid(gpu_va, length))
+        table->live > table->capacity || page_count == NULL ||
+        !agxw_read_range_certificate_interval_valid(
+            gpu_va, length, &request_end, &request_pages))
         return AGXW_DIRECT_BINDING_INVALID;
-    bucket = agxw_read_range_certificate_bucket(table, gpu_va, length);
-    for (way = 0u; way < AGXW_READ_RANGE_CERTIFICATE_WAYS; way++) {
-        struct agxw_read_range_certificate_entry *entry =
-            &table->entries[bucket * AGXW_READ_RANGE_CERTIFICATE_WAYS +
-                            way];
-
-        if (entry->gpu_va != gpu_va || entry->length != length)
-            continue;
-        if (entry->page_count == 0u || entry->reserved != 0u)
-            return AGXW_DIRECT_BINDING_STALE;
-        agxw_read_range_certificate_touch(table, entry);
-        *page_count = entry->page_count;
-        return AGXW_DIRECT_BINDING_OK;
-    }
-    return AGXW_DIRECT_BINDING_NOT_FOUND;
+    upper = agxw_read_range_certificate_upper_bound(table, gpu_va);
+    if (upper == 0u)
+        return AGXW_DIRECT_BINDING_NOT_FOUND;
+    entry = &table->entries[upper - 1u];
+    if (!agxw_read_range_certificate_interval_valid(
+            entry->gpu_va, entry->length, &entry_end, &entry_pages) ||
+        entry->page_count != entry_pages || entry->reserved != 0u)
+        return AGXW_DIRECT_BINDING_STALE;
+    if (entry->gpu_va > gpu_va || entry_end < request_end)
+        return AGXW_DIRECT_BINDING_NOT_FOUND;
+    agxw_read_range_certificate_touch(table, entry);
+    *page_count = request_pages;
+    return AGXW_DIRECT_BINDING_OK;
 }
 
 int agxw_read_range_certificate_publish(
@@ -233,52 +249,114 @@ int agxw_read_range_certificate_publish(
     uint64_t gpu_va, uint64_t length, uint64_t page_count,
     int *inserted)
 {
-    struct agxw_read_range_certificate_entry *victim = NULL;
+    struct agxw_read_range_certificate_entry merged;
+    uint64_t request_end;
+    uint64_t request_pages;
+    uint64_t merged_end;
     uint32_t oldest = UINT32_MAX;
-    uint32_t bucket;
-    uint32_t way;
+    uint32_t first;
+    uint32_t last;
+    uint32_t index;
+    uint32_t old_live;
+    uint32_t victim = UINT32_MAX;
 
     if (inserted != NULL)
         *inserted = 0;
     if (table == NULL || table->entries == NULL ||
         table->capacity < AGXW_READ_RANGE_CERTIFICATE_WAYS * 2u ||
-        inserted == NULL || page_count == 0u ||
-        !agxw_read_range_certificate_identity_valid(gpu_va, length))
+        table->live > table->capacity || inserted == NULL ||
+        !agxw_read_range_certificate_interval_valid(
+            gpu_va, length, &request_end, &request_pages) ||
+        page_count != request_pages)
         return AGXW_DIRECT_BINDING_INVALID;
-    bucket = agxw_read_range_certificate_bucket(table, gpu_va, length);
-    for (way = 0u; way < AGXW_READ_RANGE_CERTIFICATE_WAYS; way++) {
-        struct agxw_read_range_certificate_entry *entry =
-            &table->entries[bucket * AGXW_READ_RANGE_CERTIFICATE_WAYS +
-                            way];
+    old_live = table->live;
 
-        if (entry->gpu_va == gpu_va && entry->length == length) {
-            /* Same identity, same epoch: the census result is a function
-             * of (bytes, key), so a disagreeing page count is corruption
-             * and fails closed. */
-            if (entry->page_count != page_count || entry->reserved != 0u)
-                return AGXW_DIRECT_BINDING_STALE;
-            agxw_read_range_certificate_touch(table, entry);
-            return AGXW_DIRECT_BINDING_OK;
-        }
-        if (entry->gpu_va == 0u) {
-            victim = entry;
-            oldest = 0u;
-            break;
-        }
-        if (entry->last_used < oldest) {
-            oldest = entry->last_used;
-            victim = entry;
-        }
+    first = agxw_read_range_certificate_upper_bound(table, gpu_va);
+    if (first != 0u) {
+        struct agxw_read_range_certificate_entry *previous =
+            &table->entries[first - 1u];
+        uint64_t previous_end;
+        uint64_t previous_pages;
+
+        if (!agxw_read_range_certificate_interval_valid(
+                previous->gpu_va, previous->length,
+                &previous_end, &previous_pages) ||
+            previous->page_count != previous_pages ||
+            previous->reserved != 0u)
+            return AGXW_DIRECT_BINDING_STALE;
+        if (previous_end >= gpu_va)
+            first--;
     }
-    if (victim == NULL)
-        return AGXW_DIRECT_BINDING_FULL;
-    if (victim->gpu_va == 0u)
-        table->live++;
-    memset(victim, 0, sizeof(*victim));
-    victim->gpu_va = gpu_va;
-    victim->length = length;
-    victim->page_count = page_count;
-    agxw_read_range_certificate_touch(table, victim);
+
+    merged_end = request_end;
+    last = first;
+    while (last < table->live) {
+        const struct agxw_read_range_certificate_entry *entry =
+            &table->entries[last];
+        uint64_t entry_end;
+        uint64_t entry_pages;
+
+        if (entry->gpu_va > merged_end)
+            break;
+        if (!agxw_read_range_certificate_interval_valid(
+                entry->gpu_va, entry->length, &entry_end, &entry_pages) ||
+            entry->page_count != entry_pages || entry->reserved != 0u)
+            return AGXW_DIRECT_BINDING_STALE;
+        if (entry_end > merged_end)
+            merged_end = entry_end;
+        last++;
+    }
+
+    if (last == first + 1u &&
+        table->entries[first].gpu_va <= gpu_va &&
+        table->entries[first].gpu_va + table->entries[first].length >=
+            request_end) {
+        agxw_read_range_certificate_touch(table, &table->entries[first]);
+        return AGXW_DIRECT_BINDING_OK;
+    }
+
+    if (last == first && table->live == table->capacity) {
+        for (index = 0u; index < table->live; index++) {
+            if (table->entries[index].last_used < oldest) {
+                oldest = table->entries[index].last_used;
+                victim = index;
+            }
+        }
+        if (victim == UINT32_MAX)
+            return AGXW_DIRECT_BINDING_FULL;
+        memmove(&table->entries[victim], &table->entries[victim + 1u],
+                (size_t)(table->live - victim - 1u) *
+                    sizeof(*table->entries));
+        table->live--;
+        memset(&table->entries[table->live], 0,
+               sizeof(*table->entries));
+        first = agxw_read_range_certificate_upper_bound(table, gpu_va);
+        last = first;
+    }
+
+    memset(&merged, 0, sizeof(merged));
+    merged.gpu_va = first < last && table->entries[first].gpu_va < gpu_va
+                        ? table->entries[first].gpu_va
+                        : gpu_va;
+    merged.length = merged_end - merged.gpu_va;
+    merged.page_count =
+        merged.length / AGXW_DIRECT_BINDING_PAGE_SIZE;
+    if (last > first) {
+        memmove(&table->entries[first + 1u], &table->entries[last],
+                (size_t)(table->live - last) * sizeof(*table->entries));
+        table->live -= last - first;
+    } else {
+        memmove(&table->entries[first + 1u], &table->entries[first],
+                (size_t)(table->live - first) * sizeof(*table->entries));
+    }
+    table->entries[first] = merged;
+    table->live++;
+    if (table->live < old_live) {
+        memset(&table->entries[table->live], 0,
+               (size_t)(old_live - table->live) *
+                   sizeof(*table->entries));
+    }
+    agxw_read_range_certificate_touch(table, &table->entries[first]);
     *inserted = 1;
     return AGXW_DIRECT_BINDING_OK;
 }

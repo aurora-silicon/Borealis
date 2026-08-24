@@ -427,8 +427,15 @@ static void test_materialization_profile(void)
     uint64_t expected_vm_bytes = 0u;
     uint64_t tick = 0u;
 
-    for (uint32_t i = 0u; i < f->bindings->global_count; i++)
-        expected_global_bytes += f->bindings->global[i].size;
+    for (uint32_t i = 0u; i < f->bindings->global_count; i++) {
+        const struct ntasi_agx_submission_binding *binding =
+            &f->bindings->global[i];
+
+        if (binding->role == NTASI_AGX_MEMORY_COMPUTE_TIMESTAMPS ||
+            binding->role == NTASI_AGX_MEMORY_RENDER_TIMESTAMPS ||
+            binding->role == NTASI_AGX_MEMORY_CONTROL_WORD)
+            expected_global_bytes += binding->size;
+    }
     for (uint32_t i = 0u; i < f->bindings->vm_count; i++)
         expected_vm_bytes += f->bindings->vm[i].binding.size;
     diag.read_clock = test_clock;
@@ -446,6 +453,62 @@ static void test_materialization_profile(void)
               diag.vm_clear_bytes == expected_vm_bytes,
           "profile counts exact cleared global and VM binding bytes");
     fixture_free(f);
+}
+
+static void test_reused_backing_matches_fresh_backing(void)
+{
+    struct fixture *fresh = fixture_new();
+    struct fixture *reused = fixture_new();
+
+    for (uint32_t i = 0u; i < reused->bindings->global_count; i++) {
+        memset((void *)reused->bindings->global[i].cpu_address, 0xa5,
+               (size_t)reused->bindings->global[i].size);
+    }
+    for (uint32_t i = 0u; i < reused->bindings->vm_count; i++) {
+        memset((void *)reused->bindings->vm[i].binding.cpu_address, 0x5a,
+               (size_t)reused->bindings->vm[i].binding.size);
+    }
+    memset((void *)fresh->tpc.cpu_address, 0x3c, (size_t)fresh->tpc.size);
+    memset((void *)reused->tpc.cpu_address, 0x3c, (size_t)reused->tpc.size);
+
+    check(ntasi_agx_submission_materialize(
+              &fresh->submit, &fresh->memory, fresh->bindings,
+              &fresh->reservation, &fresh->resources, fresh->timestamps,
+              fresh->scene_slot, fresh->result) ==
+              NTASI_AGX_SUBMISSION_MATERIALIZE_OK,
+          "fresh backing materializes for reuse comparison");
+    check(ntasi_agx_submission_materialize(
+              &reused->submit, &reused->memory, reused->bindings,
+              &reused->reservation, &reused->resources, reused->timestamps,
+              reused->scene_slot, reused->result) ==
+              NTASI_AGX_SUBMISSION_MATERIALIZE_OK,
+          "nonzero recycled backing materializes");
+    check(memcmp(fresh->result, reused->result, sizeof(*fresh->result)) == 0,
+          "recycled backing produces the fresh materialized result");
+    for (uint32_t i = 0u; i < fresh->bindings->global_count; i++) {
+        check(fresh->bindings->global[i].size ==
+                  reused->bindings->global[i].size &&
+                  memcmp((const void *)fresh->bindings->global[i].cpu_address,
+                         (const void *)reused->bindings->global[i].cpu_address,
+                         (size_t)fresh->bindings->global[i].size) == 0,
+              "every recycled global record matches fresh bytes");
+    }
+    for (uint32_t i = 0u; i < fresh->bindings->vm_count; i++) {
+        check(fresh->bindings->vm[i].binding.size ==
+                  reused->bindings->vm[i].binding.size &&
+                  memcmp((const void *)fresh->bindings->vm[i].binding.cpu_address,
+                         (const void *)reused->bindings->vm[i].binding.cpu_address,
+                         (size_t)fresh->bindings->vm[i].binding.size) == 0,
+              "every recycled VM scratch object matches fresh zero bytes");
+    }
+    check(memcmp((const void *)fresh->tpc.cpu_address,
+                 (const void *)reused->tpc.cpu_address,
+                 (size_t)fresh->tpc.size) == 0 &&
+              ((const uint8_t *)fresh->tpc.cpu_address)[0] == 0x3c,
+          "retained TPC bytes remain outside submission initialization");
+
+    fixture_free(reused);
+    fixture_free(fresh);
 }
 
 static void test_fragment_attachment_suppression(void)
@@ -645,6 +708,7 @@ int main(void)
 {
     test_mixed_materialization();
     test_materialization_profile();
+    test_reused_backing_matches_fresh_backing();
     test_fragment_attachment_suppression();
     test_index_zero_prior_event();
     test_tvb_growth_is_fail_closed();

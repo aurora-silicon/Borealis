@@ -486,9 +486,10 @@ static void test_read_range_certificate_cache(void)
 {
     struct agxw_read_range_certificate_entry entries[8];
     struct agxw_read_range_certificate_table table;
-    const uint64_t va = UINT64_C(0x100000100);
-    const uint64_t length = UINT64_C(0x8f00);
-    const uint64_t pages = 3u;
+    const uint64_t va = UINT64_C(0x100000000);
+    const uint64_t length = UINT64_C(0x20000);
+    const uint64_t pages =
+        length / AGXW_DIRECT_BINDING_PAGE_SIZE;
     uint64_t found_pages = 0u;
     uint64_t last_va = 0u;
     uint32_t index;
@@ -510,20 +511,52 @@ static void test_read_range_certificate_cache(void)
               AGXW_DIRECT_BINDING_OK && found_pages == pages,
           "a certified range replays its exact census page count");
     check(agxw_read_range_certificate_lookup(
-              &table, va, length + 1u, &found_pages) ==
-              AGXW_DIRECT_BINDING_NOT_FOUND &&
-          agxw_read_range_certificate_lookup(
-              &table, va + 1u, length, &found_pages) ==
+              &table, va + UINT64_C(0x4000), UINT64_C(0x8000),
+              &found_pages) == AGXW_DIRECT_BINDING_OK &&
+          found_pages == 2u,
+          "one certified interval proves a differently split subrange");
+    check(agxw_read_range_certificate_lookup(
+              &table, va + length - UINT64_C(0x4000),
+              UINT64_C(0x8000), &found_pages) ==
               AGXW_DIRECT_BINDING_NOT_FOUND,
-          "range identity is exact bytes, never rounded page cover");
+          "containment refuses a range crossing the certified end");
+    check(agxw_read_range_certificate_lookup(
+              &table, va + 1u, AGXW_DIRECT_BINDING_PAGE_SIZE,
+              &found_pages) == AGXW_DIRECT_BINDING_INVALID &&
+          agxw_read_range_certificate_lookup(
+              &table, va, length + 1u, &found_pages) ==
+              AGXW_DIRECT_BINDING_INVALID,
+          "a certificate accepts only native-page intervals");
     check(agxw_read_range_certificate_publish(
-              &table, va, length, pages, &inserted) ==
+              &table, va + UINT64_C(0x4000), UINT64_C(0x8000),
+              2u, &inserted) ==
               AGXW_DIRECT_BINDING_OK && inserted == 0,
-          "republishing an unchanged range only refreshes recency");
+          "publishing a contained interval only refreshes its owner");
     check(agxw_read_range_certificate_publish(
               &table, va, length, pages + 1u, &inserted) ==
-              AGXW_DIRECT_BINDING_STALE,
-          "one epoch cannot certify two page covers for the same bytes");
+              AGXW_DIRECT_BINDING_INVALID,
+          "the published census must match the native-page interval");
+    check(agxw_read_range_certificate_publish(
+              &table, va + length, UINT64_C(0x8000), 2u,
+              &inserted) == AGXW_DIRECT_BINDING_OK && inserted == 1 &&
+          table.live == 1u &&
+          agxw_read_range_certificate_lookup(
+              &table, va, length + UINT64_C(0x8000),
+              &found_pages) == AGXW_DIRECT_BINDING_OK &&
+          found_pages == pages + 2u,
+          "adjacent certified intervals coalesce without a proof gap");
+    check(agxw_read_range_certificate_publish(
+              &table, va + UINT64_C(0x30000), UINT64_C(0x4000),
+              1u, &inserted) == AGXW_DIRECT_BINDING_OK &&
+          table.live == 2u &&
+          agxw_read_range_certificate_publish(
+              &table, va + UINT64_C(0x28000), UINT64_C(0x8000),
+              2u, &inserted) == AGXW_DIRECT_BINDING_OK &&
+          table.live == 1u &&
+          agxw_read_range_certificate_lookup(
+              &table, va, UINT64_C(0x34000), &found_pages) ==
+              AGXW_DIRECT_BINDING_OK && found_pages == 13u,
+          "a later proof bridges split intervals into one owner");
     check(agxw_read_range_certificate_publish(
               &table, va, length, 0u, &inserted) ==
               AGXW_DIRECT_BINDING_INVALID &&
@@ -532,22 +565,29 @@ static void test_read_range_certificate_cache(void)
               AGXW_DIRECT_BINDING_INVALID &&
           agxw_read_range_certificate_publish(
               &table, va, 0u, pages, &inserted) ==
+              AGXW_DIRECT_BINDING_INVALID &&
+          agxw_read_range_certificate_publish(
+              &table, UINT64_MAX - UINT64_C(0x3fff),
+              AGXW_DIRECT_BINDING_PAGE_SIZE, 1u, &inserted) ==
               AGXW_DIRECT_BINDING_INVALID,
-          "empty identities and empty proofs are refused");
+          "empty, unaligned, and overflowing proofs are refused");
 
     for (index = 0u; index < 64u; index++) {
         last_va = UINT64_C(0x200000000) +
-                  (uint64_t)index * AGXW_DIRECT_BINDING_PAGE_SIZE;
+                  (uint64_t)index *
+                      (AGXW_DIRECT_BINDING_PAGE_SIZE * 2u);
         check(agxw_read_range_certificate_publish(
-                  &table, last_va, length, pages, &inserted) ==
+                  &table, last_va, AGXW_DIRECT_BINDING_PAGE_SIZE,
+                  1u, &inserted) ==
                   AGXW_DIRECT_BINDING_OK,
-              "bounded range cache replaces only an old same-set entry");
+              "a full interval cache replaces its least-recently-used proof");
     }
     check(table.live <= table.capacity &&
           agxw_read_range_certificate_lookup(
-              &table, last_va, length, &found_pages) ==
-              AGXW_DIRECT_BINDING_OK && found_pages == pages,
-          "the newest range survives bounded set-associative replacement");
+              &table, last_va, AGXW_DIRECT_BINDING_PAGE_SIZE,
+              &found_pages) == AGXW_DIRECT_BINDING_OK &&
+          found_pages == 1u,
+          "the newest range survives bounded interval replacement");
     agxw_read_range_certificate_table_reset(&table);
     check(table.live == 0u &&
           agxw_read_range_certificate_lookup(
