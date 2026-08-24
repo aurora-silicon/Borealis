@@ -613,9 +613,17 @@ static int agxw_direct_binding_slot(
     return AGXW_DIRECT_BINDING_FULL;
 }
 
+/* The cross-index key. Callers have already proved the address 16-KiB
+ * aligned and nonzero, so the result is nonzero and the four 4-KiB PFNs it
+ * stands for -- (pa >> 12) + 0..3 -- belong to this native page alone. */
+static uint64_t agxw_direct_native_page(uint64_t physical_address)
+{
+    return physical_address >> AGXW_DIRECT_BINDING_PAGE_SHIFT;
+}
+
 static int agxw_direct_pfn_slot(
     const struct agxw_direct_binding_registry *registry,
-    uint64_t pfn,
+    uint64_t native_page,
     uint32_t *slot,
     int *found)
 {
@@ -623,11 +631,11 @@ static int agxw_direct_pfn_slot(
     uint32_t current;
     uint32_t probes;
 
-    if (registry == NULL || slot == NULL || found == NULL || pfn == 0u ||
-        registry->pfns == NULL ||
+    if (registry == NULL || slot == NULL || found == NULL ||
+        native_page == 0u || registry->pfns == NULL ||
         !agxw_direct_power_of_two(registry->pfn_capacity))
         return AGXW_DIRECT_BINDING_INVALID;
-    current = (uint32_t)(agxw_direct_mix64(pfn) &
+    current = (uint32_t)(agxw_direct_mix64(native_page) &
                          (registry->pfn_capacity - 1u));
     for (probes = 0u; probes < registry->pfn_capacity; probes++) {
         const struct agxw_direct_pfn_entry *entry = &registry->pfns[current];
@@ -641,7 +649,7 @@ static int agxw_direct_pfn_slot(
             if (first_tombstone == UINT32_MAX)
                 first_tombstone = current;
         } else if (entry->state == AGXW_DIRECT_SLOT_LIVE &&
-                   entry->pfn == pfn) {
+                   entry->native_page == native_page) {
             *slot = current;
             *found = 1;
             return AGXW_DIRECT_BINDING_OK;
@@ -660,13 +668,13 @@ static int agxw_direct_pfn_slot(
 
 static int agxw_direct_pfn_add(
     struct agxw_direct_binding_registry *registry,
-    uint64_t pfn,
+    uint64_t native_page,
     enum agxw_direct_cache_class cache_class)
 {
     struct agxw_direct_pfn_entry *entry;
     uint32_t slot;
     int found;
-    int result = agxw_direct_pfn_slot(registry, pfn, &slot, &found);
+    int result = agxw_direct_pfn_slot(registry, native_page, &slot, &found);
 
     if (result != AGXW_DIRECT_BINDING_OK)
         return result;
@@ -675,7 +683,7 @@ static int agxw_direct_pfn_add(
         if (entry->state == AGXW_DIRECT_SLOT_TOMBSTONE)
             registry->pfn_tombstones--;
         memset(entry, 0, sizeof(*entry));
-        entry->pfn = pfn;
+        entry->native_page = native_page;
         entry->state = AGXW_DIRECT_SLOT_LIVE;
         registry->pfn_live++;
     }
@@ -695,13 +703,13 @@ static int agxw_direct_pfn_add(
 
 static int agxw_direct_pfn_remove(
     struct agxw_direct_binding_registry *registry,
-    uint64_t pfn,
+    uint64_t native_page,
     enum agxw_direct_cache_class cache_class)
 {
     struct agxw_direct_pfn_entry *entry;
     uint32_t slot;
     int found;
-    int result = agxw_direct_pfn_slot(registry, pfn, &slot, &found);
+    int result = agxw_direct_pfn_slot(registry, native_page, &slot, &found);
 
     if (result != AGXW_DIRECT_BINDING_OK || !found)
         return AGXW_DIRECT_BINDING_STALE;
@@ -731,31 +739,26 @@ int agxw_direct_binding_registry_pfn_conflicts(
     uint64_t physical_address,
     enum agxw_direct_cache_class cache_class)
 {
-    uint32_t subpage;
+    uint32_t slot;
+    int found;
+    int result;
 
     if (registry == NULL || physical_address == 0u ||
         (physical_address & (AGXW_DIRECT_BINDING_PAGE_SIZE - 1u)) != 0u ||
         cache_class < AGXW_DIRECT_CACHE_WRITEBACK ||
         cache_class > AGXW_DIRECT_CACHE_WRITECOMBINED)
         return AGXW_DIRECT_BINDING_INVALID;
-    for (subpage = 0u; subpage < AGXW_DIRECT_BINDING_SUBPAGES; subpage++) {
-        uint64_t pfn = (physical_address >>
-                        AGXW_DIRECT_BINDING_SUBPAGE_SHIFT) + subpage;
-        uint32_t slot;
-        int found;
-        int result = agxw_direct_pfn_slot(
-            registry, pfn, &slot, &found);
-
-        if (result != AGXW_DIRECT_BINDING_OK)
-            return result;
-        if (!found)
-            continue;
-        if ((cache_class == AGXW_DIRECT_CACHE_WRITEBACK &&
-             registry->pfns[slot].writecombined_refs != 0u) ||
-            (cache_class == AGXW_DIRECT_CACHE_WRITECOMBINED &&
-             registry->pfns[slot].writeback_refs != 0u))
-            return 1;
-    }
+    result = agxw_direct_pfn_slot(
+        registry, agxw_direct_native_page(physical_address), &slot, &found);
+    if (result != AGXW_DIRECT_BINDING_OK)
+        return result;
+    if (!found)
+        return 0;
+    if ((cache_class == AGXW_DIRECT_CACHE_WRITEBACK &&
+         registry->pfns[slot].writecombined_refs != 0u) ||
+        (cache_class == AGXW_DIRECT_CACHE_WRITECOMBINED &&
+         registry->pfns[slot].writeback_refs != 0u))
+        return 1;
     return 0;
 }
 
@@ -785,23 +788,18 @@ static int agxw_direct_binding_remove_slot(
     struct agxw_direct_binding_registry *registry, uint32_t slot)
 {
     struct agxw_direct_binding_entry *entry;
-    uint32_t subpage;
+    int result;
 
     if (registry == NULL || slot >= registry->binding_capacity)
         return AGXW_DIRECT_BINDING_INVALID;
     entry = &registry->bindings[slot];
     if (entry->state != AGXW_DIRECT_SLOT_LIVE)
         return AGXW_DIRECT_BINDING_NOT_FOUND;
-    for (subpage = 0u; subpage < AGXW_DIRECT_BINDING_SUBPAGES; subpage++) {
-        uint64_t pfn = (entry->physical_address >>
-                        AGXW_DIRECT_BINDING_SUBPAGE_SHIFT) + subpage;
-        int result = agxw_direct_pfn_remove(
-            registry, pfn,
-            (enum agxw_direct_cache_class)entry->cache_class);
-
-        if (result != AGXW_DIRECT_BINDING_OK)
-            return result;
-    }
+    result = agxw_direct_pfn_remove(
+        registry, agxw_direct_native_page(entry->physical_address),
+        (enum agxw_direct_cache_class)entry->cache_class);
+    if (result != AGXW_DIRECT_BINDING_OK)
+        return result;
     memset(entry, 0, sizeof(*entry));
     entry->state = AGXW_DIRECT_SLOT_TOMBSTONE;
     registry->binding_live--;
@@ -843,9 +841,9 @@ int agxw_direct_binding_registry_publish(
     uint64_t *binding_generation)
 {
     struct agxw_direct_binding_entry next;
+    uint64_t native_page;
     uint32_t binding_slot;
     uint32_t pfn_slot;
-    uint32_t subpage;
     int found;
     int result;
 
@@ -862,24 +860,24 @@ int agxw_direct_binding_registry_publish(
         registry, key, &binding_slot, &found);
     if (result != AGXW_DIRECT_BINDING_OK)
         return result;
-    /* Prove all four exact PFN-index insertions before mutating either index.
-     * A replacement may already own the same PFN/class reference, so that
+    native_page = agxw_direct_native_page(physical_address);
+    /* Prove the exact native-page insertion before mutating either index.
+     * A replacement may already own the same page/class reference, so that
      * reference will be removed before the new one is added and does not make
      * a saturated counter fail spuriously. */
-    for (subpage = 0u; subpage < AGXW_DIRECT_BINDING_SUBPAGES; subpage++) {
-        uint64_t pfn = (physical_address >>
-                        AGXW_DIRECT_BINDING_SUBPAGE_SHIFT) + subpage;
-        const struct agxw_direct_binding_entry *old =
+    {
+        const struct agxw_direct_binding_entry *previous =
             &registry->bindings[binding_slot];
-        int old_owns_reference =
-            old->state == AGXW_DIRECT_SLOT_LIVE &&
-            old->physical_address == physical_address &&
-            old->cache_class == (uint8_t)cache_class;
+        int previous_owns_reference =
+            previous->state == AGXW_DIRECT_SLOT_LIVE &&
+            previous->physical_address == physical_address &&
+            previous->cache_class == (uint8_t)cache_class;
 
-        result = agxw_direct_pfn_slot(registry, pfn, &pfn_slot, &found);
+        result = agxw_direct_pfn_slot(
+            registry, native_page, &pfn_slot, &found);
         if (result != AGXW_DIRECT_BINDING_OK)
             return result;
-        if (found && !old_owns_reference &&
+        if (found && !previous_owns_reference &&
             ((cache_class == AGXW_DIRECT_CACHE_WRITEBACK &&
               registry->pfns[pfn_slot].writeback_refs == UINT32_MAX) ||
              (cache_class == AGXW_DIRECT_CACHE_WRITECOMBINED &&
@@ -893,14 +891,9 @@ int agxw_direct_binding_registry_publish(
         if (result != AGXW_DIRECT_BINDING_OK)
             return result;
     }
-    for (subpage = 0u; subpage < AGXW_DIRECT_BINDING_SUBPAGES; subpage++) {
-        uint64_t pfn = (physical_address >>
-                        AGXW_DIRECT_BINDING_SUBPAGE_SHIFT) + subpage;
-
-        result = agxw_direct_pfn_add(registry, pfn, cache_class);
-        if (result != AGXW_DIRECT_BINDING_OK)
-            return result;
-    }
+    result = agxw_direct_pfn_add(registry, native_page, cache_class);
+    if (result != AGXW_DIRECT_BINDING_OK)
+        return result;
     memset(&next, 0, sizeof(next));
     next.key = *key;
     next.allocation_cookie = allocation_cookie;
@@ -998,8 +991,9 @@ int agxw_direct_binding_registry_lookup_key(
     uint64_t *allocation_generation)
 {
     const struct agxw_direct_binding_entry *entry;
+    const struct agxw_direct_pfn_entry *pfn_entry;
     uint32_t slot;
-    uint32_t subpage;
+    uint32_t pfn_slot;
     int found;
     int result;
 
@@ -1032,29 +1026,24 @@ int agxw_direct_binding_registry_lookup_key(
         (entry->cache_class != AGXW_DIRECT_CACHE_WRITEBACK &&
          entry->cache_class != AGXW_DIRECT_CACHE_WRITECOMBINED))
         return AGXW_DIRECT_BINDING_STALE;
-    for (subpage = 0u; subpage < AGXW_DIRECT_BINDING_SUBPAGES; subpage++) {
-        const struct agxw_direct_pfn_entry *pfn_entry;
-        uint64_t pfn = (entry->physical_address >>
-                        AGXW_DIRECT_BINDING_SUBPAGE_SHIFT) + subpage;
-        uint32_t pfn_slot;
-
-        result = agxw_direct_pfn_slot(
-            registry, pfn, &pfn_slot, &found);
-        if (result != AGXW_DIRECT_BINDING_OK || !found)
-            return AGXW_DIRECT_BINDING_STALE;
-        pfn_entry = &registry->pfns[pfn_slot];
-        if (pfn_entry->state != AGXW_DIRECT_SLOT_LIVE ||
-            pfn_entry->pfn != pfn)
-            return AGXW_DIRECT_BINDING_STALE;
-        if (pfn_entry->writeback_refs != 0u &&
-            pfn_entry->writecombined_refs != 0u)
-            return AGXW_DIRECT_BINDING_CONFLICT;
-        if ((entry->cache_class == AGXW_DIRECT_CACHE_WRITEBACK &&
-             pfn_entry->writeback_refs == 0u) ||
-            (entry->cache_class == AGXW_DIRECT_CACHE_WRITECOMBINED &&
-             pfn_entry->writecombined_refs == 0u))
-            return AGXW_DIRECT_BINDING_STALE;
-    }
+    result = agxw_direct_pfn_slot(
+        registry, agxw_direct_native_page(entry->physical_address),
+        &pfn_slot, &found);
+    if (result != AGXW_DIRECT_BINDING_OK || !found)
+        return AGXW_DIRECT_BINDING_STALE;
+    pfn_entry = &registry->pfns[pfn_slot];
+    if (pfn_entry->state != AGXW_DIRECT_SLOT_LIVE ||
+        pfn_entry->native_page !=
+            agxw_direct_native_page(entry->physical_address))
+        return AGXW_DIRECT_BINDING_STALE;
+    if (pfn_entry->writeback_refs != 0u &&
+        pfn_entry->writecombined_refs != 0u)
+        return AGXW_DIRECT_BINDING_CONFLICT;
+    if ((entry->cache_class == AGXW_DIRECT_CACHE_WRITEBACK &&
+         pfn_entry->writeback_refs == 0u) ||
+        (entry->cache_class == AGXW_DIRECT_CACHE_WRITECOMBINED &&
+         pfn_entry->writecombined_refs == 0u))
+        return AGXW_DIRECT_BINDING_STALE;
     *physical_address = entry->physical_address;
     *cache_class = (enum agxw_direct_cache_class)entry->cache_class;
     if (binding_generation != NULL)

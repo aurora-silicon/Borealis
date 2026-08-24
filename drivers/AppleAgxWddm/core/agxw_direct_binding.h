@@ -46,8 +46,24 @@ struct agxw_direct_binding_entry {
     uint8_t reserved[6];
 };
 
+/* One cross-index entry per 16-KiB NATIVE page, not per 4-KiB PFN.
+ *
+ * Every direct binding names a 16-KiB-aligned physical address, so the four
+ * Windows PFNs it covers are (pa >> 12) + 0..3: an ALIGNED group of four.
+ * Aligned groups are disjoint, so no two native pages ever share a 4-KiB PFN,
+ * and the four per-subpage entries the previous layout kept were provably
+ * identical at every instant -- publish added one reference to all four and
+ * remove dropped one from all four, always together. Keying by
+ * pa >> AGXW_DIRECT_BINDING_PAGE_SHIFT collapses those four random hash
+ * probes into one without weakening a single check: the question the index
+ * exists to answer ("does any OTHER live binding reference this physical page
+ * with the opposite CPU cache class?") is answered by the same two counters.
+ *
+ * The cross-index is consulted once per page per submit classification and the
+ * table is multiple megabytes on a live desktop, so each probe is a cache
+ * miss; four of them were the dominant cost of classifying a page. */
 struct agxw_direct_pfn_entry {
-    uint64_t pfn;
+    uint64_t native_page; /* physical_address >> AGXW_DIRECT_BINDING_PAGE_SHIFT */
     uint32_t writeback_refs;
     uint32_t writecombined_refs;
     uint8_t state;
@@ -263,8 +279,8 @@ int agxw_direct_binding_registry_lookup(
     uint64_t *allocation_generation);
 
 /* Look up an exact process/GPU-VA binding when the caller does not yet know
- * its physical address. The PFN cross-index still has to validate all four
- * 4-KiB subpages before any identity is returned. */
+ * its physical address. The native-page cross-index still has to validate the
+ * binding's physical page before any identity is returned. */
 int agxw_direct_binding_registry_lookup_key(
     const struct agxw_direct_binding_registry *registry,
     const struct agxw_direct_binding_key *key,
@@ -274,9 +290,11 @@ int agxw_direct_binding_registry_lookup_key(
     uintptr_t *allocation_cookie,
     uint64_t *allocation_generation);
 
-/* Returns 1 if the exact native page or existing VA binding currently shares
- * any 4-KiB PFN with the opposite CPU cache class, 0 if it does not, and a
- * negative result for malformed registry state. */
+/* Returns 1 if the exact native page or existing VA binding is currently also
+ * referenced with the opposite CPU cache class, 0 if it is not, and a negative
+ * result for malformed registry state. Because binding physical addresses are
+ * 16-KiB aligned, sharing a 4-KiB PFN and sharing the native page are the same
+ * question. */
 int agxw_direct_binding_registry_pfn_conflicts(
     const struct agxw_direct_binding_registry *registry,
     uint64_t physical_address,

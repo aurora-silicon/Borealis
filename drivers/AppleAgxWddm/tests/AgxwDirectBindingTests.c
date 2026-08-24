@@ -50,8 +50,8 @@ static void test_publish_lookup_remove(void)
               UINT64_C(0x400000), AGXW_DIRECT_CACHE_WRITEBACK,
               &binding_generation) == AGXW_DIRECT_BINDING_OK &&
               binding_generation != 0u && registry.binding_live == 1u &&
-              registry.pfn_live == 4u,
-          "publish cross-indexes one native binding as four exact PFNs");
+              registry.pfn_live == 1u,
+          "publish cross-indexes one native binding as one exact native page");
     check(agxw_direct_binding_registry_lookup_key(
               &registry, &first, &physical, &cache,
               &binding_generation, &allocation,
@@ -78,7 +78,7 @@ static void test_publish_lookup_remove(void)
     check(agxw_direct_binding_registry_remove(&registry, &first) ==
               AGXW_DIRECT_BINDING_OK && registry.binding_live == 0u &&
               registry.pfn_live == 0u,
-          "remove retires binding and all four PFN references");
+          "remove retires binding and its native-page reference");
     check(agxw_direct_binding_registry_lookup(
               &registry, &first, UINT64_C(0x400000), &cache,
               NULL, NULL, NULL) == AGXW_DIRECT_BINDING_NOT_FOUND,
@@ -195,7 +195,7 @@ static void test_rebind_and_rehash(void)
               UINT64_C(0x2040000), AGXW_DIRECT_CACHE_WRITECOMBINED,
               &second_generation) == AGXW_DIRECT_BINDING_OK &&
               second_generation > first_generation &&
-              registry.binding_live == 1u && registry.pfn_live == 4u,
+              registry.binding_live == 1u && registry.pfn_live == 1u,
           "rebind atomically replaces physical and cache identity");
     check(agxw_direct_binding_registry_lookup(
               &registry, &binding, UINT64_C(0x2000000), &cache,
@@ -240,10 +240,10 @@ static void test_same_class_alias_lifetime(void)
               &registry, &second, (uintptr_t)0x4000u, 1u,
               UINT64_C(0x800000), AGXW_DIRECT_CACHE_WRITECOMBINED,
               NULL) == AGXW_DIRECT_BINDING_OK &&
-              registry.pfn_live == 4u,
-          "same-class shared aliases use one four-PFN identity");
+              registry.pfn_live == 1u,
+          "same-class shared aliases use one native-page identity");
     check(agxw_direct_binding_registry_remove(&registry, &first) ==
-              AGXW_DIRECT_BINDING_OK && registry.pfn_live == 4u &&
+              AGXW_DIRECT_BINDING_OK && registry.pfn_live == 1u &&
           agxw_direct_binding_registry_lookup(
               &registry, &second, UINT64_C(0x800000), &cache,
               NULL, NULL, NULL) == AGXW_DIRECT_BINDING_OK &&
@@ -616,6 +616,166 @@ static void test_read_range_certificate_cache(void)
           "authority invalidation removes every certified range");
 }
 
+/* Differential proof for the native-page cross-index.
+ *
+ * The index used to hold four entries per binding, one per 4-KiB subpage.
+ * Collapsing them into one entry per 16-KiB native page is only sound because
+ * binding physical addresses are 16-KiB aligned, so the subpage groups of two
+ * different native pages are disjoint and their four counters always moved
+ * together. This test states that as an executable invariant: a randomized
+ * publish/rebind/remove workload is mirrored by a brute-force model that
+ * decides CONFLICT purely from "some other live binding names the same 4-KiB
+ * PFN with the opposite class", and every lookup must agree with it.
+ *
+ * A disagreement here is exactly the silent-corruption failure mode: a missed
+ * CONFLICT hands the submit path a cache class that does not match the CPU
+ * mapping of an aliasing binding. */
+#define AGXW_DIFF_BINDINGS 64u
+#define AGXW_DIFF_KEYS 24u
+#define AGXW_DIFF_PAGES 7u
+#define AGXW_DIFF_STEPS 4000u
+
+struct agxw_diff_model {
+    int live;
+    uint64_t physical;
+    uint8_t cache_class;
+};
+
+static uint32_t agxw_diff_random(uint32_t *state)
+{
+    uint32_t value = *state;
+
+    value ^= value << 13;
+    value ^= value >> 17;
+    value ^= value << 5;
+    *state = value;
+    return value;
+}
+
+/* The model reasons in 4-KiB PFNs on purpose: it never assumes the collapse
+ * the implementation now performs. */
+static int agxw_diff_model_conflicts(
+    const struct agxw_diff_model *model, uint32_t self)
+{
+    uint32_t other;
+    uint32_t mine;
+
+    for (mine = 0u; mine < AGXW_DIRECT_BINDING_SUBPAGES; mine++) {
+        uint64_t pfn = (model[self].physical >>
+                        AGXW_DIRECT_BINDING_SUBPAGE_SHIFT) + mine;
+
+        for (other = 0u; other < AGXW_DIFF_KEYS; other++) {
+            uint32_t theirs;
+
+            if (other == self || !model[other].live ||
+                model[other].cache_class == model[self].cache_class)
+                continue;
+            for (theirs = 0u; theirs < AGXW_DIRECT_BINDING_SUBPAGES;
+                 theirs++) {
+                if ((model[other].physical >>
+                     AGXW_DIRECT_BINDING_SUBPAGE_SHIFT) + theirs == pfn)
+                    return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static void test_native_page_index_matches_subpage_model(void)
+{
+    struct agxw_direct_binding_entry bindings[AGXW_DIFF_BINDINGS];
+    struct agxw_direct_pfn_entry pfns[
+        AGXW_DIFF_BINDINGS * AGXW_DIRECT_BINDING_SUBPAGES];
+    struct agxw_direct_binding_registry registry;
+    struct agxw_diff_model model[AGXW_DIFF_KEYS];
+    uint32_t state = 0x9e3779b9u;
+    uint32_t step;
+    int mismatches = 0;
+    int conflicts_seen = 0;
+    int shared_pages_seen = 0;
+
+    memset(model, 0, sizeof(model));
+    check(agxw_direct_binding_registry_init(
+              &registry, bindings, AGXW_DIFF_BINDINGS, pfns,
+              AGXW_DIFF_BINDINGS * AGXW_DIRECT_BINDING_SUBPAGES) ==
+              AGXW_DIRECT_BINDING_OK,
+          "differential registry initializes");
+    for (step = 0u; step < AGXW_DIFF_STEPS; step++) {
+        uint32_t index = agxw_diff_random(&state) % AGXW_DIFF_KEYS;
+        uint32_t action = agxw_diff_random(&state) % 4u;
+        struct agxw_direct_binding_key subject =
+            key((uintptr_t)0x1000u + index, 1u,
+                UINT64_C(0x100000000) +
+                    (uint64_t)index * AGXW_DIRECT_BINDING_PAGE_SIZE);
+        enum agxw_direct_cache_class observed = AGXW_DIRECT_CACHE_UNKNOWN;
+        uint64_t physical;
+        enum agxw_direct_cache_class cache_class;
+        int expected;
+        int actual;
+        uint32_t probe;
+
+        if (action == 3u && model[index].live) {
+            check(agxw_direct_binding_registry_remove(
+                      &registry, &subject) == AGXW_DIRECT_BINDING_OK,
+                  "differential remove retires a live binding");
+            model[index].live = 0;
+        } else {
+            /* Deliberately few distinct pages so aliases -- and therefore
+             * cross-class conflicts -- occur constantly. */
+            physical = UINT64_C(0x400000) +
+                (uint64_t)(agxw_diff_random(&state) % AGXW_DIFF_PAGES) *
+                    AGXW_DIRECT_BINDING_PAGE_SIZE;
+            cache_class = (agxw_diff_random(&state) & 1u) != 0u
+                              ? AGXW_DIRECT_CACHE_WRITEBACK
+                              : AGXW_DIRECT_CACHE_WRITECOMBINED;
+            check(agxw_direct_binding_registry_publish(
+                      &registry, &subject, (uintptr_t)0x2000u + index, 5u,
+                      physical, cache_class, NULL) ==
+                      AGXW_DIRECT_BINDING_OK,
+                  "differential publish succeeds");
+            model[index].live = 1;
+            model[index].physical = physical;
+            model[index].cache_class = (uint8_t)cache_class;
+        }
+        for (probe = 0u; probe < AGXW_DIFF_KEYS; probe++) {
+            struct agxw_direct_binding_key probe_key =
+                key((uintptr_t)0x1000u + probe, 1u,
+                    UINT64_C(0x100000000) +
+                        (uint64_t)probe * AGXW_DIRECT_BINDING_PAGE_SIZE);
+
+            if (!model[probe].live) {
+                expected = AGXW_DIRECT_BINDING_NOT_FOUND;
+            } else if (agxw_diff_model_conflicts(model, probe)) {
+                expected = AGXW_DIRECT_BINDING_CONFLICT;
+                conflicts_seen = 1;
+            } else {
+                expected = AGXW_DIRECT_BINDING_OK;
+            }
+            actual = agxw_direct_binding_registry_lookup(
+                &registry, &probe_key, model[probe].live
+                                           ? model[probe].physical
+                                           : UINT64_C(0x400000),
+                &observed, NULL, NULL, NULL);
+            if (actual != expected)
+                mismatches++;
+            if (expected == AGXW_DIRECT_BINDING_OK &&
+                observed != (enum agxw_direct_cache_class)
+                                model[probe].cache_class)
+                mismatches++;
+        }
+        if (registry.pfn_live < registry.binding_live)
+            shared_pages_seen = 1;
+    }
+    check(mismatches == 0,
+          "native-page cross-index agrees with the 4-KiB subpage model");
+    check(conflicts_seen == 1,
+          "the differential workload actually exercised cross-class aliases");
+    check(shared_pages_seen == 1,
+          "the differential workload actually exercised shared native pages");
+    check(registry.pfn_live <= registry.binding_live,
+          "one native page is indexed once no matter how many bindings share it");
+}
+
 int main(void)
 {
     test_publish_lookup_remove();
@@ -624,6 +784,7 @@ int main(void)
     test_rebind_and_rehash();
     test_same_class_alias_lifetime();
     test_stale_index_and_saturated_publish();
+    test_native_page_index_matches_subpage_model();
     test_wc_certificate_authority();
     test_wc_page_certificate_cache();
     test_read_range_certificate_authority();
