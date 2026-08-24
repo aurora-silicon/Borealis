@@ -310,8 +310,12 @@ completion drain passes, 4,618 of them empty, for only 1,571 real submissions.
   bugcheck, but VidMm then rejected every native-local-eligible allocation
   after `DxgkDdiCreateAllocation` returned success: 422 `CreateAllocation2`
   calls returned `E_INVALIDARG`, DWM crash-looped before the first GPU submit,
-  and local native leaves stayed zero. Correct the returned segment/allocation
-  descriptor contract next. Check this item only after local residency and the
+  and local native leaves stayed zero. 0.1.841 tested and rejected the
+  deprecated `ApplicationTarget` hypothesis: the adapter failed post-start and
+  rendered no frame. Target `dxgmms2` instead rejects the allocation's mixed
+  budgeted/non-budgeted supported set. Classify the aperture as
+  `NonLocalBudgetGroup`, retain `LocalBudgetGroup` on segment 2, and remove the
+  deprecated bit. Check this item only after local residency and the
   native-leaf/copy-elimination counters pass the hardware gate.
 - [ ] Batch completion ring prepare/apply under one `DeviceLock`, notify
   dxgkrnl outside the lock, then reacquire once to commit the notified prefix.

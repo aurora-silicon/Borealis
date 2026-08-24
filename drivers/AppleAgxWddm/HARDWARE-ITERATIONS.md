@@ -4032,3 +4032,34 @@ inside the A407 completion and no longer passes the phase counter.
   segment has not removed any copy traffic yet. The next iteration must fix
   the segment/allocation descriptor contract and prove actual local residency;
   boot success alone is not acceptance.
+
+## 0.1.841 -- deprecated application-target hypothesis rejected
+
+- Date: 2026-08-24.
+- Change: set `ApplicationTarget` on the local memory segment. This tested the
+  hypothesis that 0.1.840's application allocations failed because segment 2
+  was classified in `LocalBudgetGroup` but not enrolled as an application
+  allocation target. No other driver or user-mode byte changed.
+- Pre-deployment verification: the strict ARM64 build, packed-store, stack,
+  link, package completeness, catalog, and signed-package checks passed. The
+  package pinned all five user-mode files to the exact 0.1.840 hashes. The
+  signed KMD SHA-256 was
+  `8D42DE6B85CE137E366C1B82EECE036B8A9F81FF7CF668F4EEC54AD1D0D5E41A`;
+  the INF SHA-256 was
+  `F97B274B202FF61C707911F8ADCF426FDB454A575AFFE1EF879D3ABEEC65F704`.
+- Hardware result: rejected. The cold GPU boot loaded 0.1.841 from
+  `oem24.inf`, rendered no frame, and left `ACPI\\NTAS0024\\0` at
+  `CM_PROB_FAILED_POST_START`. DWM stayed responsive on the inherited black
+  display path, but the failed adapter could not answer the v138 diagnostic
+  escape. This is an adapter-start contract failure, not a submit, present,
+  firmware, or TDR result.
+- Root cause: `ApplicationTarget` is deprecated on this WDDM generation and
+  does not repair budget-group membership. Target `dxgmms2` verifies
+  `LocalBudgetGroup` and `NonLocalBudgetGroup`, not `ApplicationTarget`. The
+  actual 0.1.840 allocation descriptor advertises both segments 1 and 2 in
+  `SupportedWriteSegmentSet`, while segment 2 is local-budgeted and segment 1
+  belongs to neither group. The target binary contains the exact rejection:
+  `An allocation specifies budget and non-budget segments in its supported
+  segment set`. The next iteration removes the deprecated bit and classifies
+  the system-memory aperture as `NonLocalBudgetGroup`, leaving the reserved
+  segment in `LocalBudgetGroup`.
