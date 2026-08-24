@@ -1058,6 +1058,17 @@ AppleMtpEvtInterruptIsr(
         AppleDockChannelSuccess || (flags & rxBit) == 0U)
         return FALSE;
 
+    /*
+     * DockChannel RX is level-triggered by the non-empty FIFO.  Acknowledge
+     * alone therefore reasserts the line before this DPC can run and may
+     * starve the only code that drains the FIFO.  Mask RX at the source while
+     * preserving every other channel and the TX state; the DPC owns the mask
+     * until it has consumed this batch.
+     */
+    flags = AppleMtpReadRegister(
+        &context->Irq, APPLE_DOCKCHANNEL_IRQ_MASK_OFFSET);
+    AppleMtpWriteRegister(
+        &context->Irq, APPLE_DOCKCHANNEL_IRQ_MASK_OFFSET, flags & ~rxBit);
     AppleMtpWriteRegister(
         &context->Irq, APPLE_DOCKCHANNEL_IRQ_FLAG_OFFSET, rxBit);
     context->InterruptCount++;
@@ -1075,6 +1086,9 @@ AppleMtpEvtInterruptDpc(
     PAPPLE_MTP_DEVICE_CONTEXT context = AppleMtpGetDeviceContext(device);
     ULONG available;
     ULONG budget;
+    ULONG mask;
+    uint32_t txBit;
+    uint32_t rxBit;
 
     UNREFERENCED_PARAMETER(AssociatedObject);
     if (InterlockedCompareExchange(&context->Active, 1, 1) == 0)
@@ -1100,6 +1114,21 @@ AppleMtpEvtInterruptDpc(
     }
     AppleMtpWriteRegister(
         &context->Config, APPLE_DOCKCHANNEL_CONFIG_RX_THRESH, 1U);
+
+    /*
+     * The ISR masked this level source before deferring.  Re-enable it only
+     * after the FIFO snapshot has been drained; bytes that arrived meanwhile
+     * leave RX_COUNT non-zero and assert a fresh interrupt immediately.
+     */
+    if (AppleDockChannelIrqBits(
+            APPLE_MTP_HID_DOCKCHANNEL_INDEX, &txBit, &rxBit) ==
+            AppleDockChannelSuccess &&
+        InterlockedCompareExchange(&context->Active, 1, 1) != 0) {
+        mask = AppleMtpReadRegister(
+            &context->Irq, APPLE_DOCKCHANNEL_IRQ_MASK_OFFSET);
+        AppleMtpWriteRegister(
+            &context->Irq, APPLE_DOCKCHANNEL_IRQ_MASK_OFFSET, mask | rxBit);
+    }
 }
 
 static void
