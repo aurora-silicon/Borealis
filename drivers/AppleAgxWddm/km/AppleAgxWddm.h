@@ -4456,6 +4456,16 @@ BOOLEAN AgxwReadRetentionSnapshotEpochMatchesLocked(
     _In_ uintptr_t VmIdentity,
     _In_ uint64_t MappingGeneration,
     _In_ uint64_t ShadowGeneration);
+BOOLEAN AgxwReadRetentionSnapshotAdvanceDisjointMappingLocked(
+    _Inout_ PAGXW_READ_RETENTION_SNAPSHOT Snapshot,
+    _In_ uintptr_t VmIdentity,
+    _In_ uint64_t OldMappingGeneration,
+    _In_ uint64_t NewMappingGeneration,
+    _In_ uint64_t MutationVa,
+    _In_ uint64_t MutationLength,
+    _In_ uint64_t DirectBindingGeneration,
+    _In_ uint64_t PfnConflictGeneration,
+    _In_ uint64_t ShadowLookupGeneration);
 NTSTATUS AgxwReadRetentionSnapshotAcquireSubmissionLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _Inout_ PAGXW_READ_RETENTION_SNAPSHOT Snapshot);
@@ -5455,7 +5465,8 @@ BOOLEAN AgxwUserUatStateNeedsQueueReconcileLocked(
 VOID AgxwUserUatStateMarkQueueReconciledLocked(
     _Inout_ PAGXW_USER_UAT_STATE State);
 VOID AgxwNoteUserUatProcessPageTableMutationLocked(
-    _Inout_ PAGXW_ADAPTER Adapter, _In_ HANDLE KmdProcess);
+    _Inout_ PAGXW_ADAPTER Adapter, _In_ HANDLE KmdProcess,
+    _In_ uint64_t MutationVa, _In_ uint64_t MutationLength);
 NTSTATUS AgxwUserUatReadRetentionLookupLocked(
     _Inout_ PAGXW_DEVICE Device,
     _In_reads_(RangeCount) const struct agxw_submit_read_range *Ranges,

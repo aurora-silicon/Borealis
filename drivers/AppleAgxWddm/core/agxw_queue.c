@@ -345,6 +345,35 @@ int agxw_read_retention_key_matches(
            memcmp(cached_ranges, requested_ranges, bytes) == 0;
 }
 
+int agxw_read_retention_ranges_overlap_span(
+    const struct agxw_submit_read_range *ranges,
+    uint32_t range_count,
+    uint64_t mutation_va,
+    uint64_t mutation_length)
+{
+    uint64_t mutation_end;
+    uint32_t index;
+
+    if (mutation_length == 0u ||
+        mutation_va > UINT64_MAX - mutation_length ||
+        range_count > AGXW_MAX_READ_RANGES_PER_SUBMIT ||
+        (range_count != 0u && ranges == NULL))
+        return -1;
+    mutation_end = mutation_va + mutation_length;
+    for (index = 0u; index < range_count; index++) {
+        uint64_t range_end;
+
+        if (ranges[index].length == 0u ||
+            ranges[index].gpu_va > UINT64_MAX - ranges[index].length)
+            return -1;
+        range_end = ranges[index].gpu_va + ranges[index].length;
+        if (ranges[index].gpu_va < mutation_end &&
+            mutation_va < range_end)
+            return 1;
+    }
+    return 0;
+}
+
 void agxw_queue_plan_build(
     struct agxw_queue_object_spec out[AGXW_QUEUE_OBJECT_COUNT])
 {

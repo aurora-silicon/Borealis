@@ -6919,6 +6919,50 @@ BOOLEAN AgxwReadRetentionSnapshotEpochMatchesLocked(
 }
 
 _Use_decl_annotations_
+BOOLEAN AgxwReadRetentionSnapshotAdvanceDisjointMappingLocked(
+    PAGXW_READ_RETENTION_SNAPSHOT Snapshot,
+    uintptr_t VmIdentity,
+    uint64_t OldMappingGeneration,
+    uint64_t NewMappingGeneration,
+    uint64_t MutationVa,
+    uint64_t MutationLength,
+    uint64_t DirectBindingGeneration,
+    uint64_t PfnConflictGeneration,
+    uint64_t ShadowLookupGeneration)
+{
+    int overlap;
+
+    if (Snapshot == NULL || Snapshot->Adapter == NULL || VmIdentity == 0u ||
+        OldMappingGeneration == 0u || NewMappingGeneration == 0u ||
+        OldMappingGeneration == NewMappingGeneration ||
+        Snapshot->VmIdentity != VmIdentity ||
+        Snapshot->MappingGeneration != OldMappingGeneration ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return FALSE;
+    overlap = agxw_read_retention_ranges_overlap_span(
+        Snapshot->Ranges, Snapshot->RangeCount,
+        MutationVa, MutationLength);
+    if (overlap != 0)
+        return FALSE;
+
+    /* The retained ownership and UAT translations cover only Ranges, so an
+     * exact disjoint leaf mutation cannot stale them. The direct-page plan
+     * advances only if its global PFN-class and shadow-owner authorities did
+     * not change; otherwise it remains stale and final sync walks exactly. */
+    Snapshot->MappingGeneration = NewMappingGeneration;
+    if (Snapshot->PublicationPlan.pages != NULL &&
+        Snapshot->PublicationPlan.valid != 0u &&
+        Snapshot->PublicationPlan.sealed != 0u) {
+        (VOID)agxw_submit_publication_authority_advance_disjoint(
+            &Snapshot->PublicationAuthority,
+            OldMappingGeneration, NewMappingGeneration,
+            DirectBindingGeneration, PfnConflictGeneration,
+            ShadowLookupGeneration);
+    }
+    return TRUE;
+}
+
+_Use_decl_annotations_
 NTSTATUS AgxwReadRetentionSnapshotAcquireSubmissionLocked(
     PAGXW_ADAPTER Adapter, PAGXW_READ_RETENTION_SNAPSHOT Snapshot)
 {

@@ -38,6 +38,33 @@ int agxw_submit_publication_authority_matches(
                : AGXW_SUBMIT_RESOLUTION_MISS;
 }
 
+int agxw_submit_publication_authority_advance_disjoint(
+    struct agxw_submit_publication_authority *captured,
+    uint64_t old_mapping_generation,
+    uint64_t new_mapping_generation,
+    uint64_t current_direct_binding_generation,
+    uint64_t current_pfn_conflict_generation,
+    uint64_t current_shadow_lookup_generation)
+{
+    if (captured == NULL || captured->vm_identity == 0u ||
+        old_mapping_generation == 0u || new_mapping_generation == 0u ||
+        old_mapping_generation == new_mapping_generation ||
+        current_direct_binding_generation == 0u ||
+        current_pfn_conflict_generation == 0u)
+        return AGXW_SUBMIT_RESOLUTION_ERR_ARGUMENT;
+    if (captured->mapping_generation != old_mapping_generation ||
+        captured->direct_binding_generation == 0u ||
+        captured->pfn_conflict_generation !=
+            current_pfn_conflict_generation ||
+        captured->shadow_lookup_generation !=
+            current_shadow_lookup_generation)
+        return AGXW_SUBMIT_RESOLUTION_MISS;
+    captured->mapping_generation = new_mapping_generation;
+    captured->direct_binding_generation =
+        current_direct_binding_generation;
+    return AGXW_SUBMIT_RESOLUTION_HIT;
+}
+
 int agxw_submit_publication_plan_init(
     struct agxw_submit_publication_plan *plan,
     struct agxw_submit_publication_page *pages,

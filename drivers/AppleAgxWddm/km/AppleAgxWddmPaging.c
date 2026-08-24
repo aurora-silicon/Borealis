@@ -3715,9 +3715,23 @@ static NTSTATUS AgxwUpdatePageTable(
      * leaves even though the allocation record and root PA are unchanged.
      * Mark every configured generation for this process; the next submit or
      * teardown reconciles the exact owned mappings before using them. */
-    if (Update->hProcess != NULL)
+    if (Update->hProcess != NULL) {
+        uint64_t mutation_va = 0u;
+        uint64_t mutation_length = 0u;
+
+        /* A leaf callback gives the exact AGX-native span that changed.
+         * Upper-level replacement can affect an unknown subtree and therefore
+         * passes an unprovable span, forcing conservative invalidation. */
+        if (Update->PageTableLevel == 0u && output_count != 0u) {
+            mutation_va =
+                (uint64_t)Update->FirstPteVirtualAddress &
+                ~(uint64_t)(NTASI_AGX_UAT_PAGE_SIZE - 1u);
+            mutation_length =
+                (uint64_t)output_count * NTASI_AGX_UAT_PAGE_SIZE;
+        }
         AgxwNoteUserUatProcessPageTableMutationLocked(
-            Adapter, Update->hProcess);
+            Adapter, Update->hProcess, mutation_va, mutation_length);
+    }
     return STATUS_SUCCESS;
 }
 

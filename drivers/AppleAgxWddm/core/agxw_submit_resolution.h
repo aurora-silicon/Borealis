@@ -113,6 +113,13 @@ struct agxw_submit_publication_authority {
 int agxw_submit_publication_authority_matches(
     const struct agxw_submit_publication_authority *captured,
     const struct agxw_submit_publication_authority *current);
+int agxw_submit_publication_authority_advance_disjoint(
+    struct agxw_submit_publication_authority *captured,
+    uint64_t old_mapping_generation,
+    uint64_t new_mapping_generation,
+    uint64_t current_direct_binding_generation,
+    uint64_t current_pfn_conflict_generation,
+    uint64_t current_shadow_lookup_generation);
 
 int agxw_submit_publication_plan_init(
     struct agxw_submit_publication_plan *plan,

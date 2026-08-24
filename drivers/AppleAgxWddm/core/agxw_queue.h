@@ -17,6 +17,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "agxw_contract.h"
 #include "agx_event_backing.h"
 #include "agx_buffer_backing.h"
 #include "agx_heap_set.h"
@@ -210,6 +211,14 @@ int agxw_read_retention_key_matches(
     const void *requested_ranges,
     size_t requested_range_count,
     size_t range_size);
+/* Return 1 when any retained half-open range intersects the mutation, 0 when
+ * all are disjoint, and -1 for malformed input. Callers must treat -1 as an
+ * overlap: only a complete disjointness proof may preserve cached ownership. */
+int agxw_read_retention_ranges_overlap_span(
+    const struct agxw_submit_read_range *ranges,
+    uint32_t range_count,
+    uint64_t mutation_va,
+    uint64_t mutation_length);
 
 void agxw_queue_plan_build(
     struct agxw_queue_object_spec out[AGXW_QUEUE_OBJECT_COUNT]);

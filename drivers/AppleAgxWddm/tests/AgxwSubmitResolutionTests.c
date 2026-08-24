@@ -702,6 +702,46 @@ static void test_publication_authority_fallbacks(void)
           "missing live provenance cannot authorize replay");
 }
 
+static void test_publication_authority_disjoint_advance(void)
+{
+    const struct agxw_submit_publication_authority expected = {
+        (uintptr_t)UINT64_C(0x12340000), 20u, 37u, 47u, 61u,
+    };
+    const struct agxw_submit_publication_authority original = {
+        (uintptr_t)UINT64_C(0x12340000), 19u, 31u, 47u, 61u,
+    };
+    struct agxw_submit_publication_authority captured = original;
+
+    check(agxw_submit_publication_authority_advance_disjoint(
+              &captured, 19u, 20u, 37u, 47u, 61u) ==
+              AGXW_SUBMIT_RESOLUTION_HIT &&
+              agxw_submit_publication_authority_matches(
+                  &captured, &expected) == AGXW_SUBMIT_RESOLUTION_HIT,
+          "disjoint leaf mutation advances exact publication authority");
+    captured = original;
+    check(agxw_submit_publication_authority_advance_disjoint(
+              &captured, 19u, 20u, 37u, 48u, 61u) ==
+              AGXW_SUBMIT_RESOLUTION_MISS &&
+              memcmp(&captured, &original, sizeof(captured)) == 0,
+          "PFN conflict mutation leaves publication authority stale");
+    captured = original;
+    check(agxw_submit_publication_authority_advance_disjoint(
+              &captured, 19u, 20u, 37u, 47u, 62u) ==
+              AGXW_SUBMIT_RESOLUTION_MISS &&
+              memcmp(&captured, &original, sizeof(captured)) == 0,
+          "shadow ownership mutation leaves publication authority stale");
+    captured = original;
+    check(agxw_submit_publication_authority_advance_disjoint(
+              &captured, 18u, 20u, 37u, 47u, 61u) ==
+              AGXW_SUBMIT_RESOLUTION_MISS &&
+              memcmp(&captured, &original, sizeof(captured)) == 0,
+          "already stale mapping authority cannot be refreshed");
+    check(agxw_submit_publication_authority_advance_disjoint(
+              NULL, 19u, 20u, 37u, 47u, 61u) ==
+              AGXW_SUBMIT_RESOLUTION_ERR_ARGUMENT,
+          "missing publication authority fails disjoint advance closed");
+}
+
 int main(void)
 {
     test_exact_epoch_key_and_lifetime();
@@ -715,6 +755,7 @@ int main(void)
     test_publication_plan_exact_coverage();
     test_publication_plan_fails_closed();
     test_publication_authority_fallbacks();
+    test_publication_authority_disjoint_advance();
     printf("agxw-submit-resolution: %d checks passed\n", checks);
     return 0;
 }
