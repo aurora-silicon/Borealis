@@ -106,6 +106,36 @@ static void test_alias_both_way_mapping(void)
            1275);
 }
 
+static void test_active_event_matches_raw_or_published_token(void)
+{
+    struct ntasi_aic_native_alias entries[1] = {{37, 1274}};
+    uint8_t tail[16 + 8];
+    size_t tail_length = build_tail(
+        tail, NTASI_AIC_NATIVE_ALIAS_TAIL_SIGNATURE,
+        NTASI_AIC_NATIVE_ALIAS_TAIL_VERSION, 1, entries, 1);
+    struct ntasi_aic_native_alias_table aliases;
+    struct ntasi_aic_native_layout layout = {0};
+    struct ntasi_aic_native_active_event active = {
+        .raw_event = UINT32_C(0x000104fa),
+        .flat_irq = 1274,
+        .valid = true,
+    };
+
+    assert(ntasi_aic_native_parse_alias_tail(tail, tail_length, &aliases) ==
+           NTASI_AIC_NATIVE_OK);
+    layout.aliases = aliases;
+
+    assert(ntasi_aic_native_active_event_matches_token(
+        &layout, &active, active.raw_event));
+    assert(ntasi_aic_native_active_event_matches_token(
+        &layout, &active, 37));
+    assert(!ntasi_aic_native_active_event_matches_token(
+        &layout, &active, 1274));
+    active.valid = false;
+    assert(!ntasi_aic_native_active_event_matches_token(
+        &layout, &active, 37));
+}
+
 static void test_alias_never_touches_sentinels(void)
 {
     struct ntasi_aic_native_alias entries[1] = {{37, 1274}};
@@ -388,6 +418,7 @@ int main(void)
 
     test_alias_empty_tail_is_identity();
     test_alias_both_way_mapping();
+    test_active_event_matches_raw_or_published_token();
     test_alias_never_touches_sentinels();
     test_alias_rejects_malformed_or_over_long();
     test_transactional_ipi_active_lifetime();

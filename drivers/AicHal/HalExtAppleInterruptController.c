@@ -5423,7 +5423,7 @@ AcceptLine:
 
 static struct ntasi_aic_native_active_event *
 NtasiFindActiveEvent(PNTASI_AIC_CONTEXT Context, ULONG Cpu, LONG Depth,
-                     ULONG RawEvent, PLONG MatchIndex)
+                     ULONG Token, PLONG MatchIndex)
 {
     LONG Index;
 
@@ -5436,7 +5436,8 @@ NtasiFindActiveEvent(PNTASI_AIC_CONTEXT Context, ULONG Cpu, LONG Depth,
         struct ntasi_aic_native_active_event *Active =
             &Context->Active[Cpu][Index];
 
-        if (Active->valid && Active->raw_event == RawEvent) {
+        if (ntasi_aic_native_active_event_matches_token(
+                &Context->Layout, Active, Token)) {
             *MatchIndex = Index;
             return Active;
         }
@@ -5464,12 +5465,13 @@ NtasiRemoveActiveEvent(PNTASI_AIC_CONTEXT Context, ULONG Cpu, LONG Depth,
     Context->ActiveDepth[Cpu] = Depth - 1;
 }
 
-static VOID AppleAicEndOfInterrupt(PVOID InternalData, ULONG RawEvent)
+static VOID AppleAicEndOfInterrupt(PVOID InternalData, ULONG Token)
 {
     PNTASI_AIC_CONTEXT Context = (PNTASI_AIC_CONTEXT)InternalData;
     struct ntasi_aic_native_active_event *Active;
     struct ntasi_aic_native_eoi_operation Operation;
     ULONG Cpu;
+    ULONG RawEvent;
     ULONG FlatIrq;
     LONG Depth;
     LONG MatchIndex;
@@ -5478,40 +5480,60 @@ static VOID AppleAicEndOfInterrupt(PVOID InternalData, ULONG RawEvent)
         return;
     }
     NTASI_AIC_DIAG_INC(gNtasiAicEoiCount);
-    NTASI_AIC_DIAG_SET(gNtasiAicEoiLastRaw, RawEvent);
-    NTASI_TRACE_EOI(RawEvent);
-    if (((RawEvent >> 16) & UINT32_C(0xff)) == 0) {
-        /*
-         * Type-0 timer/PMU values are processor-local FIQ identities, not AIC
-         * hardware EVENTs. Windows' architected timer/PMU path does not own a
-         * controller EOI for them. In particular, never let a local EOI pop
-         * the top hardware token of a nested peripheral interrupt or commit
-         * an unrelated Fast-IPI transport.
-         */
-        NTASI_AIC_DIAG_INC(gNtasiAicTimerEoiCount);
-        return;
-    }
+    NTASI_AIC_DIAG_SET(gNtasiAicEoiLastRaw, Token);
+    NTASI_TRACE_EOI(Token);
+
+    /*
+     * Windows returns the published GSIV from AcceptAndGetSource, not the raw
+     * AIC EVENT word.  Match the active stack before classifying a small token
+     * as processor-local: every normal GSIV also has a zero EVENT type byte.
+     * Testing that byte first used to swallow every hardware completion and
+     * leave its source auto-masked forever.
+     */
     Cpu = NtasiCurrentProcessor(Context);
-    if (Cpu >= NTASI_AIC_MAX_CPUS) {
-        return;
-    }
-    NTASI_AIC_DIAG_SET(gNtasiAicEoiLastCpu, Cpu);
-    Depth = Context->ActiveDepth[Cpu];
-    NTASI_AIC_DIAG_SET(gNtasiAicEoiLastDepth,
-                       Depth > 0 ? (ULONG)Depth : 0);
-    if (Depth <= 0 || Depth > (LONG)NTASI_AIC_MAX_ACTIVE_DEPTH) {
-        NTASI_AIC_DIAG_INC(gNtasiAicEoiNoDepthCount);
-        return;
-    }
-    NTASI_AIC_DIAG_SET(gNtasiAicEoiLastExpectedRaw,
-                       Context->Active[Cpu][Depth - 1].raw_event);
+    Depth = Cpu < NTASI_AIC_MAX_CPUS ? Context->ActiveDepth[Cpu] : 0;
     MatchIndex = -1;
-    Active = NtasiFindActiveEvent(Context, Cpu, Depth, RawEvent,
-                                  &MatchIndex);
+    Active = NtasiFindActiveEvent(Context, Cpu, Depth, Token, &MatchIndex);
     if (Active == NULL) {
+        /*
+         * Processor-local timer/PMU identities legitimately own no AIC line.
+         * Check them by value, never by the high byte of Token.
+         */
+        if (Token == NTASI_AIC_FIQ_GUEST_PHYS ||
+            Token == NTASI_AIC_FIQ_GUEST_VIRT ||
+            Token == NTASI_AIC_FIQ_CPU_PMU_P ||
+            NtasiLineIsProcessorLocal(Token)) {
+            NTASI_AIC_DIAG_INC(gNtasiAicTimerEoiCount);
+            return;
+        }
+        if (Cpu >= NTASI_AIC_MAX_CPUS) {
+            return;
+        }
+
+        /*
+         * Recover a real hardware line whose active token was lost.  EVENT
+         * reads auto-mask, and without this fallback no later callback is
+         * guaranteed to reopen the source.
+         */
+        FlatIrq = ntasi_aic_native_translate_published_to_physical(
+            &Context->Layout, Token);
+        if (NtasiLineIsValid(Context, FlatIrq)) {
+            (VOID)NtasiReleaseHardwareLine(FlatIrq);
+            (VOID)NtasiProgramLineAdmission(Context, FlatIrq, TRUE, TRUE);
+        }
+        if (Depth <= 0 || Depth > (LONG)NTASI_AIC_MAX_ACTIVE_DEPTH) {
+            NTASI_AIC_DIAG_INC(gNtasiAicEoiNoDepthCount);
+            return;
+        }
         NTASI_AIC_DIAG_INC(gNtasiAicEoiMismatchCount);
         return;
     }
+
+    RawEvent = Active->raw_event;
+    NTASI_AIC_DIAG_SET(gNtasiAicEoiLastCpu, Cpu);
+    NTASI_AIC_DIAG_SET(gNtasiAicEoiLastDepth, (ULONG)Depth);
+    NTASI_AIC_DIAG_SET(gNtasiAicEoiLastExpectedRaw,
+                       Context->Active[Cpu][Depth - 1].raw_event);
     NTASI_AIC_DIAG_SET(gNtasiAicEoiLastMatchIndex, (ULONG)MatchIndex);
     if (MatchIndex != Depth - 1) {
         NTASI_AIC_DIAG_INC(gNtasiAicEoiOutOfOrderCount);
@@ -5529,11 +5551,18 @@ static VOID AppleAicEndOfInterrupt(PVOID InternalData, ULONG RawEvent)
         NtasiRearmPendingWork(Context, Cpu);
         return;
     }
+
+    /* A matched non-hardware/non-IPI record owns a stack slot but no AIC line. */
+    if (((RawEvent >> 16) & UINT32_C(0xff)) !=
+            NTASI_AIC_EVENT_TYPE_HW) {
+        NtasiRemoveActiveEvent(Context, Cpu, Depth, MatchIndex);
+        NTASI_AIC_DIAG_INC(gNtasiAicTimerEoiCount);
+        return;
+    }
     /*
-     * The callback's second argument is the opaque acknowledge token emitted
-     * through AcceptAndGetSource's third argument, not the translated line.
-     * GIC writes this value back to ICC_EOIR; AIC uses it to match the active
-     * EVENT before re-enabling the auto-masked hardware source.
+     * Complete with the raw EVENT retained by the active stack.  Token may be
+     * a translated low GSIV and therefore cannot satisfy complete_event()'s
+     * generation/type validation.
      */
     FlatIrq = Active->flat_irq;
     if (ntasi_aic_native_complete_event(
