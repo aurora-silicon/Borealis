@@ -692,31 +692,63 @@ agxw_submit_derived_page_action(
     return AGXW_SUBMIT_INPUT_PAGE_REJECT;
 }
 
+static int agxw_submit_clean_set_proof_range_mapped(
+    const struct agxw_submit_clean_set_proof *proof, uint32_t index)
+{
+    if (index >= proof->range_count)
+        return 0;
+    return (proof->range_mapped[index / 64u] &
+            (UINT64_C(1) << (index % 64u))) != 0u;
+}
+
 int agxw_submit_clean_set_proof_arm(
     struct agxw_submit_clean_set_proof *proof,
     const struct agxw_submit_private *submit,
     uintptr_t vm_identity, uint64_t mapping_generation,
-    uint64_t ttbat_physical, uint32_t vm_id, int all_pages_mapped)
+    uint64_t ttbat_physical, uint32_t vm_id,
+    const uint64_t *mapped_ranges, uint32_t mapped_range_count)
 {
     uint32_t range_count;
+    uint32_t word;
+    uint64_t any = 0u;
 
     if (proof == NULL)
         return -1;
     memset(proof, 0, sizeof(*proof));
-    if (!all_pages_mapped ||
+    if (mapped_ranges == NULL ||
         !agxw_submit_private_host_writes_released(submit) ||
         vm_identity == 0u || mapping_generation == 0u ||
         ttbat_physical == 0u || vm_id == 0u)
         return -1;
     range_count = agxw_submit_private_clean_range_count(submit);
-    if (range_count > AGXW_MAX_READ_RANGES_PER_SUBMIT ||
-        (range_count != 0u &&
-         agxw_submit_private_clean_ranges(submit) == NULL))
+    if (range_count == 0u ||
+        range_count > AGXW_MAX_READ_RANGES_PER_SUBMIT ||
+        mapped_range_count != range_count ||
+        agxw_submit_private_clean_ranges(submit) == NULL)
         return -1;
+    /* Copy under a mask derived from the packet's own count. A caller that
+     * set a bit past its census cannot widen the proof. */
+    for (word = 0u; word < AGXW_SUBMIT_CLEAN_SET_PROOF_RANGE_WORDS; word++) {
+        uint64_t valid;
+
+        if (word * 64u >= range_count)
+            valid = 0u;
+        else if ((word + 1u) * 64u <= range_count)
+            valid = UINT64_MAX;
+        else
+            valid = (UINT64_C(1) << (range_count - word * 64u)) - 1u;
+        proof->range_mapped[word] = mapped_ranges[word] & valid;
+        any |= proof->range_mapped[word];
+    }
+    if (any == 0u) {
+        memset(proof, 0, sizeof(*proof));
+        return -1;
+    }
     proof->submit = submit;
     proof->vm_identity = vm_identity;
     proof->mapping_generation = mapping_generation;
     proof->ttbat_physical = ttbat_physical;
+    proof->range_count = range_count;
     proof->vm_id = vm_id;
     proof->armed = 1u;
     return 0;
@@ -755,7 +787,7 @@ int agxw_submit_clean_set_proof_covers(
     count = agxw_submit_private_clean_range_count(submit);
     ranges = agxw_submit_private_clean_ranges(submit);
     if (count == 0u || count > AGXW_MAX_READ_RANGES_PER_SUBMIT ||
-        ranges == NULL)
+        ranges == NULL || count != proof->range_count)
         return 0;
 
     /* Validation made this vector sorted and non-overlapping. Find the final
@@ -775,7 +807,8 @@ int agxw_submit_clean_set_proof_covers(
         return 0;
     low--;
     if (ranges[low].length == 0u ||
-        ranges[low].gpu_va > UINT64_MAX - ranges[low].length)
+        ranges[low].gpu_va > UINT64_MAX - ranges[low].length ||
+        !agxw_submit_clean_set_proof_range_mapped(proof, low))
         return 0;
     covered_end = ranges[low].gpu_va + ranges[low].length;
     if (gpu_va < ranges[low].gpu_va || gpu_va >= covered_end)
@@ -784,7 +817,8 @@ int agxw_submit_clean_set_proof_covers(
         uint64_t next_end;
 
         if (ranges[low].gpu_va != covered_end || ranges[low].length == 0u ||
-            ranges[low].gpu_va > UINT64_MAX - ranges[low].length)
+            ranges[low].gpu_va > UINT64_MAX - ranges[low].length ||
+            !agxw_submit_clean_set_proof_range_mapped(proof, low))
             return 0;
         next_end = ranges[low].gpu_va + ranges[low].length;
         covered_end = next_end;

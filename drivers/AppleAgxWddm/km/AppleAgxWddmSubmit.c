@@ -3389,12 +3389,30 @@ static VOID AgxwSubmitObserveReadSetReuseLocked(
     Adapter->SubmitReadSetValidVmMask |= bit;
 }
 
+static VOID AgxwSubmitMarkRangeAccounted(
+    _Inout_updates_all_(AGXW_SUBMIT_CLEAN_SET_PROOF_RANGE_WORDS)
+        uint64_t *MappedRanges,
+    uint32_t Index)
+{
+    if (MappedRanges == NULL || Index >= AGXW_MAX_READ_RANGES_PER_SUBMIT)
+        return;
+    MappedRanges[Index / 64u] |= UINT64_C(1) << (Index % 64u);
+}
+
+/* `MappedRanges` reports, one bit per declared range, which ranges this walk
+ * accounted for completely. The walk is advisory: an unmapped page is skipped,
+ * not rejected, so only the ranges with no skipped page can back a later
+ * containment proof. Reporting this per range instead of per submit is what
+ * keeps one retired BO from disarming the whole submit's derived-range
+ * proof. */
 static NTSTATUS AgxwSubmitSyncDeclaredReadSetLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ const struct agxw_dma_copy_source *Source,
     _In_ const struct agxw_submit_private *Private,
     _In_ const AGXW_SUBMIT_BACKING *Backing,
-    _Out_ BOOLEAN *AllPagesMapped)
+    _Out_writes_all_(AGXW_SUBMIT_CLEAN_SET_PROOF_RANGE_WORDS)
+        uint64_t *MappedRanges,
+    _Out_ uint32_t *MappedRangeCount)
 {
     const struct agxw_submit_read_range *ranges;
     struct agxw_submit_shadow_perf perf;
@@ -3425,10 +3443,16 @@ static NTSTATUS AgxwSubmitSyncDeclaredReadSetLocked(
     uint32_t index;
     NTSTATUS result = STATUS_SUCCESS;
 
-    if (AllPagesMapped != NULL)
-        *AllPagesMapped = FALSE;
+    if (MappedRanges != NULL) {
+        RtlZeroMemory(
+            MappedRanges,
+            AGXW_SUBMIT_CLEAN_SET_PROOF_RANGE_WORDS *
+                sizeof(*MappedRanges));
+    }
+    if (MappedRangeCount != NULL)
+        *MappedRangeCount = 0u;
     if (Adapter == NULL || Source == NULL || Private == NULL ||
-        Backing == NULL || AllPagesMapped == NULL)
+        Backing == NULL || MappedRanges == NULL || MappedRangeCount == NULL)
         return STATUS_INVALID_PARAMETER;
     if (Private->version != AGXW_SUBMIT_PRIVATE_VERSION_V3 &&
         Private->version != AGXW_SUBMIT_PRIVATE_VERSION_V4 &&
@@ -3552,8 +3576,10 @@ static NTSTATUS AgxwSubmitSyncDeclaredReadSetLocked(
         uint64_t unmapped_before = perf.unmapped_pages;
         uint64_t writeback_before = perf.writeback_pages;
         uint64_t write_combined_before = perf.write_combined_pages;
+        uint64_t unmapped_pages_before = unmapped_pages;
         ULONG staged_before = flush_run->PageCount;
         BOOLEAN publication_hit = FALSE;
+        BOOLEAN range_fully_accounted = FALSE;
 
         if (range_certificate_ready) {
             uint64_t range_pages = 0u;
@@ -3589,6 +3615,12 @@ static NTSTATUS AgxwSubmitSyncDeclaredReadSetLocked(
                         &Adapter->ReadRangeCertificateHitPages,
                         (LONG64)range_pages);
                 }
+                /* Publishing a read-range certificate required
+                 * unmapped_pages == 0 for the exact census that produced it
+                 * (agxw_wc_binding_certificate_pages_eligible), and the key
+                 * replayed here pins the UAT mapping generation that could
+                 * change it. */
+                AgxwSubmitMarkRangeAccounted(MappedRanges, index);
                 continue;
             }
             range_certificate_all_hit = FALSE;
@@ -3635,6 +3667,10 @@ static NTSTATUS AgxwSubmitSyncDeclaredReadSetLocked(
                         &Adapter->WcBindingCertificateHitPages,
                         (LONG64)replay_pages);
                 }
+                /* Same publication contract as the range certificate: every
+                 * page of this range was proved mapped and WC-direct by an
+                 * exact census under the pinned binding epoch. */
+                AgxwSubmitMarkRangeAccounted(MappedRanges, index);
                 continue;
             }
             if (measure) {
@@ -3682,6 +3718,10 @@ static NTSTATUS AgxwSubmitSyncDeclaredReadSetLocked(
                 perf.write_combined_pages +=
                     publication.WriteCombinedPages;
                 publication_hit = TRUE;
+                /* A staged publication is only returned when the retained
+                 * plan holds every native page of the range; a missing page
+                 * misses the span lookup and falls to the exact walk. */
+                range_fully_accounted = TRUE;
                 if (measure) {
                     AgxwSubmitSignatureAdd(
                         &perf.backing_signature_a,
@@ -3706,7 +3746,16 @@ static NTSTATUS AgxwSubmitSyncDeclaredReadSetLocked(
                 result = status;
                 break;
             }
+            /* The exact census walked, permission-checked and published every
+             * page of this range unless it had to skip an unmapped leaf. The
+             * skip counter saturates rather than wrapping, so a saturated
+             * count can no longer separate ranges and must account for none. */
+            range_fully_accounted =
+                unmapped_pages != UINT64_MAX &&
+                unmapped_pages == unmapped_pages_before;
         }
+        if (range_fully_accounted)
+            AgxwSubmitMarkRangeAccounted(MappedRanges, index);
 
         if (certificate_ready || range_certificate_ready) {
             BOOLEAN counters_monotonic =
@@ -3795,8 +3844,14 @@ static NTSTATUS AgxwSubmitSyncDeclaredReadSetLocked(
         if (NT_SUCCESS(result) && !NT_SUCCESS(flush_status))
             result = flush_status;
     }
-    if (NT_SUCCESS(result))
-        *AllPagesMapped = unmapped_pages == 0u;
+    if (NT_SUCCESS(result)) {
+        *MappedRangeCount = read_range_count;
+    } else {
+        RtlZeroMemory(
+            MappedRanges,
+            AGXW_SUBMIT_CLEAN_SET_PROOF_RANGE_WORDS *
+                sizeof(*MappedRanges));
+    }
     if (measure) {
         LARGE_INTEGER end = KeQueryPerformanceCounter(NULL);
 
@@ -7308,7 +7363,9 @@ static NTSTATUS AgxwSubmitSyncAllInputsForGpuLocked(
     LARGE_INTEGER source_start;
     uint64_t shadow_epoch = 0u;
     enum agxw_submit_input_sync_mode derived_sync_mode;
-    BOOLEAN clean_set_all_mapped = FALSE;
+    uint64_t clean_set_mapped_ranges[
+        AGXW_SUBMIT_CLEAN_SET_PROOF_RANGE_WORDS] = {0};
+    uint32_t clean_set_mapped_range_count = 0u;
     NTSTATUS status;
     NTSTATUS flush_status;
     NTSTATUS epoch_status;
@@ -7336,7 +7393,8 @@ static NTSTATUS AgxwSubmitSyncAllInputsForGpuLocked(
     *FailureStage = 1001;
     source_start = AgxwPerfCounterStart(Adapter);
     status = AgxwSubmitSyncDeclaredReadSetLocked(
-        Adapter, Source, Private, Backing, &clean_set_all_mapped);
+        Adapter, Source, Private, Backing, clean_set_mapped_ranges,
+        &clean_set_mapped_range_count);
     AgxwFinalSyncPerfStop(
         Adapter, AGXW_FINAL_SYNC_PERF_DECLARED, source_start);
     cache = Adapter->SubmitActiveResolutionCache;
@@ -7344,7 +7402,8 @@ static NTSTATUS AgxwSubmitSyncAllInputsForGpuLocked(
         (void)agxw_submit_clean_set_proof_arm(
             &clean_set_proof, Private, cache->vm_identity,
             cache->mapping_generation, Source->ttbat_physical,
-            Source->vm_id, clean_set_all_mapped ? 1 : 0);
+            Source->vm_id, clean_set_mapped_ranges,
+            clean_set_mapped_range_count);
     }
     if (NT_SUCCESS(status)) {
         *FailureStage = 1002;

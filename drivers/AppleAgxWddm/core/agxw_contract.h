@@ -3882,15 +3882,36 @@ enum agxw_submit_input_page_action {
     AGXW_SUBMIT_INPUT_PAGE_REJECT = 3,
 };
 
+/* One bit per clean range, so the proof survives an advisory range that the
+ * declared walk had to skip. */
+#define AGXW_SUBMIT_CLEAN_SET_PROOF_RANGE_WORDS \
+    ((AGXW_MAX_READ_RANGES_PER_SUBMIT + 63u) / 64u)
+
 /* Stack-only proof that the KMD synchronized a complete v5 clean vector in
  * one locked VM mutation epoch. This is not wire ABI. Derived ranges covered
  * by the vector have already passed the exact UAT permission, direct-binding
- * and shadow-copy checks, so they do not need a second page walk. */
+ * and shadow-copy checks, so they do not need a second page walk.
+ *
+ * `range_mapped` is why the proof is per range and not per submit. The
+ * declared clean walk is advisory: a range whose pages are not mapped in the
+ * submitting VM is skipped rather than rejected, because an unmapped page
+ * cannot be fetched by the GPU. Those skipped pages were never walked, so
+ * nothing may be inferred about them -- but that says nothing about the OTHER
+ * ranges, every page of which was walked, permission-checked and published.
+ * Collapsing this to one submit-wide flag meant a single retired BO anywhere
+ * in the whole live BO table disarmed the proof for every derived range in
+ * the submit and sent the entire plan and executable walk down the exact
+ * page path. Bit i is set only when clean range i was completely accounted:
+ * either its exact census walked every page with no unmapped leaf, or it
+ * replayed a certificate/publication whose own publication contract already
+ * required unmapped_pages == 0 under a key that pins the mapping generation. */
 struct agxw_submit_clean_set_proof {
     const struct agxw_submit_private *submit;
     uintptr_t vm_identity;
     uint64_t mapping_generation;
     uint64_t ttbat_physical;
+    uint64_t range_mapped[AGXW_SUBMIT_CLEAN_SET_PROOF_RANGE_WORDS];
+    uint32_t range_count;
     uint32_t vm_id;
     uint32_t armed;
 };
@@ -3907,11 +3928,16 @@ agxw_submit_derived_page_action(
     enum agxw_submit_input_sync_mode sync_mode,
     enum agxw_submit_direct_probe_result direct_probe);
 
+/* `mapped_ranges` carries one bit per clean range, `mapped_range_count` bits
+ * of which are meaningful; it must equal the packet's clean range count so a
+ * short or mismatched census can never be read as full coverage. Arming fails
+ * when no range is fully accounted, which is the old all-or-nothing result. */
 int agxw_submit_clean_set_proof_arm(
     struct agxw_submit_clean_set_proof *proof,
     const struct agxw_submit_private *submit,
     uintptr_t vm_identity, uint64_t mapping_generation,
-    uint64_t ttbat_physical, uint32_t vm_id, int all_pages_mapped);
+    uint64_t ttbat_physical, uint32_t vm_id,
+    const uint64_t *mapped_ranges, uint32_t mapped_range_count);
 
 int agxw_submit_clean_set_proof_covers(
     const struct agxw_submit_clean_set_proof *proof,
