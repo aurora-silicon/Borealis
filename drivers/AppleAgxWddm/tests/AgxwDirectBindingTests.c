@@ -37,6 +37,7 @@ static void test_publish_lookup_remove(void)
         key((uintptr_t)0x1000u, 7u, UINT64_C(0x100000000));
     enum agxw_direct_cache_class cache = AGXW_DIRECT_CACHE_UNKNOWN;
     uint64_t binding_generation = 0u;
+    uint64_t physical = 0u;
     uintptr_t allocation = 0u;
     uint64_t allocation_generation = 0u;
 
@@ -51,6 +52,16 @@ static void test_publish_lookup_remove(void)
               binding_generation != 0u && registry.binding_live == 1u &&
               registry.pfn_live == 4u,
           "publish cross-indexes one native binding as four exact PFNs");
+    check(agxw_direct_binding_registry_lookup_key(
+              &registry, &first, &physical, &cache,
+              &binding_generation, &allocation,
+              &allocation_generation) == AGXW_DIRECT_BINDING_OK &&
+              physical == UINT64_C(0x400000) &&
+              cache == AGXW_DIRECT_CACHE_WRITEBACK &&
+              binding_generation != 0u &&
+              allocation == (uintptr_t)0x2000u &&
+              allocation_generation == 11u,
+          "key lookup returns the exact cross-indexed physical and owner identity");
     check(agxw_direct_binding_registry_lookup(
               &registry, &first, UINT64_C(0x400000), &cache,
               &binding_generation, &allocation,
@@ -279,6 +290,15 @@ static void test_stale_index_and_saturated_publish(void)
               registry.binding_live == 1u,
           "saturated PFN refcount rejects a publish before either index mutates");
     registry.pfns[slot].writeback_refs = 0u;
+    {
+        uint64_t physical = UINT64_MAX;
+
+        check(agxw_direct_binding_registry_lookup_key(
+                  &registry, &first, &physical, &cache,
+                  NULL, NULL, NULL) == AGXW_DIRECT_BINDING_STALE &&
+                  physical == 0u && cache == AGXW_DIRECT_CACHE_UNKNOWN,
+              "key lookup with a corrupt PFN index returns no physical authority");
+    }
     check(agxw_direct_binding_registry_lookup(
               &registry, &first, UINT64_C(0xc00000), &cache,
               NULL, NULL, NULL) == AGXW_DIRECT_BINDING_STALE &&

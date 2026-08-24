@@ -8871,15 +8871,14 @@ static VOID AgxwCddUnmapSpan(
 }
 
 /* Map at most one WDDM large page from the VidMm-owned local range. The range
- * has no permanent KMD alias; this temporary mapping exists only for an actual
- * residency transfer and uses the allocation's declared cache class. */
-static NTSTATUS AgxwMapLocalSpanLocked(
+ * has no permanent KMD alias; this temporary mapping exists only for a paging
+ * transfer or fill and uses the allocation's declared cache class. */
+static NTSTATUS AgxwMapLocalPhysicalSpanLocked(
     PAGXW_ADAPTER Adapter, const AGXW_ALLOCATION *Allocation,
-    uint64_t SegmentAddress, uint64_t AllocationOffset,
+    uint64_t PhysicalAddress,
     SIZE_T RequestedBytes, PAGXW_CDD_ALIAS_MDL Storage,
     PAGXW_CDD_MAPPED_SPAN Span)
 {
-    uint64_t physical;
     SIZE_T page_offset;
     SIZE_T maximum_bytes;
     SIZE_T page_count;
@@ -8889,25 +8888,26 @@ static NTSTATUS AgxwMapLocalSpanLocked(
     PHYSICAL_ADDRESS mapping_physical;
 
     if (Adapter == NULL || Allocation == NULL || Storage == NULL ||
-        Span == NULL || RequestedBytes == 0u ||
-        AllocationOffset >= Allocation->Plan.allocation_size ||
-        (uint64_t)RequestedBytes >
-            Allocation->Plan.allocation_size - AllocationOffset)
+        Span == NULL || RequestedBytes == 0u)
         return STATUS_INVALID_PARAMETER;
-    if (agxw_backing_pool_local_transfer_physical(
-            &Adapter->BackingPoolPartition, SegmentAddress,
-            AllocationOffset, (uint64_t)RequestedBytes, &physical) !=
-            AGXW_BACKING_POOL_OK ||
-        physical >= AGXW_PHYSICAL_ADDRESS_LIMIT ||
+    if (PhysicalAddress <
+            Adapter->BackingPoolPartition.vidmm_local_base ||
+        PhysicalAddress >= AGXW_PHYSICAL_ADDRESS_LIMIT ||
         (uint64_t)RequestedBytes >
-            AGXW_PHYSICAL_ADDRESS_LIMIT - physical) {
+            AGXW_PHYSICAL_ADDRESS_LIMIT - PhysicalAddress ||
+        agxw_backing_pool_local_physical(
+            &Adapter->BackingPoolPartition,
+            PhysicalAddress -
+                Adapter->BackingPoolPartition.vidmm_local_base,
+            (uint64_t)RequestedBytes, 1u, &PhysicalAddress) !=
+            AGXW_BACKING_POOL_OK) {
         if (AgxwDiagnosticsCountersEnabled(Adapter))
             (VOID)InterlockedIncrement64(
                 &Adapter->LocalSegmentRangeRejects);
         return STATUS_INVALID_ADDRESS;
     }
 
-    page_offset = (SIZE_T)(physical & (PAGE_SIZE - 1u));
+    page_offset = (SIZE_T)(PhysicalAddress & (PAGE_SIZE - 1u));
     maximum_bytes =
         (SIZE_T)AGXW_CDD_ALIAS_PAGE_CAPACITY * PAGE_SIZE - page_offset;
     if (RequestedBytes > maximum_bytes)
@@ -8920,7 +8920,7 @@ static NTSTATUS AgxwMapLocalSpanLocked(
 
     mapping_bytes = page_count * PAGE_SIZE;
     mapping_physical.QuadPart = (LONGLONG)(
-        physical & ~(uint64_t)(PAGE_SIZE - 1u));
+        PhysicalAddress & ~(uint64_t)(PAGE_SIZE - 1u));
     RtlZeroMemory(Storage, sizeof(*Storage));
     RtlZeroMemory(Span, sizeof(*Span));
     Span->Mapping = MmMapIoSpaceEx(
@@ -8937,7 +8937,7 @@ static NTSTATUS AgxwMapLocalSpanLocked(
     pfns = MmGetMdlPfnArray(&Storage->Mdl);
     for (index = 0u; index < page_count; index++) {
         uint64_t page_physical =
-            (physical & ~(uint64_t)(PAGE_SIZE - 1u)) +
+            (PhysicalAddress & ~(uint64_t)(PAGE_SIZE - 1u)) +
             (uint64_t)index * PAGE_SIZE;
 
         if (page_physical >= AGXW_PHYSICAL_ADDRESS_LIMIT) {
@@ -8957,6 +8957,33 @@ static NTSTATUS AgxwMapLocalSpanLocked(
         (VOID)InterlockedIncrement64(
             &Adapter->LocalSegmentTransferMapCount);
     return STATUS_SUCCESS;
+}
+
+static NTSTATUS AgxwMapLocalSpanLocked(
+    PAGXW_ADAPTER Adapter, const AGXW_ALLOCATION *Allocation,
+    uint64_t SegmentAddress, uint64_t AllocationOffset,
+    SIZE_T RequestedBytes, PAGXW_CDD_ALIAS_MDL Storage,
+    PAGXW_CDD_MAPPED_SPAN Span)
+{
+    uint64_t physical;
+
+    if (Adapter == NULL || Allocation == NULL || Storage == NULL ||
+        Span == NULL || RequestedBytes == 0u ||
+        AllocationOffset >= Allocation->Plan.allocation_size ||
+        (uint64_t)RequestedBytes >
+            Allocation->Plan.allocation_size - AllocationOffset)
+        return STATUS_INVALID_PARAMETER;
+    if (agxw_backing_pool_local_transfer_physical(
+            &Adapter->BackingPoolPartition, SegmentAddress,
+            AllocationOffset, (uint64_t)RequestedBytes, &physical) !=
+            AGXW_BACKING_POOL_OK) {
+        if (AgxwDiagnosticsCountersEnabled(Adapter))
+            (VOID)InterlockedIncrement64(
+                &Adapter->LocalSegmentRangeRejects);
+        return STATUS_INVALID_ADDRESS;
+    }
+    return AgxwMapLocalPhysicalSpanLocked(
+        Adapter, Allocation, physical, RequestedBytes, Storage, Span);
 }
 
 typedef struct _AGXW_CDD_APERTURE_BATCH {
@@ -9582,6 +9609,154 @@ NTSTATUS AgxwMemoryPagingTransferLocked(
                 &Adapter->LocalSegmentTransferInBytes, (LONG64)moved);
     }
     return status;
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwMemoryPagingFillVirtualLocked(
+    PAGXW_ADAPTER Adapter, HANDLE ProcessHandle,
+    const DXGK_BUILDPAGINGBUFFER_FILLVIRTUAL *Fill)
+{
+    AGXW_ALLOCATION *allocation;
+    uint64_t destination;
+    uint64_t allocation_offset;
+    uint64_t fill_size;
+    uint64_t first_page_va;
+    uint64_t last_page_va;
+    uint64_t first_physical = 0u;
+    uint64_t allocation_page_offset;
+    uint64_t allocation_physical_base;
+    enum agxw_direct_cache_class cache_class =
+        AGXW_DIRECT_CACHE_UNKNOWN;
+    enum agxw_direct_cache_class expected_class;
+    uint64_t page_va;
+    NTSTATUS status;
+
+    if (Adapter == NULL || ProcessHandle == NULL || Fill == NULL ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_PARAMETER;
+    fill_size = Fill->FillSizeInBytes;
+    if (fill_size == 0u)
+        return STATUS_SUCCESS;
+    destination = (uint64_t)Fill->DestinationVirtualAddress;
+    allocation_offset = Fill->AllocationOffsetInBytes;
+    if (destination == 0u || fill_size > (uint64_t)MAXSIZE_T ||
+        destination > UINT64_MAX - fill_size ||
+        allocation_offset > UINT64_MAX - fill_size)
+        return STATUS_INVALID_ADDRESS;
+    allocation = AgxwAllocationFromDriverHandle(
+        Fill->hAllocation, Adapter);
+    if (allocation == NULL)
+        return STATUS_INVALID_HANDLE;
+    if (allocation_offset > allocation->Plan.allocation_size ||
+        fill_size > allocation->Plan.allocation_size - allocation_offset)
+        return STATUS_INVALID_ADDRESS;
+    if (allocation->Plan.native_local == 0u ||
+        (allocation->Plan.supported_segment_set &
+         AGXW_LOCAL_SEGMENT_SET) == 0u)
+        return STATUS_INVALID_DEVICE_STATE;
+    if (InterlockedCompareExchange(
+            &allocation->DestroyPending, 0, 0) != 0)
+        return STATUS_DELETE_PENDING;
+    if (InterlockedCompareExchange(
+            &allocation->SubmissionReferenceCount, 0, 0) != 0 ||
+        InterlockedCompareExchange(
+            &allocation->DisplayReferenceCount, 0, 0) != 0 ||
+        InterlockedCompareExchange(
+            &allocation->ReadMappingReferenceCount, 0, 0) != 0)
+        return STATUS_DEVICE_BUSY;
+
+    first_page_va = destination &
+        ~(uint64_t)(AGXW_DIRECT_BINDING_PAGE_SIZE - 1u);
+    last_page_va = (destination + fill_size - 1u) &
+        ~(uint64_t)(AGXW_DIRECT_BINDING_PAGE_SIZE - 1u);
+    if ((destination - first_page_va) !=
+        (allocation_offset &
+         (AGXW_DIRECT_BINDING_PAGE_SIZE - 1u)))
+        return STATUS_INVALID_ADDRESS;
+    allocation_page_offset = allocation_offset &
+        ~(uint64_t)(AGXW_DIRECT_BINDING_PAGE_SIZE - 1u);
+    expected_class = allocation->Plan.cached != 0u
+                         ? AGXW_DIRECT_CACHE_WRITEBACK
+                         : AGXW_DIRECT_CACHE_WRITECOMBINED;
+    status = AgxwDirectBindingResolveAllocationLocked(
+        Adapter, ProcessHandle, Fill->hAllocation, first_page_va,
+        &first_physical, &cache_class);
+    if (!NT_SUCCESS(status))
+        return status;
+    if (cache_class != expected_class ||
+        first_physical < allocation_page_offset)
+        return STATUS_INVALID_DEVICE_STATE;
+    allocation_physical_base = first_physical - allocation_page_offset;
+
+    /* Validate the whole allocation/GPUVA/physical relationship before the
+     * first write. DeviceLock keeps both registries stable through the second
+     * pass, so a stale leaf can never produce a partial semantic fill. */
+    page_va = first_page_va;
+    for (;;) {
+        uint64_t physical = 0u;
+        uint64_t page_allocation_offset;
+
+        status = AgxwDirectBindingResolveAllocationLocked(
+            Adapter, ProcessHandle, Fill->hAllocation, page_va,
+            &physical, &cache_class);
+        if (!NT_SUCCESS(status))
+            return status;
+        page_allocation_offset = allocation_page_offset +
+            (page_va - first_page_va);
+        if (page_allocation_offset < allocation_page_offset ||
+            allocation_physical_base >
+                UINT64_MAX - page_allocation_offset ||
+            physical != allocation_physical_base +
+                            page_allocation_offset ||
+            cache_class != expected_class ||
+            physical <
+                Adapter->BackingPoolPartition.vidmm_local_base ||
+            agxw_backing_pool_local_physical(
+                &Adapter->BackingPoolPartition,
+                physical -
+                    Adapter->BackingPoolPartition.vidmm_local_base,
+                AGXW_DIRECT_BINDING_PAGE_SIZE,
+                AGXW_DIRECT_BINDING_PAGE_SIZE, &physical) !=
+                AGXW_BACKING_POOL_OK)
+            return STATUS_INVALID_DEVICE_STATE;
+        if (page_va >= last_page_va)
+            break;
+        if (page_va > UINT64_MAX - AGXW_DIRECT_BINDING_PAGE_SIZE)
+            return STATUS_INVALID_ADDRESS;
+        page_va += AGXW_DIRECT_BINDING_PAGE_SIZE;
+    }
+
+    {
+        uint64_t completed = 0u;
+        uint64_t physical = allocation_physical_base + allocation_offset;
+
+        while (completed < fill_size) {
+            AGXW_CDD_ALIAS_MDL storage;
+            AGXW_CDD_MAPPED_SPAN span;
+            SIZE_T requested = (SIZE_T)(fill_size - completed);
+
+            RtlZeroMemory(&storage, sizeof(storage));
+            RtlZeroMemory(&span, sizeof(span));
+            status = AgxwMapLocalPhysicalSpanLocked(
+                Adapter, allocation, physical + completed,
+                requested, &storage, &span);
+            if (!NT_SUCCESS(status))
+                return status;
+            if (allocation->Plan.cached != 0u)
+                KeFlushIoBuffers(span.Mdl, TRUE, TRUE);
+            KeMemoryBarrier();
+            RtlFillMemory(
+                span.Bytes, span.ByteCount, (UCHAR)Fill->FillPattern);
+            if (allocation->Plan.cached != 0u)
+                KeFlushIoBuffers(span.Mdl, FALSE, TRUE);
+            else
+                KeFlushWriteBuffer();
+            KeMemoryBarrier();
+            completed += span.ByteCount;
+            AgxwCddUnmapSpan(&storage, &span);
+        }
+    }
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS AgxwCddCopyRowLocked(

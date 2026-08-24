@@ -988,10 +988,10 @@ uint32_t agxw_direct_binding_registry_remove_allocation(
     return removed;
 }
 
-int agxw_direct_binding_registry_lookup(
+int agxw_direct_binding_registry_lookup_key(
     const struct agxw_direct_binding_registry *registry,
     const struct agxw_direct_binding_key *key,
-    uint64_t physical_address,
+    uint64_t *physical_address,
     enum agxw_direct_cache_class *cache_class,
     uint64_t *binding_generation,
     uintptr_t *allocation_cookie,
@@ -1003,6 +1003,8 @@ int agxw_direct_binding_registry_lookup(
     int found;
     int result;
 
+    if (physical_address != NULL)
+        *physical_address = 0u;
     if (cache_class != NULL)
         *cache_class = AGXW_DIRECT_CACHE_UNKNOWN;
     if (binding_generation != NULL)
@@ -1012,9 +1014,7 @@ int agxw_direct_binding_registry_lookup(
     if (allocation_generation != NULL)
         *allocation_generation = 0u;
     if (registry == NULL || !agxw_direct_key_valid(key) ||
-        physical_address == 0u ||
-        (physical_address & (AGXW_DIRECT_BINDING_PAGE_SIZE - 1u)) != 0u ||
-        cache_class == NULL)
+        physical_address == NULL || cache_class == NULL)
         return AGXW_DIRECT_BINDING_INVALID;
     result = agxw_direct_binding_slot(registry, key, &slot, &found);
     if (result != AGXW_DIRECT_BINDING_OK)
@@ -1023,7 +1023,9 @@ int agxw_direct_binding_registry_lookup(
         return AGXW_DIRECT_BINDING_NOT_FOUND;
     entry = &registry->bindings[slot];
     if (entry->state != AGXW_DIRECT_SLOT_LIVE ||
-        entry->physical_address != physical_address ||
+        entry->physical_address == 0u ||
+        (entry->physical_address &
+         (AGXW_DIRECT_BINDING_PAGE_SIZE - 1u)) != 0u ||
         entry->allocation_cookie == (uintptr_t)0u ||
         entry->allocation_generation == 0u ||
         entry->binding_generation == 0u ||
@@ -1032,7 +1034,7 @@ int agxw_direct_binding_registry_lookup(
         return AGXW_DIRECT_BINDING_STALE;
     for (subpage = 0u; subpage < AGXW_DIRECT_BINDING_SUBPAGES; subpage++) {
         const struct agxw_direct_pfn_entry *pfn_entry;
-        uint64_t pfn = (physical_address >>
+        uint64_t pfn = (entry->physical_address >>
                         AGXW_DIRECT_BINDING_SUBPAGE_SHIFT) + subpage;
         uint32_t pfn_slot;
 
@@ -1053,6 +1055,7 @@ int agxw_direct_binding_registry_lookup(
              pfn_entry->writecombined_refs == 0u))
             return AGXW_DIRECT_BINDING_STALE;
     }
+    *physical_address = entry->physical_address;
     *cache_class = (enum agxw_direct_cache_class)entry->cache_class;
     if (binding_generation != NULL)
         *binding_generation = entry->binding_generation;
@@ -1061,6 +1064,46 @@ int agxw_direct_binding_registry_lookup(
     if (allocation_generation != NULL)
         *allocation_generation = entry->allocation_generation;
     return AGXW_DIRECT_BINDING_OK;
+}
+
+int agxw_direct_binding_registry_lookup(
+    const struct agxw_direct_binding_registry *registry,
+    const struct agxw_direct_binding_key *key,
+    uint64_t physical_address,
+    enum agxw_direct_cache_class *cache_class,
+    uint64_t *binding_generation,
+    uintptr_t *allocation_cookie,
+    uint64_t *allocation_generation)
+{
+    uint64_t observed_physical = 0u;
+    int result;
+
+    if (cache_class != NULL)
+        *cache_class = AGXW_DIRECT_CACHE_UNKNOWN;
+    if (binding_generation != NULL)
+        *binding_generation = 0u;
+    if (allocation_cookie != NULL)
+        *allocation_cookie = (uintptr_t)0u;
+    if (allocation_generation != NULL)
+        *allocation_generation = 0u;
+    if (physical_address == 0u ||
+        (physical_address & (AGXW_DIRECT_BINDING_PAGE_SIZE - 1u)) != 0u)
+        return AGXW_DIRECT_BINDING_INVALID;
+    result = agxw_direct_binding_registry_lookup_key(
+        registry, key, &observed_physical, cache_class,
+        binding_generation, allocation_cookie, allocation_generation);
+    if (result != AGXW_DIRECT_BINDING_OK)
+        return result;
+    if (observed_physical == physical_address)
+        return AGXW_DIRECT_BINDING_OK;
+    *cache_class = AGXW_DIRECT_CACHE_UNKNOWN;
+    if (binding_generation != NULL)
+        *binding_generation = 0u;
+    if (allocation_cookie != NULL)
+        *allocation_cookie = (uintptr_t)0u;
+    if (allocation_generation != NULL)
+        *allocation_generation = 0u;
+    return AGXW_DIRECT_BINDING_STALE;
 }
 
 int agxw_direct_binding_registry_rehash(

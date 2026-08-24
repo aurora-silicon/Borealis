@@ -4113,6 +4113,11 @@ VOID AgxwLoadTunables(_Inout_ PAGXW_ADAPTER Adapter);
 NTSTATUS AgxwMemoryPagingTransferLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ const DXGKARG_BUILDPAGINGBUFFER *Args);
+/* BuildPagingBuffer holds Adapter->DeviceLock across this call. */
+NTSTATUS AgxwMemoryPagingFillVirtualLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ HANDLE ProcessHandle,
+    _In_ const DXGK_BUILDPAGINGBUFFER_FILLVIRTUAL *Fill);
 
 VOID AgxwWriteLatestFullStartResult(
     _In_ DEVICE_OBJECT *PhysicalDeviceObject,
@@ -5254,6 +5259,11 @@ VOID AgxwDirectBindingRemoveAllocationLocked(
 NTSTATUS AgxwDirectBindingClassifyLocked(
     _Inout_ PAGXW_ADAPTER Adapter, uint32_t VmId,
     uint64_t GpuVa, uint64_t PhysicalAddress,
+    _Out_ enum agxw_direct_cache_class *CacheClass);
+NTSTATUS AgxwDirectBindingResolveAllocationLocked(
+    _Inout_ PAGXW_ADAPTER Adapter, _In_ HANDLE ProcessHandle,
+    _In_ HANDLE AllocationHandle, uint64_t GpuVa,
+    _Out_ uint64_t *PhysicalAddress,
     _Out_ enum agxw_direct_cache_class *CacheClass);
 uint64_t AgxwDirectBindingMutationGenerationLocked(
     _Inout_ PAGXW_ADAPTER Adapter, _In_ HANDLE ProcessHandle);

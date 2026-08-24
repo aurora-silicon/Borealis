@@ -262,6 +262,18 @@ int agxw_direct_binding_registry_lookup(
     uintptr_t *allocation_cookie,
     uint64_t *allocation_generation);
 
+/* Look up an exact process/GPU-VA binding when the caller does not yet know
+ * its physical address. The PFN cross-index still has to validate all four
+ * 4-KiB subpages before any identity is returned. */
+int agxw_direct_binding_registry_lookup_key(
+    const struct agxw_direct_binding_registry *registry,
+    const struct agxw_direct_binding_key *key,
+    uint64_t *physical_address,
+    enum agxw_direct_cache_class *cache_class,
+    uint64_t *binding_generation,
+    uintptr_t *allocation_cookie,
+    uint64_t *allocation_generation);
+
 /* Returns 1 if the exact native page or existing VA binding currently shares
  * any 4-KiB PFN with the opposite CPU cache class, 0 if it does not, and a
  * negative result for malformed registry state. */

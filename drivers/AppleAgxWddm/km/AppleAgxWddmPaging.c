@@ -3925,6 +3925,30 @@ UINT AgxwPagingClassifySystemContextLocked(
     return AGXW_SET_ROOT_SYSTEM_CONTEXT_UNKNOWN;
 }
 
+/* DeviceLock owns the live SystemContext registry and device lifetime. Return
+ * only the exact process carried by a still-registered driver context. */
+static HANDLE AgxwPagingProcessFromSystemContextLocked(
+    PAGXW_ADAPTER Adapter, PVOID Context)
+{
+    PAGXW_CONTEXT context = (PAGXW_CONTEXT)Context;
+    ULONG index;
+
+    if (Adapter == NULL || Context == NULL)
+        return NULL;
+    for (index = 0u; index < Adapter->PagingCtxRegCount; index++) {
+        if (Adapter->PagingCtxReg[index].Context != Context)
+            continue;
+        if (context->Magic != AGXW_CONTEXT_MAGIC ||
+            context->Adapter != Adapter || !context->SystemContext ||
+            context->Device == NULL ||
+            context->Device->Magic != AGXW_DEVICE_MAGIC ||
+            context->Device->Adapter != Adapter)
+            return NULL;
+        return context->Device->KmdProcess;
+    }
+    return NULL;
+}
+
 _Use_decl_annotations_
 VOID AgxwPagingRegisterSystemContextLocked(
     PAGXW_ADAPTER Adapter, PVOID Context, BOOLEAN IsCompanion)
@@ -4181,6 +4205,13 @@ NTSTATUS AgxwBuildPagingBuffer(
          * see AgxwMemoryPagingTransferLocked. DeviceLock is already held. */
         status = AgxwMemoryPagingTransferLocked(
             adapter, pBuildPagingBuffer);
+        break;
+    case DXGK_OPERATION_VIRTUAL_FILL:
+        status = AgxwMemoryPagingFillVirtualLocked(
+            adapter,
+            AgxwPagingProcessFromSystemContextLocked(
+                adapter, pBuildPagingBuffer->hSystemContext),
+            &pBuildPagingBuffer->FillVirtual);
         break;
     case DXGK_OPERATION_DISCARD_CONTENT:
     case DXGK_OPERATION_NOTIFY_RESIDENCY:

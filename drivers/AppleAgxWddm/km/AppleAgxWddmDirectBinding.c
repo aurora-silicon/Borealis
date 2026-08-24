@@ -718,3 +718,66 @@ NTSTATUS AgxwDirectBindingClassifyLocked(
         return STATUS_RETRY;
     }
 }
+
+_Use_decl_annotations_
+NTSTATUS AgxwDirectBindingResolveAllocationLocked(
+    PAGXW_ADAPTER Adapter, HANDLE ProcessHandle,
+    HANDLE AllocationHandle, uint64_t GpuVa,
+    uint64_t *PhysicalAddress,
+    enum agxw_direct_cache_class *CacheClass)
+{
+    PAGXW_DIRECT_BINDING_RUNTIME runtime;
+    PAGXW_PROCESS process;
+    struct agxw_direct_binding_key key;
+    uintptr_t expected_cookie = (uintptr_t)0u;
+    uint64_t expected_generation = 0u;
+    enum agxw_direct_cache_class expected_class =
+        AGXW_DIRECT_CACHE_UNKNOWN;
+    uintptr_t owner_cookie = (uintptr_t)0u;
+    uint64_t owner_generation = 0u;
+    int result;
+
+    if (PhysicalAddress != NULL)
+        *PhysicalAddress = 0u;
+    if (CacheClass != NULL)
+        *CacheClass = AGXW_DIRECT_CACHE_UNKNOWN;
+    if (Adapter == NULL || ProcessHandle == NULL ||
+        AllocationHandle == NULL || GpuVa == 0u ||
+        (GpuVa & (AGXW_DIRECT_BINDING_PAGE_SIZE - 1u)) != 0u ||
+        PhysicalAddress == NULL || CacheClass == NULL ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_PARAMETER;
+    runtime = (PAGXW_DIRECT_BINDING_RUNTIME)Adapter->DirectBindingRegistry;
+    process = AgxwDirectBindingProcessLocked(Adapter, ProcessHandle);
+    if (runtime == NULL || runtime->Poisoned)
+        return STATUS_NOT_FOUND;
+    if (process == NULL)
+        return STATUS_INVALID_HANDLE;
+    if (!AgxwGetAllocationBindingIdentityLocked(
+            Adapter, AllocationHandle, &expected_cookie,
+            &expected_generation, &expected_class))
+        return STATUS_INVALID_HANDLE;
+    key = AgxwDirectBindingKey(process, GpuVa);
+    result = agxw_direct_binding_registry_lookup_key(
+        &runtime->Registry, &key, PhysicalAddress, CacheClass,
+        NULL, &owner_cookie, &owner_generation);
+    if (result == AGXW_DIRECT_BINDING_OK &&
+        (owner_cookie != expected_cookie ||
+         owner_generation != expected_generation ||
+         *CacheClass != expected_class)) {
+        *PhysicalAddress = 0u;
+        *CacheClass = AGXW_DIRECT_CACHE_UNKNOWN;
+        result = AGXW_DIRECT_BINDING_STALE;
+    }
+    switch (result) {
+    case AGXW_DIRECT_BINDING_OK:
+        return STATUS_SUCCESS;
+    case AGXW_DIRECT_BINDING_NOT_FOUND:
+        return STATUS_NOT_FOUND;
+    case AGXW_DIRECT_BINDING_CONFLICT:
+        return STATUS_INVALID_DEVICE_STATE;
+    case AGXW_DIRECT_BINDING_STALE:
+    default:
+        return STATUS_RETRY;
+    }
+}
