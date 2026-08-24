@@ -221,6 +221,7 @@ static void NtasiRecord(ULONG Step)
 #define NTASI_GIC_GTDT_VIRTUAL_LINE UINT32_C(27)
 #define NTASI_TIMER_REFLECT_CALL_MAGIC UINT64_C(0x4e54414943)
 #define NTASI_TIMER_REFLECT_CALL_REPOST_V UINT64_C(0x101)
+#define NTASI_TIMER_REFLECT_CALL_CONTROLLER_READY UINT64_C(0x102)
 #define NTASI_TIMER_REFLECT_REPOST_STALE UINT64_C(0)
 #define NTASI_TIMER_REFLECT_REPOSTED UINT64_C(1)
 #define NTASI_TIMER_REFLECT_REPOST_ALREADY_UNREAD UINT64_C(2)
@@ -534,6 +535,27 @@ static ULONG NtasiReadU32(const volatile UCHAR *Address)
 {
     return (ULONG)Address[0] | ((ULONG)Address[1] << 8) |
            ((ULONG)Address[2] << 16) | ((ULONG)Address[3] << 24);
+}
+
+/*
+ * A hypervisor may own vector slot 0 while preserving the kernel vector table.
+ * Aurora m1n1 does this on T8142 with an HVC for absent EL1 sysregs.  The PE
+ * identity and function signatures below establish which kernel is running;
+ * this anchor therefore requires the unchanged trailing twelve bytes and
+ * allows slot 0 to be either the pinned instruction or an exception-generating
+ * HVC/SVC/SMC/BRK/HLT instruction (the 0xd4xxxxxx encoding class).
+ */
+static BOOLEAN NtasiVectorAnchorMatches(const volatile UCHAR *Vectors)
+{
+    ULONG First = NtasiReadU32(Vectors);
+
+    if (First != NtasiReadU32(gVectorSignature) &&
+        (First & UINT32_C(0xff000000)) != UINT32_C(0xd4000000)) {
+        return FALSE;
+    }
+    return NtasiBytesEqual(Vectors + sizeof(ULONG),
+                           gVectorSignature + sizeof(ULONG),
+                           sizeof(gVectorSignature) - sizeof(ULONG));
 }
 
 static ULONGLONG NtasiReadU64(const volatile UCHAR *Address)
@@ -1021,8 +1043,7 @@ NtasiResolvePinnedKernel(PNTASI_AIC_CONTEXT Context)
     gDynamicKernelResolved = FALSE;
 
     Vbar = _ReadStatusReg(ARM64_SYSREG(3, 0, 12, 0, 0));
-    if (!NtasiBytesEqual((volatile UCHAR *)(ULONG_PTR)Vbar, gVectorSignature,
-                         sizeof(gVectorSignature))) {
+    if (!NtasiVectorAnchorMatches((volatile UCHAR *)(ULONG_PTR)Vbar)) {
         return STATUS_NOT_SUPPORTED;
     }
 
@@ -2922,6 +2943,10 @@ AppleAicInitializeLocalUnit(PVOID InternalData, ULONG ProcessorNumber,
                   (LONG)(UINT32_C(1) << ProcessorNumber));
     NTASI_LOG(NTASI_STEP_LOCALUNIT_OK);
     NTASI_MARK(NTASI_STEP_LOCAL_UNIT_READY);
+    /* Tell m1n1 this CPU can service the native controller.  On T8142 this is
+     * also the only reliable release edge for the startup interrupt carrier. */
+    (VOID)NtasiTimerReflectCall(
+        NTASI_TIMER_REFLECT_CALL_CONTROLLER_READY);
     return STATUS_SUCCESS;
 }
 
@@ -4941,6 +4966,9 @@ static NTSTATUS AppleAicInitializeIoUnit(PVOID InternalData)
         Context->Initialized = FALSE;
         return Status;
     }
+    /* Idempotent backstop: m1n1 retires the startup carrier at IoUnit-ready. */
+    (VOID)NtasiTimerReflectCall(
+        NTASI_TIMER_REFLECT_CALL_CONTROLLER_READY);
     NTASI_LOG(NTASI_STEP_IOUNIT_OK);
     return STATUS_SUCCESS;
 }

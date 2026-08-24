@@ -260,6 +260,14 @@ class AicHalHardwareContractTests(unittest.TestCase):
             "AppleAicInitializeLocalUnit",
             "AppleAicDelayedGicInitializeLocalUnit",
         )
+        io_start = cls.source.index(
+            "\nstatic NTSTATUS AppleAicInitializeIoUnit("
+        )
+        io_end = cls.source.index(
+            "\nstatic INTERRUPT_RESULT\nAppleAicAcceptAndGetSource(",
+            io_start,
+        )
+        cls.io_unit = cls.source[io_start:io_end]
         cls.prepare_ipi = function_body(
             cls.source, "NtasiPrepareFastIpi", "NtasiIssuePreparedFastIpi"
         )
@@ -342,6 +350,28 @@ class AicHalHardwareContractTests(unittest.TestCase):
         self.assertIn("mpidr & UINT64_C(0x00ffffff)", self.target_source)
         self.assertIn("(mpidr >> 8) & UINT64_C(0xff000000)", self.target_source)
         self.assertNotIn("*LocalUnitId = ProcessorNumber", self.local_unit)
+
+    def test_hypervisor_vector_hook_preserves_the_pinned_identity_gate(self):
+        self.assertIn("NtasiVectorAnchorMatches", self.source)
+        self.assertIn(
+            "(First & UINT32_C(0xff000000)) != UINT32_C(0xd4000000)",
+            self.source,
+        )
+        self.assertIn(
+            "sizeof(gVectorSignature) - sizeof(ULONG)", self.source
+        )
+        self.assertIn(
+            "NtasiVectorAnchorMatches((volatile UCHAR *)(ULONG_PTR)Vbar)",
+            self.source,
+        )
+
+    def test_controller_readiness_is_announced_at_local_and_io_units(self):
+        ready = "NTASI_TIMER_REFLECT_CALL_CONTROLLER_READY"
+        self.assertIn("UINT64_C(0x102)", self.source)
+        self.assertIn(ready, self.local_unit)
+        self.assertIn("NtasiTimerReflectCall", self.local_unit)
+        self.assertIn(ready, self.io_unit)
+        self.assertIn("NtasiTimerReflectCall", self.io_unit)
 
     def test_hardware_build_is_the_default(self):
         self.assertIn(
