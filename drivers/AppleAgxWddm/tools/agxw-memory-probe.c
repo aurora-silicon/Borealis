@@ -846,6 +846,84 @@ paging_diagnostics:
                        diagnostics.submit_scratch_hit_count,
                        diagnostics.submit_scratch_miss_count);
             }
+            if (diagnostics.version >= 139u) {
+                /* One present, stage by stage.  Every value is a WAIT: the
+                 * gap between publishing work and the consumer running it.
+                 * queue+map+scanout+dcp+drain+retire+turnaround == round_trip;
+                 * anything that dominates is where the frame time went. */
+                printf("PRESENT_RT round=%" PRIu64 "/%" PRIu64 "/%" PRIu64
+                       " queue=%" PRIu64 "/%" PRIu64 "/%" PRIu64
+                       " map=%" PRIu64 "/%" PRIu64 "/%" PRIu64 "\n",
+                       diagnostics.present_round_trip_ticks,
+                       diagnostics.present_round_trip_count,
+                       diagnostics.present_round_trip_max_ticks,
+                       diagnostics.present_stage_queue_ticks,
+                       diagnostics.present_stage_queue_count,
+                       diagnostics.present_stage_queue_max_ticks,
+                       diagnostics.present_stage_map_ticks,
+                       diagnostics.present_stage_map_count,
+                       diagnostics.present_stage_map_max_ticks);
+                printf("PRESENT_RT dcp=%" PRIu64 "/%" PRIu64 "/%" PRIu64
+                       " drain=%" PRIu64 "/%" PRIu64 "/%" PRIu64
+                       " retire=%" PRIu64 "/%" PRIu64 "/%" PRIu64
+                       " retire_vblanks=%" PRIu64 "\n",
+                       diagnostics.present_stage_dcp_ticks,
+                       diagnostics.present_stage_dcp_count,
+                       diagnostics.present_stage_dcp_max_ticks,
+                       diagnostics.present_stage_drain_ticks,
+                       diagnostics.present_stage_drain_count,
+                       diagnostics.present_stage_drain_max_ticks,
+                       diagnostics.present_stage_retire_ticks,
+                       diagnostics.present_stage_retire_count,
+                       diagnostics.present_stage_retire_max_ticks,
+                       diagnostics.present_stage_retire_vsync_ticks);
+                printf("PRESENT_RT turnaround=%" PRIu64 "/%" PRIu64
+                       "/%" PRIu64 "\n",
+                       diagnostics.present_stage_turnaround_ticks,
+                       diagnostics.present_stage_turnaround_count,
+                       diagnostics.present_stage_turnaround_max_ticks);
+                printf("PRESENT_WAKE flip=%" PRIu64 "/%" PRIu64 "/%" PRIu64
+                       " vsync=%" PRIu64 "/%" PRIu64 "/%" PRIu64
+                       " dpc=%" PRIu64 "/%" PRIu64 "/%" PRIu64 "\n",
+                       diagnostics.present_wake_flip_worker_ticks,
+                       diagnostics.present_wake_flip_worker_count,
+                       diagnostics.present_wake_flip_worker_max_ticks,
+                       diagnostics.present_wake_vsync_worker_ticks,
+                       diagnostics.present_wake_vsync_worker_count,
+                       diagnostics.present_wake_vsync_worker_max_ticks,
+                       diagnostics.present_wake_dpc_ticks,
+                       diagnostics.present_wake_dpc_count,
+                       diagnostics.present_wake_dpc_max_ticks);
+                printf("PRESENT_VSYNC notify=%" PRIu64 "/%" PRIu64
+                       "/%" PRIu64 " coalesced=%" PRIu64
+                       " sync_busy=%" PRIu64 "\n",
+                       diagnostics.present_vsync_notify_ticks,
+                       diagnostics.present_vsync_notify_count,
+                       diagnostics.present_vsync_notify_max_ticks,
+                       diagnostics.present_vsync_tick_coalesced,
+                       diagnostics.present_vsync_synchronize_busy);
+                printf("DCP_WAKE ring=%" PRIu64 "/%" PRIu64 "/%" PRIu64
+                       " src_present=%" PRIu64 " src_dpc=%" PRIu64
+                       " src_watchdog=%" PRIu64 "\n",
+                       diagnostics.display_ring_worker_wake_ticks,
+                       diagnostics.display_ring_worker_wake_count,
+                       diagnostics.display_ring_worker_wake_max_ticks,
+                       diagnostics.display_ring_worker_wake_present,
+                       diagnostics.display_ring_worker_wake_dpc,
+                       diagnostics.display_ring_worker_wake_watchdog);
+                printf("DCP_RPC a407=%" PRIu64 "/%" PRIu64 "/%" PRIu64
+                       " a408=%" PRIu64 "/%" PRIu64 "/%" PRIu64
+                       " d589=%" PRIu64 "/%" PRIu64 "/%" PRIu64 "\n",
+                       diagnostics.display_swap_a407_ack_ticks,
+                       diagnostics.display_swap_a407_ack_count,
+                       diagnostics.display_swap_a407_ack_max_ticks,
+                       diagnostics.display_swap_a408_ack_ticks,
+                       diagnostics.display_swap_a408_ack_count,
+                       diagnostics.display_swap_a408_ack_max_ticks,
+                       diagnostics.display_swap_d589_ticks,
+                       diagnostics.display_swap_d589_count,
+                       diagnostics.display_swap_d589_max_ticks);
+            }
         }
         if (diagnostics.version >= 36u) {
             printf("COMPLETION_POLL_WORK request=%" PRIu32

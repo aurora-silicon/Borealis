@@ -42,10 +42,23 @@ static void test_layout(void)
     check(sizeof(struct agxw_sync) == 16, "agxw_sync is 16 bytes");
     check(sizeof(struct agxw_submit_private) == 24, "submit_private is 24 bytes");
     check(sizeof(struct agxw_escape_header) == 24, "escape_header is 24 bytes");
-    check(sizeof(struct agxw_paging_diagnostics) == 13328,
-          "paging diagnostics v138 is 13328 bytes");
-    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 138,
-          "paging diagnostics version 138");
+    check(sizeof(struct agxw_paging_diagnostics) == 13736,
+          "paging diagnostics v139 is 13736 bytes");
+    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 139,
+          "paging diagnostics version 139");
+    /* v139 appends only; every earlier field keeps its offset. */
+    check(offsetof(struct agxw_paging_diagnostics,
+                   present_stage_queue_ticks) == 13328,
+          "present_stage_queue_ticks appends v139 at +13328");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   present_round_trip_ticks) == 13480,
+          "present_round_trip_ticks at +13480");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   display_ring_worker_wake_ticks) == 13616,
+          "display_ring_worker_wake_ticks at +13616");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   display_swap_d589_max_ticks) == 13728,
+          "display_swap_d589_max_ticks closes v139 at +13728");
     check(sizeof(struct agxw_visibility_event) == 24,
           "visibility event is 24 bytes");
     check(offsetof(struct agxw_paging_diagnostics,

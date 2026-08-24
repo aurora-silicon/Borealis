@@ -85,7 +85,7 @@ static VOID AppleDisplayChildConnectTimerDpc(
 static NTSTATUS AppleDisplayRingWorkerInitialize(
     _Inout_ PAPPLE_DISPLAY_DEVICE Device);
 static VOID AppleDisplayQueueRingWorker(
-    _Inout_ PAPPLE_DISPLAY_DEVICE Device);
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device, _In_ ULONG WakeSource);
 static VOID AppleDisplayRingWorker(_In_ PVOID Context);
 static VOID AppleDisplayQueueRingWorkerLocked(
     _Inout_ PAPPLE_DISPLAY_DEVICE Device);
@@ -6304,7 +6304,8 @@ static VOID AppleDisplayDcpepWatchdogCallback(
     PEX_TIMER Timer, PVOID Context)
 {
     UNREFERENCED_PARAMETER(Timer);
-    AppleDisplayQueueRingWorker((PAPPLE_DISPLAY_DEVICE)Context);
+    AppleDisplayQueueRingWorker(
+        (PAPPLE_DISPLAY_DEVICE)Context, APPLE_DISPLAY_RING_WAKE_WATCHDOG);
 }
 
 static NTSTATUS AppleDisplayRingWorkerInitialize(
@@ -6866,6 +6867,11 @@ static VOID AppleDisplayRingWorker(_In_ PVOID Context)
     BOOLEAN NeedPhysicalQuiesce = FALSE;
     uint32_t budget;
 
+    /* Published -> actually running.  Taken before the mutex so a wake that
+     * was prompt but then queued behind a present is not misattributed. */
+    AppleDisplayAccountSwapWait(
+        &AppleDisplayRingWorkerWakeTicks, &AppleDisplayRingWorkerWakeCount,
+        &AppleDisplayRingWorkerWakeMax, &AppleDisplayRingWorkQueuedQpc);
     ExAcquireFastMutex(&Device->DcpRuntimeLock);
     /* This work item has been dequeued. Permit one successor to cover a DPC,
      * watchdog expiry, or command publication that arrives during this run. */
@@ -6911,7 +6917,8 @@ static VOID AppleDisplayRingWorker(_In_ PVOID Context)
             AppleDisplayArmDcpepWatchdogLocked(Device);
             if (!NeedPhysicalQuiesce && budget == 64u &&
                 !asi_disp_isr_ring_empty(&Device->IsrRing)) {
-                AppleDisplayQueueRingWorker(Device);
+                AppleDisplayQueueRingWorker(
+                    Device, APPLE_DISPLAY_RING_WAKE_DPC);
             }
         } else {
             AppleDisplayCancelDcpepWatchdog();
@@ -6924,7 +6931,8 @@ static VOID AppleDisplayRingWorker(_In_ PVOID Context)
     AppleDisplayRingConsumerLeave();
 }
 
-static VOID AppleDisplayQueueRingWorker(_Inout_ PAPPLE_DISPLAY_DEVICE Device)
+static VOID AppleDisplayQueueRingWorker(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device, _In_ ULONG WakeSource)
 {
     if (!AppleDisplayRingConsumerEnter(Device))
         return;
@@ -6933,6 +6941,15 @@ static VOID AppleDisplayQueueRingWorker(_Inout_ PAPPLE_DISPLAY_DEVICE Device)
         AppleDisplayRingConsumerLeave();
         return;
     }
+    /* This work item is the ONLY thing that reads a DCP reply, and it runs on
+     * the shared low-priority DelayedWorkQueue.  Every A407 ack, A408 ack and
+     * D589 in a present waits out this boundary, so measure it and record who
+     * opened it. */
+    if (WakeSource < APPLE_DISPLAY_RING_WAKE_SOURCE_COUNT) {
+        (VOID)InterlockedIncrement64(
+            &AppleDisplayRingWorkerWakeSource[WakeSource]);
+    }
+    AppleDisplayArmSwapWait(&AppleDisplayRingWorkQueuedQpc);
     /* The queued worker owns the rundown reference acquired above. */
     ExQueueWorkItem(&AppleDisplayRingWorkItem, DelayedWorkQueue);
 }
@@ -6941,7 +6958,7 @@ static VOID AppleDisplayQueueRingWorkerLocked(
     _Inout_ PAPPLE_DISPLAY_DEVICE Device)
 {
     AppleDisplayArmDcpepWatchdogLocked(Device);
-    AppleDisplayQueueRingWorker(Device);
+    AppleDisplayQueueRingWorker(Device, APPLE_DISPLAY_RING_WAKE_PRESENT);
 }
 
 static VOID AppleDisplayDpcRoutine(_In_ const PVOID MiniportDeviceContext)
@@ -6959,7 +6976,7 @@ static VOID AppleDisplayDpcRoutine(_In_ const PVOID MiniportDeviceContext)
     /* Hand what the ISR captured to a PASSIVE consumer. Only fires when the
      * ISR actually pushed, so an idle desktop queues nothing. */
     if (!asi_disp_isr_ring_empty(&Device->IsrRing))
-        AppleDisplayQueueRingWorker(Device);
+        AppleDisplayQueueRingWorker(Device, APPLE_DISPLAY_RING_WAKE_DPC);
     AppleDisplayDrainPresentCallbacks(Device);
     if (!Device->EmbeddedSuppressNotifyDpc) {
         Device->DxgkInterface.DxgkCbNotifyDpc(

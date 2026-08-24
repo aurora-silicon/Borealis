@@ -153,7 +153,7 @@ _Static_assert(sizeof(struct agxw_adapter_identity) == 48, "sizeof adapter_ident
  * public paging failure actionable without logging or registry I/O from the
  * paging callback. */
 #define AGXW_PAGING_DIAGNOSTICS_MAGIC   0x44504741u /* 'AGPD' */
-#define AGXW_PAGING_DIAGNOSTICS_VERSION 138u
+#define AGXW_PAGING_DIAGNOSTICS_VERSION 139u
 
 /* v96: small crash-resilient event rings for the first desktop frames.  A
  * compositor can fill several full-screen buffers before its first flip is
@@ -2362,11 +2362,11 @@ struct agxw_paging_diagnostics {
     /* v111: PresentScanout wall time, and whether the preallocated submit
      * scratch is being claimed.
      *
-     * present ticks divided by count is the per-frame floor the compositor
-     * cannot beat: PresentScanout blocks until DCP confirms the swap, and only
-     * one present is outstanding at a time. If that mean approaches a frame
-     * period the desktop is blocked, not starved, and no amount of submit-side
-     * work will raise the frame rate. */
+     * STALE COMMENT CORRECTED: PresentScanout has not blocked on DCP since the
+     * v3 path became push-and-return, so this triple no longer contains the
+     * per-frame floor. It is now the synchronous prologue only -- runtime
+     * mutex, surface publication, mailbox send. The floor lives in the
+     * asynchronous tail, measured by present_stage_dcp_* in v139. */
     uint64_t display_present_scanout_ticks;
     uint64_t display_present_scanout_count;
     uint64_t display_present_scanout_max_ticks;
@@ -2861,6 +2861,94 @@ struct agxw_paging_diagnostics {
     uint64_t local_segment_transfer_map_count;
     uint64_t local_segment_transfer_busy_rejects;
     uint64_t local_segment_range_rejects;
+
+    /* v139: present round-trip attribution, measured at the WAIT boundaries.
+     *
+     * Every triple is ticks/count/max on the submit_perf_qpc_frequency
+     * timebase.  The producer of each stage stamps QPC when it PUBLISHES the
+     * work; the consumer accumulates the gap when it ACTUALLY RUNS, so each
+     * number is a scheduling latency, not a code-path cost.
+     *
+     * Stages 1-7 partition one present and sum to present_round_trip:
+     *   queue      SetVidPnSourceAddress published the slot -> the PASSIVE
+     *              flip worker dequeued it (dxgkrnl DPC hop + work item hop).
+     *   map        dequeue -> PresentScanout entry (surface cache/map).
+     *   scanout    PresentScanout itself; already reported as PRESENT_SCANOUT.
+     *   dcp        PresentScanout returned -> the DCP present completion
+     *              callback entered.  This is the whole A407 -> A408 -> D589
+     *              chain including every ISR/DPC/work-item hop inside it.
+     *   drain      completion callback entered -> the flip worker consumed it.
+     *   retire     retirement cookie latched -> dxgkrnl was told, which only
+     *              happens on a tick of the free-running vsync timer.
+     *              retire_vsync_ticks counts the timer ticks waited.
+     *   turnaround dxgkrnl was told -> the next SetVidPnSourceAddress arrived.
+     *
+     * The wake triples below are boundary-only and overlap the stages above;
+     * they isolate how much of a stage is pure thread-wake latency. */
+    uint64_t present_stage_queue_ticks;
+    uint64_t present_stage_queue_count;
+    uint64_t present_stage_queue_max_ticks;
+    uint64_t present_stage_map_ticks;
+    uint64_t present_stage_map_count;
+    uint64_t present_stage_map_max_ticks;
+    uint64_t present_stage_dcp_ticks;
+    uint64_t present_stage_dcp_count;
+    uint64_t present_stage_dcp_max_ticks;
+    uint64_t present_stage_drain_ticks;
+    uint64_t present_stage_drain_count;
+    uint64_t present_stage_drain_max_ticks;
+    uint64_t present_stage_retire_ticks;
+    uint64_t present_stage_retire_count;
+    uint64_t present_stage_retire_max_ticks;
+    uint64_t present_stage_retire_vsync_ticks;
+    uint64_t present_stage_turnaround_ticks;
+    uint64_t present_stage_turnaround_count;
+    uint64_t present_stage_turnaround_max_ticks;
+    uint64_t present_round_trip_ticks;
+    uint64_t present_round_trip_count;
+    uint64_t present_round_trip_max_ticks;
+    /* ExQueueWorkItem(CriticalWorkQueue) -> AgxwDisplayFlipWorker entry. */
+    uint64_t present_wake_flip_worker_ticks;
+    uint64_t present_wake_flip_worker_count;
+    uint64_t present_wake_flip_worker_max_ticks;
+    /* Vsync timer DPC -> AgxwDisplayVsyncWorker entry. */
+    uint64_t present_wake_vsync_worker_ticks;
+    uint64_t present_wake_vsync_worker_count;
+    uint64_t present_wake_vsync_worker_max_ticks;
+    /* DxgkCbQueueDpc requested -> AgxwDpcRoutine entry. */
+    uint64_t present_wake_dpc_ticks;
+    uint64_t present_wake_dpc_count;
+    uint64_t present_wake_dpc_max_ticks;
+    /* Cost of one DxgkCbSynchronizeExecution + DxgkCbNotifyInterrupt. */
+    uint64_t present_vsync_notify_ticks;
+    uint64_t present_vsync_notify_count;
+    uint64_t present_vsync_notify_max_ticks;
+    /* A vsync tick that published nothing: the previous worker was still
+     * queued, or the DIRQL synchronize mutex was held by someone else.  Each
+     * one costs the outstanding retirement a whole additional vblank. */
+    uint64_t present_vsync_tick_coalesced;
+    uint64_t present_vsync_synchronize_busy;
+    /* AppleDisplay side: the DCP transport's own wake and RPC hops.
+     * ExQueueWorkItem(DelayedWorkQueue) -> AppleDisplayRingWorker entry, and
+     * which producer queued it. */
+    uint64_t display_ring_worker_wake_ticks;
+    uint64_t display_ring_worker_wake_count;
+    uint64_t display_ring_worker_wake_max_ticks;
+    uint64_t display_ring_worker_wake_present;
+    uint64_t display_ring_worker_wake_dpc;
+    uint64_t display_ring_worker_wake_watchdog;
+    /* A407 pushed -> its ACK dispatched; A408 pushed -> its ACK dispatched;
+     * A408 ACK -> D589 swap_complete decoded.  Three serialised DCP round
+     * trips, each of which is one full ISR -> DPC -> work item chain. */
+    uint64_t display_swap_a407_ack_ticks;
+    uint64_t display_swap_a407_ack_count;
+    uint64_t display_swap_a407_ack_max_ticks;
+    uint64_t display_swap_a408_ack_ticks;
+    uint64_t display_swap_a408_ack_count;
+    uint64_t display_swap_a408_ack_max_ticks;
+    uint64_t display_swap_d589_ticks;
+    uint64_t display_swap_d589_count;
+    uint64_t display_swap_d589_max_ticks;
 };
 
 /* Why AgxwCreateAllocation refused at stage AGXW_CREATE_ALLOCATION_FAILURE_ENTRY
@@ -2915,7 +3003,19 @@ _Static_assert(offsetof(struct agxw_paging_diagnostics,
 _Static_assert(offsetof(struct agxw_paging_diagnostics,
                         local_segment_range_rejects) == 13320,
                "paging_diagnostics.local_segment_tail");
-_Static_assert(sizeof(struct agxw_paging_diagnostics) == 13328,
+_Static_assert(offsetof(struct agxw_paging_diagnostics,
+                        present_stage_queue_ticks) == 13328,
+               "paging_diagnostics.present_stage_start");
+_Static_assert(offsetof(struct agxw_paging_diagnostics,
+                        present_round_trip_ticks) == 13480,
+               "paging_diagnostics.present_round_trip");
+_Static_assert(offsetof(struct agxw_paging_diagnostics,
+                        display_ring_worker_wake_ticks) == 13616,
+               "paging_diagnostics.display_ring_worker_wake");
+_Static_assert(offsetof(struct agxw_paging_diagnostics,
+                        display_swap_d589_max_ticks) == 13728,
+               "paging_diagnostics.present_stage_tail");
+_Static_assert(sizeof(struct agxw_paging_diagnostics) == 13736,
                "sizeof paging_diagnostics");
 
 /* Why an AGXW_ALLOC_ADOPT_EXISTING CreateAllocation was refused (v51

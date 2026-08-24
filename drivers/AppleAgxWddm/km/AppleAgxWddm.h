@@ -2958,14 +2958,14 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG64 SubmitScratchMissCount;
 
     /* --- PresentScanout wall time, appended at the TAIL ------------------
-     * The one measurement that separates a starved compositor from a blocked
-     * one. PresentScanout blocks in AppleDisplayAwaitPollingSwap until DCP
-     * confirms the swap, and that loop's pump sleeps through
-     * KeDelayExecutionThread with a 100 us request -- which rounds up to a
-     * system timer tick exactly as the submit path's 1 ms request measured
-     * 8.15 ms. With one present outstanding at a time, whatever this costs is
-     * a hard per-frame floor no amount of submit-side work can recover.
-     * Measure it before assuming it. */
+     * STALE COMMENT CORRECTED. PresentScanout no longer blocks on DCP:
+     * AppleDisplayAwaitPollingSwap was deleted when the v3 path became
+     * push-and-return (A407 is queued, A408 is issued from its completion,
+     * D589 arrives later still). There is no polling swap wait left to
+     * measure, so this triple is now the cost of the runtime mutex, the
+     * surface publication and the mailbox send -- microseconds, not a frame.
+     * The per-frame floor moved into the ASYNCHRONOUS tail; that is what the
+     * v139 present_stage_dcp triple measures. */
     volatile LONG64 DisplayPresentScanoutTicks;
     volatile LONG64 DisplayPresentScanoutCount;
     volatile LONG64 DisplayPresentScanoutMaxTicks;
@@ -3536,6 +3536,68 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG64 LocalSegmentTransferBusyRejects;
     volatile LONG64 LocalSegmentRangeRejects;
 
+    /* Append-only v139 present round-trip attribution.
+     *
+     * Producers stamp QPC where they PUBLISH work; consumers accumulate the
+     * gap where they actually RUN, so every triple below is a scheduling
+     * latency rather than a code-path cost.  Nothing here is load bearing:
+     * a zero stamp simply means the stage was not armed and is skipped.
+     *
+     * The two per-slot arrays are parallel to the embedded slot arrays for
+     * the same reason DisplayFlipSlotSetAddressFlags is -- AGXW_DISPLAY_FLIP_SLOT
+     * and AGXW_DISPLAY_COMPLETION_SLOT sit ahead of the crash-decoder anchors
+     * and must not grow. */
+    volatile LONG64 DisplayFlipSlotQueueQpc[AGXW_DISPLAY_FLIP_SLOT_COUNT];
+    volatile LONG64
+        DisplayCompletionSlotEnqueueQpc[AGXW_DISPLAY_COMPLETION_SLOT_COUNT];
+    /* One present is in flight at a time (max_outstanding_presents == 1), so
+     * a single armed stamp per stage boundary is exact.  Zero means unarmed. */
+    volatile LONG64 PresentArmQueueQpc;
+    volatile LONG64 PresentArmPresentReturnQpc;
+    volatile LONG64 PresentArmRetireQpc;
+    volatile LONG64 PresentArmRetireVsyncBase;
+    volatile LONG64 PresentArmNotifyQpc;
+    volatile LONG64 DisplayFlipWorkerQueueQpc;
+    volatile LONG64 DisplayVsyncWorkerQueueQpc;
+    volatile LONG64 DisplayDpcRequestQpc;
+
+    volatile LONG64 PresentStageQueueTicks;
+    volatile LONG64 PresentStageQueueCount;
+    volatile LONG64 PresentStageQueueMaxTicks;
+    volatile LONG64 PresentStageMapTicks;
+    volatile LONG64 PresentStageMapCount;
+    volatile LONG64 PresentStageMapMaxTicks;
+    volatile LONG64 PresentStageDcpTicks;
+    volatile LONG64 PresentStageDcpCount;
+    volatile LONG64 PresentStageDcpMaxTicks;
+    volatile LONG64 PresentStageDrainTicks;
+    volatile LONG64 PresentStageDrainCount;
+    volatile LONG64 PresentStageDrainMaxTicks;
+    volatile LONG64 PresentStageRetireTicks;
+    volatile LONG64 PresentStageRetireCount;
+    volatile LONG64 PresentStageRetireMaxTicks;
+    volatile LONG64 PresentStageRetireVsyncTicks;
+    volatile LONG64 PresentStageTurnaroundTicks;
+    volatile LONG64 PresentStageTurnaroundCount;
+    volatile LONG64 PresentStageTurnaroundMaxTicks;
+    volatile LONG64 PresentRoundTripTicks;
+    volatile LONG64 PresentRoundTripCount;
+    volatile LONG64 PresentRoundTripMaxTicks;
+    volatile LONG64 PresentWakeFlipWorkerTicks;
+    volatile LONG64 PresentWakeFlipWorkerCount;
+    volatile LONG64 PresentWakeFlipWorkerMaxTicks;
+    volatile LONG64 PresentWakeVsyncWorkerTicks;
+    volatile LONG64 PresentWakeVsyncWorkerCount;
+    volatile LONG64 PresentWakeVsyncWorkerMaxTicks;
+    volatile LONG64 PresentWakeDpcTicks;
+    volatile LONG64 PresentWakeDpcCount;
+    volatile LONG64 PresentWakeDpcMaxTicks;
+    volatile LONG64 PresentVsyncNotifyTicks;
+    volatile LONG64 PresentVsyncNotifyCostCount;
+    volatile LONG64 PresentVsyncNotifyMaxTicks;
+    volatile LONG64 PresentVsyncTickCoalesced;
+    volatile LONG64 PresentVsyncSynchronizeBusy;
+
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* ResetFromTimeout publishes RESET_ENTRY before taking its idle snapshot.
@@ -3625,6 +3687,51 @@ static __forceinline VOID AgxwPerfRecordQpcInterval(
     }
     (VOID)InterlockedIncrement64(Calls);
     (VOID)InterlockedExchangeAdd64(Ticks, (LONG64)elapsed);
+}
+
+/* A performance-counter read that is legal from the ISR.
+ *
+ * KeQueryPerformanceCounter is used freely at DISPATCH_LEVEL and below in this
+ * driver, but the DPC-request stamp is taken from AgxwInterruptRoutine at
+ * DIRQL.  KeQueryInterruptTimePrecise is documented for any IRQL and its
+ * out-parameter IS the performance counter, so the two clocks compare
+ * directly; the display transport already uses it for the same reason
+ * (AppleDisplayDcpepNowUs). */
+static __forceinline LONG64 AgxwQpcAnyIrql(VOID)
+{
+    ULONG64 qpc = 0;
+
+    (VOID)KeQueryInterruptTimePrecise(&qpc);
+    return (LONG64)qpc;
+}
+
+/* Record one wait boundary: Start is when the work was PUBLISHED, End is when
+ * the consumer actually RAN.  An unarmed (zero or negative) Start, or a clock
+ * that went backwards across a boundary, records nothing rather than a lie. */
+static __forceinline VOID AgxwDisplayAccountWait(
+    _Inout_ volatile LONG64 *Ticks,
+    _Inout_ volatile LONG64 *Count,
+    _Inout_ volatile LONG64 *MaxTicks,
+    LONG64 Start,
+    LONG64 End)
+{
+    LONG64 elapsed;
+
+    if (Ticks == NULL || Count == NULL || MaxTicks == NULL ||
+        Start <= 0 || End < Start) {
+        return;
+    }
+    elapsed = End - Start;
+    (VOID)InterlockedExchangeAdd64(Ticks, elapsed);
+    (VOID)InterlockedIncrement64(Count);
+    for (;;) {
+        LONG64 seen = InterlockedCompareExchange64(MaxTicks, 0, 0);
+
+        if (elapsed <= seen ||
+            InterlockedCompareExchange64(MaxTicks, elapsed, seen) == seen) {
+            break;
+        }
+    }
 }
 
 static __forceinline LARGE_INTEGER AgxwPerfCounterStart(
@@ -3771,8 +3878,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x5a170 for the v135 persistent WC certificate counters;
  * -> 0x5a1d0 for the v136 read-set range certificate counters;
  * -> 0x5a1f8 for the v137 retention range-reuse counters;
- * -> 0x5a2a8 for the v138 native-local partition and counters. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5a2a8u,
+ * -> 0x5a2a8 for the v138 native-local partition and counters;
+ * -> 0x5a488 for the v139 present round-trip stage and wake counters. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5a488u,
                "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     (FIELD_OFFSET(AGXW_ADAPTER, PreemptAdmissionRundown) & 7u) == 0u,

@@ -580,6 +580,14 @@ static BOOLEAN AgxwCompletionQueueDpcInternal(
     }
 
     (void)InterlockedIncrement(&Adapter->SchedulerDpcQueueAttemptCount);
+    /* First requester of an idle DPC owns the stamp; AgxwDpcRoutine consumes
+     * it.  Only the first matters: later requests coalesce onto the same
+     * dispatch and would understate the wake this one is waiting out. */
+    if (InterlockedCompareExchange64(
+            &Adapter->DisplayDpcRequestQpc, 0, 0) == 0) {
+        (void)InterlockedCompareExchange64(
+            &Adapter->DisplayDpcRequestQpc, AgxwQpcAnyIrql(), 0);
+    }
     queued = Adapter->DxgkInterface.DxgkCbQueueDpc(
         Adapter->DxgkInterface.DeviceHandle);
     if (queued) {

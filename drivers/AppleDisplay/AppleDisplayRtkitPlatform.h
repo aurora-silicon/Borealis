@@ -559,9 +559,45 @@ extern volatile LONG64 AppleDisplayPresentLockMax;
 extern volatile LONG64 AppleDisplayPresentDrainTicks;
 extern volatile LONG64 AppleDisplayPresentDrainCount;
 extern volatile LONG64 AppleDisplayPresentDrainMax;
+
+/* Who published the ring work item that discovered a DCP reply.  PRESENT is
+ * the locked helper (present, brightness, visibility, probe); DPC is the
+ * mailbox ISR's DPC and the worker's own budget re-queue; WATCHDOG is the
+ * 500 ms async deadline timer.  A steady stream of WATCHDOG wakes would mean
+ * nothing else is looking, which is a different defect from a slow wake. */
+#define APPLE_DISPLAY_RING_WAKE_PRESENT 0u
+#define APPLE_DISPLAY_RING_WAKE_DPC 1u
+#define APPLE_DISPLAY_RING_WAKE_WATCHDOG 2u
+#define APPLE_DISPLAY_RING_WAKE_SOURCE_COUNT 3u
+
+extern volatile LONG64 AppleDisplaySwapA407PushQpc;
+extern volatile LONG64 AppleDisplaySwapA407AckTicks;
+extern volatile LONG64 AppleDisplaySwapA407AckCount;
+extern volatile LONG64 AppleDisplaySwapA407AckMax;
+extern volatile LONG64 AppleDisplaySwapA408PushQpc;
+extern volatile LONG64 AppleDisplaySwapA408AckTicks;
+extern volatile LONG64 AppleDisplaySwapA408AckCount;
+extern volatile LONG64 AppleDisplaySwapA408AckMax;
+extern volatile LONG64 AppleDisplaySwapD589WaitQpc;
+extern volatile LONG64 AppleDisplaySwapD589Ticks;
+extern volatile LONG64 AppleDisplaySwapD589Count;
+extern volatile LONG64 AppleDisplaySwapD589Max;
+extern volatile LONG64 AppleDisplayRingWorkQueuedQpc;
+extern volatile LONG64 AppleDisplayRingWorkerWakeTicks;
+extern volatile LONG64 AppleDisplayRingWorkerWakeCount;
+extern volatile LONG64 AppleDisplayRingWorkerWakeMax;
+extern volatile LONG64 AppleDisplayRingWorkerWakeSource[
+    APPLE_DISPLAY_RING_WAKE_SOURCE_COUNT];
+
 VOID AppleDisplayAccountSwapPhase(
     volatile LONG64 *Ticks, volatile LONG64 *Count, volatile LONG64 *Max,
     LONG64 Start);
+/* Stamp a publication boundary, and close it where the consumer actually
+ * runs.  An unarmed slot records nothing. */
+VOID AppleDisplayArmSwapWait(volatile LONG64 *Armed);
+VOID AppleDisplayAccountSwapWait(
+    volatile LONG64 *Ticks, volatile LONG64 *Count, volatile LONG64 *Max,
+    volatile LONG64 *Armed);
 
 /* Atomically samples each scalar in the private DV3D producer. First-event
  * validity is published into Snapshot only after its immutable payload has

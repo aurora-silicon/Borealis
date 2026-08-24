@@ -2689,6 +2689,15 @@ static VOID AgxwDpcRoutine(const PVOID MiniportDeviceContext)
 
     (void)InterlockedExchange(&adapter->SchedulerDpcActive, 1);
     (void)InterlockedIncrement(&adapter->SchedulerDpcEntryCount);
+    /* DxgkCbQueueDpc requested -> this DPC actually dispatched.  Every present
+     * crosses this boundary at least twice: once for the flip slot and once
+     * for its terminal completion. */
+    AgxwDisplayAccountWait(
+        &adapter->PresentWakeDpcTicks,
+        &adapter->PresentWakeDpcCount,
+        &adapter->PresentWakeDpcMaxTicks,
+        InterlockedExchange64(&adapter->DisplayDpcRequestQpc, 0),
+        AgxwQpcAnyIrql());
     notify_available =
         adapter->DxgkInterfaceSize >= RTL_SIZEOF_THROUGH_FIELD(
             DXGKRNL_INTERFACE, DxgkCbNotifyDpc) &&

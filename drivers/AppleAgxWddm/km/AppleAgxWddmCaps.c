@@ -1254,6 +1254,124 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
         diagnostics.display_present_scanout_max_ticks =
             (uint64_t)InterlockedCompareExchange64(
                 &Adapter->DisplayPresentScanoutMaxTicks, 0, 0);
+#define AGXW_COPY_PRESENT_STAGE(Field, Member)                           \
+        diagnostics.Field = (uint64_t)InterlockedCompareExchange64(      \
+            &Adapter->Member, 0, 0)
+        AGXW_COPY_PRESENT_STAGE(
+            present_stage_queue_ticks, PresentStageQueueTicks);
+        AGXW_COPY_PRESENT_STAGE(
+            present_stage_queue_count, PresentStageQueueCount);
+        AGXW_COPY_PRESENT_STAGE(
+            present_stage_queue_max_ticks, PresentStageQueueMaxTicks);
+        AGXW_COPY_PRESENT_STAGE(
+            present_stage_map_ticks, PresentStageMapTicks);
+        AGXW_COPY_PRESENT_STAGE(
+            present_stage_map_count, PresentStageMapCount);
+        AGXW_COPY_PRESENT_STAGE(
+            present_stage_map_max_ticks, PresentStageMapMaxTicks);
+        AGXW_COPY_PRESENT_STAGE(
+            present_stage_dcp_ticks, PresentStageDcpTicks);
+        AGXW_COPY_PRESENT_STAGE(
+            present_stage_dcp_count, PresentStageDcpCount);
+        AGXW_COPY_PRESENT_STAGE(
+            present_stage_dcp_max_ticks, PresentStageDcpMaxTicks);
+        AGXW_COPY_PRESENT_STAGE(
+            present_stage_drain_ticks, PresentStageDrainTicks);
+        AGXW_COPY_PRESENT_STAGE(
+            present_stage_drain_count, PresentStageDrainCount);
+        AGXW_COPY_PRESENT_STAGE(
+            present_stage_drain_max_ticks, PresentStageDrainMaxTicks);
+        AGXW_COPY_PRESENT_STAGE(
+            present_stage_retire_ticks, PresentStageRetireTicks);
+        AGXW_COPY_PRESENT_STAGE(
+            present_stage_retire_count, PresentStageRetireCount);
+        AGXW_COPY_PRESENT_STAGE(
+            present_stage_retire_max_ticks, PresentStageRetireMaxTicks);
+        AGXW_COPY_PRESENT_STAGE(
+            present_stage_retire_vsync_ticks, PresentStageRetireVsyncTicks);
+        AGXW_COPY_PRESENT_STAGE(
+            present_stage_turnaround_ticks, PresentStageTurnaroundTicks);
+        AGXW_COPY_PRESENT_STAGE(
+            present_stage_turnaround_count, PresentStageTurnaroundCount);
+        AGXW_COPY_PRESENT_STAGE(
+            present_stage_turnaround_max_ticks,
+            PresentStageTurnaroundMaxTicks);
+        AGXW_COPY_PRESENT_STAGE(
+            present_round_trip_ticks, PresentRoundTripTicks);
+        AGXW_COPY_PRESENT_STAGE(
+            present_round_trip_count, PresentRoundTripCount);
+        AGXW_COPY_PRESENT_STAGE(
+            present_round_trip_max_ticks, PresentRoundTripMaxTicks);
+        AGXW_COPY_PRESENT_STAGE(
+            present_wake_flip_worker_ticks, PresentWakeFlipWorkerTicks);
+        AGXW_COPY_PRESENT_STAGE(
+            present_wake_flip_worker_count, PresentWakeFlipWorkerCount);
+        AGXW_COPY_PRESENT_STAGE(
+            present_wake_flip_worker_max_ticks,
+            PresentWakeFlipWorkerMaxTicks);
+        AGXW_COPY_PRESENT_STAGE(
+            present_wake_vsync_worker_ticks, PresentWakeVsyncWorkerTicks);
+        AGXW_COPY_PRESENT_STAGE(
+            present_wake_vsync_worker_count, PresentWakeVsyncWorkerCount);
+        AGXW_COPY_PRESENT_STAGE(
+            present_wake_vsync_worker_max_ticks,
+            PresentWakeVsyncWorkerMaxTicks);
+        AGXW_COPY_PRESENT_STAGE(
+            present_wake_dpc_ticks, PresentWakeDpcTicks);
+        AGXW_COPY_PRESENT_STAGE(
+            present_wake_dpc_count, PresentWakeDpcCount);
+        AGXW_COPY_PRESENT_STAGE(
+            present_wake_dpc_max_ticks, PresentWakeDpcMaxTicks);
+        AGXW_COPY_PRESENT_STAGE(
+            present_vsync_notify_ticks, PresentVsyncNotifyTicks);
+        AGXW_COPY_PRESENT_STAGE(
+            present_vsync_notify_count, PresentVsyncNotifyCostCount);
+        AGXW_COPY_PRESENT_STAGE(
+            present_vsync_notify_max_ticks, PresentVsyncNotifyMaxTicks);
+        AGXW_COPY_PRESENT_STAGE(
+            present_vsync_tick_coalesced, PresentVsyncTickCoalesced);
+        AGXW_COPY_PRESENT_STAGE(
+            present_vsync_synchronize_busy, PresentVsyncSynchronizeBusy);
+#undef AGXW_COPY_PRESENT_STAGE
+#define AGXW_COPY_DISPLAY_STAGE(Field, Global)                           \
+        diagnostics.Field = (uint64_t)InterlockedCompareExchange64(      \
+            &Global, 0, 0)
+        AGXW_COPY_DISPLAY_STAGE(
+            display_ring_worker_wake_ticks, AppleDisplayRingWorkerWakeTicks);
+        AGXW_COPY_DISPLAY_STAGE(
+            display_ring_worker_wake_count, AppleDisplayRingWorkerWakeCount);
+        AGXW_COPY_DISPLAY_STAGE(
+            display_ring_worker_wake_max_ticks,
+            AppleDisplayRingWorkerWakeMax);
+        AGXW_COPY_DISPLAY_STAGE(
+            display_ring_worker_wake_present,
+            AppleDisplayRingWorkerWakeSource[APPLE_DISPLAY_RING_WAKE_PRESENT]);
+        AGXW_COPY_DISPLAY_STAGE(
+            display_ring_worker_wake_dpc,
+            AppleDisplayRingWorkerWakeSource[APPLE_DISPLAY_RING_WAKE_DPC]);
+        AGXW_COPY_DISPLAY_STAGE(
+            display_ring_worker_wake_watchdog,
+            AppleDisplayRingWorkerWakeSource[
+                APPLE_DISPLAY_RING_WAKE_WATCHDOG]);
+        AGXW_COPY_DISPLAY_STAGE(
+            display_swap_a407_ack_ticks, AppleDisplaySwapA407AckTicks);
+        AGXW_COPY_DISPLAY_STAGE(
+            display_swap_a407_ack_count, AppleDisplaySwapA407AckCount);
+        AGXW_COPY_DISPLAY_STAGE(
+            display_swap_a407_ack_max_ticks, AppleDisplaySwapA407AckMax);
+        AGXW_COPY_DISPLAY_STAGE(
+            display_swap_a408_ack_ticks, AppleDisplaySwapA408AckTicks);
+        AGXW_COPY_DISPLAY_STAGE(
+            display_swap_a408_ack_count, AppleDisplaySwapA408AckCount);
+        AGXW_COPY_DISPLAY_STAGE(
+            display_swap_a408_ack_max_ticks, AppleDisplaySwapA408AckMax);
+        AGXW_COPY_DISPLAY_STAGE(
+            display_swap_d589_ticks, AppleDisplaySwapD589Ticks);
+        AGXW_COPY_DISPLAY_STAGE(
+            display_swap_d589_count, AppleDisplaySwapD589Count);
+        AGXW_COPY_DISPLAY_STAGE(
+            display_swap_d589_max_ticks, AppleDisplaySwapD589Max);
+#undef AGXW_COPY_DISPLAY_STAGE
         diagnostics.submit_scratch_hit_count =
             (uint64_t)InterlockedCompareExchange64(
                 &Adapter->SubmitScratchHitCount, 0, 0);

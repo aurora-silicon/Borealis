@@ -183,6 +183,13 @@ static PAGXW_DISPLAY_FLIP_SLOT AgxwDisplayReserveFlipSlot(
     for (index = 0u; index < AGXW_DISPLAY_FLIP_SLOT_COUNT; index++) {
         if (InterlockedCompareExchange(
                 &Adapter->DisplayFlipSlots[index].Busy, 1, 0) == 0) {
+            /* The moment this flip became the driver's problem.  Stamped on
+             * reservation rather than on publication so every producer --
+             * SetAddress, the MPO plane-off, the blt requeue -- is covered by
+             * one site; publication follows within a few hundred cycles. */
+            (VOID)InterlockedExchange64(
+                &Adapter->DisplayFlipSlotQueueQpc[index],
+                KeQueryPerformanceCounter(NULL).QuadPart);
             return &Adapter->DisplayFlipSlots[index];
         }
     }
@@ -387,6 +394,31 @@ VOID AgxwInitializeDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
     (VOID)InterlockedExchange64(
         &Adapter->DisplayPendingDiagGeneration, 0);
     (VOID)InterlockedExchange64(&Adapter->DisplayPendingDiagStartQpc, 0);
+    /* Disarm every present-stage boundary.  A warm Start must not close a
+     * stage that a previous epoch opened; the accumulated ticks are kept so a
+     * restart does not erase evidence. */
+    {
+        ULONG resetIndex;
+
+        for (resetIndex = 0u; resetIndex < AGXW_DISPLAY_FLIP_SLOT_COUNT;
+             resetIndex++) {
+            (VOID)InterlockedExchange64(
+                &Adapter->DisplayFlipSlotQueueQpc[resetIndex], 0);
+        }
+        for (resetIndex = 0u;
+             resetIndex < AGXW_DISPLAY_COMPLETION_SLOT_COUNT; resetIndex++) {
+            (VOID)InterlockedExchange64(
+                &Adapter->DisplayCompletionSlotEnqueueQpc[resetIndex], 0);
+        }
+    }
+    (VOID)InterlockedExchange64(&Adapter->PresentArmQueueQpc, 0);
+    (VOID)InterlockedExchange64(&Adapter->PresentArmPresentReturnQpc, 0);
+    (VOID)InterlockedExchange64(&Adapter->PresentArmRetireQpc, 0);
+    (VOID)InterlockedExchange64(&Adapter->PresentArmRetireVsyncBase, 0);
+    (VOID)InterlockedExchange64(&Adapter->PresentArmNotifyQpc, 0);
+    (VOID)InterlockedExchange64(&Adapter->DisplayFlipWorkerQueueQpc, 0);
+    (VOID)InterlockedExchange64(&Adapter->DisplayVsyncWorkerQueueQpc, 0);
+    (VOID)InterlockedExchange64(&Adapter->DisplayDpcRequestQpc, 0);
     (VOID)InterlockedExchange(
         &Adapter->DisplayWorkerLastBreakReason,
         AGXW_DISPLAY_WORKER_BREAK_NONE);
@@ -999,6 +1031,36 @@ static BOOLEAN AgxwDisplayReadActiveMpoState(
     return FALSE;
 }
 
+/* Close the retirement stage: the completion drain latched a cookie, and this
+ * is the moment dxgkrnl was actually handed it.  Also arms the turnaround
+ * stage, which ends at the next SetVidPnSourceAddress. */
+static VOID AgxwDisplayAccountRetirementPublished(
+    _Inout_ PAGXW_ADAPTER Adapter, _In_ LONG64 NotifyQpc)
+{
+    LONG64 armed = InterlockedExchange64(&Adapter->PresentArmRetireQpc, 0);
+    LONG64 base;
+    LONG64 ticks;
+
+    if (armed <= 0) {
+        return;
+    }
+    AgxwDisplayAccountWait(
+        &Adapter->PresentStageRetireTicks,
+        &Adapter->PresentStageRetireCount,
+        &Adapter->PresentStageRetireMaxTicks, armed, NotifyQpc);
+    /* How many synthesized vblanks the retirement sat through.  One is the
+     * floor for a free-running timer; more than one means ticks were
+     * coalesced or refused. */
+    base = InterlockedExchange64(&Adapter->PresentArmRetireVsyncBase, 0);
+    ticks = InterlockedCompareExchange64(
+        &Adapter->DisplayVsyncCallbackCount, 0, 0);
+    if (ticks >= base) {
+        (VOID)InterlockedExchangeAdd64(
+            &Adapter->PresentStageRetireVsyncTicks, ticks - base);
+    }
+    (VOID)InterlockedExchange64(&Adapter->PresentArmNotifyQpc, NotifyQpc);
+}
+
 static BOOLEAN AgxwDisplayNotifyMpo3PresentId(
     _Inout_ PAGXW_ADAPTER Adapter, _In_ ULONG64 PresentId)
 {
@@ -1046,6 +1108,8 @@ static BOOLEAN AgxwDisplayNotifyMpo3PresentId(
     }
     (VOID)AgxwCompletionQueueDpc(Adapter);
     (VOID)InterlockedIncrement(&Adapter->DisplayMpoTypedNotifyCount);
+    AgxwDisplayAccountRetirementPublished(
+        Adapter, KeQueryPerformanceCounter(NULL).QuadPart);
     return TRUE;
 }
 
@@ -1233,6 +1297,15 @@ static VOID AgxwDisplayVsyncWorker(_In_ PVOID Context)
     if (adapter == NULL)
         return;
 
+    /* Timer DPC published this work item -> a CriticalWorkQueue thread ran it.
+     * A synthesized vblank is only as punctual as this wake. */
+    AgxwDisplayAccountWait(
+        &adapter->PresentWakeVsyncWorkerTicks,
+        &adapter->PresentWakeVsyncWorkerCount,
+        &adapter->PresentWakeVsyncWorkerMaxTicks,
+        InterlockedExchange64(&adapter->DisplayVsyncWorkerQueueQpc, 0),
+        KeQueryPerformanceCounter(NULL).QuadPart);
+
     if (AgxwDisplayVsyncCanNotify(adapter)) {
         /* Report the interrupt type that can retire the flip actually
          * outstanding, not the richest type dxgkrnl happens to have enabled.
@@ -1363,9 +1436,29 @@ static VOID AgxwDisplayVsyncWorker(_In_ PVOID Context)
             (VOID)InterlockedIncrement64(
                 &adapter->DisplayVsyncNotifyLegacyCount);
         }
-        synchronizeStatus = AgxwSynchronizeDxgkInterrupt(
-            adapter, AgxwDisplayNotifyVsyncSynchronized, &notify, 0u,
-            &callbackResult);
+        {
+            LONG64 notifyStart = KeQueryPerformanceCounter(NULL).QuadPart;
+            LONG64 notifyEnd;
+
+            synchronizeStatus = AgxwSynchronizeDxgkInterrupt(
+                adapter, AgxwDisplayNotifyVsyncSynchronized, &notify, 0u,
+                &callbackResult);
+            notifyEnd = KeQueryPerformanceCounter(NULL).QuadPart;
+            AgxwDisplayAccountWait(
+                &adapter->PresentVsyncNotifyTicks,
+                &adapter->PresentVsyncNotifyCostCount,
+                &adapter->PresentVsyncNotifyMaxTicks,
+                notifyStart, notifyEnd);
+            /* AgxwSynchronizeDxgkInterrupt only TRIES the mutex, so a lost
+             * race publishes nothing at all and the outstanding retirement
+             * waits another whole vblank.  Count that explicitly. */
+            if (!NT_SUCCESS(synchronizeStatus)) {
+                (VOID)InterlockedIncrement64(
+                    &adapter->PresentVsyncSynchronizeBusy);
+            } else if (callbackResult && notify.Notified) {
+                AgxwDisplayAccountRetirementPublished(adapter, notifyEnd);
+            }
+        }
         if (NT_SUCCESS(synchronizeStatus) && callbackResult &&
             notify.Notified) {
             /* DxgkCbQueueDpc is legal at any IRQL, but do not request it
@@ -1403,12 +1496,21 @@ static VOID AgxwDisplayVsyncTimerCallback(
     }
     (VOID)InterlockedIncrement64(&adapter->DisplayVsyncCallbackCount);
     AgxwDisplayResyncFallbackScanout(adapter);
-    if (!AgxwDisplayVsyncCanNotify(adapter) ||
-        InterlockedCompareExchange(
-            &adapter->DisplayVsyncWorkQueued, 1, 0) != 0) {
+    if (!AgxwDisplayVsyncCanNotify(adapter)) {
         ExReleaseRundownProtection(&adapter->DisplayVsyncRundown);
         return;
     }
+    if (InterlockedCompareExchange(
+            &adapter->DisplayVsyncWorkQueued, 1, 0) != 0) {
+        /* The previous worker has not run yet, so this vblank publishes
+         * nothing.  An outstanding retirement pays a whole extra period. */
+        (VOID)InterlockedIncrement64(&adapter->PresentVsyncTickCoalesced);
+        ExReleaseRundownProtection(&adapter->DisplayVsyncRundown);
+        return;
+    }
+    (VOID)InterlockedExchange64(
+        &adapter->DisplayVsyncWorkerQueueQpc,
+        KeQueryPerformanceCounter(NULL).QuadPart);
 
     /* Never enter dxgkrnl's interrupt-synchronization boundary from this
      * timer DPC.  The PASSIVE worker owns both that operation and the rundown
@@ -1703,6 +1805,24 @@ static VOID AgxwDisplayPresentCompletion(
     slot->Sequence = (ULONG64)InterlockedIncrement64(
         &adapter->DisplayCompletionEnqueueSequence);
     slot->Completion = *Completion;
+    {
+        LONG64 now = KeQueryPerformanceCounter(NULL).QuadPart;
+
+        (VOID)InterlockedExchange64(
+            &adapter->DisplayCompletionSlotEnqueueQpc[
+                (ULONG)(slot - &adapter->DisplayCompletionSlots[0])],
+            now);
+        /* PresentScanout returned -> this terminal event arrived.  The entire
+         * A407/A408/D589 chain, including every ISR, DPC and work-item hop
+         * inside the display transport, is inside this one number. */
+        AgxwDisplayAccountWait(
+            &adapter->PresentStageDcpTicks,
+            &adapter->PresentStageDcpCount,
+            &adapter->PresentStageDcpMaxTicks,
+            InterlockedExchange64(
+                &adapter->PresentArmPresentReturnQpc, 0),
+            now);
+    }
     KeMemoryBarrier();
     (VOID)InterlockedExchange(&slot->Ready, AGXW_DISPLAY_FLIP_READY);
     /* This callback publishes only private flip-retirement work.  The
@@ -2119,10 +2239,23 @@ static BOOLEAN AgxwDisplayDrainOneCompletion(_Inout_ PAGXW_ADAPTER Adapter)
     LONG pendingInUse;
     uint32_t expectedToken = 0u;
     ULONG64 expectedGeneration = 0u;
+    LONG64 drainQpc;
 
     if (slot == NULL) {
         return FALSE;
     }
+    drainQpc = KeQueryPerformanceCounter(NULL).QuadPart;
+    /* Terminal event published -> the sole PASSIVE drain owner ran.  One
+     * dxgkrnl DPC hop plus one CriticalWorkQueue thread wake. */
+    AgxwDisplayAccountWait(
+        &Adapter->PresentStageDrainTicks,
+        &Adapter->PresentStageDrainCount,
+        &Adapter->PresentStageDrainMaxTicks,
+        InterlockedExchange64(
+            &Adapter->DisplayCompletionSlotEnqueueQpc[
+                (ULONG)(slot - &Adapter->DisplayCompletionSlots[0])],
+            0),
+        drainQpc);
     pendingInUse = InterlockedCompareExchange(
         &Adapter->DisplayPendingPresent.InUse, 0, 0);
     if (pendingInUse != 0) {
@@ -2209,6 +2342,16 @@ static BOOLEAN AgxwDisplayDrainOneCompletion(_Inout_ PAGXW_ADAPTER Adapter)
             (VOID)InterlockedExchange64(
                 &Adapter->DisplayFlipReportedScanoutPa,
                 Adapter->DisplayPendingPresent.PrimaryAddress.QuadPart);
+            /* The retirement cookie is now latched, but dxgkrnl has NOT been
+             * told: for a legacy flip that only happens on the next tick of
+             * the free-running vsync timer.  Arm the stage here and close it
+             * where the notification is actually published. */
+            (VOID)InterlockedExchange64(
+                &Adapter->PresentArmRetireVsyncBase,
+                InterlockedCompareExchange64(
+                    &Adapter->DisplayVsyncCallbackCount, 0, 0));
+            (VOID)InterlockedExchange64(
+                &Adapter->PresentArmRetireQpc, drainQpc);
             AgxwDisplayPublishLatchedMpoState(
                 Adapter, &Adapter->DisplayPendingMpoState);
         }
@@ -2412,6 +2555,14 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
     if (adapter == NULL) {
         return;
     }
+    /* Work item published -> a CriticalWorkQueue thread actually ran it.  Both
+     * the flip start and the completion drain pay this wake. */
+    AgxwDisplayAccountWait(
+        &adapter->PresentWakeFlipWorkerTicks,
+        &adapter->PresentWakeFlipWorkerCount,
+        &adapter->PresentWakeFlipWorkerMaxTicks,
+        InterlockedExchange64(&adapter->DisplayFlipWorkerQueueQpc, 0),
+        KeQueryPerformanceCounter(NULL).QuadPart);
     for (;;) {
         PAGXW_DISPLAY_FLIP_SLOT slot;
         AGXW_DISPLAY_ALLOCATION_VIEW view;
@@ -2423,6 +2574,7 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
         ULONG64 generation;
         BOOLEAN deferred = FALSE;
         LONG64 presentReturnQpc = 0;
+        LONG64 dequeueQpc = 0;
         NTSTATUS status;
         enum agxw_display_worker_break_reason breakReason =
             AGXW_DISPLAY_WORKER_BREAK_NONE;
@@ -2469,6 +2621,17 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
                 adapter, AGXW_DISPLAY_WORKER_BREAK_NO_READY_SLOT);
             break;
         }
+        dequeueQpc = KeQueryPerformanceCounter(NULL).QuadPart;
+        /* Slot published by SetVidPnSourceAddress -> dequeued here.  One
+         * DxgkCbQueueDpc hop plus one work-item thread wake. */
+        AgxwDisplayAccountWait(
+            &adapter->PresentStageQueueTicks,
+            &adapter->PresentStageQueueCount,
+            &adapter->PresentStageQueueMaxTicks,
+            InterlockedExchange64(
+                &adapter->DisplayFlipSlotQueueQpc[
+                    (ULONG)(slot - &adapter->DisplayFlipSlots[0])], 0),
+            dequeueQpc);
         view = slot->View;
         address = slot->PrimaryAddress;
         set_address_flags = adapter->DisplayFlipSlotSetAddressFlags[
@@ -2714,6 +2877,13 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
                     LARGE_INTEGER present_end;
                     LONG64 present_delta;
 
+                    /* Dequeue -> the DCP call.  Surface cache lookup, and on a
+                     * fallback-backed primary the whole per-present copy. */
+                    AgxwDisplayAccountWait(
+                        &adapter->PresentStageMapTicks,
+                        &adapter->PresentStageMapCount,
+                        &adapter->PresentStageMapMaxTicks,
+                        dequeueQpc, present_start.QuadPart);
                     status =
                         adapter->DisplayScanoutInterface.PresentScanout(
                             adapter->DisplayScanoutInterface
@@ -2771,6 +2941,11 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
                             : 0u;
                     adapter->DisplayPendingPresent.Generation = generation;
                     adapter->DisplayPendingMpoState = mpo_state;
+                    /* Arm the asynchronous tail: everything from here to the
+                     * present completion callback belongs to DCP transport. */
+                    (VOID)InterlockedExchange64(
+                        &adapter->PresentArmPresentReturnQpc,
+                        presentReturnQpc);
                     if (AgxwDiagnosticsCountersEnabled(adapter)) {
                         (VOID)InterlockedExchange(
                             &adapter->DisplayPendingDiagToken,
@@ -3039,6 +3214,9 @@ VOID AgxwQueueDisplayFlipWorker(_Inout_ PAGXW_ADAPTER Adapter)
                 &Adapter->DisplayFlipWorkQueued, 0);
             return;
         }
+        (VOID)InterlockedExchange64(
+            &Adapter->DisplayFlipWorkerQueueQpc,
+            KeQueryPerformanceCounter(NULL).QuadPart);
         ExQueueWorkItem(&Adapter->DisplayFlipWorkItem,
                         CriticalWorkQueue);
     }
@@ -4100,6 +4278,27 @@ static NTSTATUS AgxwSetVidPnSourceAddressInternal(
         AGXW_DISPLAY_REFERENCE_APERTURE);
     KeMemoryBarrier();
     (VOID)InterlockedExchange(&slot->Ready, 1);
+    {
+        LONG64 publishQpc = KeQueryPerformanceCounter(NULL).QuadPart;
+        LONG64 previousPublishQpc;
+
+        /* dxgkrnl was told the previous flip retired -> it asked for the next
+         * one.  This is DWM/dxgkrnl/app turnaround, entirely outside the
+         * driver, and it closes the round trip. */
+        AgxwDisplayAccountWait(
+            &adapter->PresentStageTurnaroundTicks,
+            &adapter->PresentStageTurnaroundCount,
+            &adapter->PresentStageTurnaroundMaxTicks,
+            InterlockedExchange64(&adapter->PresentArmNotifyQpc, 0),
+            publishQpc);
+        previousPublishQpc = InterlockedExchange64(
+            &adapter->PresentArmQueueQpc, publishQpc);
+        AgxwDisplayAccountWait(
+            &adapter->PresentRoundTripTicks,
+            &adapter->PresentRoundTripCount,
+            &adapter->PresentRoundTripMaxTicks,
+            previousPublishQpc, publishQpc);
+    }
     (VOID)InterlockedExchange64(
         &adapter->DisplaySetAddressAcceptedGeneration, generation);
     AgxwDisplayPublicationLeave(adapter);

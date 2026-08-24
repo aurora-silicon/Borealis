@@ -2003,6 +2003,9 @@ static int AppleDisplayDcpepCallback(void *Opaque, const char Tag[4],
         return -1;
     }
     if (RtlCompareMemory(Tag, ASI_DCPEP_CB_SWAP_COMPLETE_TAG, 4) == 4) {
+        AppleDisplayAccountSwapWait(
+            &AppleDisplaySwapD589Ticks, &AppleDisplaySwapD589Count,
+            &AppleDisplaySwapD589Max, &AppleDisplaySwapD589WaitQpc);
         (VOID)AppleDisplayDirectV3Increment64(
             &AppleDisplayDirectV3Diagnostics.raw_d589_count);
         AppleDisplayDirectV3Write32(
@@ -2202,6 +2205,56 @@ volatile LONG64 AppleDisplayPresentLockMax;
 volatile LONG64 AppleDisplayPresentDrainTicks;
 volatile LONG64 AppleDisplayPresentDrainCount;
 volatile LONG64 AppleDisplayPresentDrainMax;
+
+/* One present is three serialised DCP round trips -- A407 swap_start, A408
+ * swap_submit, D589 swap_complete -- and each of them is a full
+ * interrupt -> DPC -> DelayedWorkQueue thread wake before the reply is even
+ * looked at.  These measure the three gaps separately from the wake that
+ * discovers them, so a transport that is genuinely slow can be told apart
+ * from one that is merely woken late.
+ *
+ * Single-slot arms are exact: the command channel refuses a second top-level
+ * push while one is outstanding, so at most one of each is ever live. */
+volatile LONG64 AppleDisplaySwapA407PushQpc;
+volatile LONG64 AppleDisplaySwapA407AckTicks;
+volatile LONG64 AppleDisplaySwapA407AckCount;
+volatile LONG64 AppleDisplaySwapA407AckMax;
+volatile LONG64 AppleDisplaySwapA408PushQpc;
+volatile LONG64 AppleDisplaySwapA408AckTicks;
+volatile LONG64 AppleDisplaySwapA408AckCount;
+volatile LONG64 AppleDisplaySwapA408AckMax;
+volatile LONG64 AppleDisplaySwapD589WaitQpc;
+volatile LONG64 AppleDisplaySwapD589Ticks;
+volatile LONG64 AppleDisplaySwapD589Count;
+volatile LONG64 AppleDisplaySwapD589Max;
+volatile LONG64 AppleDisplayRingWorkQueuedQpc;
+volatile LONG64 AppleDisplayRingWorkerWakeTicks;
+volatile LONG64 AppleDisplayRingWorkerWakeCount;
+volatile LONG64 AppleDisplayRingWorkerWakeMax;
+volatile LONG64 AppleDisplayRingWorkerWakeSource[
+    APPLE_DISPLAY_RING_WAKE_SOURCE_COUNT];
+
+VOID AppleDisplayArmSwapWait(volatile LONG64 *Armed)
+{
+    if (Armed == NULL)
+        return;
+    (VOID)InterlockedExchange64(
+        Armed, KeQueryPerformanceCounter(NULL).QuadPart);
+}
+
+VOID AppleDisplayAccountSwapWait(
+    volatile LONG64 *Ticks, volatile LONG64 *Count, volatile LONG64 *Max,
+    volatile LONG64 *Armed)
+{
+    LONG64 start;
+
+    if (Armed == NULL)
+        return;
+    start = InterlockedExchange64(Armed, 0);
+    if (start <= 0)
+        return;
+    AppleDisplayAccountSwapPhase(Ticks, Count, Max, start);
+}
 
 VOID AppleDisplayAccountSwapPhase(
     volatile LONG64 *Ticks, volatile LONG64 *Count, volatile LONG64 *Max,
@@ -2935,8 +2988,10 @@ static NTSTATUS AppleDisplayTransactionStartRequest(
         AppleDisplayDirectV3RecordA407PushResult(
             CoreStatus, FirstOverlapOwner, FirstTokenOverwriteOwner);
     }
-    if (CoreStatus == ASI_DCP_DCPEP_RUNTIME_OK)
+    if (CoreStatus == ASI_DCP_DCPEP_RUNTIME_OK) {
+        AppleDisplayArmSwapWait(&AppleDisplaySwapA407PushQpc);
         return STATUS_SUCCESS;
+    }
 
     if (asi_disp_transaction_token_release_host(
             &AppleDisplayTransactions, Request.host_token, &Owner) ==
@@ -3057,6 +3112,9 @@ static void AppleDisplaySwapStartDone(void *cookie, int status,
     if (ctx == NULL || ctx->Platform == NULL)
         return;
     Platform = ctx->Platform;
+    AppleDisplayAccountSwapWait(
+        &AppleDisplaySwapA407AckTicks, &AppleDisplaySwapA407AckCount,
+        &AppleDisplaySwapA407AckMax, &AppleDisplaySwapA407PushQpc);
 
     ReplyParsed =
         status == ASI_DCP_DCPEP_RUNTIME_OK && output != NULL &&
@@ -3127,6 +3185,7 @@ static void AppleDisplaySwapStartDone(void *cookie, int status,
     if (CoreStatus == ASI_DCP_DCPEP_RUNTIME_OK) {
         (VOID)AppleDisplayDirectV3Increment64(
             &AppleDisplayDirectV3Diagnostics.a408_push_success_count);
+        AppleDisplayArmSwapWait(&AppleDisplaySwapA408PushQpc);
     } else {
         (VOID)AppleDisplayDirectV3Increment64(
             &AppleDisplayDirectV3Diagnostics.a408_push_failure_count);
@@ -3177,6 +3236,12 @@ static void AppleDisplaySwapSubmitDone(void *cookie, int status,
     if (ctx == NULL || ctx->Platform == NULL)
         return;
     Platform = ctx->Platform;
+    AppleDisplayAccountSwapWait(
+        &AppleDisplaySwapA408AckTicks, &AppleDisplaySwapA408AckCount,
+        &AppleDisplaySwapA408AckMax, &AppleDisplaySwapA408PushQpc);
+    /* The swap is now firmware-owned.  Everything from here to D589 is DCP
+     * holding the frame until it latches, plus the wake that notices. */
+    AppleDisplayArmSwapWait(&AppleDisplaySwapD589WaitQpc);
     AuxGeneration = ctx->AuxGeneration;
     DeviceAddress = ctx->DeviceAddress;
     SurfaceToken = ctx->SurfaceToken;
