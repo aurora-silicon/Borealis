@@ -7,6 +7,50 @@ become performance claims.
 
 ## Current measured budget
 
+0.1.837 is the current hardware-loaded package. It changes process admission,
+not the 0.1.834 submit pipeline: the system DXGPROCESS created during
+StartAdapter finalization is now accepted once hardware, firmware, policy and
+UAT are ready, while allocation/context/submit admission remains gated by the
+terminal `Started` state. The adapter reached the desktop with `CM_PROB_NONE`,
+all nine GPU start stages and display stage 11 complete, and zero compositor
+fault, TDR, firmware-down or poison event.
+
+A fresh five-second WinUI/DWM bracket on the exact v137 diagnostics contract
+completed 76 SubmitCommand calls and 35 exact presents. Submit CPU averaged
+3.879 ms/call: backing retention was 2.366 ms, final synchronization 0.935 ms,
+materialization 0.323 ms, publication 0.141 ms, and preflight 0.095 ms. Within
+backing retention, read retention cost 1.047 ms and write retention 0.367 ms.
+Within final sync, retained-plan validation cost 0.659 ms, direct publication
+0.160 ms, executable validation 0.083 ms, and the declared clean pass only
+0.031 ms.
+
+The read-retention cache hit 54 of 76 lookups, but 19 process page-table
+mutations invalidated its global epoch in five seconds. Its 22 misses walked
+238,811 16-KiB pages, or 10,855 pages per miss, merely to find allocation
+shadows; final synchronization visited only 23,460 direct pages over the same
+window. The immediate design target is therefore range/allocation-scoped
+shadow lifetime metadata, not a larger exact-vector cache. Asahi's model is
+the reference: BO mapping and lifetime are explicit mapping state, not
+rediscovered by a whole-VM census at every submit.
+
+No allocation-shadow copy-in occurred during that WinUI bracket, so the
+384,368,640 logical declared bytes are not reported as physical copying. The
+separate materialization counters did clear 397,478,176 bytes of per-VM
+storage, or 4.99 MiB/submit, and shared VM publication named 420,675,584 bytes,
+or 5.28 MiB/submit. Those are the next structure-reuse targets after retention
+and final-sync plan validation.
+
+Idle is still active work. A fresh ten-second bracket produced two submits but
+1,481 scheduler-DPC generations (148.1/s), while the five-second WinUI bracket
+produced 1,762 generations (352.4/s, 23.18 per submit). Demand gating remains a
+power and CPU requirement, not cleanup.
+
+The 4,190 submit entries and 4,014 completions quoted in commit `a1550aa` are
+not 0.1.837 evidence. The first wrapper run aborted on a stale probe ABI and
+left older August 22 `bench-tri120-after` and delta files in place; those
+preserved counters were mistakenly read as the new bracket. They are discarded.
+The exact v137 idle and WinUI brackets above are the corrected 0.1.837 record.
+
 0.1.828 is the current controlled Steam bracket. Across 256 SubmitCommand
 calls, 251 real final synchronizations, and 228 exact presents, total submit
 CPU was 1.708 ms/call and final synchronization was 0.828 ms/submit while the
@@ -205,10 +249,16 @@ completion drain passes, 4,618 of them empty, for only 1,571 real submissions.
   among declared, plan, executable, read-retention, and write-retention
   consumers. 0.1.822 preserves each consumer's policy, but low hit rates and
   duplicate miss-side publication probing leave more work to remove.
-- [ ] Convert KMD's second v5 attachment/executable walk to validation-only
-  when Honeykrisp supplies a complete, generation-qualified plan. The current
-  0.1.828 plan pass is 0.626 ms per submit and is the largest isolated final
-  synchronization cost.
+- [x] Collapse the former KMD second broad synchronization into the 0.1.834
+  single final pass and retain read/write ownership in bulk. The WinUI 0.1.837
+  bracket confirms correctness but not completion of this workstream.
+- [ ] Remove the remaining retained-plan census/validation work when the v5
+  snapshot authority is current. It is still 0.659 ms/submit in the 0.1.837
+  WinUI bracket, the largest isolated final-sync cost.
+- [ ] Replace page-by-page read-retention discovery with range/allocation-
+  scoped shadow mapping state. A cache miss walked 10,855 pages on average in
+  the 0.1.837 WinUI bracket; unrelated page-table mutations invalidated 19
+  global epochs in five seconds. Direct VidMm pages must bypass this work.
 - [ ] Make direct-page publication dirty-epoch/range driven rather than a
   census of every eligible page. Keep map, flush, and unmap telemetry separate
   until persistent aliases are proven worthwhile.
