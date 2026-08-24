@@ -4295,3 +4295,33 @@ inside the A407 completion and no longer passes the phase counter.
   flush inside it is 2.27 ms across 1,715 pages per submit. Idle produced only 11
   submits and 1 present in that window, so the interactive cost still needs a
   loaded measurement before the next optimization is chosen.
+
+## 0.1.850 -- submit resolution cache was full, not cold: 9.30 -> 5.82 ms/submit
+
+- Date: 2026-08-24.
+- Measurement that found it: the live desktop reported `occupancy=5734`, which
+  is exactly `AGXW_SUBMIT_RESOLUTION_LOAD_LIMIT` (8192 * 7/10). The cache was not
+  missing because it was cold; it was pinned full. The downstream counters follow
+  from that one fact: 225,699 `load_reject`s, each returning an invalid token,
+  which forced 195,692 ownership-cache bypasses and left 371,844 lookups falling
+  through to a full `AgxwDirectBindingClassifyLocked`. A large submit filled the
+  table early and then ran every remaining page down the expensive path.
+- Change: raise `AGXW_SUBMIT_RESOLUTION_CACHE_CAPACITY` from 8192 to 32768,
+  lifting the usable load limit from 5,734 to 22,937 entries. Cost is 2.25 MB of
+  paged pool for the VA and owner tables combined. Nothing else changed.
+- Pre-deployment verification: full normal and ASan/UBSan host matrices (the
+  resolution suite itself scales with capacity and now runs 45,959 checks), plus
+  the strict ARM64 `/O2 /W4 /WX /kernel` build. UMD binaries unchanged.
+- Hardware result: PASS, and the sizing is now evidence-backed rather than
+  guessed. `load_reject`, `bypass` and probe `exhaust` all went to zero, and the
+  occupancy high-water settled at 19,190-19,207 -- comfortably under the new
+  limit, but more than three times the old one, so 8192 was never going to hold
+  this working set.
+- Cost, measured two independent ways that agree: a 60-second idle-desktop delta
+  moved the submit from 9.304 ms to 5.816 ms (-37%), and the boot-inclusive
+  average moved 9.65 ms to 5.83 ms. The per-page cache flush inside read-set sync
+  fell from 2.265 ms to 0.533 ms across 1,715 -> 882 pages per submit. Paging
+  failures stayed at zero and DWM plus a single explorer came up clean.
+- Next: `exact_classify` is still 5,520 per submit and the direct-class cache
+  hits only 9,139 times against 403,190 misses, so the class result is being
+  recomputed even when the VA entry is present. That is the next target.

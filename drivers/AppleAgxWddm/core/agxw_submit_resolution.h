@@ -11,7 +11,18 @@
 #define AGXW_SUBMIT_RESOLUTION_PAGE_SHIFT 14u
 #define AGXW_SUBMIT_RESOLUTION_PAGE_SIZE \
     (UINT64_C(1) << AGXW_SUBMIT_RESOLUTION_PAGE_SHIFT)
-#define AGXW_SUBMIT_RESOLUTION_CACHE_CAPACITY 8192u
+/* Sized from measurement, not guesswork. At 8192 (load limit 5734) a live
+ * desktop pinned occupancy at exactly the limit and then load-rejected 225,699
+ * lookups. Every rejection returns an invalid token, which in turn forces the
+ * ownership lookup to bypass (195,692 times) and the direct-class lookup to
+ * fall through to a full AgxwDirectBindingClassifyLocked (371,844 exact
+ * classifies). The cache was not merely cold on those submits -- it was full,
+ * so the expensive path ran for every remaining page of the submit.
+ *
+ * 32768 raises the usable load limit to 22,937 entries. The probe's
+ * `occupancy` high-water is what says whether that is enough; if a submit ever
+ * pins it here again, this is the number to revisit. */
+#define AGXW_SUBMIT_RESOLUTION_CACHE_CAPACITY 32768u
 #define AGXW_SUBMIT_RESOLUTION_PROBE_LIMIT 16u
 #define AGXW_SUBMIT_RESOLUTION_LOAD_LIMIT \
     (AGXW_SUBMIT_RESOLUTION_CACHE_CAPACITY * 7u / 10u)
