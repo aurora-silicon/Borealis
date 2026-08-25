@@ -5,7 +5,7 @@ Signature = "$WINDOWS NT$"
 Class = System
 ClassGuid = {4D36E97D-E325-11CE-BFC1-08002BE10318}
 Provider = %ProviderName%
-DriverVer = 08/25/2026,0.2.3.0
+DriverVer = 08/25/2026,0.2.4.0
 CatalogFile = AppleMtpHid.cat
 PnpLockdown = 1
 
@@ -57,7 +57,8 @@ HKR,"Parameters","TapMaxDistanceRaw",0x00010001,250
 HKR,"Parameters","ButtonDisabled",0x00010001,0
 HKR,"Parameters","OperationTimeoutMs",0x00010001,10000
 ; Machine-specific Multitouch CBOR container, supplied out-of-tree.
-HKR,"Parameters","FirmwarePath",0x00000000,"\SystemRoot\System32\drivers\tpmtfw.bin"
+; Preserve the board-specific firmware selected by the platform installer.
+HKR,"Parameters","FirmwarePath",0x00000002,"\SystemRoot\System32\drivers\tpmtfw.bin"
 
 [AppleMtpHid_Install.NT.Wdf]
 KmdfService = AppleMtpHid, AppleMtpHid_Wdf

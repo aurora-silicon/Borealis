@@ -9,20 +9,21 @@ keyboard, multitouch surface, and actuator through this path rather than SPI.
 - MTP/DockChannel handoff, STM-first enable, keyboard creation, and actuator
   enable are hardware-verified on J414s.
 - The trackpad path translates Apple contact frames into a synthetic Windows
-  Precision Touchpad collection. Version 0.2.3 restores J414s' Asahi-compatible
-  four-byte power-method-1 reset while retaining M5's nine-byte method 2, but
-  its first hardware boot still left `MTP-01-2` phantom. The parent loaded and
-  the independent children remained available, so interface-1 bootstrap needs
-  further runtime state attribution before hardware acceptance.
+  Precision Touchpad collection. Version 0.2.4 restores J414s' Asahi-compatible
+  four-byte power-method-1 reset while retaining M5's nine-byte method 2. It
+  also preserves the board installer's firmware path across driver upgrades;
+  this is hardware-verified with `MTP-01-2` and its Precision Touchpad child
+  started on J414s.
 - Keyboard and actuator children remain independent when multitouch firmware,
   dimensions, or translation fails.
 
 No Apple firmware is committed. The installer or user must extract the
 machine-specific Multitouch CBOR container, place it on the Windows volume,
 and set the driver's `Parameters\\FirmwarePath` value when the generic
-`\\SystemRoot\\System32\\drivers\\tpmtfw.bin` name is not used. The driver
-parses it as a bounded `HIDF` v1 image, stages it only in the resource supplied
-for that boot, and uses it only by the multitouch endpoint.
+`\\SystemRoot\\System32\\drivers\\tpmtfw.bin` name is not used. Package
+upgrades do not overwrite an existing machine-specific value. The driver parses
+the container as a bounded `HIDF` v1 image, stages it only in the resource
+supplied for that boot, and uses it only by the multitouch endpoint.
 
 ## Platform contract
 
