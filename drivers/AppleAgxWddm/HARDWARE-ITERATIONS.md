@@ -4638,3 +4638,33 @@ inside the A407 completion and no longer passes the phase counter.
   by backing retention at 0.233 ms. This iteration does not solve presentation
   pacing: the no-extra-submit path still delivered 21-27 fps and spent 33-40
   ms per frame inside `Present` on the verified 120 Hz panel.
+
+## 0.1.861 -- NEGATIVE: private producer ranges are faster but incomplete
+
+- Date: 2026-08-25.
+- Change tested: DXVK marks private Honeykrisp allocations as cooperative CPU
+  producers and publishes command-referenced byte ranges with
+  `vkFlushMappedMemoryRanges`. Honeykrisp keeps tracked mappings for only those
+  private allocations and converts the published ranges into the v5 clean set;
+  shared, imported, exported, and runtime allocations remain fail-closed.
+- Performance: one bounded 120-frame pair measured 36.717 ms in `Present` with
+  no extra submits and 52.139 ms with 16 extra submits per frame, or **0.964
+  ms/extra submit** versus 0.1.860's 1.132 ms median. Across 2,097
+  `SubmitCommand` calls, KMD CPU averaged **0.519 ms/call**: backing retention
+  0.237 ms, final synchronization 0.116 ms, materialization 0.050 ms,
+  publication 0.049 ms, preflight 0.030 ms, and lock wait 0.026 ms. The retained
+  plan pass is still 0.091 ms of final synchronization.
+- Producer telemetry: the submit-heavy process reported 1,927 producer submits,
+  213,598,208 precise bytes, 47,120,384 conservative bytes, 6,199 worklist
+  candidates, and zero stale snapshots, full scans, or clean-vector fallbacks.
+- Correctness: **hardware-negative.** The desktop remained alive with no TDR,
+  poison, paging failure, or missed scanout completion, but visible rendering
+  corruption appeared. The producer declaration is incomplete: DXVK's
+  `DxvkAccess::Write` is an object-lifetime hazard class, not proof of a pure GPU
+  write. For example, the swapchain cursor image is sampled and then tracked as
+  `Write`; the generic producer helper publishes only `Read` and `Move` objects.
+  Such a CPU-written allocation can therefore reach a GPU read without a clean
+  range. The optimization is not a default until every ambiguous access fails
+  closed while exact read sites retain their range precision.
+- This also does not solve presentation pacing. The zero-extra path still spent
+  **36.717 ms/frame** inside `Present`, about 27.2 fps on a verified 120 Hz mode.

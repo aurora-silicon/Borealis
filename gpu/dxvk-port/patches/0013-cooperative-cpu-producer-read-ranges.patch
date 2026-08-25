@@ -1,0 +1,704 @@
+From e67737abebaa57879381cdaa0df0c2bce39b4f57 Mon Sep 17 00:00:00 2001
+From: DjDeveloperr <hey@djdev.me>
+Date: Tue, 25 Aug 2026 13:31:46 -0400
+Subject: [PATCH] aurora: publish private CPU producer read ranges
+
+---
+ src/dxvk/dxvk_buffer.h          |   3 +
+ src/dxvk/dxvk_cmdlist.cpp       | 122 +++++++++++++++++++++++++++++++-
+ src/dxvk/dxvk_cmdlist.h         |  46 +++++++++++-
+ src/dxvk/dxvk_context.cpp       |  44 +++++++++---
+ src/dxvk/dxvk_context.h         |  14 +++-
+ src/dxvk/dxvk_descriptor_heap.h |   3 +
+ src/dxvk/dxvk_memory.cpp        |  51 +++++++++++++
+ src/dxvk/dxvk_memory.h          |  12 ++++
+ src/dxvk/dxvk_sampler.cpp       |  45 ++++++++++++
+ src/dxvk/dxvk_sampler.h         |   4 ++
+ 10 files changed, 326 insertions(+), 18 deletions(-)
+
+diff --git a/src/dxvk/dxvk_buffer.h b/src/dxvk/dxvk_buffer.h
+index 003fb74cb..69679084d 100644
+--- a/src/dxvk/dxvk_buffer.h
++++ b/src/dxvk/dxvk_buffer.h
+@@ -220,6 +220,9 @@ namespace dxvk {
+       result.size = length;
+       result.mapPtr = mapPtr(offset);
+       result.gpuAddress = m_bufferInfo.gpuAddress + offset;
++      result.cpuProducerMemory = m_bufferInfo.cpuProducerMemory;
++      result.cpuProducerMemorySize = m_bufferInfo.cpuProducerMemorySize;
++      result.cpuProducerOffset = m_bufferInfo.cpuProducerOffset + offset;
+       return result;
+     }
+ 
+diff --git a/src/dxvk/dxvk_cmdlist.cpp b/src/dxvk/dxvk_cmdlist.cpp
+index 108ce6499..464572169 100644
+--- a/src/dxvk/dxvk_cmdlist.cpp
++++ b/src/dxvk/dxvk_cmdlist.cpp
+@@ -1,4 +1,5 @@
+ #include <algorithm>
++#include <functional>
+ 
+ #include "dxvk_cmdlist.h"
+ #include "dxvk_device.h"
+@@ -259,7 +260,9 @@ namespace dxvk {
+     // Wait for pending descriptor copies to finish
+     m_descriptorSync.synchronize();
+ 
+-    VkResult status = VK_SUCCESS;
++    VkResult status = flushCpuProducerRanges();
++    if (status != VK_SUCCESS)
++      return status;
+ 
+     static const std::array<DxvkCmdBuffer, 2> SdmaCmdBuffers =
+       { DxvkCmdBuffer::SdmaBarriers, DxvkCmdBuffer::SdmaBuffer };
+@@ -496,6 +499,7 @@ namespace dxvk {
+ 
+     m_waitSemaphores.clear();
+     m_signalSemaphores.clear();
++    m_cpuProducerRanges.clear();
+ 
+     m_cmdSubmissions.clear();
+     m_cmdSparseBinds.clear();
+@@ -508,6 +512,122 @@ namespace dxvk {
+   }
+ 
+ 
++  void DxvkCommandList::trackCpuProducer(
++          DxvkBuffer*            buffer,
++          DxvkAccess             access) {
++    if (buffer && (access == DxvkAccess::Read || access == DxvkAccess::Move))
++      addCpuProducerRange(buffer->storage()->getBufferInfo());
++  }
++
++
++  void DxvkCommandList::track(
++          DxvkBuffer*            buffer,
++          DxvkAccess             access,
++          VkDeviceSize           offset,
++          VkDeviceSize           length) {
++    if (!buffer || !length)
++      return;
++
++    addCpuProducerRange(buffer->getSliceInfo(offset, length));
++
++    if (buffer->trackId(m_trackingId, access))
++      m_objectTracker.track<DxvkResourceRef>(buffer, access);
++  }
++
++
++  void DxvkCommandList::trackCpuProducer(
++          DxvkImage*             image,
++          DxvkAccess             access) {
++    if (image && (access == DxvkAccess::Read || access == DxvkAccess::Move))
++      addCpuProducerRange(image->storage()->getBufferInfo());
++  }
++
++
++  void DxvkCommandList::track(
++          DxvkImage*             image,
++          DxvkAccess             access,
++          bool                   gpuReads) {
++    if (!image)
++      return;
++
++    if (gpuReads)
++      addCpuProducerRange(image->storage()->getBufferInfo());
++
++    if (image->trackId(m_trackingId, access))
++      m_objectTracker.track<DxvkResourceRef>(image, access);
++  }
++
++
++  void DxvkCommandList::trackCpuProducer(
++          DxvkPagedResource*     resource,
++          DxvkAccess             access) {
++    if (auto buffer = dynamic_cast<DxvkBuffer*>(resource))
++      trackCpuProducer(buffer, access);
++    else if (auto image = dynamic_cast<DxvkImage*>(resource))
++      trackCpuProducer(image, access);
++  }
++
++
++  void DxvkCommandList::addCpuProducerRange(
++    const DxvkResourceBufferInfo& info) {
++    if (!info.cpuProducerMemory || !info.size ||
++        info.cpuProducerOffset > info.cpuProducerMemorySize ||
++        info.size > info.cpuProducerMemorySize - info.cpuProducerOffset)
++      return;
++
++    const VkDeviceSize atomSize = std::max<VkDeviceSize>(1u,
++      m_device->properties().core.properties.limits.nonCoherentAtomSize);
++    const VkDeviceSize start = info.cpuProducerOffset & ~(atomSize - 1u);
++    const VkDeviceSize byteEnd = info.cpuProducerOffset + info.size;
++    const VkDeviceSize alignedEnd = byteEnd > std::numeric_limits<VkDeviceSize>::max() - atomSize + 1u
++      ? info.cpuProducerMemorySize
++      : std::min(info.cpuProducerMemorySize,
++          (byteEnd + atomSize - 1u) & ~(atomSize - 1u));
++
++    VkMappedMemoryRange range = { VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE };
++    range.memory = info.cpuProducerMemory;
++    range.offset = start;
++    range.size = alignedEnd - start;
++
++    m_cpuProducerRanges.push_back(range);
++  }
++
++
++  VkResult DxvkCommandList::flushCpuProducerRanges() {
++    if (m_cpuProducerRanges.empty())
++      return VK_SUCCESS;
++
++    std::sort(m_cpuProducerRanges.begin(), m_cpuProducerRanges.end(),
++      [] (const VkMappedMemoryRange& a, const VkMappedMemoryRange& b) {
++        if (a.memory != b.memory)
++          return std::less<VkDeviceMemory>()(a.memory, b.memory);
++        return a.offset < b.offset;
++      });
++
++    size_t mergedCount = 0u;
++    for (const auto& range : m_cpuProducerRanges) {
++      if (mergedCount) {
++        auto& previous = m_cpuProducerRanges[mergedCount - 1u];
++        const VkDeviceSize previousEnd = previous.offset + previous.size;
++        const VkDeviceSize rangeEnd = range.offset + range.size;
++
++        if (previous.memory == range.memory && range.offset <= previousEnd) {
++          previous.size = std::max(previousEnd, rangeEnd) - previous.offset;
++          continue;
++        }
++      }
++
++      m_cpuProducerRanges[mergedCount++] = range;
++    }
++
++    m_cpuProducerRanges.resize(mergedCount);
++
++    return m_vkd->vkFlushMappedMemoryRanges(
++      m_vkd->device(), uint32_t(m_cpuProducerRanges.size()),
++      m_cpuProducerRanges.data());
++  }
++
++
+   void DxvkCommandList::bindResources(
+           DxvkCmdBuffer                 cmdBuffer,
+     const DxvkPipelineLayout*           layout,
+diff --git a/src/dxvk/dxvk_cmdlist.h b/src/dxvk/dxvk_cmdlist.h
+index 38891eb0d..ae131ede1 100644
+--- a/src/dxvk/dxvk_cmdlist.h
++++ b/src/dxvk/dxvk_cmdlist.h
+@@ -351,22 +351,44 @@ namespace dxvk {
+      */
+     template<typename T>
+     void track(Rc<T>&& object, DxvkAccess access) {
++      trackCpuProducer(object.ptr(), access);
+       if (object->trackId(m_trackingId, access))
+         m_objectTracker.track<DxvkResourceRef>(std::move(object), access);
+     }
+ 
+     template<typename T>
+     void track(const Rc<T>& object, DxvkAccess access) {
++      trackCpuProducer(object.ptr(), access);
+       if (object->trackId(m_trackingId, access))
+         m_objectTracker.track<DxvkResourceRef>(object.ptr(), access);
+     }
+ 
+     template<typename T>
+     void track(T* object, DxvkAccess access) {
++      trackCpuProducer(object, access);
+       if (object->trackId(m_trackingId, access))
+         m_objectTracker.track<DxvkResourceRef>(object, access);
+     }
+ 
++    /**
++     * \brief Tracks an exact buffer range
++     *
++     * Keeps the buffer alive like the ordinary resource tracker, but publishes
++     * only the byte range that the recorded GPU command can read. This matters
++     * for suballocated upload and descriptor buffers, whose backing allocation
++     * is intentionally much larger than any one command's working set.
++     */
++    void track(
++            DxvkBuffer*            buffer,
++            DxvkAccess             access,
++            VkDeviceSize           offset,
++            VkDeviceSize           length);
++
++    void track(
++            DxvkImage*             image,
++            DxvkAccess             access,
++            bool                   gpuReads);
++
+     /**
+      * \brief Tracks a graphics pipeline
+      * \param [in] pipeline Pipeline
+@@ -478,8 +500,10 @@ namespace dxvk {
+      * \param [in] layout Descriptor set layout
+      * \returns Allocated descriptor heap range
+      */
+-    DxvkResourceBufferInfo allocateDescriptors(const DxvkDescriptorSetLayout* layout) const {
+-      return m_descriptorRange->alloc(layout->getMemorySize());
++    DxvkResourceBufferInfo allocateDescriptors(const DxvkDescriptorSetLayout* layout) {
++      auto result = m_descriptorRange->alloc(layout->getMemorySize());
++      addCpuProducerRange(result);
++      return result;
+     }
+ 
+     /**
+@@ -490,7 +514,9 @@ namespace dxvk {
+      * \returns Allocated descriptor heap range
+      */
+     DxvkResourceBufferInfo allocateSpecData(const DxvkPipelineLayout* layout) {
+-      return m_descriptorRange->alloc(layout->getSpecDataMemorySize());
++      auto result = m_descriptorRange->alloc(layout->getSpecDataMemorySize());
++      addCpuProducerRange(result);
++      return result;
+     }
+ 
+     /**
+@@ -1377,6 +1403,7 @@ namespace dxvk {
+ 
+     small_vector<DxvkFenceValuePair, 4> m_waitSemaphores;
+     small_vector<DxvkFenceValuePair, 4> m_signalSemaphores;
++    small_vector<VkMappedMemoryRange, 16> m_cpuProducerRanges;
+ 
+     small_vector<DxvkCommandSubmissionInfo, 4> m_cmdSubmissions;
+     small_vector<DxvkSparseBindSubmission, 4>  m_cmdSparseBinds;
+@@ -1396,6 +1423,19 @@ namespace dxvk {
+ 
+     std::array<int32_t, uint32_t(DxvkCmdBuffer::Count)> m_checkpointIds = {};
+ 
++    template<typename T>
++    void trackCpuProducer(T*, DxvkAccess) { }
++
++    void trackCpuProducer(DxvkBuffer* buffer, DxvkAccess access);
++
++    void trackCpuProducer(DxvkImage* image, DxvkAccess access);
++
++    void trackCpuProducer(DxvkPagedResource* resource, DxvkAccess access);
++
++    void addCpuProducerRange(const DxvkResourceBufferInfo& info);
++
++    VkResult flushCpuProducerRanges();
++
+     force_inline VkCommandBuffer getCmdBuffer() const {
+       // Allocation logic will always provide an execution buffer
+       return m_cmd.cmdBuffers[uint32_t(DxvkCmdBuffer::ExecBuffer)];
+diff --git a/src/dxvk/dxvk_context.cpp b/src/dxvk/dxvk_context.cpp
+index a0c60bd3d..2130755c6 100644
+--- a/src/dxvk/dxvk_context.cpp
++++ b/src/dxvk/dxvk_context.cpp
+@@ -2689,7 +2689,7 @@ namespace dxvk {
+ 
+     accessBufferTransfer(*buffer, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+ 
+-    m_cmd->track(source, DxvkAccess::Read);
++    m_cmd->track(source.ptr(), DxvkAccess::Read, sourceOffset, size);
+     m_cmd->track(buffer, DxvkAccess::Write);
+   }
+ 
+@@ -6030,6 +6030,7 @@ namespace dxvk {
+ 
+     // Copy image data, one mip at a time
+     VkDeviceSize dataOffset = sourceOffset;
++    VkDeviceSize dataEnd = sourceOffset;
+ 
+     for (uint32_t m = 0; m < image->info().mipLevels; m++) {
+       VkExtent3D mipExtent = image->mipLevelExtent(m);
+@@ -6048,6 +6049,7 @@ namespace dxvk {
+           image, layers, VkOffset3D { 0, 0, 0 }, mipExtent, transferLayout,
+           source->getSliceInfo(dataOffset, mipSize), 0, 0);
+ 
++        dataEnd = dataOffset + mipSize;
+         dataOffset += align(mipSize, subresourceAlignment);
+       }
+     }
+@@ -6057,7 +6059,8 @@ namespace dxvk {
+ 
+     image->trackLayout(image->getAvailableSubresources(), image->info().layout);
+ 
+-    m_cmd->track(source, DxvkAccess::Read);
++    m_cmd->track(source.ptr(), DxvkAccess::Read,
++      sourceOffset, dataEnd - sourceOffset);
+     m_cmd->track(image, DxvkAccess::Write);
+   }
+ 
+@@ -6497,7 +6500,13 @@ namespace dxvk {
+ 
+     for (uint32_t i = 0; i < framebufferInfo.numAttachments(); i++) {
+       const auto& attachment = framebufferInfo.getAttachment(i);
+-      m_cmd->track(attachment.view->image(), DxvkAccess::Write);
++      const int32_t colorIndex = framebufferInfo.getColorAttachmentIndex(i);
++      const bool gpuReads = colorIndex >= 0
++        ? m_state.om.renderingInfo.color[colorIndex].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD
++        : m_state.om.renderingInfo.depth.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD
++          || m_state.om.renderingInfo.stencil.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD;
++
++      m_cmd->track(attachment.view->image(), DxvkAccess::Write, gpuReads);
+ 
+       if (attachment.view->isMultisampled()) {
+         VkImageSubresourceRange subresources = attachment.view->imageSubresources();
+@@ -6576,7 +6585,9 @@ namespace dxvk {
+             VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT,
+             DxvkAccessOp::None);
+ 
+-          m_cmd->track(m_state.xfb.activeCounters[i].buffer(), DxvkAccess::Write);
++          m_cmd->track(m_state.xfb.activeCounters[i].buffer().ptr(),
++            DxvkAccess::Write, m_state.xfb.activeCounters[i].offset(),
++            m_state.xfb.activeCounters[i].length());
+         }
+       }
+       
+@@ -7735,7 +7746,8 @@ namespace dxvk {
+       m_renderPassBarrierSrc.stages |= VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
+       m_renderPassBarrierSrc.access |= VK_ACCESS_INDEX_READ_BIT;
+ 
+-      m_cmd->track(m_state.vi.indexBuffer.buffer(), DxvkAccess::Read);
++      m_cmd->track(m_state.vi.indexBuffer.buffer().ptr(), DxvkAccess::Read,
++        m_state.vi.indexBuffer.offset(), m_state.vi.indexBuffer.length());
+     } else {
+       // Bind null index buffer to read all zeroes, not too useful but well-defined
+       m_cmd->cmdBindIndexBuffer2(VK_NULL_HANDLE, 0, VK_WHOLE_SIZE, m_state.vi.indexType);
+@@ -7781,7 +7793,9 @@ namespace dxvk {
+             VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT, DxvkAccessOp::None);
+         }
+ 
+-        m_cmd->track(m_state.vi.vertexBuffers[binding].buffer(), DxvkAccess::Read);
++        m_cmd->track(m_state.vi.vertexBuffers[binding].buffer().ptr(),
++          DxvkAccess::Read, m_state.vi.vertexBuffers[binding].offset(),
++          m_state.vi.vertexBuffers[binding].length());
+       } else {
+         buffers[i] = VK_NULL_HANDLE;
+         offsets[i] = 0;
+@@ -8672,10 +8686,12 @@ namespace dxvk {
+       m_renderPassBarrierSrc.access |= VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+ 
+       if (m_state.id.argBuffer.length())
+-        m_cmd->track(m_state.id.argBuffer.buffer(), DxvkAccess::Read);
++        m_cmd->track(m_state.id.argBuffer.buffer().ptr(), DxvkAccess::Read,
++          m_state.id.argBuffer.offset(), m_state.id.argBuffer.length());
+ 
+       if (m_state.id.cntBuffer.length())
+-        m_cmd->track(m_state.id.cntBuffer.buffer(), DxvkAccess::Read);
++        m_cmd->track(m_state.id.cntBuffer.buffer().ptr(), DxvkAccess::Read,
++          m_state.id.cntBuffer.offset(), m_state.id.cntBuffer.length());
+     }
+   }
+ 
+@@ -9183,7 +9199,8 @@ namespace dxvk {
+       m_cmd->track(m_specBuffer->assignStorage(m_specBuffer->allocateStorage()));
+     }
+ 
+-    m_cmd->track(m_specBuffer, DxvkAccess::Write);
++    m_cmd->track(m_specBuffer.ptr(), DxvkAccess::Write,
++      0u, m_specBuffer->info().size);
+     return m_specBuffer->getSliceInfo();
+   }
+ 
+@@ -9775,7 +9792,11 @@ namespace dxvk {
+           dstAccess |= e.access;
+         }
+ 
+-        m_cmd->track(e.buffer, access);
++        if (e.access & vk::AccessReadMask) {
++          m_cmd->track(e.buffer, access, e.bufferOffset, e.bufferSize);
++        } else {
++          m_cmd->track(e.buffer, access);
++        }
+       } else if (e.image) {
+         if (!needsFlush) {
+           if (!e.imageExtent.width) {
+@@ -9820,7 +9841,8 @@ namespace dxvk {
+         if (hasTransition && !canPromote)
+           promoteTransitions = false;
+ 
+-        m_cmd->track(e.image, access);
++        m_cmd->track(e.image, access,
++          (e.access & vk::AccessReadMask) && !e.discard);
+       }
+     }
+ 
+diff --git a/src/dxvk/dxvk_context.h b/src/dxvk/dxvk_context.h
+index c91d7f9c7..ea2fc6f7c 100644
+--- a/src/dxvk/dxvk_context.h
++++ b/src/dxvk/dxvk_context.h
+@@ -2249,7 +2249,8 @@ namespace dxvk {
+           util::pipelineStages(binding.getStageMask()), binding.getAccess(), DxvkAccessOp::None);
+       }
+ 
+-      m_cmd->track(slice.buffer(), DxvkAccess::Read);
++      m_cmd->track(slice.buffer().ptr(), DxvkAccess::Read,
++        slice.offset(), slice.length());
+     }
+ 
+     template<bool AlwaysTrack, bool IsWritable>
+@@ -2263,7 +2264,13 @@ namespace dxvk {
+ 
+       DxvkAccess access = IsWritable && (binding.getAccess() & vk::AccessWriteMask)
+         ? DxvkAccess::Write : DxvkAccess::Read;
+-      m_cmd->track(view.buffer(), access);
++
++      if (binding.getAccess() & vk::AccessReadMask) {
++        m_cmd->track(view.buffer(), access,
++          view.info().offset, view.info().size);
++      } else {
++        m_cmd->track(view.buffer(), access);
++      }
+     }
+ 
+     template<bool AlwaysTrack, bool IsWritable>
+@@ -2277,7 +2284,8 @@ namespace dxvk {
+ 
+       DxvkAccess access = IsWritable && (binding.getAccess() & vk::AccessWriteMask)
+         ? DxvkAccess::Write : DxvkAccess::Read;
+-      m_cmd->track(view.image(), access);
++      m_cmd->track(view.image(), access,
++        binding.getAccess() & vk::AccessReadMask);
+     }
+ 
+     bool formatsAreImageCopyCompatible(
+diff --git a/src/dxvk/dxvk_descriptor_heap.h b/src/dxvk/dxvk_descriptor_heap.h
+index 17772e52f..38219ae86 100644
+--- a/src/dxvk/dxvk_descriptor_heap.h
++++ b/src/dxvk/dxvk_descriptor_heap.h
+@@ -126,6 +126,9 @@ namespace dxvk {
+       result.size = size;
+       result.mapPtr = reinterpret_cast<char*>(m_rangeInfo.mapPtr) + m_allocationOffset;
+       result.gpuAddress = m_rangeInfo.gpuAddress + m_allocationOffset;
++      result.cpuProducerMemory = m_rangeInfo.cpuProducerMemory;
++      result.cpuProducerMemorySize = m_rangeInfo.cpuProducerMemorySize;
++      result.cpuProducerOffset = m_rangeInfo.cpuProducerOffset + m_allocationOffset;
+ 
+       m_allocationOffset += size;
+       return result;
+diff --git a/src/dxvk/dxvk_memory.cpp b/src/dxvk/dxvk_memory.cpp
+index 69a116008..7eff5bcb5 100644
+--- a/src/dxvk/dxvk_memory.cpp
++++ b/src/dxvk/dxvk_memory.cpp
+@@ -1,4 +1,5 @@
+ #include <algorithm>
++#include <cstddef>
+ #include <iomanip>
+ #include <sstream>
+ 
+@@ -10,6 +11,37 @@
+ 
+ namespace dxvk {
+ 
++#ifdef _WIN32
++  constexpr VkStructureType VkStructureTypeAuroraCpuProducerAllocateInfo =
++    VkStructureType(0x7ff8415au);
++  constexpr uint32_t AuroraCpuProducerAllocateInfoVersion = 1u;
++
++  struct AuroraCpuProducerAllocateInfo {
++    VkStructureType sType;
++    const void* pNext;
++    uint32_t version;
++    uint32_t flags;
++  };
++
++  static_assert(sizeof(AuroraCpuProducerAllocateInfo) == 24);
++  static_assert(offsetof(AuroraCpuProducerAllocateInfo, pNext) == 8);
++  static_assert(offsetof(AuroraCpuProducerAllocateInfo, version) == 16);
++  static_assert(offsetof(AuroraCpuProducerAllocateInfo, flags) == 20);
++
++  static bool canUseAuroraCpuProducer(const DxvkDevice* device, const void* next) {
++    if (!device->adapter()->matchesDriver(VK_DRIVER_ID_MESA_HONEYKRISP))
++      return false;
++
++    for (auto info = reinterpret_cast<const VkBaseInStructure*>(next);
++         info; info = info->pNext) {
++      if (info->sType != VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO)
++        return false;
++    }
++
++    return true;
++  }
++#endif
++
+   void DxvkMemoryChunk::addAllocation(DxvkResourceAllocation* allocation) {
+     allocation->m_nextInChunk = allocationList;
+ 
+@@ -1355,6 +1387,20 @@ namespace dxvk {
+     memoryInfo.allocationSize = size;
+     memoryInfo.memoryTypeIndex = type.index;
+ 
++    bool cpuProducer = false;
++#ifdef _WIN32
++    cpuProducer = canUseAuroraCpuProducer(m_device, next);
++    AuroraCpuProducerAllocateInfo producerInfo = {
++      VkStructureTypeAuroraCpuProducerAllocateInfo,
++      memoryInfo.pNext,
++      AuroraCpuProducerAllocateInfoVersion,
++      0u,
++    };
++
++    if (cpuProducer)
++      memoryInfo.pNext = &producerInfo;
++#endif
++
+     // Decide on a memory priority based on the memory type and allocation properties
+     VkMemoryPriorityAllocateInfoEXT priorityInfo = { VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT };
+ 
+@@ -1389,6 +1435,7 @@ namespace dxvk {
+     // unused memory from the heap and try again.
+     DxvkDeviceMemory result = { };
+     result.size = size;
++    result.cpuProducer = cpuProducer;
+ 
+     if (vk->vkAllocateMemory(vk->device(), &memoryInfo, nullptr, &result.memory)) {
+       freeEmptyChunksInHeap(*type.heap, VkDeviceSize(-1), high_resolution_clock::time_point());
+@@ -1553,6 +1600,8 @@ namespace dxvk {
+     allocation->m_memory = chunk.memory.memory;
+     allocation->m_address = address;
+     allocation->m_size = size;
++    allocation->m_memorySize = chunk.memory.size;
++    allocation->m_cpuProducer = chunk.memory.cpuProducer && chunk.memory.mapPtr;
+ 
+     if (chunk.memory.mapPtr) {
+       allocation->m_mapPtr = reinterpret_cast<char*>(chunk.memory.mapPtr) + offset;
+@@ -1610,6 +1659,8 @@ namespace dxvk {
+     allocation->m_address = DedicatedChunkAddress;
+     allocation->m_size = memory.size;
+     allocation->m_mapPtr = memory.mapPtr;
++    allocation->m_memorySize = memory.size;
++    allocation->m_cpuProducer = memory.cpuProducer && memory.mapPtr;
+ 
+     allocation->m_buffer = memory.buffer;
+     allocation->m_bufferAddress = memory.gpuVa;
+diff --git a/src/dxvk/dxvk_memory.h b/src/dxvk/dxvk_memory.h
+index a8e4486f4..a1ff67d76 100644
+--- a/src/dxvk/dxvk_memory.h
++++ b/src/dxvk/dxvk_memory.h
+@@ -69,6 +69,7 @@ namespace dxvk {
+     void*                 mapPtr  = nullptr;
+     VkDeviceAddress       gpuVa   = 0u;
+     uint64_t              cookie  = 0u;
++    bool                  cpuProducer = false;
+   };
+ 
+ 
+@@ -461,6 +462,10 @@ namespace dxvk {
+     void* mapPtr = nullptr;
+     /// GPU address of the buffer
+     VkDeviceSize gpuAddress = 0u;
++    /// Private Honeykrisp CPU-producer allocation, if opted in
++    VkDeviceMemory cpuProducerMemory = VK_NULL_HANDLE;
++    VkDeviceSize cpuProducerMemorySize = 0u;
++    VkDeviceSize cpuProducerOffset = 0u;
+   };
+ 
+ 
+@@ -596,6 +601,11 @@ namespace dxvk {
+       result.size = m_size;
+       result.mapPtr = m_mapPtr;
+       result.gpuAddress = m_bufferAddress;
++      if (m_cpuProducer) {
++        result.cpuProducerMemory = m_memory;
++        result.cpuProducerMemorySize = m_memorySize;
++        result.cpuProducerOffset = m_address & DxvkPageAllocator::ChunkAddressMask;
++      }
+       return result;
+     }
+ 
+@@ -659,6 +669,8 @@ namespace dxvk {
+     VkDeviceSize                m_address = 0u;
+     VkDeviceSize                m_size = 0u;
+     void*                       m_mapPtr = nullptr;
++    VkDeviceSize                m_memorySize = 0u;
++    bool                        m_cpuProducer = false;
+ 
+     VkBuffer                    m_buffer = VK_NULL_HANDLE;
+     VkDeviceSize                m_bufferOffset = 0u;
+diff --git a/src/dxvk/dxvk_sampler.cpp b/src/dxvk/dxvk_sampler.cpp
+index 39c3f8114..a498c8dca 100644
+--- a/src/dxvk/dxvk_sampler.cpp
++++ b/src/dxvk/dxvk_sampler.cpp
+@@ -1,4 +1,5 @@
+ #include <algorithm>
++#include <limits>
+ 
+ #include "dxvk_buffer.h"
+ #include "dxvk_device.h"
+@@ -214,6 +215,32 @@ namespace dxvk {
+   }
+ 
+ 
++  VkResult DxvkSamplerDescriptorHeap::publishCpuProducerRange(
++          VkDeviceSize           offset,
++          VkDeviceSize           size) {
++    auto producerInfo = m_heap.buffer->getSliceInfo(offset, size);
++    if (!producerInfo.cpuProducerMemory)
++      return VK_SUCCESS;
++
++    const VkDeviceSize atomSize = std::max<VkDeviceSize>(1u,
++      m_device->properties().core.properties.limits.nonCoherentAtomSize);
++    const VkDeviceSize start = producerInfo.cpuProducerOffset & ~(atomSize - 1u);
++    const VkDeviceSize byteEnd = producerInfo.cpuProducerOffset + producerInfo.size;
++    const VkDeviceSize alignedEnd = byteEnd > std::numeric_limits<VkDeviceSize>::max() - atomSize + 1u
++      ? producerInfo.cpuProducerMemorySize
++      : std::min(producerInfo.cpuProducerMemorySize,
++          (byteEnd + atomSize - 1u) & ~(atomSize - 1u));
++
++    VkMappedMemoryRange range = { VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE };
++    range.memory = producerInfo.cpuProducerMemory;
++    range.offset = start;
++    range.size = alignedEnd - start;
++
++    auto vk = m_device->vkd();
++    return vk->vkFlushMappedMemoryRanges(vk->device(), 1u, &range);
++  }
++
++
+   DxvkSamplerDescriptor DxvkSamplerDescriptorHeap::createSampler(
+           uint16_t              index,
+     const VkSamplerCreateInfo*  createInfo) {
+@@ -260,6 +287,15 @@ namespace dxvk {
+         freeBorderColor(index);
+         throw DxvkError(str::format("Failed to write Vulkan sampler descriptor: ", vr));
+       }
++
++      if ((vr = publishCpuProducerRange(
++          m_heap.reservedSize + m_heap.descriptorSize * index,
++          m_heap.descriptorSize))) {
++        freeBorderColor(index);
++        if (descriptor.samplerObject)
++          vk->vkDestroySampler(vk->device(), descriptor.samplerObject, nullptr);
++        throw DxvkError(str::format("Failed to publish Vulkan sampler descriptor: ", vr));
++      }
+     } else if (m_device->canUseDescriptorBuffer()) {
+       VkDescriptorGetInfoEXT info = { VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT };
+       info.type = VK_DESCRIPTOR_TYPE_SAMPLER;
+@@ -267,6 +303,15 @@ namespace dxvk {
+ 
+       vk->vkGetDescriptorEXT(vk->device(), &info, m_heap.descriptorSize,
+         m_heap.buffer->mapPtr(m_heap.descriptorOffset + m_heap.descriptorSize * index));
++
++      VkResult vr = publishCpuProducerRange(
++        m_heap.descriptorOffset + m_heap.descriptorSize * index,
++        m_heap.descriptorSize);
++
++      if (vr) {
++        vk->vkDestroySampler(vk->device(), descriptor.samplerObject, nullptr);
++        throw DxvkError(str::format("Failed to publish Vulkan sampler descriptor: ", vr));
++      }
+     } else {
+       VkDescriptorImageInfo samplerInfo = { };
+       samplerInfo.sampler = descriptor.samplerObject;
+diff --git a/src/dxvk/dxvk_sampler.h b/src/dxvk/dxvk_sampler.h
+index 239237de6..6bb826f36 100644
+--- a/src/dxvk/dxvk_sampler.h
++++ b/src/dxvk/dxvk_sampler.h
+@@ -339,6 +339,10 @@ namespace dxvk {
+ 
+     void initDescriptorHeap();
+ 
++    VkResult publishCpuProducerRange(
++            VkDeviceSize             offset,
++            VkDeviceSize             size);
++
+     uint32_t registerBorderColor(
+       const VkSamplerCustomBorderColorCreateInfoEXT*  borderColor);
+ 
+-- 
+2.54.0 (Apple Git-156)
+

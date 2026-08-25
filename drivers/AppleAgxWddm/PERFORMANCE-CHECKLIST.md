@@ -7,7 +7,24 @@ become performance claims.
 
 ## Current measured budget
 
-0.1.860 is the current hardware-loaded package. It removes the CPU wait for a
+0.1.861 is hardware-negative despite a real submit-path reduction. Its private
+producer protocol measured 0.964 ms per extra submit and 0.519 ms of KMD CPU per
+`SubmitCommand`, but it exposed rendering corruption because DXVK's generic
+`DxvkAccess::Write` lifetime classification does not prove that the command only
+writes the resource. At least the swapchain cursor path samples a CPU-written
+image and then tracks it as `Write`, bypassing the new producer declaration.
+The next gate must make every ambiguous generic access fail closed while keeping
+exact command-read ranges precise. Do not claim or retain 0.1.861 as a default
+until that hardware correctness gate passes.
+
+The measured remaining KMD phases in the 2,097-submit heavy bracket are backing
+retention 0.237 ms/call, final synchronization 0.116 ms, materialization 0.050
+ms, publication 0.049 ms, preflight 0.030 ms, and lock wait 0.026 ms. The
+retained-plan pass alone is 0.091 ms. Independently, the no-extra-submit run
+still spent 36.717 ms per frame inside `Present`; raw submit optimization cannot
+turn that path into 120 Hz by itself.
+
+0.1.860 is the prior hardware-positive package. It removes the CPU wait for a
 prior fragment/compute event to retire. The driver now matches Asahi's queue
 model: snapshot the live prior event, build the dependent plan, and create the
 prepared queue record in one uninterrupted `DeviceLock` epoch. That record
