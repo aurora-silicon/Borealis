@@ -135,6 +135,12 @@ bool IsAppleAgxAdapter(const wchar_t *description) {
 // unattributable.
 static unsigned g_syncInterval = 1;
 static unsigned g_bufferCount = 3;
+// --submits=N issues N extra draw+Flush pairs per frame. A Flush is what turns
+// queued work into an actual kernel submission, so this is the only way to put
+// the submit path under the load a real game creates. The plain triangle issues
+// about one submit per frame, which is ~39/s -- far too few for submit cost to
+// show up at all, let alone dominate.
+static unsigned g_submitsPerFrame = 0;
 // --borderless makes the window cover the whole panel with no frame. That is
 // the shape DWM can hand straight to the display hardware as an overlay plane
 // instead of compositing, so it is the only configuration in which MPO can
@@ -163,6 +169,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     g_width = (unsigned)GetSystemMetrics(SM_CXSCREEN);
     g_height = (unsigned)GetSystemMetrics(SM_CYSCREEN);
     if (g_width == 0u || g_height == 0u) { g_width = 800; g_height = 600; }
+  }
+  const wchar_t *submitsArg = std::wcsstr(GetCommandLineW(), L"--submits=");
+  if (submitsArg) {
+    wchar_t *subEnd = nullptr;
+    const unsigned long parsedSub = std::wcstoul(submitsArg + 10, &subEnd, 10);
+    if (subEnd != submitsArg + 10 && parsedSub <= 256ul)
+      g_submitsPerFrame = static_cast<unsigned>(parsedSub);
   }
   const wchar_t *buffersArg = std::wcsstr(GetCommandLineW(), L"--buffers=");
   if (buffersArg) {
@@ -429,6 +442,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     context->VSSetShader(vs, nullptr, 0);
     context->PSSetShader(ps, nullptr, 0);
     context->Draw(3, 0);
+
+    for (unsigned extra = 0; extra < g_submitsPerFrame; ++extra) {
+      context->Draw(3, 0);
+      context->Flush();
+    }
 
     // Split the frame into "time inside Present" and "time everywhere else".
     // The driver has already proved its own present cost is ~10 ms and that the

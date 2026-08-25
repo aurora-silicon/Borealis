@@ -4560,3 +4560,37 @@ inside the A407 completion and no longer passes the phase counter.
   because MPO only applies when a surface can go straight to the panel, which a
   composed window never can. (`MPO_POLICY allow_flip=0` is a dead tunable: read
   from the registry, never used to gate anything.)
+
+## 0.1.857 -- native-page binding index: submit cost 1.672 -> 1.348 ms (-19.4%)
+
+- Date: 2026-08-25.
+- New measurement first. The windowed triangle issues ~39 submits/s, so submit
+  cost is 7.6% of a core there and simply cannot be seen. A game at 60 fps with
+  16 submits/frame issues 960/s, which at the old 1.95 ms is 187% of a core --
+  the driver is over budget before the game does any work of its own. Added
+  `--submits=N` to the sample (N extra draw+Flush pairs per frame, a Flush being
+  what turns queued work into a real kernel submission) so the path that
+  actually limits games is measurable. Cost per submit is then simply
+  `(present_ms(N) - present_ms(0)) / N`.
+- Baseline on 0.1.855: 36.493 -> 63.243 ms at 16 submits/frame = **1.672
+  ms/submit**, independently corroborating the 1.949 ms the driver's own
+  counters report.
+- Change: index direct bindings by native 16-KiB page instead of by four 4-KiB
+  PFNs. Every binding's physical address is 16-KiB aligned, so its four PFNs are
+  an aligned group `(pa>>12)+0..3`; aligned groups are disjoint and the four
+  per-subpage entries were provably identical at all times, so keying by
+  `pa>>14` carries identical information in one entry.
+  `AgxwDirectBindingClassifyLocked` goes from five random probes into
+  multi-megabyte tables to one, on ~1330 classifies per submit. No check is
+  weakened: the conflict question is decided by the same two counters and the
+  torn-index STALE checks still run on the entry that is found.
+- Correctness: a randomised 4000-step publish/rebind/remove workload mirrored
+  against a brute-force model that reasons in 4-KiB PFNs and never assumes the
+  collapse, asserting every lookup outcome and class agrees, plus asserting the
+  workload actually produced cross-class aliases and shared pages. Mutation
+  tested: making the conflict check one-sided fails the new test on its own.
+- Hardware: 37.838 -> 59.413 ms at 16 submits/frame = **1.348 ms/submit**, a
+  19.4% reduction. Frame rate under that load 14.14 -> 15.07 fps. `agxw-direct-
+  binding` passes 4198 checks; full normal and ASan/UBSan matrices green.
+- Deploy note: the GPU devnode can be disabled with `Disable-PnpDevice`, live
+  deployed onto, re-enabled and cold booted -- one boot cycle instead of two.
