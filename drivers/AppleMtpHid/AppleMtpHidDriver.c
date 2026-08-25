@@ -463,13 +463,9 @@ AppleMtpSendBootstrapCommand(
                 APPLE_MTP_POWER_PHASE_WILL_CHANGE :
                 APPLE_MTP_POWER_PHASE_HAS_CHANGED;
 
-        /*
-         * The device needs time to settle between announcing the move into
-         * state 2 and being told it has happened; sending HasChanged too early
-         * is rejected.  Stalling here is safe because bootstrap commands are
-         * issued at PASSIVE_LEVEL from the endpoint work item.
-         */
-        if (Command == AppleMtpBootstrapCommandResetReleaseHas) {
+        if (Endpoint->Bootstrap.PowerMethod ==
+                APPLE_MTP_POWER_METHOD_TRANSACTIONAL &&
+            Command == AppleMtpBootstrapCommandResetReleaseHas) {
             LARGE_INTEGER delay;
 
             delay.QuadPart = -(LONGLONG)APPLE_MTP_POWER_SETTLE_MS * 10000LL;
@@ -479,7 +475,8 @@ AppleMtpSendBootstrapCommand(
         }
 
         mtpStatus = AppleMtpBuildResetInterfacePacket(
-            sequence, Endpoint->Interface, state, phase, 0U,
+            sequence, Endpoint->Interface, state,
+            Endpoint->Bootstrap.PowerMethod, phase, 0U,
             context->TxPacket, sizeof(context->TxPacket), &length);
         break;
     }

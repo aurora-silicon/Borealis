@@ -34,6 +34,7 @@ AppleMtpBootstrapInitialize(
     Context->State = AppleMtpBootstrapNeedResources;
     Context->InterfaceKind = InterfaceKind;
     Context->Interface = Interface;
+    Context->PowerMethod = APPLE_MTP_POWER_METHOD_TRANSACTIONAL;
     Context->RequiresFirmware =
         InterfaceKind == AppleMtpInterfaceMultiTouch;
     return AppleMtpBootstrapSuccess;
@@ -149,6 +150,10 @@ AppleMtpBootstrapResourcesReady(
         Context->State = AppleMtpBootstrapFailed;
         return AppleMtpBootstrapMissingResource;
     }
+    /* J414s advertises its reset GPIO in INIT and uses Asahi's method 1. */
+    Context->PowerMethod = Context->Gpio.Present ?
+        APPLE_MTP_POWER_METHOD_DIRECT :
+        APPLE_MTP_POWER_METHOD_TRANSACTIONAL;
     Context->State = AppleMtpBootstrapNeedEnable;
     return AppleMtpBootstrapSuccess;
 }
@@ -260,13 +265,20 @@ AppleMtpBootstrapCommandComplete(
         Context->State = AppleMtpBootstrapNeedResetAssertWill;
         break;
     case AppleMtpBootstrapCommandResetAssertWill:
-        Context->State = AppleMtpBootstrapNeedResetAssertHas;
+        Context->State = Context->PowerMethod ==
+            APPLE_MTP_POWER_METHOD_DIRECT ?
+            AppleMtpBootstrapNeedResetReleaseWill :
+            AppleMtpBootstrapNeedResetAssertHas;
         break;
     case AppleMtpBootstrapCommandResetAssertHas:
         Context->State = AppleMtpBootstrapNeedResetReleaseWill;
         break;
     case AppleMtpBootstrapCommandResetReleaseWill:
-        Context->State = AppleMtpBootstrapNeedResetReleaseHas;
+        Context->State = Context->PowerMethod ==
+            APPLE_MTP_POWER_METHOD_DIRECT ?
+            (Context->ReadyObserved ? AppleMtpBootstrapReady :
+                                      AppleMtpBootstrapWaitReady) :
+            AppleMtpBootstrapNeedResetReleaseHas;
         break;
     case AppleMtpBootstrapCommandResetReleaseHas:
         Context->State = Context->ReadyObserved ?

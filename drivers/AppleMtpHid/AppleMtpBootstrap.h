@@ -43,11 +43,7 @@ typedef enum _APPLE_MTP_BOOTSTRAP_STATE {
     AppleMtpBootstrapWaitEnable,
     AppleMtpBootstrapNeedFirmware,
     AppleMtpBootstrapWaitFirmware,
-    /*
-     * Power method 2 drives each state through a WillChange/HasChanged pair,
-     * so the two transitions the device needs -- state 0 ("assert") then
-     * state 2 ("release") -- are four messages, not two.
-     */
+    /* Method 1 uses the Will states only; method 2 also uses the Has states. */
     AppleMtpBootstrapNeedResetAssertWill,
     AppleMtpBootstrapWaitResetAssertWill,
     AppleMtpBootstrapNeedResetAssertHas,
@@ -97,6 +93,7 @@ typedef struct _APPLE_MTP_BOOTSTRAP_CONTEXT {
     APPLE_MTP_INTERFACE_KIND InterfaceKind;
     APPLE_MTP_GPIO_REQUIREMENT Gpio;
     uint8_t Interface;
+    uint8_t PowerMethod;
     int RequiresFirmware;
     int ReadyObserved;
 } APPLE_MTP_BOOTSTRAP_CONTEXT;

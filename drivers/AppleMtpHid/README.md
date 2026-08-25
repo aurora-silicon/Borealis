@@ -6,11 +6,14 @@ keyboard, multitouch surface, and actuator through this path rather than SPI.
 
 ## Status
 
-- MTP/DockChannel bootstrap, STM-first enable, firmware upload, GPIO reset,
-  keyboard creation, and actuator enable are hardware-verified on J414s.
+- MTP/DockChannel handoff, STM-first enable, keyboard creation, and actuator
+  enable are hardware-verified on J414s.
 - The trackpad path translates Apple contact frames into a synthetic Windows
-  Precision Touchpad collection. Translation is host-tested and awaits a clean
-  hardware acceptance run.
+  Precision Touchpad collection. Version 0.2.3 restores J414s' Asahi-compatible
+  four-byte power-method-1 reset while retaining M5's nine-byte method 2, but
+  its first hardware boot still left `MTP-01-2` phantom. The parent loaded and
+  the independent children remained available, so interface-1 bootstrap needs
+  further runtime state attribution before hardware acceptance.
 - Keyboard and actuator children remain independent when multitouch firmware,
   dimensions, or translation fails.
 
