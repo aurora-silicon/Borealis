@@ -7,15 +7,29 @@ become performance claims.
 
 ## Current measured budget
 
+0.1.872 is a provisional command-publication pass but not a stable package.
+Honeykrisp now republishes each reusable main and USC command BO's exact used
+range at `EndCommandBuffer`, after stream merge and terminator writes. A clean
+baseline, 24 desktop selection drags, and shell/flyout activity reached 1,404
+KMD submissions without either stage-1003 or stage-1104 executable rejection.
+All 1,404 kicks and 747/747 scanouts completed, with zero outstanding fences
+and no firmware, poison, or kick failure.
+
+Two independent KMD failures remain. Backing preparation rejected two submits
+at stage 15 with `STATUS_DEVICE_CONFIGURATION_ERROR`, although later work
+completed. Restarting Explorer also made drained queue teardown report three
+DMA faults to dxgkrnl and record 88 stage-64 `STATUS_IO_TIMEOUT` failures. Do
+not claim the package stable or use this run as a performance bracket. Preserve
+the command-upload fix. The next isolated UMD gate republishes only the dynamic
+BG/EOT ranges referenced by each command buffer; separate KMD work must name
+the stage-15 boundary and remove false teardown faults.
+
 0.1.871 is hardware-negative without a performance claim. Its clean v142
 baseline had zero failures, but a bounded desktop drag reproduced the same
 Explorer stage-1104 direct-WC all-zero executable after successful exact
 publication. A following bounded shell/flyout exercise bugchecked `0x119/2`
 because a submit DDI returned `STATUS_INVALID_PARAMETER`; this was a GPU
-scheduler bugcheck, not an AIC/IPI stall. Source audit now proves that v5 can
-detach an uploader range while another thread is still recording it. The next
-single behavioral gate is to re-mark only each command BO's exact used range at
-`EndCommandBuffer`, after every stream merge and terminator write.
+scheduler bugcheck, not an AIC/IPI stall.
 
 0.1.870 is hardware-negative before its performance bracket. Serializing
 Honeykrisp's shared BG/EOT cache and shader-upload pool closes a real legal-
@@ -469,8 +483,11 @@ completion drain passes, 4,618 of them empty, for only 1,571 real submissions.
   owned stage-1104 BG all-zero executable rejection before later work recovered;
   full correctness remains blocked on exact publication/readback attribution.
   0.1.870 proved that serializing Honeykrisp's shared BG/EOT cache is necessary
-  but insufficient: stage 1003 recurred before the first benchmark. A v142
-  failure-only compute discriminator is the next hardware iteration.
+  but insufficient. 0.1.872 then passed 1,404 submits without stage 1003 or
+  stage 1104 after adding end-of-record command-upload publication, but normal
+  queue teardown still reported three false DMA faults and backing preparation
+  rejected two submits. Dynamic BG/EOT programs need their own exact use-time
+  publication because they live outside the command uploaders.
 
 - [x] Re-gate the implemented DeviceLock-qualified per-page WC certificate.
   The controlled 0.1.828 bracket replayed 523,256 of 557,634 direct candidates

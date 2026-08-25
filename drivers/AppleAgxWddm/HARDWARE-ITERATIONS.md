@@ -5041,3 +5041,44 @@ inside the A407 completion and no longer passes the phase counter.
   `build/gputriage/repro-871/after-shell-stress-hv-state.txt`,
   `build/gputriage/repro-871/post-crash-events.txt`, and
   `build/gputriage/repro-871/082526-19375-01.dmp`.
+
+## 0.1.872 -- PARTIAL: command uploads stay valid; backing teardown still faults
+
+- Date: 2026-08-25.
+- Package state: sole Aurora display package `oem60.inf`, version
+  `0.1.872.0`; signed KMD SHA-256
+  `0BA243DB6A38ECC37EEF9EAA4C0F0FF313CCD489A96C29DF7470908B6043D112`.
+  The KMD behavior, v142 discriminator, Triton, DXVK, ICD manifest, and BG/EOT
+  cache lock stayed pinned. The only render change was Honeykrisp commit
+  `9f3c6bbf318cdfcc0a8ae43071b377d7ddb84089`: every reusable main and USC
+  command-upload BO now tracks its exact used high-water and republishes
+  `[0, used)` after stream merge and every terminator write. The signed Vulkan
+  DLL SHA-256 was
+  `022D06B4D803F066A24E9F60A39D17B5756B84C1484594A3B3F5BD6DC5B05EBE`.
+- Command-publication result: **provisionally positive.** The clean baseline
+  completed 366 submits with no rejection. A bounded 24-pass desktop selection
+  drag then completed and the following shell/flyout exercise raised the total
+  to 1,404 KMD submissions. Neither stage 1003 nor stage 1104 occurred. All
+  1,404 kicks succeeded, all 747 scanouts completed exactly, source visibility
+  remained on, the fence census drained to zero, and there was no firmware,
+  poison, or kick failure. This closes the observed command-uploader race for
+  this gate, but it does not cover dynamic BG/EOT programs in the separate
+  device-global executable pool.
+- Package stability result: **negative.** The drag produced one submit rejection
+  at stage 15, `AgxwQueueSubmitBackingPrepareLocked`, with
+  `STATUS_DEVICE_CONFIGURATION_ERROR`; shell/flyout activity raised that count
+  to two. Later submissions still succeeded. Restarting Explorer for the shell
+  trigger also produced three driver-reported DMA faults with no engine-status
+  query, first reason `TRANSPORT`, then a `RESET` notification. Queue teardown
+  recorded 88 stage-64 `STATUS_IO_TIMEOUT` failures even though the GPU and
+  scheduler fence census were drained. DWM, Explorer, SearchHost, and
+  StartMenuExperienceHost remained responsive after the bounded test, but the
+  shell task stopped at cycle eight. These false faults and backing-prepare
+  rejections block a stable verdict.
+- Next gates: preserve the exact end-of-record command publication. Test the
+  separate exact use-time republish for referenced immutable BG/EOT programs.
+  In parallel, split stage-15 backing preparation into named boundaries and
+  stop normal context/process teardown from reporting DMA faults for already
+  drained work.
+- Evidence: `build/gputriage/repro-872/after-desktop-drag-probe.txt` and
+  `build/gputriage/repro-872/after-shell-flyout-probe.txt`.
