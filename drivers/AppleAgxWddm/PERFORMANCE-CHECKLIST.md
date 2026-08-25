@@ -7,6 +7,20 @@ become performance claims.
 
 ## Current measured budget
 
+0.1.873 passes the isolated executable-publication gate. It keeps exact
+end-of-record command-uploader publication and also republishes only the
+immutable dynamic BG/EOT ranges referenced by each completed command buffer.
+A clean boot plus 24 desktop selection drags reached 554 KMD submit calls, 552
+successful kicks, and 502/502 scanouts with zero stage-1003 or stage-1104
+failure, zero submit-DDI rejection, zero DMA fault or TDR, and zero outstanding
+fence. Preserve both Honeykrisp publication fixes.
+
+This is not a full stability or performance claim. 0.1.873 retains the 0.1.872
+KMD, whose Explorer-restart trigger exposed a firmware event timeout and a
+teardown/recovery `DeviceLock` inversion. The fixed 512-node backing metadata
+also remains smaller than legal aggregate multi-queue demand. Test those as
+separate KMD iterations before taking another performance bracket.
+
 0.1.872 is a provisional command-publication pass but not a stable package.
 Honeykrisp now republishes each reusable main and USC command BO's exact used
 range at `EndCommandBuffer`, after stream merge and terminator writes. A clean
@@ -17,12 +31,10 @@ and no firmware, poison, or kick failure.
 
 Two independent KMD failures remain. Backing preparation rejected two submits
 at stage 15 with `STATUS_DEVICE_CONFIGURATION_ERROR`, although later work
-completed. Restarting Explorer also made drained queue teardown report three
-DMA faults to dxgkrnl and record 88 stage-64 `STATUS_IO_TIMEOUT` failures. Do
-not claim the package stable or use this run as a performance bracket. Preserve
-the command-upload fix. The next isolated UMD gate republishes only the dynamic
-BG/EOT ranges referenced by each command buffer; separate KMD work must name
-the stage-15 boundary and remove false teardown faults.
+completed. Restarting Explorer exposed a firmware event timeout; the following
+transport/reset fault reports drove recovery, and queue teardown then recorded
+88 stage-64 `STATUS_IO_TIMEOUT` failures while holding the lock recovery needed.
+Do not claim the package stable or use this run as a performance bracket.
 
 0.1.871 is hardware-negative without a performance claim. Its clean v142
 baseline had zero failures, but a bounded desktop drag reproduced the same

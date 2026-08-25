@@ -5068,13 +5068,14 @@ inside the A407 completion and no longer passes the phase counter.
   at stage 15, `AgxwQueueSubmitBackingPrepareLocked`, with
   `STATUS_DEVICE_CONFIGURATION_ERROR`; shell/flyout activity raised that count
   to two. Later submissions still succeeded. Restarting Explorer for the shell
-  trigger also produced three driver-reported DMA faults with no engine-status
-  query, first reason `TRANSPORT`, then a `RESET` notification. Queue teardown
-  recorded 88 stage-64 `STATUS_IO_TIMEOUT` failures even though the GPU and
-  scheduler fence census were drained. DWM, Explorer, SearchHost, and
-  StartMenuExperienceHost remained responsive after the bounded test, but the
-  shell task stopped at cycle eight. These false faults and backing-prepare
-  rejections block a stable verdict.
+  trigger then exposed a firmware event timeout. The driver reported
+  `TRANSPORT` and `RESET` DMA faults without an engine-status query, and queue
+  teardown amplified recovery by recording 88 stage-64 `STATUS_IO_TIMEOUT`
+  failures while holding the lock needed by timeout recovery. DWM, Explorer,
+  SearchHost, and StartMenuExperienceHost remained responsive after the bounded
+  test, but the shell task stopped at cycle eight. The upstream timeout, the
+  teardown lock inversion, and backing-prepare rejections block a stable
+  verdict.
 - Next gates: preserve the exact end-of-record command publication. Test the
   separate exact use-time republish for referenced immutable BG/EOT programs.
   In parallel, split stage-15 backing preparation into named boundaries and
@@ -5082,3 +5083,31 @@ inside the A407 completion and no longer passes the phase counter.
   drained work.
 - Evidence: `build/gputriage/repro-872/after-desktop-drag-probe.txt` and
   `build/gputriage/repro-872/after-shell-flyout-probe.txt`.
+
+## 0.1.873 -- POSITIVE GATE: referenced BG/EOT programs stay published
+
+- Date: 2026-08-25.
+- Package state: sole Aurora display package `oem57.inf`, version
+  `0.1.873.0`; signed KMD SHA-256
+  `8F8C0BED5AEC6D672032F444752339083B4779FAC17A656DFDEA7DD67931A1C2`.
+  The KMD behavior and all pinned render components except Honeykrisp stayed
+  unchanged. Honeykrisp commits `9f3c6bbf318cdfcc0a8ae43071b377d7ddb84089`
+  and `c536934511d6b39ee729a1007792f441d7556771` retain exact end-of-record
+  command-uploader publication and add exact end-of-record publication for
+  each immutable dynamic BG/EOT program referenced by the command buffer. No
+  global executable-pool scan or whole-BO publication was added. The signed
+  Vulkan DLL SHA-256 was
+  `27241B66E95000010DAEBD3628AACFB335A680226D91411B9F0EFA68E145E946`.
+- Hardware result: **positive for the isolated publication gate.** The exact
+  clean boot reached `CM_PROB_NONE` with 420 submits and 389/389 scanouts. A
+  bounded 24-pass desktop selection drag completed and raised the totals to 554
+  KMD submit calls, 552 successful GPU kicks, and 502/502 exact scanouts. Stage
+  1003, stage 1104, all submit-DDI failures, DMA faults, TDR recovery, firmware
+  failure, kick failure, and the outstanding-fence census all remained zero.
+- Scope: this proves the targeted global BG/EOT use-time publication under the
+  known blackout trigger. It is not a full driver-stability claim. The KMD is
+  unchanged from 0.1.872, so the known Explorer-restart firmware event timeout,
+  teardown/recovery lock inversion, and fixed-node backing-capacity failure
+  remain separate gates.
+- Evidence: `build/gputriage/repro-873/baseline-probe.txt` and
+  `build/gputriage/repro-873/after-desktop-drag-probe.txt`.
