@@ -1,0 +1,256 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Aurora Edge GPU probe</title>
+<style>
+  body { font: 14px system-ui, sans-serif; margin: 24px; }
+  pre { white-space: pre-wrap; }
+</style>
+<h1>Aurora Edge GPU probe</h1>
+<pre id="status">running</pre>
+<script>
+(() => {
+  "use strict";
+
+  const result = {
+    schemaVersion: 1,
+    startedUtc: new Date().toISOString(),
+    location: location.href,
+    isSecureContext,
+    userAgent: navigator.userAgent,
+    platform: navigator.platform,
+    webgl: {},
+    webgpu: {},
+    pageErrors: [],
+  };
+
+  globalThis.__auroraProbeDone = false;
+  globalThis.__auroraProbeResult = result;
+  const status = document.getElementById("status");
+  const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const asError = error => ({
+    name: error && error.name ? String(error.name) : null,
+    message: error && error.message ? String(error.message) : String(error),
+    stack: error && error.stack ? String(error.stack) : null,
+  });
+
+  addEventListener("error", event => {
+    result.pageErrors.push({
+      kind: "error",
+      message: String(event.message || ""),
+      filename: String(event.filename || ""),
+      line: event.lineno || 0,
+      column: event.colno || 0,
+    });
+  });
+  addEventListener("unhandledrejection", event => {
+    result.pageErrors.push({ kind: "unhandledrejection", error: asError(event.reason) });
+  });
+
+  async function probeWebGl(contextName) {
+    const canvas = document.createElement("canvas");
+    canvas.width = 2;
+    canvas.height = 2;
+    const probe = {
+      contextName,
+      created: false,
+      creationErrors: [],
+      lossEvents: [],
+      restoreEvents: 0,
+      exception: null,
+    };
+
+    canvas.addEventListener("webglcontextcreationerror", event => {
+      probe.creationErrors.push({ statusMessage: String(event.statusMessage || "") });
+    });
+    canvas.addEventListener("webglcontextlost", event => {
+      probe.lossEvents.push({
+        utc: new Date().toISOString(),
+        statusMessage: String(event.statusMessage || ""),
+      });
+      event.preventDefault();
+    });
+    canvas.addEventListener("webglcontextrestored", () => {
+      probe.restoreEvents += 1;
+    });
+
+    let gl;
+    try {
+      gl = canvas.getContext(contextName, {
+        alpha: true,
+        antialias: false,
+        preserveDrawingBuffer: true,
+      });
+    } catch (error) {
+      probe.exception = asError(error);
+    }
+
+    probe.created = Boolean(gl);
+    if (!gl) {
+      await delay(250);
+      return probe;
+    }
+
+    const parameter = name => {
+      try { return String(gl.getParameter(name)); }
+      catch (error) { return { error: asError(error) }; }
+    };
+    probe.vendor = parameter(gl.VENDOR);
+    probe.renderer = parameter(gl.RENDERER);
+    probe.version = parameter(gl.VERSION);
+    probe.shadingLanguageVersion = parameter(gl.SHADING_LANGUAGE_VERSION);
+    probe.extensions = gl.getSupportedExtensions() || [];
+    const debugInfo = gl.getExtension("WEBGL_debug_renderer_info");
+    if (debugInfo) {
+      probe.unmaskedVendor = parameter(debugInfo.UNMASKED_VENDOR_WEBGL);
+      probe.unmaskedRenderer = parameter(debugInfo.UNMASKED_RENDERER_WEBGL);
+    }
+
+    try {
+      gl.clearColor(0.25, 0.5, 0.75, 1.0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.finish();
+      const pixel = new Uint8Array(4);
+      gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+      probe.clearReadPixels = {
+        rgba: Array.from(pixel),
+        glError: gl.getError(),
+      };
+    } catch (error) {
+      probe.clearReadPixels = { error: asError(error) };
+    }
+
+    probe.contextLostAfterRead = gl.isContextLost();
+    await delay(500);
+    probe.contextLostAfterWait = gl.isContextLost();
+    return probe;
+  }
+
+  function enumerableGpuObject(value) {
+    const output = {};
+    if (!value) return output;
+    const names = new Set();
+    for (const name in value) names.add(name);
+    let prototype = Object.getPrototypeOf(value);
+    while (prototype && prototype !== Object.prototype) {
+      for (const name of Object.getOwnPropertyNames(prototype)) {
+        if (name !== "constructor") names.add(name);
+      }
+      prototype = Object.getPrototypeOf(prototype);
+    }
+    for (const name of names) {
+      try {
+        const item = value[name];
+        if (["string", "number", "boolean"].includes(typeof item)) output[name] = item;
+      } catch (_) {}
+    }
+    return output;
+  }
+
+  async function withTimeout(promise, milliseconds, label) {
+    let timer;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`${label} timed out after ${milliseconds} ms`)), milliseconds);
+    });
+    try { return await Promise.race([promise, timeout]); }
+    finally { clearTimeout(timer); }
+  }
+
+  async function probeWebGpu() {
+    const probe = {
+      isSecureContext,
+      apiPropertyPresent: "gpu" in navigator,
+      apiObjectPresent: Boolean(navigator.gpu),
+      adapter: null,
+      device: null,
+      exception: null,
+    };
+    if (!navigator.gpu) return probe;
+
+    let adapter;
+    try {
+      adapter = await withTimeout(navigator.gpu.requestAdapter(), 8000, "requestAdapter");
+    } catch (error) {
+      probe.exception = { stage: "requestAdapter", error: asError(error) };
+      return probe;
+    }
+    if (!adapter) {
+      probe.adapter = { returnedNull: true };
+      return probe;
+    }
+
+    const adapterRecord = {
+      returnedNull: false,
+      features: Array.from(adapter.features || []).sort(),
+      limits: enumerableGpuObject(adapter.limits),
+      info: enumerableGpuObject(adapter.info),
+    };
+    if (!Object.keys(adapterRecord.info).length && typeof adapter.requestAdapterInfo === "function") {
+      try {
+        adapterRecord.info = enumerableGpuObject(
+          await withTimeout(adapter.requestAdapterInfo(), 4000, "requestAdapterInfo"));
+      } catch (error) {
+        adapterRecord.infoError = asError(error);
+      }
+    }
+    probe.adapter = adapterRecord;
+
+    let device;
+    try {
+      device = await withTimeout(adapter.requestDevice(), 8000, "requestDevice");
+    } catch (error) {
+      probe.exception = { stage: "requestDevice", error: asError(error) };
+      return probe;
+    }
+
+    const deviceRecord = {
+      created: true,
+      features: Array.from(device.features || []).sort(),
+      limits: enumerableGpuObject(device.limits),
+      uncapturedErrors: [],
+      lost: { observed: false },
+    };
+    probe.device = deviceRecord;
+    device.addEventListener("uncapturederror", event => {
+      deviceRecord.uncapturedErrors.push(asError(event.error));
+    });
+    device.lost.then(info => {
+      deviceRecord.lost = {
+        observed: true,
+        reason: String(info.reason || ""),
+        message: String(info.message || ""),
+      };
+    });
+
+    try {
+      const buffer = device.createBuffer({
+        size: 16,
+        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+      });
+      device.queue.writeBuffer(buffer, 0, new Uint32Array([0x4155524f, 1, 2, 3]));
+      await withTimeout(device.queue.onSubmittedWorkDone(), 4000, "queue completion");
+      deviceRecord.queueSubmission = { completed: true };
+      buffer.destroy();
+    } catch (error) {
+      deviceRecord.queueSubmission = { completed: false, error: asError(error) };
+    }
+    await delay(750);
+    return probe;
+  }
+
+  (async () => {
+    try {
+      status.textContent = "probing WebGL";
+      result.webgl.webgl = await probeWebGl("webgl");
+      result.webgl.webgl2 = await probeWebGl("webgl2");
+      status.textContent = "probing WebGPU";
+      result.webgpu = await probeWebGpu();
+    } catch (error) {
+      result.fatalError = asError(error);
+    } finally {
+      result.finishedUtc = new Date().toISOString();
+      globalThis.__auroraProbeDone = true;
+      status.textContent = "complete";
+    }
+  })();
+})();
+</script>

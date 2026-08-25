@@ -9,6 +9,47 @@ Read-only. Nothing here reboots, restarts a devnode, or touches DCP state.
 | `pull-telemetry.sh` | Pulls an AppleDisplay REG_BINARY record off the live devnode and decodes it locally. |
 | `agx-probe.sh` | Rebuilds + deploys the AGX diagnostics probe and reads the paging/CDD record. |
 | `fb-capture.sh` | Captures the real DCP scanout buffer via m1n1 hv and says whether it has any pixels. |
+| `edge-structured-probe.ps1` | Starts one isolated Edge instance on the interactive desktop and records CDP, WebGL, WebGPU and GPU-process evidence as JSON. |
+
+## Edge WebGL and WebGPU probe
+
+Copy `edge-structured-probe.ps1` and `edge-structured-probe.html` to the same
+directory on Windows, then invoke the script from an administrator shell:
+
+    powershell -NoProfile -ExecutionPolicy Bypass -File .\edge-structured-probe.ps1 -Mode Default
+
+The controller creates a unique scheduled task so Edge runs on the logged-in
+user's interactive desktop. It starts Edge with a new temporary profile and a
+random loopback CDP port. Cleanup stops only processes descended from that
+isolated browser instance. It never stops or changes the user's existing Edge
+session.
+
+Each invocation runs one mode and writes a new directory under
+`C:\aurora\edge-probes`. Start with `Default`. The comparison modes are:
+
+| comparison | first run | second run | changed selector |
+|---|---|---|---|
+| ANGLE hardware | `Default` | `AngleD3D11` | `--use-angle=d3d11` |
+| ANGLE software control | `Default` | `AngleSwiftShader` | `--use-angle=swiftshader` |
+| WebGPU D3D11 | `WebGpuUnsafe` | `WebGpuD3D11` | `--use-webgpu-adapter=d3d11` |
+| WebGPU compatibility | `WebGpuUnsafe` | `WebGpuCompat` | `--force-webgpu-compat` |
+| WebGPU software control | `WebGpuUnsafe` | `WebGpuSwiftShader` | `--use-webgpu-adapter=swiftshader` |
+
+`Default` does not force ANGLE or enable unsafe WebGPU. `WebGpuUnsafe` adds
+only `--enable-unsafe-webgpu` and is the baseline for the three WebGPU adapter
+comparisons. Run the modes separately. Do not combine their flags by hand.
+
+The loopback page records secure-context state, separate WebGL 1 and WebGL 2
+creation and context-loss events, renderer strings, and a clear/readPixels
+result. Its WebGPU record covers API exposure, adapter and device creation,
+device loss, and one bounded queue submission. `browser-version.json` and
+`system-info.json` contain the unflattened CDP results. `process-lifecycle.json`
+contains the command line and observed lifetime of each process in the isolated
+Edge tree, with GPU-process records broken out.
+
+This probe identifies the boundary at which Edge rejects acceleration. It does
+not add a D3D12 UMD, make Dawn select Vulkan on Windows, or prove a transient
+GPU-process crash that happens outside the short collection window.
 
 ## The chain, in causal order
 
