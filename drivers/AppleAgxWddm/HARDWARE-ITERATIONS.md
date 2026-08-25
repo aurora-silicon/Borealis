@@ -4455,3 +4455,51 @@ inside the A407 completion and no longer passes the phase counter.
 - Gates: strict ARM64 `/O2 /W4 /WX /kernel` build, full normal and ASan/UBSan
   host matrices, probe rebuilt and version/size triple consistent.
 - Hardware: pending -- target machine was unavailable when this was built.
+
+## 0.1.854/0.1.855 -- the bottleneck located: 4.35 vblanks per present, we own 1.25
+
+- Date: 2026-08-24. Panel is 120 Hz, so one vblank is 8.33 ms.
+- **submit -> terminal completion: 1.858 ms mean**, 1211 samples, 0 unmatched.
+  The GPU retires work in under 2 ms and is idle ~92% of the run. The submit
+  path is emphatically not what caps the frame rate.
+- **The app is blocked, not computing.** Instrumenting the benchmark's frame
+  loop: `present_ms=36.8`, `outside_ms=0.047`. It spends 99.9% of each frame
+  inside `Present()`.
+- **DXGI's own accounting names the cost exactly: 4.35 refreshes per present**
+  (`FRAME_DELTA presents=370 refreshes=1611`). At 120 Hz that is 36.2 ms, which
+  matches the measured Present block time. A healthy flip is 1.
+  `PresentRefreshCount == SyncRefreshCount` throughout, so each present does land
+  on its target vblank -- the next one simply cannot start for 4.35 refreshes.
+- Driver share of that loop is 1.25 vblanks (10.4 ms): 4.76 ms waiting for DCP to
+  confirm the swap at a vblank (inherent -- a flip can only land at one) and
+  4.25 ms waiting for the next vsync tick to carry the retirement, plus 0.6 ms
+  map and ~0.05 ms queue/drain. The remaining ~3.1 vblanks are dxgkrnl/DWM.
+- **Four candidate fixes tested and rejected on evidence, before writing code:**
+  - *Vsync pacing.* `--sync=0` removes the throttle entirely: 23.55 -> 24.38 fps.
+    Not the cause.
+  - *Buffer starvation.* Sweeping `BufferCount` 2/3/6/12 gives 36.50/36.50/37.66/
+    36.73 ms. Flat. (Steady-state average must equal the consumer's period at any
+    queue depth, so this only confirms the compositor paces the app.)
+  - *Raising `max_outstanding_presents` above 1.* `DISPLAY_FLIP_SLOTS busy=0
+    ready=0 deferred=0` and `DCP_TX depth=0/0 overlap=0` under full load: our flip
+    queue never accumulates, so dxgkrnl is not offering a second present and
+    deepening our pipeline would buy nothing. This would have been an expensive
+    and risky change for zero gain.
+  - *Moving the DCP ring worker off `DelayedWorkQueue`.* The in-tree comment
+    flags it as the low-priority boundary every A407/A408/D589 waits out, but
+    measured `DCP_WAKE.ring` is 0.023 ms mean. Three hops cost ~0.07 ms/present.
+    Not the 4 ms it looked like.
+- **Throughput headroom exists.** Two concurrent triangles delivered 800 frames
+  in 17.58 s -- 45.5 fps aggregate, each app still ~23 fps. A single present
+  chain cannot fill the pipeline; this is per-chain latency, not a global
+  throughput wall.
+- 0.1.855: raise the submit resolution cache 32768 -> 65536. Occupancy under load
+  was 22163 against a 22937 limit (96.6% of the cliff that cost 3.5 ms/submit in
+  0.1.850). Now 20411 against 45874 (44.5%), max probe 14 -> 8, `load_reject` and
+  `exhaust` both 0. Frame rate unchanged at 22.5 presents/s as expected -- this is
+  insurance against a measured cliff, not an fps fix.
+- Next: the ~3.1 vblanks outside the driver are gated by the present model. This
+  driver reports WDDM 2.1 and deliberately claims `SupportMultiPlaneOverlay =
+  FALSE` (0.1.591) because claiming TRUE stopped presents reaching the driver at
+  all. The MPO2/MPO3 handlers are registered but never consulted. That is the
+  structural lever, and it needs its own careful iteration.

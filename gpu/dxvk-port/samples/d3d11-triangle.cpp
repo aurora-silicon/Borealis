@@ -134,6 +134,13 @@ bool IsAppleAgxAdapter(const wchar_t *description) {
 // paced" from "we are latency bound". Without both numbers a low fps here is
 // unattributable.
 static unsigned g_syncInterval = 1;
+static unsigned g_bufferCount = 3;
+static DXGI_FRAME_STATISTICS g_statsWarm = {};
+static bool g_statsWarmValid = false;
+static long long g_presentTicks = 0;
+static long long g_outsideTicks = 0;
+static LARGE_INTEGER g_lastFrameEnd = {};
+static unsigned g_timedFrames = 0;
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
   unsigned frameLimit = 0;
@@ -143,6 +150,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     const unsigned long parsedSync = std::wcstoul(syncArg + 7, &syncEnd, 10);
     if (syncEnd != syncArg + 7 && parsedSync <= 4ul)
       g_syncInterval = static_cast<unsigned>(parsedSync);
+  }
+  const wchar_t *buffersArg = std::wcsstr(GetCommandLineW(), L"--buffers=");
+  if (buffersArg) {
+    wchar_t *bufEnd = nullptr;
+    const unsigned long parsedBuf = std::wcstoul(buffersArg + 10, &bufEnd, 10);
+    if (bufEnd != buffersArg + 10 && parsedBuf >= 2ul && parsedBuf <= 16ul)
+      g_bufferCount = static_cast<unsigned>(parsedBuf);
   }
   const wchar_t *framesArg = std::wcsstr(GetCommandLineW(), L"--frames=");
   if (framesArg) {
@@ -198,7 +212,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
    * FLIP_DISCARD requires a flip-model-legal format: R8G8B8A8_UNORM qualifies,
    * and the driver already reports it display-capable (support 0x13def3f3). */
   DXGI_SWAP_CHAIN_DESC scd = {};
-  scd.BufferCount = 3;
+  // --buffers=N. If Present is blocking because the compositor has not handed a
+  // back buffer back yet, more buffers buy the app more frames of slack and fps
+  // rises until it meets the real limit. If fps does not move at all, the app is
+  // not buffer starved and the wait is something else.
+  scd.BufferCount = g_bufferCount;
   scd.BufferDesc.Width = 800;
   scd.BufferDesc.Height = 600;
   scd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -397,7 +415,23 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     context->PSSetShader(ps, nullptr, 0);
     context->Draw(3, 0);
 
+    // Split the frame into "time inside Present" and "time everywhere else".
+    // The driver has already proved its own present cost is ~10 ms and that the
+    // GPU retires a submit in ~1.9 ms, yet a frame takes ~45 ms. Whoever owns
+    // the missing ~35 ms is either blocking this thread inside Present or is
+    // not this thread at all, and only this split can tell them apart.
+    LARGE_INTEGER presentBegin;
+    QueryPerformanceCounter(&presentBegin);
     hr = swapchain->Present(g_syncInterval, 0);
+    {
+      LARGE_INTEGER presentEnd;
+      QueryPerformanceCounter(&presentEnd);
+      g_presentTicks += presentEnd.QuadPart - presentBegin.QuadPart;
+      if (g_lastFrameEnd.QuadPart != 0)
+        g_outsideTicks += presentBegin.QuadPart - g_lastFrameEnd.QuadPart;
+      g_lastFrameEnd = presentEnd;
+      ++g_timedFrames;
+    }
     if (FAILED(hr)) {
       Fail("Present", hr);
       running = false;
@@ -405,21 +439,33 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
       break;
     }
     ++framesPresented;
+    if (framesPresented == 30u) {
+      // Warm sample. Taken after the swapchain has settled so the delta below
+      // measures steady state rather than startup.
+      (void)swapchain->GetFrameStatistics(&g_statsWarm);
+      g_statsWarmValid = true;
+    }
     if (frameLimit != 0 && framesPresented >= frameLimit)
       running = false;
   }
 
+  IDXGISwapChain *statsSwapchain = swapchain;
+  {
+    DXGI_FRAME_STATISTICS fsEarly = {};
+    (void)statsSwapchain->GetFrameStatistics(&fsEarly);
+  }
   vbuf->Release();
   inputLayout->Release();
   vs->Release();
   ps->Release();
   rtv->Release();
-  swapchain->Release();
   context->Release();
   device->Release();
   DestroyWindow(hwnd);
-  if (framesPresented == 0)
+  if (framesPresented == 0) {
+    statsSwapchain->Release();
     return 1;
+  }
   {
     char marker[128];
     std::snprintf(marker, sizeof(marker),
@@ -427,5 +473,46 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                   framesPresented);
     OutputDebugStringA(marker);
   }
+  // DXGI's own accounting of the same run. PresentRefreshCount vs PresentCount
+  // says how many panel refreshes the compositor burned per present: at 120 Hz
+  // a healthy flip is ~1, and anything near 5-6 means vblanks are being missed
+  // rather than the work being slow. This is the compositor's view, which is
+  // the one thing the kernel driver's own counters cannot see.
+  if (statsSwapchain != nullptr) {
+    DXGI_FRAME_STATISTICS fs = {};
+    const HRESULT fsHr = statsSwapchain->GetFrameStatistics(&fs);
+    if (SUCCEEDED(fsHr)) {
+      std::fprintf(stderr,
+                   "FRAME_STATS present=%u present_refresh=%u sync_refresh=%u\n",
+                   fs.PresentCount, fs.PresentRefreshCount,
+                   fs.SyncRefreshCount);
+      if (g_statsWarmValid && fs.PresentCount > g_statsWarm.PresentCount) {
+        const unsigned dp = fs.PresentCount - g_statsWarm.PresentCount;
+        const unsigned dr =
+            fs.PresentRefreshCount - g_statsWarm.PresentRefreshCount;
+        std::fprintf(stderr,
+                     "FRAME_DELTA presents=%u refreshes=%u "
+                     "refreshes_per_present=%.2f\n",
+                     dp, dr, dp ? (double)dr / dp : 0.0);
+      }
+    } else {
+      std::fprintf(stderr, "FRAME_STATS unavailable hr=0x%08lx\n",
+                   (unsigned long)fsHr);
+    }
+    std::fflush(stderr);
+  }
+  if (g_timedFrames != 0) {
+    LARGE_INTEGER freq;
+    QueryPerformanceFrequency(&freq);
+    const double toMs = 1000.0 / static_cast<double>(freq.QuadPart);
+    std::fprintf(stderr,
+                 "FRAME_SPLIT frames=%u present_ms=%.3f outside_ms=%.3f\n",
+                 g_timedFrames,
+                 static_cast<double>(g_presentTicks) / g_timedFrames * toMs,
+                 static_cast<double>(g_outsideTicks) /
+                     (g_timedFrames > 1 ? g_timedFrames - 1 : 1) * toMs);
+    std::fflush(stderr);
+  }
+  statsSwapchain->Release();
   return 0;
 }
