@@ -1590,14 +1590,6 @@ static void test_clean_set_proof(void)
     const uintptr_t vm = (uintptr_t)UINT64_C(0x12345000);
     const uint64_t generation = UINT64_C(0x55);
     const uint64_t ttbat = UINT64_C(0x90000000);
-    uint64_t all_mapped[AGXW_SUBMIT_CLEAN_SET_PROOF_RANGE_WORDS] = {0};
-    uint64_t partial[AGXW_SUBMIT_CLEAN_SET_PROOF_RANGE_WORDS] = {0};
-    uint64_t none_mapped[AGXW_SUBMIT_CLEAN_SET_PROOF_RANGE_WORDS] = {0};
-    uint64_t overreach[AGXW_SUBMIT_CLEAN_SET_PROOF_RANGE_WORDS] = {0};
-
-    all_mapped[0] = 0x7u;   /* ranges 0, 1, 2 */
-    partial[0] = 0x5u;      /* ranges 0 and 2; range 1 had an unmapped page */
-    overreach[0] = ~UINT64_C(0);
 
     memset(&packet, 0, sizeof(packet));
     packet.header.base.version = AGXW_SUBMIT_PRIVATE_VERSION_V5;
@@ -1621,8 +1613,8 @@ static void test_clean_set_proof(void)
               &packet.header.base, (uint32_t)sizeof(packet)) == 0,
           "clean-set proof fixture is valid strict v5 metadata");
     check(agxw_submit_clean_set_proof_arm(
-              &proof, &packet.header.base, vm, generation, ttbat, 3u,
-              all_mapped, 3u) == 0 && proof.armed == 1u,
+              &proof, &packet.header.base, vm, generation, ttbat, 3u, 1) == 0 &&
+              proof.armed == 1u,
           "a synchronized strict v5 vector arms its VM-epoch proof");
     check(agxw_submit_clean_set_proof_covers(
               &proof, &packet.header.base, vm, generation, ttbat, 3u,
@@ -1665,60 +1657,15 @@ static void test_clean_set_proof(void)
               UINT64_C(0x1500004000), UINT64_C(0x1000)) == 0,
           "revoked producer release takes exact fallback");
     check(agxw_submit_clean_set_proof_arm(
-              &proof, &packet.header.base, vm, generation, ttbat, 3u,
-              all_mapped, 3u) == -1 && proof.armed == 0u,
+              &proof, &packet.header.base, vm, generation, ttbat, 3u, 1) == -1 &&
+              proof.armed == 0u,
           "a missing producer release clears an earlier proof");
 
     packet.header.base.flags |= AGXW_SUBMIT_HOST_WRITES_RELEASED;
     check(agxw_submit_clean_set_proof_arm(
-              &proof, &packet.header.base, vm, generation, ttbat, 3u,
-              none_mapped, 3u) == -1 && proof.armed == 0u,
-          "a census that accounted for no clean range cannot arm");
-    check(agxw_submit_clean_set_proof_arm(
-              &proof, &packet.header.base, vm, generation, ttbat, 3u,
-              NULL, 3u) == -1 && proof.armed == 0u,
-          "a missing per-range census cannot arm");
-    check(agxw_submit_clean_set_proof_arm(
-              &proof, &packet.header.base, vm, generation, ttbat, 3u,
-              all_mapped, 2u) == -1 && proof.armed == 0u,
-          "a census shorter than the clean vector cannot arm");
-    check(agxw_submit_clean_set_proof_arm(
-              &proof, &packet.header.base, vm, generation, ttbat, 3u,
-              all_mapped, 4u) == -1 && proof.armed == 0u,
-          "a census longer than the clean vector cannot arm");
-
-    /* One range the declared walk had to skip no longer disarms the whole
-     * submit: the ranges it DID walk end to end still back containment, and
-     * only the skipped range falls back to the exact page path. */
-    check(agxw_submit_clean_set_proof_arm(
-              &proof, &packet.header.base, vm, generation, ttbat, 3u,
-              partial, 3u) == 0 && proof.armed == 1u,
-          "an unmapped page in one clean range still arms the others");
-    check(agxw_submit_clean_set_proof_covers(
-              &proof, &packet.header.base, vm, generation, ttbat, 3u,
-              UINT64_C(0x1500004000), UINT64_C(0x4000)) == 1,
-          "a fully walked clean range still covers its derived ranges");
-    check(agxw_submit_clean_set_proof_covers(
-              &proof, &packet.header.base, vm, generation, ttbat, 3u,
-              UINT64_C(0x1500008000), UINT64_C(0x4000)) == 0,
-          "the range that skipped an unmapped page takes exact fallback");
-    check(agxw_submit_clean_set_proof_covers(
-              &proof, &packet.header.base, vm, generation, ttbat, 3u,
-              UINT64_C(0x1500005000), UINT64_C(0x6000)) == 0,
-          "joining across a skipped range takes exact fallback");
-    check(agxw_submit_clean_set_proof_covers(
-              &proof, &packet.header.base, vm, generation, ttbat, 3u,
-              UINT64_C(0x1500028000), UINT64_C(0x4000)) == 1,
-          "a later fully walked clean range is unaffected by an earlier skip");
-
-    /* Bits past the packet's own clean range count are masked off, so a
-     * caller cannot widen coverage by over-reporting. */
-    check(agxw_submit_clean_set_proof_arm(
-              &proof, &packet.header.base, vm, generation, ttbat, 3u,
-              overreach, 3u) == 0 &&
-              proof.range_mapped[0] == 0x7u &&
-              proof.range_mapped[1] == 0u,
-          "census bits past the clean range count are masked away");
+              &proof, &packet.header.base, vm, generation, ttbat, 3u, 0) == -1 &&
+              proof.armed == 0u,
+          "one unmapped clean page prevents proof arming");
 }
 
 static void test_page_conversion(void)
