@@ -4752,3 +4752,31 @@ inside the A407 completion and no longer passes the phase counter.
 - Evidence: `build/gputriage/logs-20260825-145829-864-drag-hang-2/` and the
   matching v140 `agx-probe` capture. The driver reached 1,346 completed kicks
   and 1,151 exact scanout completions before the second visible failure.
+
+## 0.1.865 -- NEGATIVE: early publication removes stage 1104; 32-slot gate exposes stage 1003
+
+- Date: 2026-08-25.
+- Changes tested: finish the existing v5 direct-publication run before KMD
+  parses indirect compute/render executables, and expand Honeykrisp's lazily
+  allocated command-staging ring from two slots to 32. The odd-aligned MOV fix
+  from 0.1.864 remains included.
+- Ordering result: the stage-1104 BG executable rejection did not recur. The
+  initial boot reached 395 completed submissions with zero submit DDI failure,
+  TDR, poison, firmware-down event, or kick failure.
+- Stability result: **hardware-negative.** During the first 120-frame triangle
+  bracket, one DWM-owned submit failed at entry 594, stage 1003, with
+  `STATUS_INVALID_IMAGE_FORMAT`. The taskbar clock then showed visible text
+  corruption. DWM stayed alive and later submits completed, so this was not a
+  firmware hang or device-wide poison.
+- Resource result: the following submit-heavy process could not create its AGX
+  queue. Honeykrisp received `E_OUTOFMEMORY`; KMD recorded `QUEUE_CREATE step=8`
+  with `STATUS_INSUFFICIENT_RESOURCES`, while allocation-failure, paging-
+  fallback exhaustion, TDR, poison, firmware-down, and kick-failure counters
+  remained zero. That run never reached the staging-throughput measurement.
+- Input-side issue on this boot: `ACPI\\NTAS0050\\0` and the Apple MTP service
+  reported Started, but no live MTP VHF keyboard or trackpad children were
+  published. Restarting the parent did not create them. This predates the GPU
+  benchmark and is tracked as a separate preboot MTP handoff failure.
+- Evidence: `build/gputriage/bench-865/post-failure-probe.txt`,
+  `build/gputriage/bench-865/`, and
+  `build/gputriage/logs-20260825-152402-865-staging32-stage1003/`.

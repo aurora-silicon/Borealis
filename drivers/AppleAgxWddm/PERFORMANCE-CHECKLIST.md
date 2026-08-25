@@ -7,16 +7,15 @@ become performance claims.
 
 ## Current measured budget
 
-0.1.864 fixes Honeykrisp's odd-aligned 32-bit move encoding, and the former pack
-assertion did not recur on hardware. It is not a stable default yet. A desktop
-selection drag still exposed a separate first-submit failure at KMD stage 1104:
-the BG pipeline mapped correctly but its 128-byte executable read as zero. The
-declared v5 clean pass batches direct-page publication until the end of final
-synchronization, while KMD parses that indirect executable before the batch is
-published. dxgkrnl then removed the UMD device, DWM stopped presenting, and
-source visibility remained off. The immediate stability fix is an ordering
-split, not another page census: finish the existing clean-set publication batch
-before KMD readback, then use a new batch only for uncovered derived ranges.
+0.1.865 moved the existing v5 direct-publication boundary before KMD indirect
+executable readback and included Honeykrisp's 32-slot lazy staging ring. The
+former stage-1104 BG failure did not recur, but the hardware gate is negative:
+one DWM submit failed at stage 1003 with `STATUS_INVALID_IMAGE_FORMAT` and the
+taskbar clock became visibly corrupted. The following submit-heavy process then
+failed AGX queue creation at KMD step 8 with `STATUS_INSUFFICIENT_RESOURCES`, so
+the 32-slot throughput delta was not measured. Preserve the early-publication
+ordering while resolving the remaining compute-readback and queue-reservation
+failures; do not claim the staging ceiling until both gates pass.
 
 The clean 0.1.863 performance reference remains **0.962 ms per added submit**
 end to end and **0.203 ms KMD CPU per submit**. ETW now attributes **0.980 ms
@@ -331,13 +330,15 @@ completion drain passes, 4,618 of them empty, for only 1,571 real submissions.
 
 ## Active hardware iteration
 
-- [ ] Publish the v5 declared clean batch before KMD parses indirect pipeline
-  and executable memory. Preserve one final batch only for uncovered derived
-  ranges. Gate on zero stage-1104 failures and repeated desktop selection drags.
-- [ ] Expand Honeykrisp's two-slot staging ring to 32 lazy slots. ETW measured
-  its retire wait at 0.980 ms mean and 93.8% of the added-submit critical
-  interval. The isolated implementation has passed host, sanitizer, ABI, and
-  Windows PE gates but must follow the stability iteration.
+- [ ] Finish the early-publication correctness gate. 0.1.865 removed the known
+  stage-1104 BG failure but exposed one stage-1003 compute-executable rejection
+  and visible DWM text corruption. Preserve the earlier boundary and identify
+  the exact failed compute read before accepting it.
+- [ ] Accept Honeykrisp's 32-slot lazy staging ring on hardware. ETW measured
+  the old retire wait at 0.980 ms mean and 93.8% of the added-submit critical
+  interval. 0.1.865 deployed all 32 slots, but the matched submit-heavy run was
+  blocked by `QUEUE_CREATE step=8` resource exhaustion before it could measure
+  the ring.
 
 - [x] Publish the WC command-staging gather with the validated v5
   `HOST_WRITES_RELEASED` proof. The 0.1.820 baseline recorded exactly one local
@@ -375,6 +376,8 @@ completion drain passes, 4,618 of them empty, for only 1,571 real submissions.
 - [ ] Remove the two-slot command-staging retire wait. Its measured ceiling is
   larger than all current KMD submit work combined; expect the added-submit path
   to move from 0.962 ms toward the 0.203 ms KMD floor before later KMD work.
+  The 32-slot implementation is deployed in 0.1.865, but remains unchecked
+  until stage 1003 and queue-reservation step 8 are both clean.
 
 - [ ] Collapse the remaining 0.381 ms final synchronization. Current shares
   are direct publication 0.133 ms, declared synchronization 0.117 ms,

@@ -7232,6 +7232,23 @@ static NTSTATUS AgxwSubmitSyncAllInputsForGpuLocked(
         AgxwFinalSyncPerfStop(
             Adapter, AGXW_FINAL_SYNC_PERF_PLAN, source_start);
     }
+
+    /* KMD parses indirect executable records below. Those reads must observe
+     * the same bytes this clean/plan pass promises to AGX. Finishing only
+     * after validation let a WC executable read as its old zero contents, so
+     * the valid all-zero guard rejected the submit at stage 1104. Publish the
+     * already-collected batch here without another walk, then detach it. A
+     * v5 derived range covered by the clean proof is already visible; every
+     * uncovered or legacy range takes its local publish-before-read path. */
+    source_start = AgxwPerfCounterStart(Adapter);
+    flush_status = AgxwDirectFlushRunFinish(Adapter, &flush_run);
+    AgxwFinalSyncPerfStop(
+        Adapter, AGXW_FINAL_SYNC_PERF_DIRECT_PUBLISH, source_start);
+    Adapter->SubmitDirectFlushRun = NULL;
+    if (NT_SUCCESS(status) && !NT_SUCCESS(flush_status)) {
+        *FailureStage = 1007;
+        status = flush_status;
+    }
     if (NT_SUCCESS(status)) {
         *FailureStage = 1003;
         source_start = AgxwPerfCounterStart(Adapter);
@@ -7253,17 +7270,8 @@ static NTSTATUS AgxwSubmitSyncAllInputsForGpuLocked(
             source_start);
     }
 
-    source_start = AgxwPerfCounterStart(Adapter);
-    flush_status = AgxwDirectFlushRunFinish(Adapter, &flush_run);
-    AgxwFinalSyncPerfStop(
-        Adapter, AGXW_FINAL_SYNC_PERF_DIRECT_PUBLISH, source_start);
-    Adapter->SubmitDirectFlushRun = NULL;
     epoch_status = AgxwEndAllocationShadowCopyEpochLocked(
         Adapter, shadow_epoch);
-    if (NT_SUCCESS(status) && !NT_SUCCESS(flush_status)) {
-        *FailureStage = 1005;
-        status = flush_status;
-    }
     if (NT_SUCCESS(status) && !NT_SUCCESS(epoch_status)) {
         *FailureStage = 1006;
         status = epoch_status;
