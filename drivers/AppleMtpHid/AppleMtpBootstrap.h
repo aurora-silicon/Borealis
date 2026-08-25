@@ -108,6 +108,16 @@ AppleMtpBootstrapInitialize(
     uint8_t Interface
     );
 
+/*
+ * Re-arm an interrupted or failed interface after the parent device has been
+ * stopped and started.  A completed interface remains complete; every other
+ * state returns to resource acquisition while retaining immutable INIT data.
+ */
+APPLE_MTP_BOOTSTRAP_STATUS
+AppleMtpBootstrapRestart(
+    APPLE_MTP_BOOTSTRAP_CONTEXT *Context
+    );
+
 APPLE_MTP_BOOTSTRAP_STATUS
 AppleMtpRecordGpioRequirement(
     APPLE_MTP_GPIO_REQUIREMENT *Requirement,

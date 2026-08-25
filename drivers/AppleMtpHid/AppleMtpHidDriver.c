@@ -2036,13 +2036,39 @@ AppleMtpEvtReleaseHardware(
     (void)WdfTimerStop(context->PrecisionDimensionsTimer, TRUE);
     WdfWorkItemFlush(context->EndpointWorkItem);
     for (index = 0; index < APPLE_MTP_HID_ENDPOINT_COUNT; index++) {
-        if (context->Endpoints[index].Vhf != NULL) {
-            VhfDelete(context->Endpoints[index].Vhf, TRUE);
-            context->Endpoints[index].Vhf = NULL;
+        PAPPLE_MTP_ENDPOINT endpoint = &context->Endpoints[index];
+
+        if (endpoint->Vhf != NULL) {
+            VhfDelete(endpoint->Vhf, TRUE);
+            endpoint->Vhf = NULL;
         }
-        InterlockedExchange(
-            &context->Endpoints[index].VhfCreateStarted, 0);
-        context->Endpoints[index].VhfChildSeeded = FALSE;
+        InterlockedExchange(&endpoint->VhfCreateStarted, 0);
+        endpoint->VhfChildSeeded = FALSE;
+        endpoint->BootstrapPendingCommand =
+            AppleMtpBootstrapCommandNone;
+        endpoint->BootstrapPendingSequence = 0U;
+        endpoint->BootstrapPendingReportId = 0U;
+        endpoint->BootstrapDeadline100ns = 0U;
+        endpoint->PrecisionDimensionsPending = FALSE;
+        endpoint->PrecisionDimensionsSequence = 0U;
+        endpoint->PendingHandle = NULL;
+        endpoint->PendingPacket = NULL;
+        endpoint->PendingSequence = 0U;
+        endpoint->PendingReportId = 0U;
+        endpoint->PendingReportType = AppleMtpInputReport;
+        endpoint->PendingRequestType = AppleMtpSetReport;
+        endpoint->PendingDeadline100ns = 0U;
+
+        if (endpoint->Present && endpoint->DescriptorComplete &&
+            AppleMtpBootstrapRestart(&endpoint->Bootstrap) ==
+                AppleMtpBootstrapSuccess &&
+            endpoint->Bootstrap.State ==
+                AppleMtpBootstrapNeedResources) {
+            endpoint->Ready = FALSE;
+            endpoint->CreatePending = TRUE;
+            endpoint->FirmwarePrepared = FALSE;
+            endpoint->FirmwareLength = 0U;
+        }
     }
     for (index = 1U; index < APPLE_MTP_MAX_INTERFACES; index++) {
         if (context->GpioInterfaces[index].Target != NULL) {
@@ -2050,9 +2076,16 @@ AppleMtpEvtReleaseHardware(
             WdfObjectDelete(context->GpioInterfaces[index].Target);
             context->GpioInterfaces[index].Target = NULL;
         }
+        context->GpioInterfaces[index].EventPending = FALSE;
+        RtlZeroMemory(context->GpioInterfaces[index].PendingWire,
+                      sizeof(context->GpioInterfaces[index].PendingWire));
     }
     RtlZeroMemory(
         context->GpioConnections, sizeof(context->GpioConnections));
+    RtlZeroMemory(context->TxSequence, sizeof(context->TxSequence));
+    RtlZeroMemory(context->TxPacket, sizeof(context->TxPacket));
+    AppleMtpStreamReset(&context->Stream);
+    InterlockedExchange(&context->Active, 0);
     InterlockedExchange(&context->StmReady, 0);
     AppleMtpUnmapResource(&context->FirmwareStaging);
     AppleMtpUnmapResource(&context->Data);

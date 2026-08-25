@@ -541,6 +541,9 @@ TestBootstrapStateAndGpio(void)
                &keyboard, AppleMtpBootstrapCommandEnable, 0U) ==
            AppleMtpBootstrapSuccess);
     assert(keyboard.State == AppleMtpBootstrapReady);
+    assert(AppleMtpBootstrapRestart(&keyboard) ==
+           AppleMtpBootstrapSuccess);
+    assert(keyboard.State == AppleMtpBootstrapReady);
 
     assert(AppleMtpBootstrapInitialize(
                &stm, AppleMtpInterfaceStm, 3U) ==
@@ -581,6 +584,15 @@ TestBootstrapStateAndGpio(void)
            touch.Gpio.Id == 0xa7U &&
            touch.Gpio.NameLength == sizeof(gpioName) - 1U &&
            memcmp(touch.Gpio.Name, gpioName, sizeof(gpioName) - 1U) == 0);
+    assert(AppleMtpBootstrapResourcesReady(&touch, 0, 0) ==
+           AppleMtpBootstrapMissingResource);
+    assert(touch.State == AppleMtpBootstrapFailed);
+    assert(AppleMtpBootstrapRestart(&touch) ==
+           AppleMtpBootstrapSuccess);
+    assert(touch.State == AppleMtpBootstrapNeedResources &&
+           touch.InterfaceKind == AppleMtpInterfaceMultiTouch &&
+           touch.Interface == 3U && touch.RequiresFirmware &&
+           touch.Gpio.Present && touch.Gpio.Id == 0xa7U);
     assert(AppleMtpBootstrapRecordGpio(&touch, &block) ==
            AppleMtpBootstrapInvalidGpio);
 

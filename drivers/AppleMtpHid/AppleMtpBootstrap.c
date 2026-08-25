@@ -40,6 +40,36 @@ AppleMtpBootstrapInitialize(
 }
 
 APPLE_MTP_BOOTSTRAP_STATUS
+AppleMtpBootstrapRestart(
+    APPLE_MTP_BOOTSTRAP_CONTEXT *Context
+    )
+{
+    APPLE_MTP_GPIO_REQUIREMENT gpio;
+    APPLE_MTP_INTERFACE_KIND interfaceKind;
+    uint8_t interface;
+    int readyObserved;
+    APPLE_MTP_BOOTSTRAP_STATUS status;
+
+    if (Context == NULL ||
+        Context->State == AppleMtpBootstrapUninitialized)
+        return AppleMtpBootstrapInvalidArgument;
+    if (Context->State == AppleMtpBootstrapReady)
+        return AppleMtpBootstrapSuccess;
+
+    gpio = Context->Gpio;
+    interfaceKind = Context->InterfaceKind;
+    interface = Context->Interface;
+    readyObserved = Context->ReadyObserved;
+    status = AppleMtpBootstrapInitialize(
+        Context, interfaceKind, interface);
+    if (status != AppleMtpBootstrapSuccess)
+        return status;
+    Context->Gpio = gpio;
+    Context->ReadyObserved = readyObserved;
+    return AppleMtpBootstrapSuccess;
+}
+
+APPLE_MTP_BOOTSTRAP_STATUS
 AppleMtpRecordGpioRequirement(
     APPLE_MTP_GPIO_REQUIREMENT *Requirement,
     const APPLE_MTP_INIT_BLOCK_VIEW *Block
