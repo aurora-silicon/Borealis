@@ -330,15 +330,20 @@ completion drain passes, 4,618 of them empty, for only 1,571 real submissions.
 
 ## Active hardware iteration
 
-- [ ] Finish the early-publication correctness gate. 0.1.865 removed the known
-  stage-1104 BG failure but exposed one stage-1003 compute-executable rejection
-  and visible DWM text corruption. Preserve the earlier boundary and identify
-  the exact failed compute read before accepting it.
+- [x] Parse Honeykrisp's legal barrier-first compute command stream before
+  validating its launch executable. 0.1.866 did not repeat the stage-1003
+  failure across 944 completed submissions.
+- [x] Preflight the complete persistent queue heap reservation. 0.1.866 did not
+  repeat the queue-create step-8 partial reservation failure.
+- [ ] Recover an unscoped firmware TIMEOUT before reporting a terminal queue
+  outcome. 0.1.866 received `stamp_index=-1`, classified it as a probe mismatch,
+  made zero recovery attempts, and forced DWM device loss despite healthy DCP
+  scanout. Match Asahi's invariant that an unknown culprit slot does not skip
+  firmware halt/resume.
 - [ ] Accept Honeykrisp's 32-slot lazy staging ring on hardware. ETW measured
   the old retire wait at 0.980 ms mean and 93.8% of the added-submit critical
-  interval. 0.1.865 deployed all 32 slots, but the matched submit-heavy run was
-  blocked by `QUEUE_CREATE step=8` resource exhaustion before it could measure
-  the ring.
+  interval. 0.1.866 exercised repeated ring wraps, but the matched throughput
+  gate remains blocked by the independent unscoped-timeout recovery defect.
 
 - [x] Publish the WC command-staging gather with the validated v5
   `HOST_WRITES_RELEASED` proof. The 0.1.820 baseline recorded exactly one local

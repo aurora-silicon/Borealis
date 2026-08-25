@@ -4780,3 +4780,28 @@ inside the A407 completion and no longer passes the phase counter.
 - Evidence: `build/gputriage/bench-865/post-failure-probe.txt`,
   `build/gputriage/bench-865/`, and
   `build/gputriage/logs-20260825-152402-865-staging32-stage1003/`.
+
+## 0.1.866 -- NEGATIVE: submit admission fixed; unscoped firmware timeout bypasses recovery
+
+- Date: 2026-08-25.
+- Changes tested: parse Honeykrisp's legal barrier-first compute stream before
+  validating its executable launch, and preflight the complete persistent
+  queue heap reservation before mutating either heap. The 32-slot Honeykrisp
+  staging ring remains enabled.
+- Admission result: the former stage-1003 compute rejection and queue-create
+  step-8 partial reservation did not recur. The desktop completed 944 GPU
+  submissions and 775/775 presents and scanouts before the terminal event.
+- Stability result: **hardware-negative.** Firmware emitted a TIMEOUT with
+  `stamp_index=-1`. KMD classified the absent exact slot as a timeout-probe
+  mismatch, skipped its halt/resume recovery path (`attempts=0`), faulted two
+  live queues at fence 976, and reported adapter-reset-required page faults to
+  dxgkrnl. DWM then lost the GPU device; its next submit failed at stage 7 with
+  `STATUS_DEVICE_HARDWARE_ERROR` and the panel remained black. DCP and scanout
+  had no failure, so the visible blackout was downstream of the unrecovered GPU
+  timeout rather than a display-controller fault.
+- Asahi comparison: Asahi treats a negative event slot only as an unknown
+  culprit. It still records pending work and unconditionally runs firmware
+  recovery. The next iteration must preserve the exact-slot grace path while
+  ensuring an unscoped timeout cannot bypass halt/resume recovery.
+- Evidence: `build/gputriage/866-blackout/probe.txt` and
+  `build/gputriage/logs-20260825-155112-build/gputriage/866-blackout/logs/`.
