@@ -902,6 +902,16 @@ paging_diagnostics:
                        diagnostics.present_vsync_notify_max_ticks,
                        diagnostics.present_vsync_tick_coalesced,
                        diagnostics.present_vsync_synchronize_busy);
+        }
+        if (diagnostics.version >= 140u) {
+            printf("SUBMIT_COMPLETION_LATENCY ticks=%" PRIu64
+                   " count=%" PRIu64
+                   " max=%" PRIu64
+                   " unmatched=%" PRIu64 "\n",
+                   diagnostics.submit_to_completion_ticks,
+                   diagnostics.submit_to_completion_count,
+                   diagnostics.submit_to_completion_max_ticks,
+                   diagnostics.submit_to_completion_unmatched);
                 printf("DCP_WAKE ring=%" PRIu64 "/%" PRIu64 "/%" PRIu64
                        " src_present=%" PRIu64 " src_dpc=%" PRIu64
                        " src_watchdog=%" PRIu64 "\n",

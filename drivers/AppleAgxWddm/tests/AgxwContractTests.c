@@ -42,10 +42,14 @@ static void test_layout(void)
     check(sizeof(struct agxw_sync) == 16, "agxw_sync is 16 bytes");
     check(sizeof(struct agxw_submit_private) == 24, "submit_private is 24 bytes");
     check(sizeof(struct agxw_escape_header) == 24, "escape_header is 24 bytes");
-    check(sizeof(struct agxw_paging_diagnostics) == 13736,
-          "paging diagnostics v139 is 13736 bytes");
-    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 139,
-          "paging diagnostics version 139");
+    check(sizeof(struct agxw_paging_diagnostics) == 13768,
+          "paging diagnostics v140 is 13768 bytes");
+    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 140,
+          "paging diagnostics version 140");
+    /* v140 appends only; the v139 present block keeps every offset. */
+    check(offsetof(struct agxw_paging_diagnostics,
+                   submit_to_completion_ticks) == 13736,
+          "submit_to_completion_ticks appends v140 at +13736");
     /* v139 appends only; every earlier field keeps its offset. */
     check(offsetof(struct agxw_paging_diagnostics,
                    present_stage_queue_ticks) == 13328,

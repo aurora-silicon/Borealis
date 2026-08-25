@@ -4381,3 +4381,77 @@ inside the A407 completion and no longer passes the phase counter.
 - Next: the driver has no present round-trip instrumentation, so the ~50 ms is
   currently unattributed. Stamp QPC at flip push and at completion before
   changing anything about flip depth.
+
+## 0.1.852 -- NEGATIVE: display DPC edge fix changed nothing, reverted
+
+- Date: 2026-08-24.
+- Hypothesis (from analysis, not measurement): `AgxwInterruptRoutine` published a
+  scheduler DPC request on every claimed DCP ISR, and because vector 935 is
+  level-sensitive one DCP transaction re-enters once per message in the I2A
+  FIFO, so ~17 requests per present were redundant. Predicted
+  `SCHEDULER_DPC.request` would fall from ~544/s to ~210/s.
+- Change tested: request the DPC only on the child's `AppleDisplayDpcQueued`
+  0->1 edge, with a residual-level re-arm at the DPC tail.
+- Hardware result: **no effect whatsoever.** Requests 22.55/present against a
+  22.28/present baseline; `entry` 18.49 vs 18.23; `queue[2]` 4.01 vs 4.01.
+  Frame rate 21.1 presents/s against a 20.8 baseline, inside the +/-4% run-to-run
+  spread. The attribution was simply wrong -- those requests do not come from
+  where the analysis said they did.
+- Also corrected: the original "544/s" figure came from the BROKEN benchmark run
+  whose window was 1.247 s. The real loaded rates are request 420.7/s,
+  entry 344.3/s, coalesced 0.7/s. So dxgkrnl is NOT coalescing these away --
+  344/s are real DPC dispatches -- but removing the display ISR's share did not
+  reduce them, so that share was not the source.
+- Reverted rather than kept. It alters ISR/DPC edge semantics, which is
+  wedge-risk territory, for zero measured benefit.
+
+## 0.1.853 -- present round trip measured: 79.6% is outside this driver
+
+- Date: 2026-08-24.
+- Change: per-stage QPC instrumentation partitioning one present into seven
+  stages that sum to the queue-to-queue round trip, plus isolated thread-wake
+  latencies. Diagnostics v139 (13736 bytes). No behaviour change.
+- Loaded result (600-frame triangle, 22.36 presents/s, 51.2 ms round trip):
+
+  | stage | ms/present | share |
+  |---|---|---|
+  | turnaround (outside the driver) | 40.77 | **79.6%** |
+  | dcp | 5.09 | 9.9% |
+  | retire | 4.25 | 8.3% |
+  | map | 0.60 | 1.2% |
+  | queue | 0.034 | 0.1% |
+  | drain | 0.019 | 0.0% |
+
+- The driver's own cost is ~10.4 ms/present, of which the d589 vblank wait is
+  4.76 ms and is irreducible.
+- **The wake-hop theory is refuted.** Measured wake latencies: flip worker
+  0.020 ms, vsync worker 0.023 ms, DCP ring 0.023 ms, DPC 0.006 ms. At 17 DPC
+  wakes per present that is ~0.1 ms total, not the ~4 ms/hop the analysis
+  predicted. Scheduling is not the cost.
+- Everything else in the display path is healthy: `vsync notify` 137/s (full
+  120 Hz panel rate reaching dxgkrnl), `coalesced` 0, `sync_busy` 0,
+  `retire_vblanks` exactly 1.00/present, `src_watchdog` 0.
+- **Decisive follow-up:** the benchmark called `Present(1, 0)`, i.e. vsync
+  throttled, so its fps could never exceed the compositor's cadence. Added a
+  `--sync` option and re-ran: `sync=1` gave 23.55 fps, `sync=0` gave 24.38 fps.
+  Removing the throttle entirely changed almost nothing, so the 40.77 ms
+  turnaround is **not vblank pacing** -- the producer is blocked on something
+  real.
+
+## 0.1.854 -- measure submit -> terminal completion
+
+- Date: 2026-08-24.
+- Rationale: 0.1.853 proved the wait is real and outside the present path, and
+  the one latency this driver owns and had never measured is how long a
+  submitted command takes to report terminal completion -- exactly what a
+  blocked producer waits on. `SUBMIT_PERF_WAIT barrier` is not it (28 sleeps
+  across ~1100 submits).
+- Change: stamp QPC on the submit DDI's successful return, keyed by
+  `SubmissionFenceId`; close the interval in the terminal-completion notify,
+  which knows the fence but not the owner slot. The slot is validated on an
+  exact fence match and retired fence-first, so a wrap or reuse yields no sample
+  rather than a fabricated one, counted as `unmatched`. Diagnostics v140
+  (13768 bytes), adapter 0x5a488 -> 0x5b0a8. No behaviour change.
+- Gates: strict ARM64 `/O2 /W4 /WX /kernel` build, full normal and ASan/UBSan
+  host matrices, probe rebuilt and version/size triple consistent.
+- Hardware: pending -- target machine was unavailable when this was built.

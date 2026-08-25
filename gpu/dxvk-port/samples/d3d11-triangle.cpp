@@ -127,8 +127,23 @@ bool IsAppleAgxAdapter(const wchar_t *description) {
 
 } // namespace
 
+// Present() sync interval. 1 (the default) throttles the app to one present
+// per composition vblank, which means the number this harness reports is the
+// COMPOSITOR's cadence, not what the app or the GPU could sustain. --sync=0
+// removes that throttle, so the two runs together separate "we are vsync
+// paced" from "we are latency bound". Without both numbers a low fps here is
+// unattributable.
+static unsigned g_syncInterval = 1;
+
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
   unsigned frameLimit = 0;
+  const wchar_t *syncArg = std::wcsstr(GetCommandLineW(), L"--sync=");
+  if (syncArg) {
+    wchar_t *syncEnd = nullptr;
+    const unsigned long parsedSync = std::wcstoul(syncArg + 7, &syncEnd, 10);
+    if (syncEnd != syncArg + 7 && parsedSync <= 4ul)
+      g_syncInterval = static_cast<unsigned>(parsedSync);
+  }
   const wchar_t *framesArg = std::wcsstr(GetCommandLineW(), L"--frames=");
   if (framesArg) {
     wchar_t *end = nullptr;
@@ -382,7 +397,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     context->PSSetShader(ps, nullptr, 0);
     context->Draw(3, 0);
 
-    hr = swapchain->Present(1, 0);
+    hr = swapchain->Present(g_syncInterval, 0);
     if (FAILED(hr)) {
       Fail("Present", hr);
       running = false;

@@ -1332,6 +1332,14 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
             present_vsync_tick_coalesced, PresentVsyncTickCoalesced);
         AGXW_COPY_PRESENT_STAGE(
             present_vsync_synchronize_busy, PresentVsyncSynchronizeBusy);
+        AGXW_COPY_PRESENT_STAGE(
+            submit_to_completion_ticks, SubmitToCompletionTicks);
+        AGXW_COPY_PRESENT_STAGE(
+            submit_to_completion_count, SubmitToCompletionCount);
+        AGXW_COPY_PRESENT_STAGE(
+            submit_to_completion_max_ticks, SubmitToCompletionMaxTicks);
+        AGXW_COPY_PRESENT_STAGE(
+            submit_to_completion_unmatched, SubmitToCompletionUnmatched);
 #undef AGXW_COPY_PRESENT_STAGE
 #define AGXW_COPY_DISPLAY_STAGE(Field, Global)                           \
         diagnostics.Field = (uint64_t)InterlockedCompareExchange64(      \

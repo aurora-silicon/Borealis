@@ -279,6 +279,9 @@ NTSTATUS AgxwCompletionOwnerLiveLocked(
     return STATUS_SUCCESS;
 }
 
+static VOID AgxwCompletionNoteTerminalLatency(
+    PAGXW_ADAPTER Adapter, UINT TerminalFenceId);
+
 static BOOLEAN AgxwCompletionSynchronizedNotify(PVOID Context)
 {
     PAGXW_SCHEDULER_NOTIFY_CONTEXT notify =
@@ -320,11 +323,65 @@ static BOOLEAN AgxwCompletionSynchronizedNotify(PVOID Context)
     }
     adapter->DxgkInterface.DxgkCbNotifyInterrupt(
         adapter->DxgkInterface.DeviceHandle, &notify->Data);
-    if (notify->TerminalFence)
+    if (notify->TerminalFence) {
+        AgxwCompletionNoteTerminalLatency(adapter, notify->TerminalFenceId);
         (void)InterlockedExchange(
             &adapter->LastCompletedFence, (LONG)notify->TerminalFenceId);
+    }
     notify->Notified = TRUE;
     return TRUE;
+}
+
+/* Close the submit -> terminal-completion interval opened on the submit DDI's
+ * successful return. Called once per terminal fence, immediately after
+ * dxgkrnl has been told, so the sample covers exactly what a producer blocked
+ * on this fence had to wait for.
+ *
+ * The stamp ring is validated on the fence, not merely indexed by it: a slot
+ * whose recorded fence does not match this one is a wrap or a reuse and is
+ * counted as unmatched rather than differenced against the wrong start. The
+ * slot is retired by clearing the fence first, so a concurrent stamp for a new
+ * fence can only be missed, never mis-paired. */
+static VOID AgxwCompletionNoteTerminalLatency(
+    PAGXW_ADAPTER Adapter, UINT TerminalFenceId)
+{
+    ULONG slot;
+    LONG64 started;
+    LONG64 now;
+
+    if (Adapter == NULL || !AgxwDiagnosticsCountersEnabled(Adapter))
+        return;
+    slot = (ULONG)TerminalFenceId & (AGXW_SUBMIT_LATENCY_SLOTS - 1u);
+    if (InterlockedCompareExchange(
+            &Adapter->SubmitLatencyStampFence[slot],
+            0, (LONG)TerminalFenceId) != (LONG)TerminalFenceId) {
+        (void)InterlockedIncrement64(&Adapter->SubmitToCompletionUnmatched);
+        return;
+    }
+    started = InterlockedExchange64(
+        &Adapter->SubmitLatencyStampQpc[slot], 0);
+    if (started == 0) {
+        (void)InterlockedIncrement64(&Adapter->SubmitToCompletionUnmatched);
+        return;
+    }
+    now = KeQueryPerformanceCounter(NULL).QuadPart;
+    if (now < started) {
+        (void)InterlockedIncrement64(&Adapter->SubmitToCompletionUnmatched);
+        return;
+    }
+    (void)InterlockedExchangeAdd64(
+        &Adapter->SubmitToCompletionTicks, now - started);
+    (void)InterlockedIncrement64(&Adapter->SubmitToCompletionCount);
+    for (;;) {
+        LONG64 previous = InterlockedCompareExchange64(
+            &Adapter->SubmitToCompletionMaxTicks, 0, 0);
+
+        if (previous >= (now - started) ||
+            InterlockedCompareExchange64(
+                &Adapter->SubmitToCompletionMaxTicks,
+                now - started, previous) == previous)
+            break;
+    }
 }
 
 static NTSTATUS AgxwCompletionSynchronize(

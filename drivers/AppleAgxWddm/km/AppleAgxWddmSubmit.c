@@ -8616,6 +8616,26 @@ out:
     }
     if (ddi_success)
     {
+        /* Open the submit -> terminal-completion interval. Stamped here, on the
+         * successful DDI return, because that is the moment the work becomes
+         * the GPU's and a waiting producer starts blocking on it. Closed in
+         * AgxwCompletionNoteTerminalLatency when the matching fence retires. */
+        if (perf_measure && pSubmitCommand != NULL) {
+            const ULONG latency_slot =
+                (ULONG)pSubmitCommand->SubmissionFenceId &
+                (AGXW_SUBMIT_LATENCY_SLOTS - 1u);
+
+            (void)InterlockedExchange64(
+                &adapter->SubmitLatencyStampQpc[latency_slot],
+                perf_end.QuadPart != 0 ? perf_end.QuadPart
+                                       : KeQueryPerformanceCounter(NULL)
+                                             .QuadPart);
+            /* Publish the fence last: the reader validates on it, so a torn
+             * pair can only fail to match, never match the wrong stamp. */
+            (void)InterlockedExchange(
+                &adapter->SubmitLatencyStampFence[latency_slot],
+                (LONG)pSubmitCommand->SubmissionFenceId);
+        }
         AgxwSubmitDiagDdiFinish(
             adapter, pSubmitCommand, diag_vm_id, diag_owner_pid,
             0u, 100, STATUS_SUCCESS);

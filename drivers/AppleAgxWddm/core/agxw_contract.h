@@ -153,7 +153,7 @@ _Static_assert(sizeof(struct agxw_adapter_identity) == 48, "sizeof adapter_ident
  * public paging failure actionable without logging or registry I/O from the
  * paging callback. */
 #define AGXW_PAGING_DIAGNOSTICS_MAGIC   0x44504741u /* 'AGPD' */
-#define AGXW_PAGING_DIAGNOSTICS_VERSION 139u
+#define AGXW_PAGING_DIAGNOSTICS_VERSION 140u
 
 /* v96: small crash-resilient event rings for the first desktop frames.  A
  * compositor can fill several full-screen buffers before its first flip is
@@ -2928,6 +2928,7 @@ struct agxw_paging_diagnostics {
      * one costs the outstanding retirement a whole additional vblank. */
     uint64_t present_vsync_tick_coalesced;
     uint64_t present_vsync_synchronize_busy;
+
     /* AppleDisplay side: the DCP transport's own wake and RPC hops.
      * ExQueueWorkItem(DelayedWorkQueue) -> AppleDisplayRingWorker entry, and
      * which producer queued it. */
@@ -2949,6 +2950,15 @@ struct agxw_paging_diagnostics {
     uint64_t display_swap_d589_ticks;
     uint64_t display_swap_d589_count;
     uint64_t display_swap_d589_max_ticks;
+    /* v140: submit -> terminal-completion latency, the one interval a blocked
+     * producer actually waits on and the only major one this driver had never
+     * measured. `unmatched` counts terminal fences whose stamp had wrapped or
+     * was never taken, so a low sample count cannot be mistaken for a low
+     * latency. */
+    uint64_t submit_to_completion_ticks;
+    uint64_t submit_to_completion_count;
+    uint64_t submit_to_completion_max_ticks;
+    uint64_t submit_to_completion_unmatched;
 };
 
 /* Why AgxwCreateAllocation refused at stage AGXW_CREATE_ALLOCATION_FAILURE_ENTRY
@@ -3015,7 +3025,7 @@ _Static_assert(offsetof(struct agxw_paging_diagnostics,
 _Static_assert(offsetof(struct agxw_paging_diagnostics,
                         display_swap_d589_max_ticks) == 13728,
                "paging_diagnostics.present_stage_tail");
-_Static_assert(sizeof(struct agxw_paging_diagnostics) == 13736,
+_Static_assert(sizeof(struct agxw_paging_diagnostics) == 13768,
                "sizeof paging_diagnostics");
 
 /* Why an AGXW_ALLOC_ADOPT_EXISTING CreateAllocation was refused (v51

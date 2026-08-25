@@ -969,6 +969,11 @@ _Static_assert(sizeof(struct agxw_set_address_trace) == 92u,
 #define AGXW_FLIP_REJECT_PAGING_PLAN     8u  /* GetAllocationPagingPlan failed */
 #define AGXW_FLIP_REJECT_NOT_SHAREABLE   9u  /* plan.shareable == 0 */
 
+/* Submit-latency stamp ring. Power of two so the index is a mask, and large
+ * enough that a fence cannot wrap within one submit's flight time at any rate
+ * this driver has ever sustained (measured peak ~45 submits/s). */
+#define AGXW_SUBMIT_LATENCY_SLOTS 256u
+
 typedef struct _AGXW_ADAPTER {
     /* --- dxgkrnl linkage --- */
     DEVICE_OBJECT *PhysicalDeviceObject;
@@ -3598,6 +3603,28 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG64 PresentVsyncTickCoalesced;
     volatile LONG64 PresentVsyncSynchronizeBusy;
 
+    /* Append-only v140: submit -> terminal-completion latency.
+     *
+     * v139 measured the present round trip and found 79.6% of it in
+     * "turnaround" -- the interval between this driver retiring one present and
+     * dxgkrnl handing it the next.  Removing the app's vsync throttle
+     * (Present SyncInterval 1 -> 0) moved 600 frames only from 23.55 to 24.38
+     * fps, so that interval is NOT vblank pacing: the producer is blocked on
+     * something.  The one latency this driver owns and has never measured is
+     * how long a submitted command takes to report terminal completion, which
+     * is exactly what a blocked producer waits on.
+     *
+     * Keyed by SubmissionFenceId because the retire path knows the fence and
+     * not the owner slot.  A slot is consumed only when its recorded fence
+     * matches exactly, so a wrapped or reused id yields no sample rather than a
+     * fabricated one.  Nothing here is load bearing. */
+    volatile LONG64 SubmitLatencyStampQpc[AGXW_SUBMIT_LATENCY_SLOTS];
+    volatile LONG SubmitLatencyStampFence[AGXW_SUBMIT_LATENCY_SLOTS];
+    volatile LONG64 SubmitToCompletionTicks;
+    volatile LONG64 SubmitToCompletionCount;
+    volatile LONG64 SubmitToCompletionMaxTicks;
+    volatile LONG64 SubmitToCompletionUnmatched;
+
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* ResetFromTimeout publishes RESET_ENTRY before taking its idle snapshot.
@@ -3879,8 +3906,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x5a1d0 for the v136 read-set range certificate counters;
  * -> 0x5a1f8 for the v137 retention range-reuse counters;
  * -> 0x5a2a8 for the v138 native-local partition and counters;
- * -> 0x5a488 for the v139 present round-trip stage and wake counters. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5a488u,
+ * -> 0x5a488 for the v139 present round-trip stage and wake counters;
+ * -> 0x5b0a8 for the v140 submit-to-completion latency ring and counters. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5b0a8u,
                "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     (FIELD_OFFSET(AGXW_ADAPTER, PreemptAdmissionRundown) & 7u) == 0u,
