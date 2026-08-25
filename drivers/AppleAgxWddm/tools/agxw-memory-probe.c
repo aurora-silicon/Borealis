@@ -996,6 +996,109 @@ paging_diagnostics:
                    diagnostics.submit_exec_failure_pfn_conflict_generation,
                    diagnostics.submit_exec_failure_shadow_generation);
         }
+        if (diagnostics.version >= 142u) {
+            static const char *const range_name[
+                AGXW_COMPUTE_EXEC_FAILURE_RANGE_COUNT] = {
+                    "cdm", "pipeline", "code"};
+
+            printf("SUBMIT_COMPUTE_EXEC_FAIL count=%" PRIu32
+                   " boundary=%" PRIu32 " status=0x%08" PRIx32
+                   " command=%" PRIu32 " sync=%" PRIu32
+                   " cdm_type=%" PRIu32 " code_offset=0x%08" PRIx32
+                   " attribution=%" PRIu32 "\n",
+                   diagnostics.submit_compute_exec_failure_count,
+                   diagnostics.submit_compute_exec_failure_boundary,
+                   (uint32_t)diagnostics.submit_compute_exec_failure_status,
+                   diagnostics.submit_compute_exec_failure_command_index,
+                   diagnostics.submit_compute_exec_failure_sync_mode,
+                   diagnostics.submit_compute_exec_failure_cdm_block_type,
+                   diagnostics.submit_compute_exec_failure_code_offset,
+                   diagnostics.submit_compute_exec_failure_zero_attribution);
+            printf("SUBMIT_COMPUTE_EXEC_BOUNDARY_KEY"
+                   " 1=cdm_head_truncated 2=cdm_head_read"
+                   " 3=cdm_block_type 4=cdm_launch_truncated"
+                   " 5=cdm_launch_read 6=pipeline_offset_zero"
+                   " 7=pipeline_offset_overflow 8=pipeline_sync"
+                   " 9=pipeline_read 10=code_offset_zero"
+                   " 11=code_offset_overflow 12=code_sync"
+                   " 13=code_read 14=code_all_zero\n");
+            printf("SUBMIT_COMPUTE_EXEC_STATUS copy=0x%08" PRIx32
+                   "/0x%08" PRIx32 "/0x%08" PRIx32
+                   " snapshot=0x%08" PRIx32 "/0x%08" PRIx32
+                   "/0x%08" PRIx32
+                   " shadow_capture=0x%08" PRIx32
+                   " republish=0x%08" PRIx32
+                   " post_copy=0x%08" PRIx32 "\n",
+                   (uint32_t)diagnostics.submit_compute_exec_failure_cdm_copy_status,
+                   (uint32_t)diagnostics.submit_compute_exec_failure_pipeline_copy_status,
+                   (uint32_t)diagnostics.submit_compute_exec_failure_code_copy_status,
+                   (uint32_t)diagnostics.submit_compute_exec_failure_cdm_snapshot_status,
+                   (uint32_t)diagnostics.submit_compute_exec_failure_pipeline_snapshot_status,
+                   (uint32_t)diagnostics.submit_compute_exec_failure_code_snapshot_status,
+                   (uint32_t)diagnostics.submit_compute_exec_failure_shadow_capture_status,
+                   (uint32_t)diagnostics.submit_compute_exec_failure_republish_status,
+                   (uint32_t)diagnostics.submit_compute_exec_failure_post_copy_status);
+            printf("SUBMIT_COMPUTE_EXEC_CDM cursor=0x%016" PRIx64
+                   " end=0x%016" PRIx64 " words=%08" PRIx32
+                   "/%08" PRIx32 "\n",
+                   diagnostics.submit_compute_exec_failure_cdm_cursor,
+                   diagnostics.submit_compute_exec_failure_cdm_end,
+                   diagnostics.submit_compute_exec_failure_cdm_words[0],
+                   diagnostics.submit_compute_exec_failure_cdm_words[1]);
+            for (uint32_t index = 0u;
+                 index < AGXW_COMPUTE_EXEC_FAILURE_RANGE_COUNT; index++) {
+                printf("SUBMIT_COMPUTE_EXEC_RANGE name=%s"
+                       " va=0x%016" PRIx64 " pa=0x%016" PRIx64
+                       " leaf=0x%016" PRIx64
+                       " walk=0x%08" PRIx32
+                       " shadow=0x%08" PRIx32
+                       " direct=0x%08" PRIx32
+                       " cache=%" PRIu32 " clean=%" PRIu32 "\n",
+                       range_name[index],
+                       diagnostics.submit_compute_exec_failure_range_va[index],
+                       diagnostics.submit_compute_exec_failure_range_physical[index],
+                       diagnostics.submit_compute_exec_failure_range_leaf[index],
+                       (uint32_t)diagnostics.submit_compute_exec_failure_range_walk_status[index],
+                       (uint32_t)diagnostics.submit_compute_exec_failure_range_shadow_status[index],
+                       (uint32_t)diagnostics.submit_compute_exec_failure_range_direct_status[index],
+                       diagnostics.submit_compute_exec_failure_range_cache_class[index],
+                       diagnostics.submit_compute_exec_failure_range_clean_covered[index]);
+            }
+            printf("SUBMIT_COMPUTE_EXEC_PIPELINE_WORDS");
+            for (uint32_t index = 0u;
+                 index < AGXW_COMPUTE_DIAG_PIPELINE_WORDS; index++)
+                printf(" %08" PRIx32,
+                       diagnostics.submit_compute_exec_failure_pipeline_words[index]);
+            printf("\nSUBMIT_COMPUTE_EXEC_CODE_WORDS");
+            for (uint32_t index = 0u;
+                 index < AGXW_COMPUTE_DIAG_CODE_WORDS; index++)
+                printf(" %08" PRIx32,
+                       diagnostics.submit_compute_exec_failure_code_words[index]);
+            printf("\nSUBMIT_COMPUTE_EXEC_POST_WORDS");
+            for (uint32_t index = 0u;
+                 index < AGXW_COMPUTE_DIAG_CODE_WORDS; index++)
+                printf(" %08" PRIx32,
+                       diagnostics.submit_compute_exec_failure_post_words[index]);
+            printf("\nSUBMIT_COMPUTE_EXEC_BYTES source=%" PRIu32
+                   "/%08" PRIx32 " shadow=%" PRIu32 "/%08" PRIx32
+                   " post=%" PRIu32 "/%" PRIu32 "/%08" PRIx32
+                   " source_pa=0x%016" PRIx64 "\n",
+                   diagnostics.submit_compute_exec_failure_source_nonzero_words,
+                   diagnostics.submit_compute_exec_failure_source_hash,
+                   diagnostics.submit_compute_exec_failure_shadow_nonzero_words,
+                   diagnostics.submit_compute_exec_failure_shadow_hash,
+                   diagnostics.submit_compute_exec_failure_post_nonzero_words,
+                   diagnostics.submit_compute_exec_failure_post_first_nonzero_word,
+                   diagnostics.submit_compute_exec_failure_post_hash,
+                   diagnostics.submit_compute_exec_failure_shadow_source_physical);
+            printf("SUBMIT_COMPUTE_EXEC_GENERATION mapping=%" PRIu64
+                   " direct=%" PRIu64 " conflict=%" PRIu64
+                   " shadow=%" PRIu64 "\n",
+                   diagnostics.submit_compute_exec_failure_mapping_generation,
+                   diagnostics.submit_compute_exec_failure_direct_binding_generation,
+                   diagnostics.submit_compute_exec_failure_pfn_conflict_generation,
+                   diagnostics.submit_compute_exec_failure_shadow_generation);
+        }
         if (diagnostics.version >= 36u) {
             printf("COMPLETION_POLL_WORK request=%" PRIu32
                    " enqueue=%" PRIu32 " coalesced=%" PRIu32

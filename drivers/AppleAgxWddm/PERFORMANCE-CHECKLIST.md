@@ -7,14 +7,26 @@ become performance claims.
 
 ## Current measured budget
 
+0.1.871 is hardware-negative without a performance claim. Its clean v142
+baseline had zero failures, but a bounded desktop drag reproduced the same
+Explorer stage-1104 direct-WC all-zero executable after successful exact
+publication. A following bounded shell/flyout exercise bugchecked `0x119/2`
+because a submit DDI returned `STATUS_INVALID_PARAMETER`; this was a GPU
+scheduler bugcheck, not an AIC/IPI stall. Source audit now proves that v5 can
+detach an uploader range while another thread is still recording it. The next
+single behavioral gate is to re-mark only each command BO's exact used range at
+`EndCommandBuffer`, after every stream merge and terminator write.
+
 0.1.870 is hardware-negative before its performance bracket. Serializing
 Honeykrisp's shared BG/EOT cache and shader-upload pool closes a real legal-
 concurrency race, but the clean GPU-on boot still recorded one stage-1003
 `STATUS_INVALID_IMAGE_FORMAT` rejection before the first benchmark. During
 light interactive use the user felt obvious intermittent hitches while the
-count rose to ten stage-1003 rejections plus one stage-1104 rejection. The GPU
-remained live with no TDR, fault, poison, kick, or scanout failure. Preserve the
-cache lock, split the compute validator's exact failure boundary, and do not
+count rose to ten stage-1003 rejections plus one stage-1104 rejection. A
+desktop selection drag raised stage 1003 to fourteen and left source visibility
+off, blacking out the panel. The GPU still had zero outstanding fences and no
+TDR, fault, poison, kick, firmware, or scanout corruption. Preserve the cache
+lock, split the compute validator's exact failure boundary, and do not
 attribute a performance delta to this rejected run.
 
 0.1.869 is hardware-negative. Its matched triangle added 738 KMD submits and

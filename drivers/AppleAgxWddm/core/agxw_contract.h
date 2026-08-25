@@ -153,7 +153,7 @@ _Static_assert(sizeof(struct agxw_adapter_identity) == 48, "sizeof adapter_ident
  * public paging failure actionable without logging or registry I/O from the
  * paging callback. */
 #define AGXW_PAGING_DIAGNOSTICS_MAGIC   0x44504741u /* 'AGPD' */
-#define AGXW_PAGING_DIAGNOSTICS_VERSION 141u
+#define AGXW_PAGING_DIAGNOSTICS_VERSION 142u
 
 /* v96: small crash-resilient event rings for the first desktop frames.  A
  * compositor can fill several full-screen buffers before its first flip is
@@ -561,6 +561,13 @@ enum agxw_display_compatibility_copy_source {
 #define AGXW_COMPUTE_DIAG_MICRO_HEAD_WORDS 24u
 #define AGXW_COMPUTE_DIAG_PIPELINE_WORDS 32u
 #define AGXW_COMPUTE_DIAG_CODE_WORDS 16u
+
+enum agxw_submit_compute_exec_failure_range {
+    AGXW_SUBMIT_COMPUTE_EXEC_RANGE_CDM = 0,
+    AGXW_SUBMIT_COMPUTE_EXEC_RANGE_PIPELINE = 1,
+    AGXW_SUBMIT_COMPUTE_EXEC_RANGE_CODE = 2,
+    AGXW_COMPUTE_EXEC_FAILURE_RANGE_COUNT = 3,
+};
 #define AGXW_RENDER_DIAG_POINTER_COUNT 16u
 #define AGXW_RENDER_DIAG_VDM_WORDS 32u
 #define AGXW_RENDER_DIAG_BLOCK_COUNT 20u
@@ -3001,6 +3008,69 @@ struct agxw_paging_diagnostics {
     uint64_t submit_exec_failure_direct_binding_generation;
     uint64_t submit_exec_failure_pfn_conflict_generation;
     uint64_t submit_exec_failure_shadow_generation;
+
+    /* v142: sticky first stage-1003 compute-executable discriminator.
+     *
+     * Unlike v141's one known all-zero render return, compute validation can
+     * fail while reading the CDM stream, synchronizing or reading its USC
+     * pipeline, decoding that pipeline's shader offset, or synchronizing and
+     * reading the final code.  Preserve all three exact indirect ranges and
+     * their bytes/provenance.  Only the original all-zero-code boundary forces
+     * one exact publication and reread; every other boundary is observational. */
+    uint32_t submit_compute_exec_failure_count;
+    uint32_t submit_compute_exec_failure_boundary;
+    int32_t submit_compute_exec_failure_status;
+    uint32_t submit_compute_exec_failure_command_index;
+    uint32_t submit_compute_exec_failure_sync_mode;
+    uint32_t submit_compute_exec_failure_cdm_block_type;
+    uint32_t submit_compute_exec_failure_code_offset;
+    uint32_t submit_compute_exec_failure_zero_attribution;
+    int32_t submit_compute_exec_failure_cdm_copy_status;
+    int32_t submit_compute_exec_failure_pipeline_copy_status;
+    int32_t submit_compute_exec_failure_code_copy_status;
+    int32_t submit_compute_exec_failure_cdm_snapshot_status;
+    int32_t submit_compute_exec_failure_pipeline_snapshot_status;
+    int32_t submit_compute_exec_failure_code_snapshot_status;
+    int32_t submit_compute_exec_failure_shadow_capture_status;
+    int32_t submit_compute_exec_failure_republish_status;
+    int32_t submit_compute_exec_failure_post_copy_status;
+    uint32_t submit_compute_exec_failure_source_nonzero_words;
+    uint32_t submit_compute_exec_failure_shadow_nonzero_words;
+    uint32_t submit_compute_exec_failure_post_nonzero_words;
+    uint32_t submit_compute_exec_failure_source_hash;
+    uint32_t submit_compute_exec_failure_shadow_hash;
+    uint32_t submit_compute_exec_failure_post_hash;
+    uint32_t submit_compute_exec_failure_post_first_nonzero_word;
+    uint64_t submit_compute_exec_failure_cdm_cursor;
+    uint64_t submit_compute_exec_failure_cdm_end;
+    uint64_t submit_compute_exec_failure_range_va[
+        AGXW_COMPUTE_EXEC_FAILURE_RANGE_COUNT];
+    uint64_t submit_compute_exec_failure_range_physical[
+        AGXW_COMPUTE_EXEC_FAILURE_RANGE_COUNT];
+    uint64_t submit_compute_exec_failure_range_leaf[
+        AGXW_COMPUTE_EXEC_FAILURE_RANGE_COUNT];
+    uint64_t submit_compute_exec_failure_shadow_source_physical;
+    uint64_t submit_compute_exec_failure_mapping_generation;
+    uint64_t submit_compute_exec_failure_direct_binding_generation;
+    uint64_t submit_compute_exec_failure_pfn_conflict_generation;
+    uint64_t submit_compute_exec_failure_shadow_generation;
+    int32_t submit_compute_exec_failure_range_walk_status[
+        AGXW_COMPUTE_EXEC_FAILURE_RANGE_COUNT];
+    int32_t submit_compute_exec_failure_range_shadow_status[
+        AGXW_COMPUTE_EXEC_FAILURE_RANGE_COUNT];
+    int32_t submit_compute_exec_failure_range_direct_status[
+        AGXW_COMPUTE_EXEC_FAILURE_RANGE_COUNT];
+    uint32_t submit_compute_exec_failure_range_cache_class[
+        AGXW_COMPUTE_EXEC_FAILURE_RANGE_COUNT];
+    uint32_t submit_compute_exec_failure_range_clean_covered[
+        AGXW_COMPUTE_EXEC_FAILURE_RANGE_COUNT];
+    uint32_t submit_compute_exec_failure_cdm_words[2];
+    uint32_t submit_compute_exec_failure_pipeline_words[
+        AGXW_COMPUTE_DIAG_PIPELINE_WORDS];
+    uint32_t submit_compute_exec_failure_code_words[
+        AGXW_COMPUTE_DIAG_CODE_WORDS];
+    uint32_t submit_compute_exec_failure_post_words[
+        AGXW_COMPUTE_DIAG_CODE_WORDS];
 };
 
 /* Why AgxwCreateAllocation refused at stage AGXW_CREATE_ALLOCATION_FAILURE_ENTRY
@@ -3073,7 +3143,13 @@ _Static_assert(offsetof(struct agxw_paging_diagnostics,
 _Static_assert(offsetof(struct agxw_paging_diagnostics,
                         submit_exec_failure_shadow_generation) == 13936,
                "paging_diagnostics.submit_exec_failure_tail");
-_Static_assert(sizeof(struct agxw_paging_diagnostics) == 13944,
+_Static_assert(offsetof(struct agxw_paging_diagnostics,
+                        submit_compute_exec_failure_count) == 13944,
+               "paging_diagnostics.submit_compute_exec_failure_start");
+_Static_assert(offsetof(struct agxw_paging_diagnostics,
+                        submit_compute_exec_failure_post_words) == 14428,
+               "paging_diagnostics.submit_compute_exec_failure_words");
+_Static_assert(sizeof(struct agxw_paging_diagnostics) == 14496,
                "sizeof paging_diagnostics");
 
 /* Why an AGXW_ALLOC_ADOPT_EXISTING CreateAllocation was refused (v51
@@ -3946,6 +4022,33 @@ enum agxw_submit_exec_failure_boundary {
     AGXW_SUBMIT_EXEC_BOUNDARY_PRODUCER_OR_PLAN_ZERO = 8,
     AGXW_SUBMIT_EXEC_BOUNDARY_DIRECT_PUBLICATION = 9,
 };
+
+/* Exact stage-1003 return boundaries.  Values describe the first condition
+ * that made the existing compute executable validator fail closed; they do
+ * not reinterpret or relax that validator. */
+enum agxw_submit_compute_exec_failure_boundary {
+    AGXW_SUBMIT_COMPUTE_EXEC_BOUNDARY_UNATTRIBUTED = 0,
+    AGXW_SUBMIT_COMPUTE_EXEC_BOUNDARY_CDM_HEAD_TRUNCATED = 1,
+    AGXW_SUBMIT_COMPUTE_EXEC_BOUNDARY_CDM_HEAD_READ = 2,
+    AGXW_SUBMIT_COMPUTE_EXEC_BOUNDARY_CDM_BLOCK_TYPE = 3,
+    AGXW_SUBMIT_COMPUTE_EXEC_BOUNDARY_CDM_LAUNCH_TRUNCATED = 4,
+    AGXW_SUBMIT_COMPUTE_EXEC_BOUNDARY_CDM_LAUNCH_READ = 5,
+    AGXW_SUBMIT_COMPUTE_EXEC_BOUNDARY_PIPELINE_OFFSET_ZERO = 6,
+    AGXW_SUBMIT_COMPUTE_EXEC_BOUNDARY_PIPELINE_OFFSET_OVERFLOW = 7,
+    AGXW_SUBMIT_COMPUTE_EXEC_BOUNDARY_PIPELINE_SYNC = 8,
+    AGXW_SUBMIT_COMPUTE_EXEC_BOUNDARY_PIPELINE_READ = 9,
+    AGXW_SUBMIT_COMPUTE_EXEC_BOUNDARY_CODE_OFFSET_ZERO = 10,
+    AGXW_SUBMIT_COMPUTE_EXEC_BOUNDARY_CODE_OFFSET_OVERFLOW = 11,
+    AGXW_SUBMIT_COMPUTE_EXEC_BOUNDARY_CODE_SYNC = 12,
+    AGXW_SUBMIT_COMPUTE_EXEC_BOUNDARY_CODE_READ = 13,
+    AGXW_SUBMIT_COMPUTE_EXEC_BOUNDARY_CODE_ALL_ZERO = 14,
+};
+
+uint32_t agxw_submit_compute_exec_failure_range(
+    enum agxw_submit_compute_exec_failure_boundary boundary);
+
+int agxw_submit_compute_exec_failure_republishes(
+    enum agxw_submit_compute_exec_failure_boundary boundary);
 
 struct agxw_submit_exec_failure_evidence {
     uint8_t mapping_live;

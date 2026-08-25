@@ -827,6 +827,42 @@ agxw_submit_exec_failure_classify(
     return AGXW_SUBMIT_EXEC_BOUNDARY_PRODUCER_OR_PLAN_ZERO;
 }
 
+uint32_t
+agxw_submit_compute_exec_failure_range(
+    enum agxw_submit_compute_exec_failure_boundary boundary)
+{
+    switch (boundary) {
+    case AGXW_SUBMIT_COMPUTE_EXEC_BOUNDARY_CDM_HEAD_TRUNCATED:
+    case AGXW_SUBMIT_COMPUTE_EXEC_BOUNDARY_CDM_HEAD_READ:
+    case AGXW_SUBMIT_COMPUTE_EXEC_BOUNDARY_CDM_BLOCK_TYPE:
+    case AGXW_SUBMIT_COMPUTE_EXEC_BOUNDARY_CDM_LAUNCH_TRUNCATED:
+    case AGXW_SUBMIT_COMPUTE_EXEC_BOUNDARY_CDM_LAUNCH_READ:
+    case AGXW_SUBMIT_COMPUTE_EXEC_BOUNDARY_PIPELINE_OFFSET_ZERO:
+    case AGXW_SUBMIT_COMPUTE_EXEC_BOUNDARY_PIPELINE_OFFSET_OVERFLOW:
+        return AGXW_SUBMIT_COMPUTE_EXEC_RANGE_CDM;
+    case AGXW_SUBMIT_COMPUTE_EXEC_BOUNDARY_PIPELINE_SYNC:
+    case AGXW_SUBMIT_COMPUTE_EXEC_BOUNDARY_PIPELINE_READ:
+    case AGXW_SUBMIT_COMPUTE_EXEC_BOUNDARY_CODE_OFFSET_ZERO:
+    case AGXW_SUBMIT_COMPUTE_EXEC_BOUNDARY_CODE_OFFSET_OVERFLOW:
+        return AGXW_SUBMIT_COMPUTE_EXEC_RANGE_PIPELINE;
+    case AGXW_SUBMIT_COMPUTE_EXEC_BOUNDARY_CODE_SYNC:
+    case AGXW_SUBMIT_COMPUTE_EXEC_BOUNDARY_CODE_READ:
+    case AGXW_SUBMIT_COMPUTE_EXEC_BOUNDARY_CODE_ALL_ZERO:
+        return AGXW_SUBMIT_COMPUTE_EXEC_RANGE_CODE;
+    case AGXW_SUBMIT_COMPUTE_EXEC_BOUNDARY_UNATTRIBUTED:
+    default:
+        return AGXW_COMPUTE_EXEC_FAILURE_RANGE_COUNT;
+    }
+}
+
+int
+agxw_submit_compute_exec_failure_republishes(
+    enum agxw_submit_compute_exec_failure_boundary boundary)
+{
+    return boundary ==
+           AGXW_SUBMIT_COMPUTE_EXEC_BOUNDARY_CODE_ALL_ZERO;
+}
+
 int agxw_escape_validate(const struct agxw_escape_header *escape,
                          uint32_t blob_size, uint32_t *out_required_payload)
 {

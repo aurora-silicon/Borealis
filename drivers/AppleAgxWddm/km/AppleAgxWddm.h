@@ -3661,6 +3661,63 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG64 SubmitExecFailurePfnConflictGeneration;
     volatile LONG64 SubmitExecFailureShadowGeneration;
 
+    /* Append-only v142: exact stage-1003 compute-executable discriminator.
+     * Written only on a fail-closed path and published by Count last. */
+    volatile LONG SubmitComputeExecFailureCount;
+    volatile LONG SubmitComputeExecFailureBoundary;
+    volatile LONG SubmitComputeExecFailureStatus;
+    volatile LONG SubmitComputeExecFailureCommandIndex;
+    volatile LONG SubmitComputeExecFailureSyncMode;
+    volatile LONG SubmitComputeExecFailureCdmBlockType;
+    volatile LONG SubmitComputeExecFailureCodeOffset;
+    volatile LONG SubmitComputeExecFailureZeroAttribution;
+    volatile LONG SubmitComputeExecFailureCdmCopyStatus;
+    volatile LONG SubmitComputeExecFailurePipelineCopyStatus;
+    volatile LONG SubmitComputeExecFailureCodeCopyStatus;
+    volatile LONG SubmitComputeExecFailureCdmSnapshotStatus;
+    volatile LONG SubmitComputeExecFailurePipelineSnapshotStatus;
+    volatile LONG SubmitComputeExecFailureCodeSnapshotStatus;
+    volatile LONG SubmitComputeExecFailureShadowCaptureStatus;
+    volatile LONG SubmitComputeExecFailureRepublishStatus;
+    volatile LONG SubmitComputeExecFailurePostCopyStatus;
+    volatile LONG SubmitComputeExecFailureSourceNonzeroWords;
+    volatile LONG SubmitComputeExecFailureShadowNonzeroWords;
+    volatile LONG SubmitComputeExecFailurePostNonzeroWords;
+    volatile LONG SubmitComputeExecFailureSourceHash;
+    volatile LONG SubmitComputeExecFailureShadowHash;
+    volatile LONG SubmitComputeExecFailurePostHash;
+    volatile LONG SubmitComputeExecFailurePostFirstNonzeroWord;
+    volatile LONG64 SubmitComputeExecFailureCdmCursor;
+    volatile LONG64 SubmitComputeExecFailureCdmEnd;
+    volatile LONG64 SubmitComputeExecFailureRangeVa[
+        AGXW_COMPUTE_EXEC_FAILURE_RANGE_COUNT];
+    volatile LONG64 SubmitComputeExecFailureRangePhysical[
+        AGXW_COMPUTE_EXEC_FAILURE_RANGE_COUNT];
+    volatile LONG64 SubmitComputeExecFailureRangeLeaf[
+        AGXW_COMPUTE_EXEC_FAILURE_RANGE_COUNT];
+    volatile LONG64 SubmitComputeExecFailureShadowSourcePhysical;
+    volatile LONG64 SubmitComputeExecFailureMappingGeneration;
+    volatile LONG64 SubmitComputeExecFailureDirectBindingGeneration;
+    volatile LONG64 SubmitComputeExecFailurePfnConflictGeneration;
+    volatile LONG64 SubmitComputeExecFailureShadowGeneration;
+    volatile LONG SubmitComputeExecFailureRangeWalkStatus[
+        AGXW_COMPUTE_EXEC_FAILURE_RANGE_COUNT];
+    volatile LONG SubmitComputeExecFailureRangeShadowStatus[
+        AGXW_COMPUTE_EXEC_FAILURE_RANGE_COUNT];
+    volatile LONG SubmitComputeExecFailureRangeDirectStatus[
+        AGXW_COMPUTE_EXEC_FAILURE_RANGE_COUNT];
+    volatile LONG SubmitComputeExecFailureRangeCacheClass[
+        AGXW_COMPUTE_EXEC_FAILURE_RANGE_COUNT];
+    volatile LONG SubmitComputeExecFailureRangeCleanCovered[
+        AGXW_COMPUTE_EXEC_FAILURE_RANGE_COUNT];
+    volatile LONG SubmitComputeExecFailureCdmWords[2];
+    volatile LONG SubmitComputeExecFailurePipelineWords[
+        AGXW_COMPUTE_DIAG_PIPELINE_WORDS];
+    volatile LONG SubmitComputeExecFailureCodeWords[
+        AGXW_COMPUTE_DIAG_CODE_WORDS];
+    volatile LONG SubmitComputeExecFailurePostWords[
+        AGXW_COMPUTE_DIAG_CODE_WORDS];
+
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* ResetFromTimeout publishes RESET_ENTRY before taking its idle snapshot.
@@ -3944,9 +4001,13 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x5a2a8 for the v138 native-local partition and counters;
  * -> 0x5a488 for the v139 present round-trip stage and wake counters;
  * -> 0x5b0a8 for the v140 submit-to-completion latency ring and counters;
- * -> 0x5b158 for the v141 stage-1104 executable discriminator. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5b158u,
+ * -> 0x5b158 for the v141 stage-1104 executable discriminator;
+ * -> 0x5b380 for the v142 stage-1003 executable discriminator. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5b380u,
                "AGXW_ADAPTER crash snapshot size");
+_Static_assert(
+    FIELD_OFFSET(AGXW_ADAPTER, SubmitComputeExecFailureCount) == 0x5b158u,
+    "AGXW_ADAPTER compute executable failure offset");
 _Static_assert(
     (FIELD_OFFSET(AGXW_ADAPTER, PreemptAdmissionRundown) & 7u) == 0u,
     "preemption admission rundown must be naturally 64-bit aligned");

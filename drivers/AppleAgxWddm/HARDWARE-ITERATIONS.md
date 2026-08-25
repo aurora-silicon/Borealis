@@ -4960,13 +4960,14 @@ inside the A407 completion and no longer passes the phase counter.
   live, and no logging switch enabled. Before the first benchmark, diagnostics
   already recorded one submit rejection at entry 344, stage 1003, with
   `STATUS_INVALID_IMAGE_FORMAT`. During light interactive use the user then
-  reported obvious intermittent hitches; the count rose to ten stage-1003
-  rejections and one stage-1104 all-zero render-executable rejection while the
-  last successful submit advanced to entry 2427. The GPU completed 2,384 jobs
-  and 1,339/1,339 scanouts with no TDR, firmware-down event, poison, kick
-  failure, scanout mismatch, or outstanding fence. Cache serialization
-  therefore remains a source-correct fix but does not solve the intermittent
-  executable-validation failure class.
+  reported obvious intermittent hitches; the count first rose to ten stage-1003
+  rejections and one stage-1104 all-zero render-executable rejection. A desktop
+  selection drag then raised stage 1003 to fourteen and blacked out the panel
+  with source visibility left off. The GPU had completed 2,969 jobs, held zero
+  outstanding fences, and reported no TDR, firmware-down event, poison, kick
+  failure, or scanout corruption; 1,491 of 1,492 scanouts had completed before
+  DWM hid the source. Cache serialization therefore remains a source-correct
+  fix but does not solve the intermittent executable-validation failure class.
 - Next gate: do not weaken the rejection and do not reapply the barrier-first
   parser already present since 0.1.866. Split every stage-1003 exit with a
   failure-only discriminator covering CDM shape/read, pipeline pointer/read,
@@ -4976,4 +4977,67 @@ inside the A407 completion and no longer passes the phase counter.
   changing that protocol.
 - Evidence: `build/gputriage/repro-870/baseline-probe.txt`,
   `build/gputriage/repro-870/after-user-hitches-probe.txt`, and
-  `build/gputriage/repro-870/stage1003-owner-events.txt`.
+  `build/gputriage/repro-870/after-desktop-drag-failure-probe.txt`.
+
+## 0.1.871 -- NEGATIVE: render rejection reproduced, scheduler bugchecked
+
+- Date: 2026-08-25.
+- Trigger: both 0.1.869 and the separately tested 0.1.870 Honeykrisp cache-lock
+  package rejected Explorer compute submits at stage 1003 with
+  `STATUS_INVALID_IMAGE_FORMAT`. The 0.1.869 blackout capture had two such
+  failures, first at entry 1154, while the GPU completed 4,055 submissions,
+  held zero outstanding fences, and reported no TDR, firmware, kick, poison,
+  or scanout failure. Its recorded `plan_va` was the stale value left by the
+  preceding plan walk and did not name the failing indirect compute range.
+- Diagnostic contract: append-only paging diagnostics v142 splits every
+  fail-closed stage-1003 condition into 14 stable boundaries spanning the CDM
+  head/launch, pipeline offset/synchronization/read, and code
+  offset/synchronization/read/all-zero guard. The sticky first record includes
+  the command index, CDM cursor/end and words, exact pipeline/code VAs and
+  bytes, original and diagnostic-reread copy results, UAT backing, shadow or
+  direct ownership/cache class, full clean-proof coverage, and mapping,
+  direct-binding, PFN-conflict, and shadow generations. The DDI failure VA now
+  names the exact failing CDM, pipeline, or code range.
+- Publication discriminator: only the existing all-zero-code boundary forces
+  one exact `PUBLISH` call with no clean-set shortcut and then rereads the same
+  64 code bytes. The submit-scoped WC batch has already been finished and
+  detached at this point, so this call creates and finishes a local run before
+  the post-copy. Every other boundary is observational, and every original
+  rejection status and all-zero guard remains unchanged.
+- Build result: the full host suite passed 521 contract checks plus all driver
+  suites, then repeated cleanly under ASan/UBSan. The strict Windows ARM64
+  `/O2 /W4 /WX` build, packed-store codegen checks, queue/TDR stack checks, and
+  final linked-kernel stack gate passed with a 0x900 maximum frame and 0x1bb0
+  maximum direct chain. The standalone ARM64 memory probe also built with the
+  v142 decoder. The signed KMD SHA-256 was
+  `A846C9A8A7609CF837874715340C487F67FF9941436289F6AD88C03ED0C15792`;
+  the 0.1.870 cache-locked Honeykrisp and pinned Triton/DXVK bytes remained.
+- Hardware result: **negative.** The clean GPU-on baseline matched v142 and
+  completed 403 kicks plus 366/366 scanouts with zero submit failure. The first
+  bounded desktop-drag pass then reproduced one Explorer-owned stage-1104
+  rejection at entry 502. The existing render discriminator again recorded
+  boundary 8: direct-WC code VA `0x11ffc10180` remained all-zero after a
+  successful exact publication and reread. Source visibility stayed on and
+  later submissions completed.
+- Crash result: a following bounded Start/Search/Control-Center exercise caused
+  a system bugcheck before the stage-1003 sticky record could be read. The
+  exact event is `VIDEO_SCHEDULER_INTERNAL_ERROR (0x119)`, subtype 2, returned
+  status `STATUS_INVALID_PARAMETER (0xc000000d)`. Hypervisor state showed CPU 0
+  in `watchdog.sys -> KeBugCheckEx -> xHalHaltSystem` with every peer frozen by
+  the bugcheck rendezvous, not an AIC/IPI stall. CPU 4 was merely interrupted
+  in `agxw_pte_group_coalesce+0xf4`; this is not a faulting stack. The matching
+  minidump SHA-256 is
+  `BEBD6EAEC4B67FA125D5F7BEE96E14E247F557F31185068EEAC3D5438D238880`.
+- Verdict: v142 preserves the exact future compute discriminator, but this run
+  did not capture a live stage-1003 record before dxgkrnl converted a rejected
+  submit into 0x119. Separately, source audit proves the v5 dirty protocol can
+  detach a command uploader while another thread is still recording it. The
+  next single behavioral change is an exact end-of-record dirty mark for only
+  each main/USC command BO's used interval; preserve the cache lock, v142, and
+  all fail-closed guards.
+- Evidence: `build/gputriage/repro-871/baseline-probe.txt`,
+  `build/gputriage/repro-871/after-desktop-drag-probe.txt`,
+  `build/gputriage/repro-871/after-desktop-drag2-probe.txt`,
+  `build/gputriage/repro-871/after-shell-stress-hv-state.txt`,
+  `build/gputriage/repro-871/post-crash-events.txt`, and
+  `build/gputriage/repro-871/082526-19375-01.dmp`.

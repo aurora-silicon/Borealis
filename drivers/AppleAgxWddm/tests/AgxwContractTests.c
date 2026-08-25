@@ -42,10 +42,10 @@ static void test_layout(void)
     check(sizeof(struct agxw_sync) == 16, "agxw_sync is 16 bytes");
     check(sizeof(struct agxw_submit_private) == 24, "submit_private is 24 bytes");
     check(sizeof(struct agxw_escape_header) == 24, "escape_header is 24 bytes");
-    check(sizeof(struct agxw_paging_diagnostics) == 13944,
-          "paging diagnostics v141 is 13944 bytes");
-    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 141,
-          "paging diagnostics version 141");
+    check(sizeof(struct agxw_paging_diagnostics) == 14496,
+          "paging diagnostics v142 is 14496 bytes");
+    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 142,
+          "paging diagnostics version 142");
     /* v140 appends only; the v139 present block keeps every offset. */
     check(offsetof(struct agxw_paging_diagnostics,
                    submit_to_completion_ticks) == 13736,
@@ -55,6 +55,11 @@ static void test_layout(void)
               offsetof(struct agxw_paging_diagnostics,
                        submit_exec_failure_shadow_generation) == 13936,
           "stage-1104 discriminator appends v141 without moving v140");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   submit_compute_exec_failure_count) == 13944 &&
+              offsetof(struct agxw_paging_diagnostics,
+                       submit_compute_exec_failure_post_words) == 14428,
+          "stage-1003 discriminator appends v142 without moving v141");
     /* v139 appends only; every earlier field keeps its offset. */
     check(offsetof(struct agxw_paging_diagnostics,
                    present_stage_queue_ticks) == 13328,
@@ -1930,6 +1935,45 @@ static void test_submit_exec_failure_boundary(void)
           "a live owner whose source remains zero preserves producer/plan ambiguity");
 }
 
+static void test_submit_compute_exec_failure_boundary(void)
+{
+    static const uint32_t expected_range[] = {
+        AGXW_COMPUTE_EXEC_FAILURE_RANGE_COUNT,
+        AGXW_SUBMIT_COMPUTE_EXEC_RANGE_CDM,
+        AGXW_SUBMIT_COMPUTE_EXEC_RANGE_CDM,
+        AGXW_SUBMIT_COMPUTE_EXEC_RANGE_CDM,
+        AGXW_SUBMIT_COMPUTE_EXEC_RANGE_CDM,
+        AGXW_SUBMIT_COMPUTE_EXEC_RANGE_CDM,
+        AGXW_SUBMIT_COMPUTE_EXEC_RANGE_CDM,
+        AGXW_SUBMIT_COMPUTE_EXEC_RANGE_CDM,
+        AGXW_SUBMIT_COMPUTE_EXEC_RANGE_PIPELINE,
+        AGXW_SUBMIT_COMPUTE_EXEC_RANGE_PIPELINE,
+        AGXW_SUBMIT_COMPUTE_EXEC_RANGE_PIPELINE,
+        AGXW_SUBMIT_COMPUTE_EXEC_RANGE_PIPELINE,
+        AGXW_SUBMIT_COMPUTE_EXEC_RANGE_CODE,
+        AGXW_SUBMIT_COMPUTE_EXEC_RANGE_CODE,
+        AGXW_SUBMIT_COMPUTE_EXEC_RANGE_CODE,
+    };
+
+    for (uint32_t boundary = 0u;
+         boundary < sizeof(expected_range) / sizeof(expected_range[0]);
+         boundary++) {
+        check(agxw_submit_compute_exec_failure_range(
+                  (enum agxw_submit_compute_exec_failure_boundary)boundary) ==
+                  expected_range[boundary],
+              "every stage-1003 boundary names its exact failing range");
+        check(agxw_submit_compute_exec_failure_republishes(
+                  (enum agxw_submit_compute_exec_failure_boundary)boundary) ==
+                  (boundary ==
+                   AGXW_SUBMIT_COMPUTE_EXEC_BOUNDARY_CODE_ALL_ZERO),
+              "only all-zero compute code forces diagnostic publication");
+    }
+    check(agxw_submit_compute_exec_failure_range(
+              (enum agxw_submit_compute_exec_failure_boundary)UINT32_MAX) ==
+              AGXW_COMPUTE_EXEC_FAILURE_RANGE_COUNT,
+          "unknown stage-1003 boundary has no guessed failing range");
+}
+
 int main(void)
 {
     test_layout();
@@ -1952,6 +1996,7 @@ int main(void)
     test_perf_attribution();
     test_direct_page_census();
     test_submit_exec_failure_boundary();
+    test_submit_compute_exec_failure_boundary();
 
     printf("agxw-contract: OK (%d checks)\n", g_checks);
     return 0;

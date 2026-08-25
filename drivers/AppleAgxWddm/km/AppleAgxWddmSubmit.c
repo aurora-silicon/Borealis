@@ -2520,6 +2520,23 @@ static NTSTATUS AgxwSubmitSyncPlanForGpuLocked(
     return STATUS_SUCCESS;
 }
 
+static VOID AgxwSubmitExecFingerprint(
+    _In_reads_(WordCount) const uint32_t *Words, uint32_t WordCount,
+    _Out_ uint32_t *NonzeroWords, _Out_ uint32_t *FirstNonzeroWord,
+    _Out_ uint32_t *Hash);
+
+static __declspec(noinline) VOID
+AgxwSubmitDiagCaptureComputeExecFailureLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ const struct agxw_dma_copy_source *Source,
+    _In_opt_ const struct agxw_submit_clean_set_proof *CleanSetProof,
+    enum agxw_submit_input_sync_mode SyncMode, uint32_t CommandIndex,
+    enum agxw_submit_compute_exec_failure_boundary Boundary,
+    NTSTATUS FailureStatus, uint64_t CdmCursor, uint64_t CdmEnd,
+    uint64_t PipelineVa, uint64_t CodeVa, uint32_t CdmBlockType,
+    uint32_t CodeOffset, int CdmCopyStatus, int PipelineCopyStatus,
+    int CodeCopyStatus);
+
 /* The main compute executable is indirect: a CDM launch's second word names a
  * USC pipeline, and its USC Shader record names the linked code BO. A legal
  * Honeykrisp stream can start with one or more 4-byte CDM barriers, notably
@@ -2531,7 +2548,8 @@ static NTSTATUS AgxwSubmitSyncComputeExecutablesLocked(
     _In_ const AGXW_SUBMIT_CONTEXT_VIEW *View,
     _In_ const struct ntasi_agx_submit_plan *Plan,
     enum agxw_submit_input_sync_mode SyncMode,
-    _In_opt_ const struct agxw_submit_clean_set_proof *CleanSetProof)
+    _In_opt_ const struct agxw_submit_clean_set_proof *CleanSetProof,
+    _Out_ uint64_t *FailureVa)
 {
     uint32_t index;
 
@@ -2543,15 +2561,21 @@ static NTSTATUS AgxwSubmitSyncComputeExecutablesLocked(
         uint32_t code_words[AGXW_COMPUTE_DIAG_CODE_WORDS];
         uint64_t cdm_cursor;
         uint64_t cdm_end;
-        uint64_t pipeline;
-        uint64_t code;
-        uint32_t cdm_block_type;
-        uint32_t code_offset;
+        uint64_t pipeline = 0u;
+        uint64_t code = 0u;
+        uint32_t cdm_block_type = UINT32_MAX;
+        uint32_t code_offset = 0u;
         uint32_t word;
+        uint32_t failure_range;
+        int cdm_copy_status = AGXW_DMA_COPY_ERR_ARGUMENT;
+        int pipeline_copy_status = AGXW_DMA_COPY_ERR_ARGUMENT;
+        int code_copy_status = AGXW_DMA_COPY_ERR_ARGUMENT;
         BOOLEAN has_pipeline = FALSE;
         BOOLEAN nonzero = FALSE;
         BOOLEAN skipped = FALSE;
-        NTSTATUS status;
+        enum agxw_submit_compute_exec_failure_boundary boundary =
+            AGXW_SUBMIT_COMPUTE_EXEC_BOUNDARY_UNATTRIBUTED;
+        NTSTATUS status = STATUS_SUCCESS;
 
         if (command->cmd_type != NTASI_KMD_UAPI_CMD_COMPUTE)
             continue;
@@ -2560,11 +2584,20 @@ static NTSTATUS AgxwSubmitSyncComputeExecutablesLocked(
         while (cdm_cursor < cdm_end) {
             uint64_t remaining = cdm_end - cdm_cursor;
 
-            if (remaining < sizeof(cdm_words[0]) ||
-                agxw_dma_copy_from_gpu(
-                    Source, cdm_cursor, cdm_words,
-                    sizeof(cdm_words[0]), NULL) != AGXW_DMA_COPY_OK)
-                return STATUS_INVALID_IMAGE_FORMAT;
+            if (remaining < sizeof(cdm_words[0])) {
+                boundary =
+                    AGXW_SUBMIT_COMPUTE_EXEC_BOUNDARY_CDM_HEAD_TRUNCATED;
+                status = STATUS_INVALID_IMAGE_FORMAT;
+                goto capture_failure;
+            }
+            cdm_copy_status = agxw_dma_copy_from_gpu(
+                Source, cdm_cursor, cdm_words,
+                sizeof(cdm_words[0]), NULL);
+            if (cdm_copy_status != AGXW_DMA_COPY_OK) {
+                boundary = AGXW_SUBMIT_COMPUTE_EXEC_BOUNDARY_CDM_HEAD_READ;
+                status = STATUS_INVALID_IMAGE_FORMAT;
+                goto capture_failure;
+            }
             cdm_block_type = cdm_words[0] >> 29;
             if (cdm_block_type == 3u) { /* CDM Barrier */
                 cdm_cursor += sizeof(cdm_words[0]);
@@ -2575,14 +2608,36 @@ static NTSTATUS AgxwSubmitSyncComputeExecutablesLocked(
                 cdm_block_type == 1u) { /* CDM Stream Link */
                 break;
             }
-            if (cdm_block_type != 0u || /* CDM Launch */
-                remaining < sizeof(cdm_words) ||
-                agxw_dma_copy_from_gpu(
-                    Source, cdm_cursor, cdm_words,
-                    sizeof(cdm_words), NULL) != AGXW_DMA_COPY_OK ||
-                cdm_words[1] == 0u ||
-                View->UscExecBase > UINT64_MAX - cdm_words[1])
-                return STATUS_INVALID_IMAGE_FORMAT;
+            if (cdm_block_type != 0u) { /* CDM Launch */
+                boundary = AGXW_SUBMIT_COMPUTE_EXEC_BOUNDARY_CDM_BLOCK_TYPE;
+                status = STATUS_INVALID_IMAGE_FORMAT;
+                goto capture_failure;
+            }
+            if (remaining < sizeof(cdm_words)) {
+                boundary =
+                    AGXW_SUBMIT_COMPUTE_EXEC_BOUNDARY_CDM_LAUNCH_TRUNCATED;
+                status = STATUS_INVALID_IMAGE_FORMAT;
+                goto capture_failure;
+            }
+            cdm_copy_status = agxw_dma_copy_from_gpu(
+                Source, cdm_cursor, cdm_words, sizeof(cdm_words), NULL);
+            if (cdm_copy_status != AGXW_DMA_COPY_OK) {
+                boundary = AGXW_SUBMIT_COMPUTE_EXEC_BOUNDARY_CDM_LAUNCH_READ;
+                status = STATUS_INVALID_IMAGE_FORMAT;
+                goto capture_failure;
+            }
+            if (cdm_words[1] == 0u) {
+                boundary =
+                    AGXW_SUBMIT_COMPUTE_EXEC_BOUNDARY_PIPELINE_OFFSET_ZERO;
+                status = STATUS_INVALID_IMAGE_FORMAT;
+                goto capture_failure;
+            }
+            if (View->UscExecBase > UINT64_MAX - cdm_words[1]) {
+                boundary =
+                    AGXW_SUBMIT_COMPUTE_EXEC_BOUNDARY_PIPELINE_OFFSET_OVERFLOW;
+                status = STATUS_INVALID_IMAGE_FORMAT;
+                goto capture_failure;
+            }
             has_pipeline = TRUE;
             break;
         }
@@ -2593,41 +2648,77 @@ static NTSTATUS AgxwSubmitSyncComputeExecutablesLocked(
             Adapter, Source, pipeline, sizeof(pipeline_words),
             AGXW_SUBMIT_SHADOW_SYNC_TO_GPU, SyncMode, CleanSetProof,
             &skipped);
-        if (!NT_SUCCESS(status))
-            return status;
+        if (!NT_SUCCESS(status)) {
+            boundary = AGXW_SUBMIT_COMPUTE_EXEC_BOUNDARY_PIPELINE_SYNC;
+            goto capture_failure;
+        }
         if (skipped)
             return STATUS_SUCCESS;
         RtlZeroMemory(pipeline_words, sizeof(pipeline_words));
-        if (agxw_dma_copy_from_gpu(
-                Source, pipeline, pipeline_words,
-                sizeof(pipeline_words), NULL) != AGXW_DMA_COPY_OK)
-            return STATUS_INVALID_IMAGE_FORMAT;
+        pipeline_copy_status = agxw_dma_copy_from_gpu(
+            Source, pipeline, pipeline_words, sizeof(pipeline_words), NULL);
+        if (pipeline_copy_status != AGXW_DMA_COPY_OK) {
+            boundary = AGXW_SUBMIT_COMPUTE_EXEC_BOUNDARY_PIPELINE_READ;
+            status = STATUS_INVALID_IMAGE_FORMAT;
+            goto capture_failure;
+        }
         code_offset = AgxwSubmitDiagUscShaderOffset(pipeline_words);
-        if (code_offset == 0u ||
-            View->UscExecBase > UINT64_MAX - code_offset)
-            return STATUS_INVALID_IMAGE_FORMAT;
+        if (code_offset == 0u) {
+            boundary = AGXW_SUBMIT_COMPUTE_EXEC_BOUNDARY_CODE_OFFSET_ZERO;
+            status = STATUS_INVALID_IMAGE_FORMAT;
+            goto capture_failure;
+        }
+        if (View->UscExecBase > UINT64_MAX - code_offset) {
+            boundary = AGXW_SUBMIT_COMPUTE_EXEC_BOUNDARY_CODE_OFFSET_OVERFLOW;
+            status = STATUS_INVALID_IMAGE_FORMAT;
+            goto capture_failure;
+        }
         code = View->UscExecBase + code_offset;
         status = AgxwSubmitApplyUscShadowRangeLocked(
             Adapter, Source, code, sizeof(code_words),
             AGXW_SUBMIT_SHADOW_SYNC_TO_GPU, SyncMode, CleanSetProof,
             &skipped);
-        if (!NT_SUCCESS(status))
-            return status;
+        if (!NT_SUCCESS(status)) {
+            boundary = AGXW_SUBMIT_COMPUTE_EXEC_BOUNDARY_CODE_SYNC;
+            goto capture_failure;
+        }
         if (skipped)
             return STATUS_SUCCESS;
         RtlZeroMemory(code_words, sizeof(code_words));
-        if (agxw_dma_copy_from_gpu(
-                Source, code, code_words, sizeof(code_words), NULL) !=
-            AGXW_DMA_COPY_OK)
-            return STATUS_INVALID_IMAGE_FORMAT;
+        code_copy_status = agxw_dma_copy_from_gpu(
+            Source, code, code_words, sizeof(code_words), NULL);
+        if (code_copy_status != AGXW_DMA_COPY_OK) {
+            boundary = AGXW_SUBMIT_COMPUTE_EXEC_BOUNDARY_CODE_READ;
+            status = STATUS_INVALID_IMAGE_FORMAT;
+            goto capture_failure;
+        }
         for (word = 0u; word < RTL_NUMBER_OF(code_words); word++) {
             if (code_words[word] != 0u) {
                 nonzero = TRUE;
                 break;
             }
         }
-        if (!nonzero)
-            return STATUS_INVALID_IMAGE_FORMAT;
+        if (!nonzero) {
+            boundary = AGXW_SUBMIT_COMPUTE_EXEC_BOUNDARY_CODE_ALL_ZERO;
+            status = STATUS_INVALID_IMAGE_FORMAT;
+            goto capture_failure;
+        }
+        continue;
+
+capture_failure:
+        failure_range = agxw_submit_compute_exec_failure_range(boundary);
+        if (failure_range == AGXW_SUBMIT_COMPUTE_EXEC_RANGE_CDM)
+            *FailureVa = cdm_cursor;
+        else if (failure_range == AGXW_SUBMIT_COMPUTE_EXEC_RANGE_PIPELINE)
+            *FailureVa = pipeline;
+        else if (failure_range == AGXW_SUBMIT_COMPUTE_EXEC_RANGE_CODE)
+            *FailureVa = code;
+        AgxwSubmitDiagCaptureComputeExecFailureLocked(
+            Adapter, Source, CleanSetProof, SyncMode, index, boundary,
+            status, cdm_cursor, cdm_end, pipeline, code, cdm_block_type,
+            code_offset, cdm_copy_status, pipeline_copy_status,
+            code_copy_status);
+        return status;
     }
     return STATUS_SUCCESS;
 }
@@ -2668,6 +2759,327 @@ static VOID AgxwSubmitExecFingerprint(
     *NonzeroWords = nonzero;
     *FirstNonzeroWord = first;
     *Hash = hash;
+}
+
+/* Record the first exact stage-1003 return without changing it.  Every
+ * boundary gets a bounded reread and current provenance for its three-link
+ * CDM -> USC pipeline -> code chain.  The all-zero code boundary alone forces
+ * one exact publish/reread, matching v141.  SubmitDirectFlushRun has already
+ * been finished and detached before this parser runs, so the PUBLISH call
+ * creates and finishes its own local WC run before the post-copy. */
+static __declspec(noinline) VOID
+AgxwSubmitDiagCaptureComputeExecFailureLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ const struct agxw_dma_copy_source *Source,
+    _In_opt_ const struct agxw_submit_clean_set_proof *CleanSetProof,
+    enum agxw_submit_input_sync_mode SyncMode, uint32_t CommandIndex,
+    enum agxw_submit_compute_exec_failure_boundary Boundary,
+    NTSTATUS FailureStatus, uint64_t CdmCursor, uint64_t CdmEnd,
+    uint64_t PipelineVa, uint64_t CodeVa, uint32_t CdmBlockType,
+    uint32_t CodeOffset, int CdmCopyStatus, int PipelineCopyStatus,
+    int CodeCopyStatus)
+{
+    const uint64_t page_mask = NTASI_AGX_UAT_PAGE_SIZE - 1u;
+    const uint64_t range_va[AGXW_COMPUTE_EXEC_FAILURE_RANGE_COUNT] = {
+        CdmCursor, PipelineVa, CodeVa};
+    const uint64_t range_length[AGXW_COMPUTE_EXEC_FAILURE_RANGE_COUNT] = {
+        sizeof(uint32_t) * 2u,
+        AGXW_COMPUTE_DIAG_PIPELINE_WORDS * sizeof(uint32_t),
+        AGXW_COMPUTE_DIAG_CODE_WORDS * sizeof(uint32_t)};
+    struct agxw_submit_exec_failure_evidence evidence = {0};
+    struct ntasi_agx_uat_walk_cache walk_cache;
+    struct agxw_submit_resolution_cache *cache;
+    PAGXW_DEVICE device = NULL;
+    uint32_t cdm_words[2];
+    uint32_t pipeline_words[AGXW_COMPUTE_DIAG_PIPELINE_WORDS];
+    uint32_t code_words[AGXW_COMPUTE_DIAG_CODE_WORDS];
+    uint32_t source_words[AGXW_COMPUTE_DIAG_CODE_WORDS];
+    uint32_t shadow_words[AGXW_COMPUTE_DIAG_CODE_WORDS];
+    uint32_t post_words[AGXW_COMPUTE_DIAG_CODE_WORDS];
+    uint64_t range_physical[AGXW_COMPUTE_EXEC_FAILURE_RANGE_COUNT];
+    uint64_t range_leaf[AGXW_COMPUTE_EXEC_FAILURE_RANGE_COUNT];
+    int range_walk[AGXW_COMPUTE_EXEC_FAILURE_RANGE_COUNT];
+    NTSTATUS range_shadow[AGXW_COMPUTE_EXEC_FAILURE_RANGE_COUNT];
+    NTSTATUS range_direct[AGXW_COMPUTE_EXEC_FAILURE_RANGE_COUNT];
+    enum agxw_direct_cache_class range_cache[
+        AGXW_COMPUTE_EXEC_FAILURE_RANGE_COUNT];
+    uint32_t range_clean[AGXW_COMPUTE_EXEC_FAILURE_RANGE_COUNT];
+    uint64_t shadow_source_physical = 0u;
+    uint64_t direct_generation = 0u;
+    uint32_t source_nonzero = 0u;
+    uint32_t shadow_nonzero = 0u;
+    uint32_t post_nonzero = 0u;
+    uint32_t ignored_first = UINT32_MAX;
+    uint32_t post_first = UINT32_MAX;
+    uint32_t source_hash = 0u;
+    uint32_t shadow_hash = 0u;
+    uint32_t post_hash = 0u;
+    uint32_t zero_attribution = AGXW_SUBMIT_EXEC_BOUNDARY_UNATTRIBUTED;
+    uint32_t index;
+    int cdm_snapshot_status = AGXW_DMA_COPY_ERR_ARGUMENT;
+    int pipeline_snapshot_status = AGXW_DMA_COPY_ERR_ARGUMENT;
+    int code_snapshot_status = AGXW_DMA_COPY_ERR_ARGUMENT;
+    int post_copy_status = AGXW_DMA_COPY_ERR_ARGUMENT;
+    NTSTATUS shadow_capture_status = STATUS_INVALID_PARAMETER;
+    NTSTATUS republish_status = STATUS_NOT_SUPPORTED;
+    BOOLEAN skipped = FALSE;
+
+    if (Adapter == NULL || Source == NULL ||
+        !AgxwDiagnosticsCountersEnabled(Adapter))
+        return;
+    if (InterlockedCompareExchange(
+            &Adapter->SubmitComputeExecFailureCount, 0, 0) != 0) {
+        (void)InterlockedIncrement(&Adapter->SubmitComputeExecFailureCount);
+        return;
+    }
+
+    RtlZeroMemory(&walk_cache, sizeof(walk_cache));
+    RtlZeroMemory(cdm_words, sizeof(cdm_words));
+    RtlZeroMemory(pipeline_words, sizeof(pipeline_words));
+    RtlZeroMemory(code_words, sizeof(code_words));
+    RtlZeroMemory(source_words, sizeof(source_words));
+    RtlZeroMemory(shadow_words, sizeof(shadow_words));
+    RtlZeroMemory(post_words, sizeof(post_words));
+    for (index = 0u; index < AGXW_COMPUTE_EXEC_FAILURE_RANGE_COUNT;
+         index++) {
+        range_physical[index] = 0u;
+        range_leaf[index] = 0u;
+        range_walk[index] = NTASI_AGX_UAT_ERR_ARGUMENT;
+        range_shadow[index] = STATUS_INVALID_PARAMETER;
+        range_direct[index] = STATUS_NOT_FOUND;
+        range_cache[index] = AGXW_DIRECT_CACHE_UNKNOWN;
+        range_clean[index] = 0u;
+    }
+
+    if (CdmCursor < CdmEnd && CdmEnd - CdmCursor >= sizeof(uint32_t)) {
+        SIZE_T cdm_bytes = CdmEnd - CdmCursor >= sizeof(cdm_words)
+                               ? sizeof(cdm_words)
+                               : sizeof(uint32_t);
+
+        cdm_snapshot_status = agxw_dma_copy_from_gpu(
+            Source, CdmCursor, cdm_words, cdm_bytes, NULL);
+    }
+    if (PipelineVa != 0u)
+        pipeline_snapshot_status = agxw_dma_copy_from_gpu(
+            Source, PipelineVa, pipeline_words, sizeof(pipeline_words),
+            NULL);
+    if (CodeVa != 0u)
+        code_snapshot_status = agxw_dma_copy_from_gpu(
+            Source, CodeVa, code_words, sizeof(code_words), NULL);
+
+    cache = Adapter->SubmitActiveResolutionCache;
+    for (index = 0u; index < AGXW_COMPUTE_EXEC_FAILURE_RANGE_COUNT;
+         index++) {
+        struct agxw_submit_va_resolution resolution;
+        struct agxw_submit_resolution_token token;
+        AGXW_ALLOCATION *shadow_owner = NULL;
+        SIZE_T shadow_page = 0u;
+        uint64_t physical = 0u;
+        NTSTATUS resolve_status;
+
+        if (range_va[index] == 0u)
+            continue;
+        range_clean[index] =
+            cache != NULL && agxw_submit_clean_set_proof_covers(
+                CleanSetProof,
+                CleanSetProof != NULL ? CleanSetProof->submit : NULL,
+                cache->vm_identity, cache->mapping_generation,
+                Source->ttbat_physical, Source->vm_id,
+                range_va[index], range_length[index]);
+        resolve_status = AgxwSubmitResolvePageLocked(
+            Adapter, Source, &walk_cache, range_va[index] & ~page_mask,
+            &resolution, &token, &range_walk[index], &physical,
+            &range_leaf[index]);
+        if (!NT_SUCCESS(resolve_status) ||
+            range_walk[index] != NTASI_AGX_UAT_OK)
+            continue;
+        range_physical[index] = physical + (range_va[index] & page_mask);
+        range_shadow[index] =
+            AgxwLookupAllocationShadowPhysicalCachedLocked(
+                Adapter, physical, cache, &resolution, &token,
+                &shadow_owner, &shadow_page);
+        if (NT_SUCCESS(range_shadow[index]) &&
+            index == AGXW_SUBMIT_COMPUTE_EXEC_RANGE_CODE) {
+            shadow_capture_status =
+                AgxwCaptureAllocationShadowSourceForDiagnosticsLocked(
+                    Adapter, range_physical[index], source_words,
+                    shadow_words, sizeof(source_words),
+                    &shadow_source_physical);
+        } else if (range_shadow[index] == STATUS_NOT_FOUND) {
+            range_direct[index] = AgxwSubmitDirectClassifyCachedLocked(
+                Adapter, Source, range_va[index] & ~page_mask,
+                &resolution, &token, &range_cache[index]);
+        }
+        AGXW_UNUSED(shadow_owner);
+        AGXW_UNUSED(shadow_page);
+    }
+
+    AgxwSubmitExecFingerprint(
+        source_words, RTL_NUMBER_OF(source_words), &source_nonzero,
+        &ignored_first, &source_hash);
+    AgxwSubmitExecFingerprint(
+        shadow_words, RTL_NUMBER_OF(shadow_words), &shadow_nonzero,
+        &ignored_first, &shadow_hash);
+
+    if (agxw_submit_compute_exec_failure_republishes(Boundary)) {
+        republish_status = AgxwSubmitApplyUscShadowRangeLocked(
+            Adapter, Source, CodeVa, sizeof(post_words),
+            AGXW_SUBMIT_SHADOW_SYNC_TO_GPU,
+            AGXW_SUBMIT_INPUT_SYNC_PUBLISH, NULL, &skipped);
+        if (NT_SUCCESS(republish_status) && skipped)
+            republish_status = STATUS_CONFLICTING_ADDRESSES;
+        post_copy_status = agxw_dma_copy_from_gpu(
+            Source, CodeVa, post_words, sizeof(post_words), NULL);
+        AgxwSubmitExecFingerprint(
+            post_words, RTL_NUMBER_OF(post_words), &post_nonzero,
+            &post_first, &post_hash);
+
+        evidence.mapping_live =
+            range_walk[AGXW_SUBMIT_COMPUTE_EXEC_RANGE_CDM] ==
+                NTASI_AGX_UAT_OK &&
+            range_walk[AGXW_SUBMIT_COMPUTE_EXEC_RANGE_PIPELINE] ==
+                NTASI_AGX_UAT_OK &&
+            range_walk[AGXW_SUBMIT_COMPUTE_EXEC_RANGE_CODE] ==
+                NTASI_AGX_UAT_OK;
+        evidence.shadow_owner =
+            NT_SUCCESS(range_shadow[AGXW_SUBMIT_COMPUTE_EXEC_RANGE_CODE])
+                ? 1u : 0u;
+        evidence.owner_valid =
+            evidence.shadow_owner != 0u ||
+            NT_SUCCESS(range_direct[AGXW_SUBMIT_COMPUTE_EXEC_RANGE_CODE]);
+        evidence.clean_code_covered =
+            range_clean[AGXW_SUBMIT_COMPUTE_EXEC_RANGE_CODE] != 0u;
+        evidence.source_nonzero = source_nonzero != 0u;
+        evidence.shadow_nonzero = shadow_nonzero != 0u;
+        evidence.republish_succeeded =
+            NT_SUCCESS(republish_status) ? 1u : 0u;
+        evidence.post_nonzero =
+            post_copy_status == AGXW_DMA_COPY_OK && post_nonzero != 0u;
+        evidence.validate_only =
+            SyncMode == AGXW_SUBMIT_INPUT_SYNC_VALIDATE_ONLY ? 1u : 0u;
+        if (evidence.shadow_owner == 0u ||
+            NT_SUCCESS(shadow_capture_status))
+            zero_attribution =
+                agxw_submit_exec_failure_classify(&evidence);
+    }
+
+    if (Source->vm_id != 0u && Source->vm_id < AGXW_VM_CONTEXT_COUNT)
+        device = Adapter->UserDevices[Source->vm_id];
+    if (device != NULL && device->Magic == AGXW_DEVICE_MAGIC &&
+        device->Adapter == Adapter && device->KmdProcess != NULL) {
+        direct_generation = AgxwDirectBindingMutationGenerationLocked(
+            Adapter, device->KmdProcess);
+    }
+
+#define AGXW_STORE_COMPUTE_EXEC32(Field, Value) \
+    (void)InterlockedExchange(&Adapter->Field, (LONG)(Value))
+#define AGXW_STORE_COMPUTE_EXEC64(Field, Value) \
+    (void)InterlockedExchange64(&Adapter->Field, (LONG64)(Value))
+    AGXW_STORE_COMPUTE_EXEC32(SubmitComputeExecFailureBoundary, Boundary);
+    AGXW_STORE_COMPUTE_EXEC32(SubmitComputeExecFailureStatus, FailureStatus);
+    AGXW_STORE_COMPUTE_EXEC32(
+        SubmitComputeExecFailureCommandIndex, CommandIndex);
+    AGXW_STORE_COMPUTE_EXEC32(SubmitComputeExecFailureSyncMode, SyncMode);
+    AGXW_STORE_COMPUTE_EXEC32(
+        SubmitComputeExecFailureCdmBlockType, CdmBlockType);
+    AGXW_STORE_COMPUTE_EXEC32(
+        SubmitComputeExecFailureCodeOffset, CodeOffset);
+    AGXW_STORE_COMPUTE_EXEC32(
+        SubmitComputeExecFailureZeroAttribution, zero_attribution);
+    AGXW_STORE_COMPUTE_EXEC32(
+        SubmitComputeExecFailureCdmCopyStatus, CdmCopyStatus);
+    AGXW_STORE_COMPUTE_EXEC32(
+        SubmitComputeExecFailurePipelineCopyStatus, PipelineCopyStatus);
+    AGXW_STORE_COMPUTE_EXEC32(
+        SubmitComputeExecFailureCodeCopyStatus, CodeCopyStatus);
+    AGXW_STORE_COMPUTE_EXEC32(
+        SubmitComputeExecFailureCdmSnapshotStatus, cdm_snapshot_status);
+    AGXW_STORE_COMPUTE_EXEC32(
+        SubmitComputeExecFailurePipelineSnapshotStatus,
+        pipeline_snapshot_status);
+    AGXW_STORE_COMPUTE_EXEC32(
+        SubmitComputeExecFailureCodeSnapshotStatus, code_snapshot_status);
+    AGXW_STORE_COMPUTE_EXEC32(
+        SubmitComputeExecFailureShadowCaptureStatus,
+        shadow_capture_status);
+    AGXW_STORE_COMPUTE_EXEC32(
+        SubmitComputeExecFailureRepublishStatus, republish_status);
+    AGXW_STORE_COMPUTE_EXEC32(
+        SubmitComputeExecFailurePostCopyStatus, post_copy_status);
+    AGXW_STORE_COMPUTE_EXEC32(
+        SubmitComputeExecFailureSourceNonzeroWords, source_nonzero);
+    AGXW_STORE_COMPUTE_EXEC32(
+        SubmitComputeExecFailureShadowNonzeroWords, shadow_nonzero);
+    AGXW_STORE_COMPUTE_EXEC32(
+        SubmitComputeExecFailurePostNonzeroWords, post_nonzero);
+    AGXW_STORE_COMPUTE_EXEC32(
+        SubmitComputeExecFailureSourceHash, source_hash);
+    AGXW_STORE_COMPUTE_EXEC32(
+        SubmitComputeExecFailureShadowHash, shadow_hash);
+    AGXW_STORE_COMPUTE_EXEC32(
+        SubmitComputeExecFailurePostHash, post_hash);
+    AGXW_STORE_COMPUTE_EXEC32(
+        SubmitComputeExecFailurePostFirstNonzeroWord, post_first);
+    AGXW_STORE_COMPUTE_EXEC64(
+        SubmitComputeExecFailureCdmCursor, CdmCursor);
+    AGXW_STORE_COMPUTE_EXEC64(SubmitComputeExecFailureCdmEnd, CdmEnd);
+    AGXW_STORE_COMPUTE_EXEC64(
+        SubmitComputeExecFailureShadowSourcePhysical,
+        shadow_source_physical);
+    AGXW_STORE_COMPUTE_EXEC64(
+        SubmitComputeExecFailureMappingGeneration,
+        cache != NULL ? cache->mapping_generation : 0u);
+    AGXW_STORE_COMPUTE_EXEC64(
+        SubmitComputeExecFailureDirectBindingGeneration,
+        direct_generation);
+    AGXW_STORE_COMPUTE_EXEC64(
+        SubmitComputeExecFailurePfnConflictGeneration,
+        AgxwDirectBindingPfnConflictGenerationLocked(Adapter));
+    AGXW_STORE_COMPUTE_EXEC64(
+        SubmitComputeExecFailureShadowGeneration,
+        Adapter->AllocationShadowLookupGeneration);
+    for (index = 0u; index < AGXW_COMPUTE_EXEC_FAILURE_RANGE_COUNT;
+         index++) {
+        AGXW_STORE_COMPUTE_EXEC64(
+            SubmitComputeExecFailureRangeVa[index], range_va[index]);
+        AGXW_STORE_COMPUTE_EXEC64(
+            SubmitComputeExecFailureRangePhysical[index],
+            range_physical[index]);
+        AGXW_STORE_COMPUTE_EXEC64(
+            SubmitComputeExecFailureRangeLeaf[index], range_leaf[index]);
+        AGXW_STORE_COMPUTE_EXEC32(
+            SubmitComputeExecFailureRangeWalkStatus[index],
+            range_walk[index]);
+        AGXW_STORE_COMPUTE_EXEC32(
+            SubmitComputeExecFailureRangeShadowStatus[index],
+            range_shadow[index]);
+        AGXW_STORE_COMPUTE_EXEC32(
+            SubmitComputeExecFailureRangeDirectStatus[index],
+            range_direct[index]);
+        AGXW_STORE_COMPUTE_EXEC32(
+            SubmitComputeExecFailureRangeCacheClass[index],
+            range_cache[index]);
+        AGXW_STORE_COMPUTE_EXEC32(
+            SubmitComputeExecFailureRangeCleanCovered[index],
+            range_clean[index]);
+    }
+    for (index = 0u; index < RTL_NUMBER_OF(cdm_words); index++)
+        AGXW_STORE_COMPUTE_EXEC32(
+            SubmitComputeExecFailureCdmWords[index], cdm_words[index]);
+    for (index = 0u; index < RTL_NUMBER_OF(pipeline_words); index++)
+        AGXW_STORE_COMPUTE_EXEC32(
+            SubmitComputeExecFailurePipelineWords[index],
+            pipeline_words[index]);
+    for (index = 0u; index < RTL_NUMBER_OF(code_words); index++) {
+        AGXW_STORE_COMPUTE_EXEC32(
+            SubmitComputeExecFailureCodeWords[index], code_words[index]);
+        AGXW_STORE_COMPUTE_EXEC32(
+            SubmitComputeExecFailurePostWords[index], post_words[index]);
+    }
+#undef AGXW_STORE_COMPUTE_EXEC64
+#undef AGXW_STORE_COMPUTE_EXEC32
+    KeMemoryBarrier();
+    (void)InterlockedExchange(&Adapter->SubmitComputeExecFailureCount, 1);
 }
 
 /* Preserve the original all-zero rejection, but use that rare path to answer
@@ -7544,7 +7956,7 @@ static NTSTATUS AgxwSubmitSyncAllInputsForGpuLocked(
         source_start = AgxwPerfCounterStart(Adapter);
         status = AgxwSubmitSyncComputeExecutablesLocked(
             Adapter, Source, View, Plan, derived_sync_mode,
-            &clean_set_proof);
+            &clean_set_proof, FailureVa);
         AgxwFinalSyncPerfStop(
             Adapter, AGXW_FINAL_SYNC_PERF_COMPUTE_EXECUTABLES,
             source_start);
