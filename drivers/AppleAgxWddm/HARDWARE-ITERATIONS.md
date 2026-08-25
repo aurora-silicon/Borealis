@@ -4938,3 +4938,42 @@ inside the A407 completion and no longer passes the phase counter.
   `build/gputriage/repro-869/triangle-bg-eot.stderr`,
   `build/gputriage/repro-869/blackout-probe.txt`, and
   `build/gputriage/logs-20260825-181623/`.
+
+## 0.1.870 -- NEGATIVE: cache serialization is correct but stage 1003 persists
+
+- Date: 2026-08-25.
+- Package state: sole display package `oem56.inf`, version `0.1.870.0`;
+  signed KMD SHA-256
+  `BA0FDE78D0901BBBEDDF407FDA9ED82A200978747BEDB7214F610DEF42DD4817`.
+  The KMD, Triton, DXVK, and ICD-manifest bytes stayed pinned. The sole normal-
+  runtime change was Honeykrisp commit `a52fe689421cfa521ce41338198adff02ba4bad9`:
+  hold the existing shader-cache lock across dynamic BG/EOT lookup, complete
+  miss compilation, shared-pool upload, and insertion. The signed Vulkan DLL
+  SHA-256 was
+  `E67997C4D9513AC610C91306CD787A08EB9241B419887F3B8602B47357AC8906`.
+- Source result: the change closes real unsynchronized mutations of the shared
+  hash table, ralloc ownership tree, and transient shader-upload pool, sharing
+  exclusion with the existing precompiled-helper path. Full Mesa host,
+  sanitizer, ABI, scanout, and strict ARM64 package gates passed.
+- Hardware result: **negative before workload.** The clean GPU-on boot reached
+  `CM_PROB_NONE` with the exact package and System32 UMD hashes, DWM and Explorer
+  live, and no logging switch enabled. Before the first benchmark, diagnostics
+  already recorded one submit rejection at entry 344, stage 1003, with
+  `STATUS_INVALID_IMAGE_FORMAT`. During light interactive use the user then
+  reported obvious intermittent hitches; the count rose to ten stage-1003
+  rejections and one stage-1104 all-zero render-executable rejection while the
+  last successful submit advanced to entry 2427. The GPU completed 2,384 jobs
+  and 1,339/1,339 scanouts with no TDR, firmware-down event, poison, kick
+  failure, scanout mismatch, or outstanding fence. Cache serialization
+  therefore remains a source-correct fix but does not solve the intermittent
+  executable-validation failure class.
+- Next gate: do not weaken the rejection and do not reapply the barrier-first
+  parser already present since 0.1.866. Split every stage-1003 exit with a
+  failure-only discriminator covering CDM shape/read, pipeline pointer/read,
+  code offset/read, and all-zero code. A separate source audit found that v5
+  global dirty-range detachment can publish a command buffer while another
+  thread is still recording it; correlate the exact failing boundary before
+  changing that protocol.
+- Evidence: `build/gputriage/repro-870/baseline-probe.txt`,
+  `build/gputriage/repro-870/after-user-hitches-probe.txt`, and
+  `build/gputriage/repro-870/stage1003-owner-events.txt`.

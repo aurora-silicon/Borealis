@@ -7,6 +7,16 @@ become performance claims.
 
 ## Current measured budget
 
+0.1.870 is hardware-negative before its performance bracket. Serializing
+Honeykrisp's shared BG/EOT cache and shader-upload pool closes a real legal-
+concurrency race, but the clean GPU-on boot still recorded one stage-1003
+`STATUS_INVALID_IMAGE_FORMAT` rejection before the first benchmark. During
+light interactive use the user felt obvious intermittent hitches while the
+count rose to ten stage-1003 rejections plus one stage-1104 rejection. The GPU
+remained live with no TDR, fault, poison, kick, or scanout failure. Preserve the
+cache lock, split the compute validator's exact failure boundary, and do not
+attribute a performance delta to this rejected run.
+
 0.1.869 is hardware-negative. Its matched triangle added 738 KMD submits and
 measured **0.951 ms KMD CPU/submit**: backing retention 0.513 ms/full submit,
 final synchronization 0.195 ms, materialization 0.080 ms, lock wait 0.069 ms,
@@ -446,6 +456,9 @@ completion drain passes, 4,618 of them empty, for only 1,571 real submissions.
   The 0.1.867 bounded gate did not black out, but it recorded one Explorer-
   owned stage-1104 BG all-zero executable rejection before later work recovered;
   full correctness remains blocked on exact publication/readback attribution.
+  0.1.870 proved that serializing Honeykrisp's shared BG/EOT cache is necessary
+  but insufficient: stage 1003 recurred before the first benchmark. A v142
+  failure-only compute discriminator is the next hardware iteration.
 
 - [x] Re-gate the implemented DeviceLock-qualified per-page WC certificate.
   The controlled 0.1.828 bracket replayed 523,256 of 557,634 direct candidates
