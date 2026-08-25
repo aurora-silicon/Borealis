@@ -2520,10 +2520,11 @@ static NTSTATUS AgxwSubmitSyncPlanForGpuLocked(
     return STATUS_SUCCESS;
 }
 
-/* The main compute executable is indirect: CDM word 1 names a USC pipeline,
- * and its USC Shader record names the linked code BO. Prove both mappings and
- * bytes before queue/backing publication. A missing linked executable used to
- * reach firmware, time out, and trigger the scheduler reset path. */
+/* The main compute executable is indirect: a CDM launch's second word names a
+ * USC pipeline, and its USC Shader record names the linked code BO. A legal
+ * Honeykrisp stream can start with one or more 4-byte CDM barriers, notably
+ * the query-pool helper paths. Locate the first launch instead of treating the
+ * byte at stream + 4 as a pipeline unconditionally. */
 static NTSTATUS AgxwSubmitSyncComputeExecutablesLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ const struct agxw_dma_copy_source *Source,
@@ -2537,25 +2538,56 @@ static NTSTATUS AgxwSubmitSyncComputeExecutablesLocked(
     for (index = 0u; index < Plan->hardware_command_count; index++) {
         const struct ntasi_agx_submit_hw_command *command =
             &Plan->commands[index];
-        uint32_t cdm_words[4] = {0u, 0u, 0u, 0u};
+        uint32_t cdm_words[2] = {0u, 0u};
         uint32_t pipeline_words[AGXW_COMPUTE_DIAG_PIPELINE_WORDS];
         uint32_t code_words[AGXW_COMPUTE_DIAG_CODE_WORDS];
+        uint64_t cdm_cursor;
+        uint64_t cdm_end;
         uint64_t pipeline;
         uint64_t code;
+        uint32_t cdm_block_type;
         uint32_t code_offset;
         uint32_t word;
+        BOOLEAN has_pipeline = FALSE;
         BOOLEAN nonzero = FALSE;
         BOOLEAN skipped = FALSE;
         NTSTATUS status;
 
         if (command->cmd_type != NTASI_KMD_UAPI_CMD_COMPUTE)
             continue;
-        if (agxw_dma_copy_from_gpu(
-                Source, command->payload.compute.cdm_ctrl_stream_base,
-                cdm_words, sizeof(cdm_words), NULL) != AGXW_DMA_COPY_OK ||
-            cdm_words[1] == 0u ||
-            View->UscExecBase > UINT64_MAX - cdm_words[1])
-            return STATUS_INVALID_IMAGE_FORMAT;
+        cdm_cursor = command->payload.compute.cdm_ctrl_stream_base;
+        cdm_end = command->payload.compute.cdm_ctrl_stream_end;
+        while (cdm_cursor < cdm_end) {
+            uint64_t remaining = cdm_end - cdm_cursor;
+
+            if (remaining < sizeof(cdm_words[0]) ||
+                agxw_dma_copy_from_gpu(
+                    Source, cdm_cursor, cdm_words,
+                    sizeof(cdm_words[0]), NULL) != AGXW_DMA_COPY_OK)
+                return STATUS_INVALID_IMAGE_FORMAT;
+            cdm_block_type = cdm_words[0] >> 29;
+            if (cdm_block_type == 3u) { /* CDM Barrier */
+                cdm_cursor += sizeof(cdm_words[0]);
+                continue;
+            }
+            if (cdm_block_type == 2u || /* CDM Stream Terminate */
+                cdm_block_type == 4u || /* CDM Stream Return */
+                cdm_block_type == 1u) { /* CDM Stream Link */
+                break;
+            }
+            if (cdm_block_type != 0u || /* CDM Launch */
+                remaining < sizeof(cdm_words) ||
+                agxw_dma_copy_from_gpu(
+                    Source, cdm_cursor, cdm_words,
+                    sizeof(cdm_words), NULL) != AGXW_DMA_COPY_OK ||
+                cdm_words[1] == 0u ||
+                View->UscExecBase > UINT64_MAX - cdm_words[1])
+                return STATUS_INVALID_IMAGE_FORMAT;
+            has_pipeline = TRUE;
+            break;
+        }
+        if (!has_pipeline)
+            continue;
         pipeline = View->UscExecBase + cdm_words[1];
         status = AgxwSubmitApplyUscShadowRangeLocked(
             Adapter, Source, pipeline, sizeof(pipeline_words),
