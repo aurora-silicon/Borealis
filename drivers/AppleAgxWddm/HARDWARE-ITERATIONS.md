@@ -4594,3 +4594,21 @@ inside the A407 completion and no longer passes the phase counter.
   binding` passes 4198 checks; full normal and ASan/UBSan matrices green.
 - Deploy note: the GPU devnode can be disabled with `Disable-PnpDevice`, live
   deployed onto, re-enabled and cold booted -- one boot cycle instead of two.
+
+## 0.1.858 -- NEGATIVE: per-clean-range derived proof regressed submit cost
+
+- Date: 2026-08-25.
+- Change tested: replace the submit-wide arming of the v5 clean-set proof with a
+  per-range bitmap, so one clean range that the census skipped (a BO retired
+  between the UMD census and the DDI callback, a documented normal race) no
+  longer disarms the derived-range fast path for every other range in the submit.
+- Hardware: **a consistent regression.** Three measured pairs gave 1.751, 1.791
+  and 1.648 ms/submit (mean ~1.73) against 0.1.857's 1.348. Reverted as 0.1.859,
+  which re-measured at 1.512 and 1.261 (mean ~1.39), back at the 0.1.857 level.
+- Reading: the per-range bookkeeping costs more than the coverage it recovers on
+  this workload. The predicted win was conditional on `SUBMIT_PERF_READ unmapped=`
+  being nonzero per submit; it evidently is not, which the agent that wrote it
+  explicitly flagged as the falsifying condition.
+- Measurement note: run-to-run spread on this benchmark is about +/-10%, so a
+  single pair cannot resolve changes smaller than ~15%. Median of three pairs
+  from here on.
