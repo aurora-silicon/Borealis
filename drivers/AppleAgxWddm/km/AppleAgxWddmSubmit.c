@@ -5410,8 +5410,8 @@ static VOID AgxwSubmitDiagCaptureRenderMaterializedLocked(
     }
 }
 
-_Use_decl_annotations_
-NTSTATUS AgxwSubmitCaptureLastRenderTdrLocked(PAGXW_ADAPTER Adapter)
+static NTSTATUS AgxwSubmitCaptureLastRenderTdrCoreLocked(
+    PAGXW_ADAPTER Adapter, BOOLEAN FirmwareHaltProven)
 {
     uint32_t work_tail[AGXW_RENDER_TDR_FRAGMENT_WORK_TAIL_WORDS];
     uint32_t attachment[AGXW_RENDER_TDR_FRAGMENT_ATTACHMENT_WORDS];
@@ -5443,7 +5443,8 @@ NTSTATUS AgxwSubmitCaptureLastRenderTdrLocked(PAGXW_ADAPTER Adapter)
     /* Firmware-owned work bytes are stable only after the bounded recovery
      * halt handshake or physical ASC STOP.  Do not turn an early Reset entry
      * into a racy context-0 read merely to collect diagnostics. */
-    if (InterlockedCompareExchange(
+    if (!FirmwareHaltProven &&
+        InterlockedCompareExchange(
             &Adapter->TdrFirmwareHalted, 0, 0) == 0 &&
         InterlockedCompareExchange(
             &Adapter->TdrDmaQuiesced, 0, 0) == 0)
@@ -5556,6 +5557,19 @@ NTSTATUS AgxwSubmitCaptureLastRenderTdrLocked(PAGXW_ADAPTER Adapter)
         finalize_status != AGXW_DMA_COPY_OK)
         return STATUS_DATA_ERROR;
     return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwSubmitCaptureLastRenderTdrLocked(PAGXW_ADAPTER Adapter)
+{
+    return AgxwSubmitCaptureLastRenderTdrCoreLocked(Adapter, FALSE);
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwSubmitCaptureLastRenderFirmwareHaltedLocked(
+    PAGXW_ADAPTER Adapter)
+{
+    return AgxwSubmitCaptureLastRenderTdrCoreLocked(Adapter, TRUE);
 }
 
 static NTSTATUS AgxwSubmitScenesRollbackLocked(
@@ -8582,10 +8596,9 @@ out:
  * A deliberate stop of an idle adapter survived the same sequence, so the
  * distinguishing factor is submits in flight across the teardown.
  *
- * This is the gate half: once stop has begun, new submits are refused with
- * DEVICE_REMOVED (the status the runtime already expects from an adapter on
- * its way out, and which every caller of this DDI must already handle), and
- * a submit or dependency-pump pass that got in first keeps the counter raised
+ * This is the gate half: once stop has begun, new virtual submits are refused
+ * with STATUS_INVALID_PARAMETER, the DDI's only contract-legal rejection.
+ * A submit or dependency-pump pass that got in first keeps the counter raised
  * until it returns. AgxwStopDevice waits on that counter before releasing
  * anything.
  *
@@ -8675,8 +8688,11 @@ NTSTATUS AgxwSubmitCommandVirtual(
 
     if (adapter == NULL || pSubmitCommand == NULL)
         return STATUS_INVALID_PARAMETER;
+    /* DxgkDdiSubmitCommandVirtual accepts only success or invalid parameter.
+     * A TDR closes the drain gate before dxgkrnl stops every racing submit;
+     * reject that unaccepted packet through the DDI's ordered error path. */
     if (!AgxwSubmitDrainGateAcquire(adapter))
-        return STATUS_DEVICE_REMOVED;
+        return STATUS_INVALID_PARAMETER;
     if (agxw_submit_resubmission_requires_execution(
             pSubmitCommand->Flags.Paging ? true : false,
             pSubmitCommand->Flags.ContextSwitch ? true : false,

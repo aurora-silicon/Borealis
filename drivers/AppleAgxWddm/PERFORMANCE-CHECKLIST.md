@@ -338,8 +338,9 @@ completion drain passes, 4,618 of them empty, for only 1,571 real submissions.
 - [ ] Recover an unscoped firmware TIMEOUT before reporting a terminal queue
   outcome. 0.1.866 received `stamp_index=-1`, classified it as a probe mismatch,
   made zero recovery attempts, and forced DWM device loss despite healthy DCP
-  scanout. Match Asahi's invariant that an unknown culprit slot does not skip
-  firmware halt/resume.
+  scanout. 0.1.867 implements one bounded Asahi-style recovery and closes the
+  illegal submit-DDI status race that caused `0x119/2`, but its bounded hardware
+  workloads produced no timeout and therefore did not exercise this branch.
 - [ ] Accept Honeykrisp's 32-slot lazy staging ring on hardware. ETW measured
   the old retire wait at 0.980 ms mean and 93.8% of the added-submit critical
   interval. 0.1.866 exercised repeated ring wraps, but the matched throughput
@@ -389,6 +390,9 @@ completion drain passes, 4,618 of them empty, for only 1,571 real submissions.
   retained-plan work 0.110 ms, and executable validation 0.020 ms. Recovering
   all avoidable work here is worth up to 48% of the current 0.791 ms driver
   submit cost.
+  A generation-qualified retained-permission proof is built and host-validated
+  in `codex/gpu-final-sync-uat-perf-867`; hardware telemetry must prove its hit
+  coverage before it becomes the default.
 - [ ] Remove the remaining 0.233 ms backing-retention walk by retaining exact
   allocation/range ownership across stable mapping epochs. This is worth up to
   29% of the current driver submit cost.
@@ -447,6 +451,12 @@ completion drain passes, 4,618 of them empty, for only 1,571 real submissions.
   `STATUS_NOT_SUPPORTED`. Implement the exact process-qualified local fill,
   then check this item only after local residency and the native-leaf and
   copy-elimination counters pass the hardware gate.
+  The current native segment already reduced the 0.1.866 triangle's shadow
+  ingress by 82.57% versus 0.1.834, but capacity eviction remains. A conservative
+  256-to-352-MiB native-capacity iteration is built in
+  `codex/gpu-shadow-copy-perf-867`; accept it only if the identical bracket
+  crosses the plan's 90% copy-reduction target with no local rejection or pool
+  failure.
 - [ ] Batch completion ring prepare/apply under one `DeviceLock`, notify
   dxgkrnl outside the lock, then reacquire once to commit the notified prefix.
   Never mark a terminal notified before `DxgkCbNotifyInterrupt` succeeds.
@@ -455,6 +465,10 @@ completion drain passes, 4,618 of them empty, for only 1,571 real submissions.
 - [ ] Demand-gate scheduler DPC, completion-poll, and auxiliary-ring producers
   by exact work generation. Empty completion drains must decay to zero at
   idle; keep a bounded rescue only for measured doorbell-less completions.
+  Mailbox WAKE ownership gating is built and host-validated in
+  `codex/gpu-idle-dpc-perf-867`. The 0.1.866 trace predicts at least 431 fewer
+  requests over 5.175 seconds, or a 10.6% floor; hardware measurement is still
+  required.
 - [ ] Attribute remaining DPC requests to display, AGX mailbox, terminal,
   preempt, paging, retry, and poll producers before coalescing any source.
 

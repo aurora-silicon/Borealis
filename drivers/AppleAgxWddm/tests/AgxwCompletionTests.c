@@ -646,12 +646,12 @@ static void test_timeout_grace_ineligible_and_expiry_stay_fatal(void)
                   &ntasi_agx_ver_g14x, &fixture.live, &fixture.queues,
                   &transaction, &decision, &identity) ==
                   AGXW_COMPLETION_OK &&
-              decision == AGXW_COMPLETION_TIMEOUT_MISMATCH &&
+              decision == AGXW_COMPLETION_TIMEOUT_UNSCOPED &&
               agxw_completion_event_apply(
                   &ntasi_agx_ver_g14x, &fixture.live, &fixture.queues,
                   &fixture.completions, &transaction) ==
                   AGXW_COMPLETION_OK,
-          "negative-slot TIMEOUT keeps legacy fatal apply semantics");
+          "negative-slot TIMEOUT requires unscoped recovery before apply");
     fixture_fini(&fixture);
 
     fixture_init(&fixture);

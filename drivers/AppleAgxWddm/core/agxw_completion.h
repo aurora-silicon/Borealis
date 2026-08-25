@@ -70,6 +70,7 @@ enum agxw_completion_timeout_decision {
     AGXW_COMPLETION_TIMEOUT_WAIT = 0,
     AGXW_COMPLETION_TIMEOUT_SUPERSEDED = 1,
     AGXW_COMPLETION_TIMEOUT_MISMATCH = 2,
+    AGXW_COMPLETION_TIMEOUT_UNSCOPED = 3,
 };
 
 struct agxw_completion_timeout_identity {

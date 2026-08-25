@@ -573,6 +573,15 @@ int agxw_completion_event_timeout_probe(
         identity == NULL)
         return AGXW_COMPLETION_ERR_ARGUMENT;
     memset(&next, 0, sizeof(next));
+    if (transaction != NULL &&
+        transaction->state == AGXW_COMPLETION_TRANSACTION_PREPARED &&
+        transaction->drain.result.kind == NTASI_AGX_EVENT_TIMEOUT &&
+        transaction->completion.event_kind == NTASI_AGX_EVENT_TIMEOUT &&
+        transaction->drain.result.timeout_slot < 0) {
+        *decision = AGXW_COMPLETION_TIMEOUT_UNSCOPED;
+        *identity = next;
+        return AGXW_COMPLETION_OK;
+    }
     rc = timeout_live_target(queues, transaction, &next);
     if (rc == AGXW_COMPLETION_EMPTY) {
         *decision = AGXW_COMPLETION_TIMEOUT_MISMATCH;

@@ -2217,6 +2217,14 @@ static BOOLEAN AgxwCompletionTimeoutRecoveryAllowedLocked(
             &Adapter->MailboxPoisoned, 0, 0) == 0;
 }
 
+static NTSTATUS AgxwCompletionCaptureFirmwareHalted(
+    PAGXW_ADAPTER Adapter, PVOID Context)
+{
+    AGXW_UNUSED(Context);
+    (void)AgxwSubmitCaptureLastRenderFirmwareHaltedLocked(Adapter);
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS AgxwCompletionDrainAuxiliaryChannelsLocked(
     PAGXW_ADAPTER Adapter)
 {
@@ -2438,7 +2446,8 @@ static NTSTATUS AgxwCompletionDrainEventChannelOwned(
                          * late success Flag cannot be published until this
                          * ordered halted=0,resume=1 handshake completes. */
                         recovery_status = AgxwRecoveryHaltResume(
-                            Adapter, NULL, NULL, &recovery_report);
+                            Adapter, AgxwCompletionCaptureFirmwareHalted,
+                            NULL, &recovery_report);
                         AgxwQueueCompletionTimeoutRecoveryResultLocked(
                             Adapter, recovery_status, &recovery_report);
                         if (!AgxwCompletionTimeoutRecoveryAllowedLocked(

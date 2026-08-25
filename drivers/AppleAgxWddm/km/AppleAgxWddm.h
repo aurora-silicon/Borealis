@@ -5318,6 +5318,8 @@ uint32_t AgxwQueueCountRetainedSubmissionsLocked(
 
 NTSTATUS AgxwSubmitCaptureLastRenderTdrLocked(
     _Inout_ PAGXW_ADAPTER Adapter);
+NTSTATUS AgxwSubmitCaptureLastRenderFirmwareHaltedLocked(
+    _Inout_ PAGXW_ADAPTER Adapter);
 int AgxwQueueCompletionEventApplyLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _Inout_ struct ntasi_agx_event_channel_live *Live,

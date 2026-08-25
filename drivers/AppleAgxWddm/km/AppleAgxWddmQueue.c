@@ -4308,6 +4308,18 @@ int AgxwQueueCompletionTimeoutActionLocked(
         (uint32_t)Transaction->drain.result.timeout_slot;
     state->DeferredTimeoutLastObservedStamp = identity.observed_stamp;
     state->DeferredTimeoutLastTargetStamp = identity.target_stamp;
+    if (decision == AGXW_COMPLETION_TIMEOUT_UNSCOPED) {
+        /* A negative slot is the firmware's global-timeout sentinel. Asahi
+         * still resumes the halted firmware; only culprit attribution is
+         * unavailable. Recover this exact ring head once, then preserve the
+         * fatal outcome if the same unscoped TIMEOUT remains after resume. */
+        if (!state->DeferredTimeoutRecoveryComplete) {
+            *Action = AgxwCompletionTimeoutRecover;
+            return AGXW_COMPLETION_OK;
+        }
+        AgxwQueueCompletionTimeoutResetLocked(Adapter);
+        return AGXW_COMPLETION_OK;
+    }
     if (decision != AGXW_COMPLETION_TIMEOUT_MISMATCH) {
         if (!same_head) {
             state->DeferredTimeoutQueueId = identity.queue_id;

@@ -4805,3 +4805,35 @@ inside the A407 completion and no longer passes the phase counter.
   ensuring an unscoped timeout cannot bypass halt/resume recovery.
 - Evidence: `build/gputriage/866-blackout/probe.txt` and
   `build/gputriage/logs-20260825-155112-build/gputriage/866-blackout/logs/`.
+
+## 0.1.867 -- bounded positive: TDR submit race no longer bugchecks dxgkrnl
+
+- Date: 2026-08-25.
+- Exact prior failure: the 0.1.866 crash was
+  `VIDEO_SCHEDULER_INTERNAL_ERROR (0x119)`, parameter 1 `2`, parameter 2
+  `STATUS_DEVICE_REMOVED`. A concurrent submit was interrupted in the direct-
+  binding hash loop, but that loop was not the fault. TDR had closed the submit
+  drain gate and `DxgkDdiSubmitCommandVirtual` returned
+  `STATUS_DEVICE_REMOVED`, which is outside that DDI's allowed return set.
+- Change: a negative-slot firmware timeout now requests one bounded
+  halt/recovery pass before its terminal queue outcome, matching Asahi's
+  unknown-culprit ordering. A virtual submit racing a closed TDR/stop gate now
+  takes the DDI's ordered `STATUS_INVALID_PARAMETER` rejection path instead of
+  returning the forbidden device-removed status. The complete callback closure
+  is now `{STATUS_SUCCESS, STATUS_INVALID_PARAMETER}`.
+- Hardware result: the exact 600-frame flip triangle completed at **146.45
+  fps** with 744 KMD submissions. A following 20-second, 60-Hz GDI compositor
+  repaint completed with 787 additional submissions and 763 exact presents.
+  DWM and Explorer remained responsive; no `0x119`, TDR event, submit failure,
+  firmware fault, poison, kick timeout, or scanout mismatch occurred.
+- Recovery qualification remains open: neither bounded workload produced a
+  firmware timeout, so the new negative-slot halt/recovery branch itself was
+  not exercised on hardware. Do not call the timeout problem fully solved from
+  this run alone.
+- Performance is still unacceptable. The triangle measured about **0.914
+  ms/submit** of KMD CPU and generated 3,813 scheduler-DPC requests for 744
+  submissions. The compositor window measured about **2.509 ms/submit**,
+  14,395 DPC requests for 787 submissions, and **3.06 GB** of read-
+  synchronization traffic. Stability improved; the remaining synchronization,
+  shadow, and work-admission costs remain active work.
+- Evidence: `build/gputriage/repro-867/`.
