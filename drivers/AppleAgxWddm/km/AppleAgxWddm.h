@@ -3625,6 +3625,42 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG64 SubmitToCompletionMaxTicks;
     volatile LONG64 SubmitToCompletionUnmatched;
 
+    /* Append-only v141: first all-zero render-meta executable discriminator.
+     * Written only on the rare fail-closed path and published by Count last. */
+    volatile LONG SubmitExecFailureCount;
+    volatile LONG SubmitExecFailureBoundary;
+    volatile LONG SubmitExecFailureCommandIndex;
+    volatile LONG SubmitExecFailurePipelineIndex;
+    volatile LONG SubmitExecFailureSyncMode;
+    volatile LONG SubmitExecFailureCleanPipelineCovered;
+    volatile LONG SubmitExecFailureCleanCodeCovered;
+    volatile LONG SubmitExecFailurePipelineWalkStatus;
+    volatile LONG SubmitExecFailureCodeWalkStatus;
+    volatile LONG SubmitExecFailureRepublishStatus;
+    volatile LONG SubmitExecFailurePostCopyStatus;
+    volatile LONG SubmitExecFailureShadowStatus;
+    volatile LONG SubmitExecFailureDirectStatus;
+    volatile LONG SubmitExecFailureDirectCacheClass;
+    volatile LONG SubmitExecFailureSourceNonzeroWords;
+    volatile LONG SubmitExecFailureShadowNonzeroWords;
+    volatile LONG SubmitExecFailurePostNonzeroWords;
+    volatile LONG SubmitExecFailurePostFirstNonzeroWord;
+    volatile LONG SubmitExecFailurePostHash;
+    volatile LONG SubmitExecFailureSourceHash;
+    volatile LONG SubmitExecFailureShadowHash;
+    volatile LONG SubmitExecFailureReserved;
+    volatile LONG64 SubmitExecFailurePipelineVa;
+    volatile LONG64 SubmitExecFailureCodeVa;
+    volatile LONG64 SubmitExecFailurePipelinePhysical;
+    volatile LONG64 SubmitExecFailurePipelineLeaf;
+    volatile LONG64 SubmitExecFailureCodePhysical;
+    volatile LONG64 SubmitExecFailureCodeLeaf;
+    volatile LONG64 SubmitExecFailureShadowSourcePhysical;
+    volatile LONG64 SubmitExecFailureMappingGeneration;
+    volatile LONG64 SubmitExecFailureDirectBindingGeneration;
+    volatile LONG64 SubmitExecFailurePfnConflictGeneration;
+    volatile LONG64 SubmitExecFailureShadowGeneration;
+
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* ResetFromTimeout publishes RESET_ENTRY before taking its idle snapshot.
@@ -3907,8 +3943,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x5a1f8 for the v137 retention range-reuse counters;
  * -> 0x5a2a8 for the v138 native-local partition and counters;
  * -> 0x5a488 for the v139 present round-trip stage and wake counters;
- * -> 0x5b0a8 for the v140 submit-to-completion latency ring and counters. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5b0a8u,
+ * -> 0x5b0a8 for the v140 submit-to-completion latency ring and counters;
+ * -> 0x5b158 for the v141 stage-1104 executable discriminator. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5b158u,
                "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     (FIELD_OFFSET(AGXW_ADAPTER, PreemptAdmissionRundown) & 7u) == 0u,

@@ -792,6 +792,41 @@ int agxw_submit_clean_set_proof_covers(
     return end <= covered_end;
 }
 
+enum agxw_submit_exec_failure_boundary
+agxw_submit_exec_failure_classify(
+    const struct agxw_submit_exec_failure_evidence *evidence)
+{
+    if (evidence == NULL)
+        return AGXW_SUBMIT_EXEC_BOUNDARY_UNATTRIBUTED;
+    if (evidence->mapping_live == 0u)
+        return AGXW_SUBMIT_EXEC_BOUNDARY_MAPPING_OR_LIFETIME;
+    if (evidence->owner_valid == 0u)
+        return AGXW_SUBMIT_EXEC_BOUNDARY_OWNER_PROVENANCE;
+    if (evidence->republish_succeeded == 0u)
+        return AGXW_SUBMIT_EXEC_BOUNDARY_REPUBLICATION_REJECTED;
+
+    if (evidence->shadow_owner != 0u) {
+        if (evidence->source_nonzero != 0u &&
+            evidence->shadow_nonzero == 0u &&
+            evidence->post_nonzero != 0u) {
+            return AGXW_SUBMIT_EXEC_BOUNDARY_SHADOW_PUBLICATION;
+        }
+        if (evidence->shadow_nonzero != 0u ||
+            (evidence->source_nonzero != 0u &&
+             evidence->post_nonzero == 0u)) {
+            return AGXW_SUBMIT_EXEC_BOUNDARY_PHYSICAL_READBACK;
+        }
+    } else if (evidence->post_nonzero != 0u) {
+        if (evidence->validate_only == 0u)
+            return AGXW_SUBMIT_EXEC_BOUNDARY_DIRECT_PUBLICATION;
+        return evidence->clean_code_covered != 0u
+                   ? AGXW_SUBMIT_EXEC_BOUNDARY_CLEAN_PUBLICATION
+                   : AGXW_SUBMIT_EXEC_BOUNDARY_CLEAN_SET_OMISSION;
+    }
+
+    return AGXW_SUBMIT_EXEC_BOUNDARY_PRODUCER_OR_PLAN_ZERO;
+}
+
 int agxw_escape_validate(const struct agxw_escape_header *escape,
                          uint32_t blob_size, uint32_t *out_required_payload)
 {

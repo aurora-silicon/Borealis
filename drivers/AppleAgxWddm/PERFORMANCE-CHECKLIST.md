@@ -7,6 +7,25 @@ become performance claims.
 
 ## Current measured budget
 
+0.1.868 is hardware-negative but gives the current clean submit profile and the
+exact remaining stability boundary. Its matched 600-frame flip bracket added
+739 submits at **0.720 ms KMD CPU/submit**: backing retention 0.385 ms, final
+synchronization 0.145 ms, materialization 0.064 ms, lock wait 0.053 ms,
+publication 0.043 ms, and preflight 0.024 ms. The bracket copied 90.67 MB into
+allocation shadows and generated 3,940 scheduler-DPC requests. The subsequent
+Explorer submit reproduced stage 1104. v141 proved a live direct-WC code VA
+that remained all-zero after exact publication and readback; UAT, ownership,
+publication, and physical readback succeeded. Do not weaken synchronization or
+the all-zero guard. The next correctness step is matching the exact code VA to
+Honeykrisp's opt-in BG/EOT source and mapped-upload fingerprints.
+
+The same boot's earlier 10-second idle delta made only two GPU submits,
+synchronized 1.25 MiB total, performed no auxiliary-ring work, and ran four
+completion-rescue polls. The 139.8 scheduler DPCs/second are predominantly the
+fixed 120-Hz display-vsync path. The large remaining waste is therefore the
+active submit path, with a smaller non-vsync work-admission excess; idle no
+longer performs the former continuous whole-BO synchronization.
+
 0.1.865 moved the existing v5 direct-publication boundary before KMD indirect
 executable readback and included Honeykrisp's 32-slot lazy staging ring. The
 former stage-1104 BG failure did not recur, but the hardware gate is negative:

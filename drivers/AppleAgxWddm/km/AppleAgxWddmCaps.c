@@ -1341,6 +1341,105 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
         AGXW_COPY_PRESENT_STAGE(
             submit_to_completion_unmatched, SubmitToCompletionUnmatched);
 #undef AGXW_COPY_PRESENT_STAGE
+#define AGXW_COPY_EXEC_U32(Field, Member)                               \
+        diagnostics.Field = (uint32_t)InterlockedCompareExchange(       \
+            &Adapter->Member, 0, 0)
+#define AGXW_COPY_EXEC_S32(Field, Member)                               \
+        diagnostics.Field = (int32_t)InterlockedCompareExchange(        \
+            &Adapter->Member, 0, 0)
+#define AGXW_COPY_EXEC_U64(Field, Member)                               \
+        diagnostics.Field = (uint64_t)InterlockedCompareExchange64(     \
+            &Adapter->Member, 0, 0)
+        AGXW_COPY_EXEC_U32(
+            submit_exec_failure_count, SubmitExecFailureCount);
+        AGXW_COPY_EXEC_U32(
+            submit_exec_failure_boundary, SubmitExecFailureBoundary);
+        AGXW_COPY_EXEC_U32(
+            submit_exec_failure_command_index,
+            SubmitExecFailureCommandIndex);
+        AGXW_COPY_EXEC_U32(
+            submit_exec_failure_pipeline_index,
+            SubmitExecFailurePipelineIndex);
+        AGXW_COPY_EXEC_U32(
+            submit_exec_failure_sync_mode, SubmitExecFailureSyncMode);
+        AGXW_COPY_EXEC_U32(
+            submit_exec_failure_clean_pipeline_covered,
+            SubmitExecFailureCleanPipelineCovered);
+        AGXW_COPY_EXEC_U32(
+            submit_exec_failure_clean_code_covered,
+            SubmitExecFailureCleanCodeCovered);
+        AGXW_COPY_EXEC_S32(
+            submit_exec_failure_pipeline_walk_status,
+            SubmitExecFailurePipelineWalkStatus);
+        AGXW_COPY_EXEC_S32(
+            submit_exec_failure_code_walk_status,
+            SubmitExecFailureCodeWalkStatus);
+        AGXW_COPY_EXEC_S32(
+            submit_exec_failure_republish_status,
+            SubmitExecFailureRepublishStatus);
+        AGXW_COPY_EXEC_S32(
+            submit_exec_failure_post_copy_status,
+            SubmitExecFailurePostCopyStatus);
+        AGXW_COPY_EXEC_S32(
+            submit_exec_failure_shadow_status,
+            SubmitExecFailureShadowStatus);
+        AGXW_COPY_EXEC_S32(
+            submit_exec_failure_direct_status,
+            SubmitExecFailureDirectStatus);
+        AGXW_COPY_EXEC_U32(
+            submit_exec_failure_direct_cache_class,
+            SubmitExecFailureDirectCacheClass);
+        AGXW_COPY_EXEC_U32(
+            submit_exec_failure_source_nonzero_words,
+            SubmitExecFailureSourceNonzeroWords);
+        AGXW_COPY_EXEC_U32(
+            submit_exec_failure_shadow_nonzero_words,
+            SubmitExecFailureShadowNonzeroWords);
+        AGXW_COPY_EXEC_U32(
+            submit_exec_failure_post_nonzero_words,
+            SubmitExecFailurePostNonzeroWords);
+        AGXW_COPY_EXEC_U32(
+            submit_exec_failure_post_first_nonzero_word,
+            SubmitExecFailurePostFirstNonzeroWord);
+        AGXW_COPY_EXEC_U32(
+            submit_exec_failure_post_hash, SubmitExecFailurePostHash);
+        AGXW_COPY_EXEC_U32(
+            submit_exec_failure_source_hash, SubmitExecFailureSourceHash);
+        AGXW_COPY_EXEC_U32(
+            submit_exec_failure_shadow_hash, SubmitExecFailureShadowHash);
+        AGXW_COPY_EXEC_U64(
+            submit_exec_failure_pipeline_va, SubmitExecFailurePipelineVa);
+        AGXW_COPY_EXEC_U64(
+            submit_exec_failure_code_va, SubmitExecFailureCodeVa);
+        AGXW_COPY_EXEC_U64(
+            submit_exec_failure_pipeline_physical,
+            SubmitExecFailurePipelinePhysical);
+        AGXW_COPY_EXEC_U64(
+            submit_exec_failure_pipeline_leaf,
+            SubmitExecFailurePipelineLeaf);
+        AGXW_COPY_EXEC_U64(
+            submit_exec_failure_code_physical,
+            SubmitExecFailureCodePhysical);
+        AGXW_COPY_EXEC_U64(
+            submit_exec_failure_code_leaf, SubmitExecFailureCodeLeaf);
+        AGXW_COPY_EXEC_U64(
+            submit_exec_failure_shadow_source_physical,
+            SubmitExecFailureShadowSourcePhysical);
+        AGXW_COPY_EXEC_U64(
+            submit_exec_failure_mapping_generation,
+            SubmitExecFailureMappingGeneration);
+        AGXW_COPY_EXEC_U64(
+            submit_exec_failure_direct_binding_generation,
+            SubmitExecFailureDirectBindingGeneration);
+        AGXW_COPY_EXEC_U64(
+            submit_exec_failure_pfn_conflict_generation,
+            SubmitExecFailurePfnConflictGeneration);
+        AGXW_COPY_EXEC_U64(
+            submit_exec_failure_shadow_generation,
+            SubmitExecFailureShadowGeneration);
+#undef AGXW_COPY_EXEC_U64
+#undef AGXW_COPY_EXEC_S32
+#undef AGXW_COPY_EXEC_U32
 #define AGXW_COPY_DISPLAY_STAGE(Field, Global)                           \
         diagnostics.Field = (uint64_t)InterlockedCompareExchange64(      \
             &Global, 0, 0)

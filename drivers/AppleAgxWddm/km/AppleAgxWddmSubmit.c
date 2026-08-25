@@ -2643,14 +2643,249 @@ static NTSTATUS AgxwSubmitSyncComputeExecutablesLocked(
  * each range to exact native 16-KiB leaves for cache maintenance or fallback
  * copy. Validate-only mode still parses the graph. Ranges outside the proven
  * v5 clean vector retain their exact leaf and provenance walks. */
+static VOID AgxwSubmitExecFingerprint(
+    _In_reads_(WordCount) const uint32_t *Words, uint32_t WordCount,
+    _Out_ uint32_t *NonzeroWords, _Out_ uint32_t *FirstNonzeroWord,
+    _Out_ uint32_t *Hash)
+{
+    const uint8_t *bytes = (const uint8_t *)Words;
+    uint32_t nonzero = 0u;
+    uint32_t first = UINT32_MAX;
+    uint32_t hash = UINT32_C(2166136261);
+    uint32_t index;
+
+    for (index = 0u; index < WordCount; index++) {
+        if (Words[index] != 0u) {
+            nonzero++;
+            if (first == UINT32_MAX)
+                first = index;
+        }
+    }
+    for (index = 0u; index < WordCount * sizeof(uint32_t); index++) {
+        hash ^= bytes[index];
+        hash *= UINT32_C(16777619);
+    }
+    *NonzeroWords = nonzero;
+    *FirstNonzeroWord = first;
+    *Hash = hash;
+}
+
+/* Preserve the original all-zero rejection, but use that rare path to answer
+ * the question the rolling render capture cannot: did the exact live backing
+ * become nonzero after one forced publication under the same DeviceLock and VM
+ * generation?  A nonzero reread proves publication; a zero reread with a live
+ * owner leaves the producer-versus-plan question open instead of guessing. */
+static VOID AgxwSubmitDiagCaptureExecFailureLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ const struct agxw_dma_copy_source *Source,
+    _In_ const struct agxw_submit_clean_set_proof *CleanSetProof,
+    enum agxw_submit_input_sync_mode SyncMode,
+    uint32_t CommandIndex, uint32_t PipelineIndex,
+    uint64_t PipelineVa, uint64_t CodeVa)
+{
+    const uint64_t page_mask = NTASI_AGX_UAT_PAGE_SIZE - 1u;
+    struct agxw_submit_exec_failure_evidence evidence = {0};
+    struct agxw_submit_va_resolution pipeline_resolution;
+    struct agxw_submit_va_resolution code_resolution;
+    struct agxw_submit_resolution_token pipeline_token;
+    struct agxw_submit_resolution_token code_token;
+    struct ntasi_agx_uat_walk_cache walk_cache;
+    struct agxw_submit_resolution_cache *cache;
+    AGXW_ALLOCATION *shadow_owner = NULL;
+    SIZE_T shadow_page = 0u;
+    PAGXW_DEVICE device = NULL;
+    enum agxw_direct_cache_class cache_class = AGXW_DIRECT_CACHE_UNKNOWN;
+    uint32_t source_words[AGXW_RENDER_DIAG_BLOCK_WORDS];
+    uint32_t shadow_words[AGXW_RENDER_DIAG_BLOCK_WORDS];
+    uint32_t post_words[AGXW_RENDER_DIAG_BLOCK_WORDS];
+    uint32_t source_nonzero = 0u;
+    uint32_t shadow_nonzero = 0u;
+    uint32_t post_nonzero = 0u;
+    uint32_t ignored_first = UINT32_MAX;
+    uint32_t post_first = UINT32_MAX;
+    uint32_t source_hash = 0u;
+    uint32_t shadow_hash = 0u;
+    uint32_t post_hash = 0u;
+    uint64_t pipeline_physical = 0u;
+    uint64_t pipeline_leaf = 0u;
+    uint64_t code_physical = 0u;
+    uint64_t code_leaf = 0u;
+    uint64_t shadow_source_physical = 0u;
+    uint64_t direct_generation = 0u;
+    int pipeline_walk = NTASI_AGX_UAT_ERR_ARGUMENT;
+    int code_walk = NTASI_AGX_UAT_ERR_ARGUMENT;
+    int post_copy_status = AGXW_DMA_COPY_ERR_ARGUMENT;
+    NTSTATUS pipeline_status;
+    NTSTATUS code_status;
+    NTSTATUS shadow_status = STATUS_INVALID_PARAMETER;
+    NTSTATUS direct_status = STATUS_NOT_FOUND;
+    NTSTATUS republish_status;
+    BOOLEAN skipped = FALSE;
+
+    if (Adapter == NULL || Source == NULL ||
+        !AgxwDiagnosticsCountersEnabled(Adapter))
+        return;
+    /* DeviceLock serializes writers. Keep Count zero until the first record is
+     * complete so a concurrent diagnostics read sees either absent or whole. */
+    if (InterlockedCompareExchange(
+            &Adapter->SubmitExecFailureCount, 0, 0) != 0) {
+        (void)InterlockedIncrement(&Adapter->SubmitExecFailureCount);
+        return;
+    }
+
+    RtlZeroMemory(&walk_cache, sizeof(walk_cache));
+    RtlZeroMemory(source_words, sizeof(source_words));
+    RtlZeroMemory(shadow_words, sizeof(shadow_words));
+    RtlZeroMemory(post_words, sizeof(post_words));
+    pipeline_status = AgxwSubmitResolvePageLocked(
+        Adapter, Source, &walk_cache, PipelineVa & ~page_mask,
+        &pipeline_resolution, &pipeline_token, &pipeline_walk,
+        &pipeline_physical, &pipeline_leaf);
+    code_status = AgxwSubmitResolvePageLocked(
+        Adapter, Source, &walk_cache, CodeVa & ~page_mask,
+        &code_resolution, &code_token, &code_walk,
+        &code_physical, &code_leaf);
+    if (NT_SUCCESS(code_status) && code_walk == NTASI_AGX_UAT_OK) {
+        shadow_status = AgxwLookupAllocationShadowPhysicalCachedLocked(
+            Adapter, code_physical, Adapter->SubmitActiveResolutionCache,
+            &code_resolution, &code_token, &shadow_owner, &shadow_page);
+        if (NT_SUCCESS(shadow_status)) {
+            shadow_status =
+                AgxwCaptureAllocationShadowSourceForDiagnosticsLocked(
+                    Adapter,
+                    code_physical + (CodeVa & page_mask),
+                    source_words, shadow_words, sizeof(source_words),
+                    &shadow_source_physical);
+        } else if (shadow_status == STATUS_NOT_FOUND) {
+            direct_status = AgxwSubmitDirectClassifyCachedLocked(
+                Adapter, Source, CodeVa & ~page_mask,
+                &code_resolution, &code_token, &cache_class);
+        }
+    }
+
+    AgxwSubmitExecFingerprint(
+        source_words, RTL_NUMBER_OF(source_words), &source_nonzero,
+        &ignored_first, &source_hash);
+    AgxwSubmitExecFingerprint(
+        shadow_words, RTL_NUMBER_OF(shadow_words), &shadow_nonzero,
+        &ignored_first, &shadow_hash);
+
+    republish_status = AgxwSubmitApplyUscShadowRangeLocked(
+        Adapter, Source, CodeVa, sizeof(post_words),
+        AGXW_SUBMIT_SHADOW_SYNC_TO_GPU, AGXW_SUBMIT_INPUT_SYNC_PUBLISH,
+        NULL, &skipped);
+    if (NT_SUCCESS(republish_status) && skipped)
+        republish_status = STATUS_CONFLICTING_ADDRESSES;
+    post_copy_status = agxw_dma_copy_from_gpu(
+        Source, CodeVa, post_words, sizeof(post_words), NULL);
+    AgxwSubmitExecFingerprint(
+        post_words, RTL_NUMBER_OF(post_words), &post_nonzero,
+        &post_first, &post_hash);
+
+    cache = Adapter->SubmitActiveResolutionCache;
+    if (Source->vm_id != 0u && Source->vm_id < AGXW_VM_CONTEXT_COUNT)
+        device = Adapter->UserDevices[Source->vm_id];
+    if (device != NULL && device->Magic == AGXW_DEVICE_MAGIC &&
+        device->Adapter == Adapter && device->KmdProcess != NULL) {
+        direct_generation = AgxwDirectBindingMutationGenerationLocked(
+            Adapter, device->KmdProcess);
+    }
+    evidence.mapping_live =
+        NT_SUCCESS(pipeline_status) && NT_SUCCESS(code_status) &&
+        pipeline_walk == NTASI_AGX_UAT_OK && code_walk == NTASI_AGX_UAT_OK;
+    evidence.shadow_owner = NT_SUCCESS(shadow_status) ? 1u : 0u;
+    evidence.owner_valid =
+        evidence.shadow_owner != 0u || NT_SUCCESS(direct_status);
+    evidence.clean_code_covered =
+        cache != NULL &&
+        agxw_submit_clean_set_proof_covers(
+            CleanSetProof,
+            CleanSetProof != NULL ? CleanSetProof->submit : NULL,
+            cache->vm_identity, cache->mapping_generation,
+            Source->ttbat_physical, Source->vm_id,
+            CodeVa, sizeof(post_words));
+    evidence.source_nonzero = source_nonzero != 0u;
+    evidence.shadow_nonzero = shadow_nonzero != 0u;
+    evidence.republish_succeeded = NT_SUCCESS(republish_status) ? 1u : 0u;
+    evidence.post_nonzero =
+        post_copy_status == AGXW_DMA_COPY_OK && post_nonzero != 0u;
+    evidence.validate_only =
+        SyncMode == AGXW_SUBMIT_INPUT_SYNC_VALIDATE_ONLY ? 1u : 0u;
+
+#define AGXW_STORE_EXEC32(Field, Value) \
+    (void)InterlockedExchange(&Adapter->Field, (LONG)(Value))
+#define AGXW_STORE_EXEC64(Field, Value) \
+    (void)InterlockedExchange64(&Adapter->Field, (LONG64)(Value))
+    AGXW_STORE_EXEC32(
+        SubmitExecFailureBoundary,
+        agxw_submit_exec_failure_classify(&evidence));
+    AGXW_STORE_EXEC32(SubmitExecFailureCommandIndex, CommandIndex);
+    AGXW_STORE_EXEC32(SubmitExecFailurePipelineIndex, PipelineIndex);
+    AGXW_STORE_EXEC32(SubmitExecFailureSyncMode, SyncMode);
+    AGXW_STORE_EXEC32(
+        SubmitExecFailureCleanPipelineCovered,
+        cache != NULL && agxw_submit_clean_set_proof_covers(
+            CleanSetProof,
+            CleanSetProof != NULL ? CleanSetProof->submit : NULL,
+            cache->vm_identity, cache->mapping_generation,
+            Source->ttbat_physical, Source->vm_id,
+            PipelineVa, AGXW_RENDER_DIAG_BLOCK_WORDS * sizeof(uint32_t)));
+    AGXW_STORE_EXEC32(
+        SubmitExecFailureCleanCodeCovered, evidence.clean_code_covered);
+    AGXW_STORE_EXEC32(SubmitExecFailurePipelineWalkStatus, pipeline_walk);
+    AGXW_STORE_EXEC32(SubmitExecFailureCodeWalkStatus, code_walk);
+    AGXW_STORE_EXEC32(SubmitExecFailureRepublishStatus, republish_status);
+    AGXW_STORE_EXEC32(SubmitExecFailurePostCopyStatus, post_copy_status);
+    AGXW_STORE_EXEC32(SubmitExecFailureShadowStatus, shadow_status);
+    AGXW_STORE_EXEC32(SubmitExecFailureDirectStatus, direct_status);
+    AGXW_STORE_EXEC32(SubmitExecFailureDirectCacheClass, cache_class);
+    AGXW_STORE_EXEC32(SubmitExecFailureSourceNonzeroWords, source_nonzero);
+    AGXW_STORE_EXEC32(SubmitExecFailureShadowNonzeroWords, shadow_nonzero);
+    AGXW_STORE_EXEC32(SubmitExecFailurePostNonzeroWords, post_nonzero);
+    AGXW_STORE_EXEC32(SubmitExecFailurePostFirstNonzeroWord, post_first);
+    AGXW_STORE_EXEC32(SubmitExecFailurePostHash, post_hash);
+    AGXW_STORE_EXEC32(SubmitExecFailureSourceHash, source_hash);
+    AGXW_STORE_EXEC32(SubmitExecFailureShadowHash, shadow_hash);
+    AGXW_STORE_EXEC64(SubmitExecFailurePipelineVa, PipelineVa);
+    AGXW_STORE_EXEC64(SubmitExecFailureCodeVa, CodeVa);
+    AGXW_STORE_EXEC64(
+        SubmitExecFailurePipelinePhysical,
+        pipeline_walk == NTASI_AGX_UAT_OK
+            ? pipeline_physical + (PipelineVa & page_mask) : 0u);
+    AGXW_STORE_EXEC64(SubmitExecFailurePipelineLeaf, pipeline_leaf);
+    AGXW_STORE_EXEC64(
+        SubmitExecFailureCodePhysical,
+        code_walk == NTASI_AGX_UAT_OK
+            ? code_physical + (CodeVa & page_mask) : 0u);
+    AGXW_STORE_EXEC64(SubmitExecFailureCodeLeaf, code_leaf);
+    AGXW_STORE_EXEC64(
+        SubmitExecFailureShadowSourcePhysical, shadow_source_physical);
+    AGXW_STORE_EXEC64(
+        SubmitExecFailureMappingGeneration,
+        cache != NULL ? cache->mapping_generation : 0u);
+    AGXW_STORE_EXEC64(
+        SubmitExecFailureDirectBindingGeneration, direct_generation);
+    AGXW_STORE_EXEC64(
+        SubmitExecFailurePfnConflictGeneration,
+        AgxwDirectBindingPfnConflictGenerationLocked(Adapter));
+    AGXW_STORE_EXEC64(
+        SubmitExecFailureShadowGeneration,
+        Adapter->AllocationShadowLookupGeneration);
+#undef AGXW_STORE_EXEC64
+#undef AGXW_STORE_EXEC32
+    KeMemoryBarrier();
+    (void)InterlockedExchange(&Adapter->SubmitExecFailureCount, 1);
+}
+
 static NTSTATUS AgxwSubmitSyncOneRenderMetaPipelineLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ const struct agxw_dma_copy_source *Source,
     _In_ const AGXW_SUBMIT_CONTEXT_VIEW *View,
-    uint32_t RawPipelineOffset, uint32_t PipelineIndex,
+    uint32_t RawPipelineOffset, uint32_t CommandIndex,
+    uint32_t PipelineIndex,
     enum agxw_submit_input_sync_mode SyncMode,
     _In_opt_ const struct agxw_submit_clean_set_proof *CleanSetProof,
-    _Out_ uint32_t *FailureReason)
+    _Out_ uint32_t *FailureReason, _Out_ uint64_t *FailureVa)
 {
     uint32_t pipeline_words[AGXW_RENDER_DIAG_BLOCK_WORDS];
     uint32_t code_words[AGXW_RENDER_DIAG_BLOCK_WORDS];
@@ -2666,15 +2901,17 @@ static NTSTATUS AgxwSubmitSyncOneRenderMetaPipelineLocked(
     BOOLEAN skipped = FALSE;
     NTSTATUS status;
 
-    if (FailureReason == NULL)
+    if (FailureReason == NULL || FailureVa == NULL)
         return STATUS_INVALID_PARAMETER;
     *FailureReason = 0u;
+    *FailureVa = 0u;
     if (pipeline_offset == 0u)
         return STATUS_SUCCESS;
     if (Adapter == NULL || Source == NULL || View == NULL ||
         View->UscExecBase > UINT64_MAX - pipeline_offset)
         return STATUS_INVALID_PARAMETER;
     pipeline = View->UscExecBase + pipeline_offset;
+    *FailureVa = pipeline;
     status = AgxwSubmitApplyUscShadowRangeLocked(
         Adapter, Source, pipeline, sizeof(pipeline_words),
         AGXW_SUBMIT_SHADOW_SYNC_TO_GPU, SyncMode, CleanSetProof, &skipped);
@@ -2707,6 +2944,7 @@ static NTSTATUS AgxwSubmitSyncOneRenderMetaPipelineLocked(
         return STATUS_INVALID_IMAGE_FORMAT;
     }
     code = View->UscExecBase + code_offset;
+    *FailureVa = code;
     status = AgxwSubmitApplyUscShadowRangeLocked(
         Adapter, Source, code, sizeof(code_words),
         AGXW_SUBMIT_SHADOW_SYNC_TO_GPU, SyncMode, CleanSetProof, &skipped);
@@ -2738,6 +2976,9 @@ static NTSTATUS AgxwSubmitSyncOneRenderMetaPipelineLocked(
         }
     }
     if (!code_nonzero) {
+        AgxwSubmitDiagCaptureExecFailureLocked(
+            Adapter, Source, CleanSetProof, SyncMode,
+            CommandIndex, PipelineIndex, pipeline, code);
         *FailureReason = 4u;
         return STATUS_INVALID_IMAGE_FORMAT;
     }
@@ -2752,6 +2993,7 @@ static NTSTATUS AgxwSubmitSyncOneRenderMetaPipelineLocked(
     }
     descriptor_length =
         (uint64_t)descriptor_count * 6u * sizeof(uint32_t);
+    *FailureVa = descriptor;
     status = AgxwSubmitApplyDerivedInputRangeLocked(
         Adapter, Source, descriptor, descriptor_length,
         AGXW_SUBMIT_SHADOW_SYNC_TO_GPU, SyncMode, CleanSetProof);
@@ -2769,7 +3011,7 @@ static NTSTATUS AgxwSubmitSyncRenderMetaExecutablesLocked(
     _In_ const struct ntasi_agx_submit_plan *Plan,
     enum agxw_submit_input_sync_mode SyncMode,
     _In_opt_ const struct agxw_submit_clean_set_proof *CleanSetProof,
-    _Out_opt_ LONG *FailureStage)
+    _Out_opt_ LONG *FailureStage, _Out_opt_ uint64_t *FailureVa)
 {
     uint32_t command_index;
 
@@ -2790,16 +3032,18 @@ static NTSTATUS AgxwSubmitSyncRenderMetaExecutablesLocked(
         offsets[3] = command->payload.render.partial_eot.usc;
         for (index = 0u; index < RTL_NUMBER_OF(offsets); index++) {
             uint32_t failure_reason = 0u;
+            uint64_t failure_va = 0u;
             NTSTATUS status = AgxwSubmitSyncOneRenderMetaPipelineLocked(
-                Adapter, Source, View, offsets[index], index, SyncMode,
-                CleanSetProof,
-                &failure_reason);
+                Adapter, Source, View, offsets[index], command_index, index,
+                SyncMode, CleanSetProof, &failure_reason, &failure_va);
 
             if (!NT_SUCCESS(status)) {
                 if (FailureStage != NULL) {
                     *FailureStage = (LONG)(1100u + command_index * 100u +
                                            index * 10u + failure_reason);
                 }
+                if (FailureVa != NULL)
+                    *FailureVa = failure_va;
                 return status;
             }
         }
@@ -7310,7 +7554,7 @@ static NTSTATUS AgxwSubmitSyncAllInputsForGpuLocked(
         source_start = AgxwPerfCounterStart(Adapter);
         status = AgxwSubmitSyncRenderMetaExecutablesLocked(
             Adapter, Source, View, Plan, derived_sync_mode,
-            &clean_set_proof, FailureStage);
+            &clean_set_proof, FailureStage, FailureVa);
         AgxwFinalSyncPerfStop(
             Adapter, AGXW_FINAL_SYNC_PERF_RENDER_EXECUTABLES,
             source_start);

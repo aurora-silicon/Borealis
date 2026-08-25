@@ -935,6 +935,67 @@ paging_diagnostics:
                        diagnostics.display_swap_d589_max_ticks);
             }
         }
+        if (diagnostics.version >= 141u) {
+            printf("SUBMIT_EXEC_FAIL count=%" PRIu32
+                   " boundary=%" PRIu32
+                   " command=%" PRIu32 " pipeline=%" PRIu32
+                   " sync=%" PRIu32 " clean=%" PRIu32 "/%" PRIu32
+                   "\n",
+                   diagnostics.submit_exec_failure_count,
+                   diagnostics.submit_exec_failure_boundary,
+                   diagnostics.submit_exec_failure_command_index,
+                   diagnostics.submit_exec_failure_pipeline_index,
+                   diagnostics.submit_exec_failure_sync_mode,
+                   diagnostics.submit_exec_failure_clean_pipeline_covered,
+                   diagnostics.submit_exec_failure_clean_code_covered);
+            printf("SUBMIT_EXEC_BOUNDARY_KEY 1=map 2=owner 3=republish"
+                   " 4=shadow_publish 5=clean_publish 6=clean_omit"
+                   " 7=readback 8=producer_or_plan_zero"
+                   " 9=direct_publish\n");
+            printf("SUBMIT_EXEC_STATUS walk=0x%08" PRIx32
+                   "/0x%08" PRIx32
+                   " republish=0x%08" PRIx32
+                   " post_copy=0x%08" PRIx32
+                   " shadow=0x%08" PRIx32
+                   " direct=0x%08" PRIx32
+                   " cache=%" PRIu32 "\n",
+                   (uint32_t)diagnostics.submit_exec_failure_pipeline_walk_status,
+                   (uint32_t)diagnostics.submit_exec_failure_code_walk_status,
+                   (uint32_t)diagnostics.submit_exec_failure_republish_status,
+                   (uint32_t)diagnostics.submit_exec_failure_post_copy_status,
+                   (uint32_t)diagnostics.submit_exec_failure_shadow_status,
+                   (uint32_t)diagnostics.submit_exec_failure_direct_status,
+                   diagnostics.submit_exec_failure_direct_cache_class);
+            printf("SUBMIT_EXEC_BYTES source=%" PRIu32 "/%08" PRIx32
+                   " shadow=%" PRIu32 "/%08" PRIx32
+                   " post=%" PRIu32 "/%" PRIu32 "/%08" PRIx32 "\n",
+                   diagnostics.submit_exec_failure_source_nonzero_words,
+                   diagnostics.submit_exec_failure_source_hash,
+                   diagnostics.submit_exec_failure_shadow_nonzero_words,
+                   diagnostics.submit_exec_failure_shadow_hash,
+                   diagnostics.submit_exec_failure_post_nonzero_words,
+                   diagnostics.submit_exec_failure_post_first_nonzero_word,
+                   diagnostics.submit_exec_failure_post_hash);
+            printf("SUBMIT_EXEC_RANGE pipeline=0x%016" PRIx64
+                   "/0x%016" PRIx64 "/0x%016" PRIx64
+                   " code=0x%016" PRIx64 "/0x%016" PRIx64
+                   "/0x%016" PRIx64
+                   " source_pa=0x%016" PRIx64 "\n",
+                   diagnostics.submit_exec_failure_pipeline_va,
+                   diagnostics.submit_exec_failure_pipeline_physical,
+                   diagnostics.submit_exec_failure_pipeline_leaf,
+                   diagnostics.submit_exec_failure_code_va,
+                   diagnostics.submit_exec_failure_code_physical,
+                   diagnostics.submit_exec_failure_code_leaf,
+                   diagnostics.submit_exec_failure_shadow_source_physical);
+            printf("SUBMIT_EXEC_GENERATION mapping=%" PRIu64
+                   " direct=%" PRIu64 " conflict=%" PRIu64
+                   " shadow=%" PRIu64 "\n",
+                   diagnostics.submit_exec_failure_mapping_generation,
+                   diagnostics.submit_exec_failure_direct_binding_generation,
+                   diagnostics.submit_exec_failure_pfn_conflict_generation,
+                   diagnostics.submit_exec_failure_shadow_generation);
+        }
         if (diagnostics.version >= 36u) {
             printf("COMPLETION_POLL_WORK request=%" PRIu32
                    " enqueue=%" PRIu32 " coalesced=%" PRIu32

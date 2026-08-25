@@ -153,7 +153,7 @@ _Static_assert(sizeof(struct agxw_adapter_identity) == 48, "sizeof adapter_ident
  * public paging failure actionable without logging or registry I/O from the
  * paging callback. */
 #define AGXW_PAGING_DIAGNOSTICS_MAGIC   0x44504741u /* 'AGPD' */
-#define AGXW_PAGING_DIAGNOSTICS_VERSION 140u
+#define AGXW_PAGING_DIAGNOSTICS_VERSION 141u
 
 /* v96: small crash-resilient event rings for the first desktop frames.  A
  * compositor can fill several full-screen buffers before its first flip is
@@ -2959,6 +2959,48 @@ struct agxw_paging_diagnostics {
     uint64_t submit_to_completion_count;
     uint64_t submit_to_completion_max_ticks;
     uint64_t submit_to_completion_unmatched;
+
+    /* v141: sticky first all-zero render-meta executable discriminator.
+     *
+     * The original first-failure plan VA was whichever plan range happened to
+     * be visited last, not the indirect code VA that stage 1104 rejected.  Keep
+     * both exact indirect addresses, their live UAT identities, the clean-set
+     * containment result, and a failure-only forced-publication reread.  The
+     * original zero observation still rejects the submit; these fields only
+     * distinguish publication from mapping/ownership and producer/plan bugs. */
+    uint32_t submit_exec_failure_count;
+    uint32_t submit_exec_failure_boundary;
+    uint32_t submit_exec_failure_command_index;
+    uint32_t submit_exec_failure_pipeline_index;
+    uint32_t submit_exec_failure_sync_mode;
+    uint32_t submit_exec_failure_clean_pipeline_covered;
+    uint32_t submit_exec_failure_clean_code_covered;
+    int32_t submit_exec_failure_pipeline_walk_status;
+    int32_t submit_exec_failure_code_walk_status;
+    int32_t submit_exec_failure_republish_status;
+    int32_t submit_exec_failure_post_copy_status;
+    int32_t submit_exec_failure_shadow_status;
+    int32_t submit_exec_failure_direct_status;
+    uint32_t submit_exec_failure_direct_cache_class;
+    uint32_t submit_exec_failure_source_nonzero_words;
+    uint32_t submit_exec_failure_shadow_nonzero_words;
+    uint32_t submit_exec_failure_post_nonzero_words;
+    uint32_t submit_exec_failure_post_first_nonzero_word;
+    uint32_t submit_exec_failure_post_hash;
+    uint32_t submit_exec_failure_source_hash;
+    uint32_t submit_exec_failure_shadow_hash;
+    uint32_t submit_exec_failure_reserved;
+    uint64_t submit_exec_failure_pipeline_va;
+    uint64_t submit_exec_failure_code_va;
+    uint64_t submit_exec_failure_pipeline_physical;
+    uint64_t submit_exec_failure_pipeline_leaf;
+    uint64_t submit_exec_failure_code_physical;
+    uint64_t submit_exec_failure_code_leaf;
+    uint64_t submit_exec_failure_shadow_source_physical;
+    uint64_t submit_exec_failure_mapping_generation;
+    uint64_t submit_exec_failure_direct_binding_generation;
+    uint64_t submit_exec_failure_pfn_conflict_generation;
+    uint64_t submit_exec_failure_shadow_generation;
 };
 
 /* Why AgxwCreateAllocation refused at stage AGXW_CREATE_ALLOCATION_FAILURE_ENTRY
@@ -3025,7 +3067,13 @@ _Static_assert(offsetof(struct agxw_paging_diagnostics,
 _Static_assert(offsetof(struct agxw_paging_diagnostics,
                         display_swap_d589_max_ticks) == 13728,
                "paging_diagnostics.present_stage_tail");
-_Static_assert(sizeof(struct agxw_paging_diagnostics) == 13768,
+_Static_assert(offsetof(struct agxw_paging_diagnostics,
+                        submit_exec_failure_count) == 13768,
+               "paging_diagnostics.submit_exec_failure_start");
+_Static_assert(offsetof(struct agxw_paging_diagnostics,
+                        submit_exec_failure_shadow_generation) == 13936,
+               "paging_diagnostics.submit_exec_failure_tail");
+_Static_assert(sizeof(struct agxw_paging_diagnostics) == 13944,
                "sizeof paging_diagnostics");
 
 /* Why an AGXW_ALLOC_ADOPT_EXISTING CreateAllocation was refused (v51
@@ -3881,6 +3929,39 @@ enum agxw_submit_input_page_action {
     AGXW_SUBMIT_INPUT_PAGE_SHADOW_FALLBACK = 2,
     AGXW_SUBMIT_INPUT_PAGE_REJECT = 3,
 };
+
+/* Failure-only interpretation of an all-zero executable reread.  These names
+ * deliberately stop at the first proven boundary: a live owner whose bytes
+ * remain zero after exact publication is still ambiguous between a producer
+ * upload bug and an incorrect-but-live plan address. */
+enum agxw_submit_exec_failure_boundary {
+    AGXW_SUBMIT_EXEC_BOUNDARY_UNATTRIBUTED = 0,
+    AGXW_SUBMIT_EXEC_BOUNDARY_MAPPING_OR_LIFETIME = 1,
+    AGXW_SUBMIT_EXEC_BOUNDARY_OWNER_PROVENANCE = 2,
+    AGXW_SUBMIT_EXEC_BOUNDARY_REPUBLICATION_REJECTED = 3,
+    AGXW_SUBMIT_EXEC_BOUNDARY_SHADOW_PUBLICATION = 4,
+    AGXW_SUBMIT_EXEC_BOUNDARY_CLEAN_PUBLICATION = 5,
+    AGXW_SUBMIT_EXEC_BOUNDARY_CLEAN_SET_OMISSION = 6,
+    AGXW_SUBMIT_EXEC_BOUNDARY_PHYSICAL_READBACK = 7,
+    AGXW_SUBMIT_EXEC_BOUNDARY_PRODUCER_OR_PLAN_ZERO = 8,
+    AGXW_SUBMIT_EXEC_BOUNDARY_DIRECT_PUBLICATION = 9,
+};
+
+struct agxw_submit_exec_failure_evidence {
+    uint8_t mapping_live;
+    uint8_t owner_valid;
+    uint8_t shadow_owner;
+    uint8_t clean_code_covered;
+    uint8_t source_nonzero;
+    uint8_t shadow_nonzero;
+    uint8_t republish_succeeded;
+    uint8_t post_nonzero;
+    uint8_t validate_only;
+};
+
+enum agxw_submit_exec_failure_boundary
+agxw_submit_exec_failure_classify(
+    const struct agxw_submit_exec_failure_evidence *evidence);
 
 /* Stack-only proof that the KMD synchronized a complete v5 clean vector in
  * one locked VM mutation epoch. This is not wire ABI. Derived ranges covered

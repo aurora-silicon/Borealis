@@ -42,14 +42,19 @@ static void test_layout(void)
     check(sizeof(struct agxw_sync) == 16, "agxw_sync is 16 bytes");
     check(sizeof(struct agxw_submit_private) == 24, "submit_private is 24 bytes");
     check(sizeof(struct agxw_escape_header) == 24, "escape_header is 24 bytes");
-    check(sizeof(struct agxw_paging_diagnostics) == 13768,
-          "paging diagnostics v140 is 13768 bytes");
-    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 140,
-          "paging diagnostics version 140");
+    check(sizeof(struct agxw_paging_diagnostics) == 13944,
+          "paging diagnostics v141 is 13944 bytes");
+    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 141,
+          "paging diagnostics version 141");
     /* v140 appends only; the v139 present block keeps every offset. */
     check(offsetof(struct agxw_paging_diagnostics,
                    submit_to_completion_ticks) == 13736,
           "submit_to_completion_ticks appends v140 at +13736");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   submit_exec_failure_count) == 13768 &&
+              offsetof(struct agxw_paging_diagnostics,
+                       submit_exec_failure_shadow_generation) == 13936,
+          "stage-1104 discriminator appends v141 without moving v140");
     /* v139 appends only; every earlier field keeps its offset. */
     check(offsetof(struct agxw_paging_diagnostics,
                    present_stage_queue_ticks) == 13328,
@@ -1873,6 +1878,58 @@ static void test_direct_page_census(void)
           "new census epoch reuses the table without clearing it");
 }
 
+static void test_submit_exec_failure_boundary(void)
+{
+    struct agxw_submit_exec_failure_evidence evidence;
+
+    memset(&evidence, 0, sizeof(evidence));
+    check(agxw_submit_exec_failure_classify(NULL) ==
+              AGXW_SUBMIT_EXEC_BOUNDARY_UNATTRIBUTED,
+          "executable discriminator rejects absent evidence");
+    check(agxw_submit_exec_failure_classify(&evidence) ==
+              AGXW_SUBMIT_EXEC_BOUNDARY_MAPPING_OR_LIFETIME,
+          "an unproven live mapping stops at the mapping/lifetime boundary");
+
+    evidence.mapping_live = 1u;
+    check(agxw_submit_exec_failure_classify(&evidence) ==
+              AGXW_SUBMIT_EXEC_BOUNDARY_OWNER_PROVENANCE,
+          "a mapped page without a live owner stops at provenance");
+    evidence.owner_valid = 1u;
+    check(agxw_submit_exec_failure_classify(&evidence) ==
+              AGXW_SUBMIT_EXEC_BOUNDARY_REPUBLICATION_REJECTED,
+          "a rejected exact republish is not called an upload bug");
+
+    evidence.republish_succeeded = 1u;
+    evidence.post_nonzero = 1u;
+    check(agxw_submit_exec_failure_classify(&evidence) ==
+              AGXW_SUBMIT_EXEC_BOUNDARY_DIRECT_PUBLICATION,
+          "publish mode repaired by a second clean names direct publication");
+    evidence.validate_only = 1u;
+    check(agxw_submit_exec_failure_classify(&evidence) ==
+              AGXW_SUBMIT_EXEC_BOUNDARY_CLEAN_SET_OMISSION,
+          "an uncovered direct page repaired by publication names omission");
+    evidence.clean_code_covered = 1u;
+    check(agxw_submit_exec_failure_classify(&evidence) ==
+              AGXW_SUBMIT_EXEC_BOUNDARY_CLEAN_PUBLICATION,
+          "a covered direct page repaired by publication names the handoff");
+
+    evidence.shadow_owner = 1u;
+    evidence.clean_code_covered = 0u;
+    evidence.source_nonzero = 1u;
+    evidence.shadow_nonzero = 0u;
+    check(agxw_submit_exec_failure_classify(&evidence) ==
+              AGXW_SUBMIT_EXEC_BOUNDARY_SHADOW_PUBLICATION,
+          "nonzero source copied into a zero shadow names shadow publication");
+    evidence.post_nonzero = 0u;
+    check(agxw_submit_exec_failure_classify(&evidence) ==
+              AGXW_SUBMIT_EXEC_BOUNDARY_PHYSICAL_READBACK,
+          "nonzero shadow source that remains unreadable names readback");
+    evidence.source_nonzero = 0u;
+    check(agxw_submit_exec_failure_classify(&evidence) ==
+              AGXW_SUBMIT_EXEC_BOUNDARY_PRODUCER_OR_PLAN_ZERO,
+          "a live owner whose source remains zero preserves producer/plan ambiguity");
+}
+
 int main(void)
 {
     test_layout();
@@ -1894,6 +1951,7 @@ int main(void)
     test_page_conversion();
     test_perf_attribution();
     test_direct_page_census();
+    test_submit_exec_failure_boundary();
 
     printf("agxw-contract: OK (%d checks)\n", g_checks);
     return 0;

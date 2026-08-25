@@ -4845,3 +4845,46 @@ inside the A407 completion and no longer passes the phase counter.
   shadow, and work-admission costs remain active work.
 - Evidence: `build/gputriage/repro-867/` and
   `build/gputriage/logs-20260825-172535-867-stage1104/`.
+
+## 0.1.868 -- NEGATIVE: live-zero BG executable boundary isolated
+
+- Date: 2026-08-25.
+- Package state: sole display package `oem56.inf`, version `0.1.868.0`;
+  signed KMD SHA-256
+  `5D0BE0BC3B7AF271E56BBC7D0009F7FBDB35AE9336074C4578BBA4A0C452B27A`.
+  The 0.1.867 Triton, DXVK, Honeykrisp, and ICD-manifest bytes remained pinned.
+- Change: retain the stage-1104 all-zero rejection and add a failure-only v141
+  discriminator. It records the exact pipeline and code VA/UAT backing,
+  direct-or-shadow owner, complete-clean-set coverage and generations, then
+  performs one exact publication and reread with byte fingerprints. Healthy
+  submits do no additional work.
+- Startup result: the driver reached `CM_PROB_NONE`; DWM and Explorer were
+  responsive, source visibility ended on, and the clean baseline completed
+  373/373 GPU submissions plus 338/338 scanouts with zero failure, TDR, poison,
+  firmware-down event, or kick failure.
+- Matched performance result: the 600-frame windowed flip bracket completed in
+  4.651 seconds and reported 129.00 harness fps. Its 739 additional submits
+  consumed **0.720 ms KMD CPU/submit**. Backing retention cost 0.385 ms/real
+  submit, final synchronization 0.145 ms, materialization 0.064 ms,
+  publication 0.043 ms, lock wait 0.053 ms, and preflight 0.024 ms. The bracket
+  copied 90.67 MB into allocation shadows and generated 3,940 scheduler-DPC
+  requests. The application measured 2.925 ms per `Present`; the scheduled-task
+  wall clock includes launch/poll overhead and is not a panel-rate claim.
+- Correctness result: **hardware-negative.** Immediately after the matched
+  bracket, an Explorer-owned submit failed at entry 1140, stage 1104, with
+  `STATUS_INVALID_IMAGE_FORMAT`. The v141 discriminator classified boundary 8:
+  pipeline `0x11ffb80000` was covered by the complete v5 clean set, but direct
+  WC code VA `0x11ffc10180` was not. Its live backing was physical
+  `0x103c7b80180`, exact publication succeeded, and the post-publication read
+  still contained zero nonzero words with FNV-1a `a7b537c5`. UAT walks,
+  ownership, publication, and readback all succeeded.
+- Verdict: the failure is not a stuck GPU or a KMD shadow/direct-publication
+  omission. It is now bounded to Honeykrisp producing an all-zero executable
+  or publishing a valid-looking plan that names the wrong live zero address.
+  Match the exact code VA against opt-in BG/EOT producer fingerprints before
+  changing synchronization. The prior 0.1.867 light-use hang is the downstream
+  effect: two identical rejections produced repeated `D3DERR_DEVICELOST`, left
+  VidPN source visibility off, and froze the panel despite later successful GPU
+  work, zero outstanding fences, and no TDR/fault/poison.
+- Evidence: `build/gputriage/repro-868/` and
+  `build/gputriage/logs-20260825-174623-867-minimal-use-stage1104-hang/`.
