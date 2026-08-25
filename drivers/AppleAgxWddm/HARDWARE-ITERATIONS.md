@@ -4612,3 +4612,29 @@ inside the A407 completion and no longer passes the phase counter.
 - Measurement note: run-to-run spread on this benchmark is about +/-10%, so a
   single pair cannot resolve changes smaller than ~15%. Median of three pairs
   from here on.
+
+## 0.1.860 -- firmware barriers replace the synchronous prior-event wait
+
+- Date: 2026-08-25.
+- Root cost: 0.1.859 spent 0.761 ms/submit in preflight, of which the counted
+  prior-event retirement wait consumed 0.727 ms. The CPU submit thread slept
+  until prior fragment/compute work retired before it admitted the next job,
+  even though the command stream already carries the exact AGX firmware
+  barrier for that dependency.
+- Change: snapshot the queue's prior events, build the plan, and reserve the
+  dependent submission under one uninterrupted `DeviceLock` epoch. This is the
+  Asahi model: an in-flight prior event is represented by a firmware barrier,
+  not a CPU admission fence. `ntasi_agx_queue_prepare` creates the prepared
+  record before any later lock drop, and `release_idle_slots()` refuses to
+  release the snapshotted source slot while that record exists.
+- Performance: three 300-frame submit-heavy pairs measured 1.092, 1.132, and
+  1.140 ms per extra submit, median **1.132 ms**, versus about 1.39 ms on
+  0.1.859. Driver counters across 17,518 SubmitCommand calls measured **0.791
+  ms/call**. Preflight fell to **0.030 ms** and `SUBMIT_PERF_WAIT barrier=0/0`.
+- Stability: 17,499 kicks completed with zero timeout or failure. Paging
+  failure, poison, transport wait, shadow failure, and completion poison all
+  remained zero; the GPU node stayed `CM_PROB_NONE` and DWM remained alive.
+- Remaining: final sync is now the largest submit phase at 0.381 ms, followed
+  by backing retention at 0.233 ms. This iteration does not solve presentation
+  pacing: the no-extra-submit path still delivered 21-27 fps and spent 33-40
+  ms per frame inside `Present` on the verified 120 Hz panel.

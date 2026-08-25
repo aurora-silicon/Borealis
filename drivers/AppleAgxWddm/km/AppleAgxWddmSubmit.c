@@ -32,10 +32,6 @@
 #define AGXW_SUBMIT_PHYSICAL_ADDRESS_LIMIT (UINT64_C(1) << 48)
 #define AGXW_SUBMIT_ASC_RETRY_BUDGET_100NS (200ull * 10ull * 1000ull)
 #define AGXW_SUBMIT_ASC_RETRY_DELAY_100NS (1ll * 10ll * 1000ll)
-#define AGXW_SUBMIT_BARRIER_RETIRE_BUDGET_100NS \
-    (200ull * 10ull * 1000ull)
-#define AGXW_SUBMIT_BARRIER_RETIRE_DELAY_100NS \
-    (1ll * 10ll * 1000ll)
 /*
  * Hardware A/B for the first non-progress point measured on .244.  The
  * firmware consumed {InitBuffer, RunVertex}, but neither vertex timestamp nor
@@ -1069,126 +1065,6 @@ static VOID AgxwSubmitDelayCounted(
             (void)InterlockedExchangeAdd64(Ticks, end.QuadPart - start.QuadPart);
     }
     (void)InterlockedIncrement64(Sleeps);
-}
-
-static NTSTATUS AgxwSubmitWaitForPriorEventsRetirementLocked(
-    _Inout_ PAGXW_ADAPTER Adapter,
-    _In_ const DXGKARG_SUBMITCOMMANDVIRTUAL *Submit,
-    _Inout_ PAGXW_SUBMIT_CONTEXT_VIEW View,
-    _Out_writes_(2) bool PriorEvents[2],
-    _Inout_ struct agxw_perf_scope *PerfScope,
-    _Inout_ BOOLEAN *PerfLockHeld,
-    _Inout_ LARGE_INTEGER *PerfLockHoldStart)
-{
-    const uint32_t context_id = View != NULL ? View->ContextId : 0u;
-    const uint32_t context_generation =
-        View != NULL ? View->ContextGeneration : 0u;
-    const uint32_t queue_generation =
-        View != NULL ? View->QueueGeneration : 0u;
-    const uint32_t vm_id = View != NULL ? View->VmId : 0u;
-    ULONGLONG deadline;
-    LARGE_INTEGER retry_delay;
-
-    if (Adapter == NULL || Submit == NULL || View == NULL ||
-        PriorEvents == NULL || PerfScope == NULL || PerfLockHeld == NULL ||
-        PerfLockHoldStart == NULL ||
-        context_id == 0u || context_generation == 0u ||
-        queue_generation == 0u || vm_id == 0u)
-        return STATUS_INVALID_PARAMETER;
-
-    deadline = KeQueryInterruptTime() +
-               AGXW_SUBMIT_BARRIER_RETIRE_BUDGET_100NS;
-    /* Recomputed per iteration below to whatever is LEFT of the budget.
-     *
-     * A fixed 1 ms slice made this a poll: wake, re-query, sleep again. With
-     * the retirement event it only needs to be a deadline, so the thread sleeps
-     * exactly once and the firmware doorbell wakes it. The slice also never
-     * meant 1 ms -- KeDelayExecutionThread rounds up to timer granularity, so
-     * it measured 8.15 ms. */
-    retry_delay.QuadPart = -AGXW_SUBMIT_BARRIER_RETIRE_DELAY_100NS;
-    for (;;) {
-        AGXW_SUBMIT_CONTEXT_VIEW refreshed;
-        NTSTATUS drain_status;
-        NTSTATUS status;
-
-        status = AgxwQueueQueryPriorEventsLocked(
-            Adapter, context_id, queue_generation, PriorEvents);
-        if (!NT_SUCCESS(status))
-            return status;
-        if ((!PriorEvents[0] && !PriorEvents[1]) ||
-            KeQueryInterruptTime() >= deadline)
-            return STATUS_SUCCESS;
-
-        /* Clear BEFORE dropping the lock. Retirement requires DeviceLock,
-         * which is still held here, so no signal can be missed in the gap
-         * between the clear and the wait. */
-        (VOID)KeClearEvent(&Adapter->PriorEventRetirementEvent);
-        {
-            ULONGLONG now = KeQueryInterruptTime();
-
-            retry_delay.QuadPart = now >= deadline
-                                       ? 0
-                                       : -(LONGLONG)(deadline - now);
-        }
-        if (*PerfLockHeld) {
-            LARGE_INTEGER hold_end = KeQueryPerformanceCounter(NULL);
-
-            ExReleasePushLockExclusive(&Adapter->DeviceLock);
-            AgxwPerfRecordQpcInterval(
-                &Adapter->SubmitPerfDeviceLockHoldSegments,
-                &Adapter->SubmitPerfDeviceLockHoldTicks,
-                *PerfLockHoldStart, hold_end);
-            *PerfLockHeld = FALSE;
-        } else {
-            ExReleasePushLockExclusive(&Adapter->DeviceLock);
-        }
-        KeLeaveCriticalRegion();
-        /* The hardware poll timer can fire while its dxgkrnl DPC remains
-         * coalesced behind an already-queued mailbox worker.  Poll the
-         * authoritative Event stamps directly while this barrier wait has a
-         * PASSIVE, DeviceLock-free window.  No state for the current submit
-         * has been reserved or published yet, so the drain can only retire
-         * prior owned submissions. */
-        drain_status = AgxwCompletionDrainApplicationRing(Adapter);
-        AgxwSubmitDelayCounted(
-            Adapter, &retry_delay,
-            &Adapter->SubmitPerfBarrierWaitTicks,
-            &Adapter->SubmitPerfBarrierWaitSleeps,
-            &Adapter->PriorEventRetirementEvent);
-        KeEnterCriticalRegion();
-        (void)AgxwSubmitPerfTransition(
-            Adapter, PerfScope,
-            AGXW_SUBMIT_PERF_PHASE_DEVICE_LOCK_REACQUIRE_WAIT);
-        ExAcquirePushLockExclusive(&Adapter->DeviceLock);
-        *PerfLockHoldStart = AgxwSubmitPerfTransition(
-            Adapter, PerfScope, AGXW_SUBMIT_PERF_PHASE_PREFLIGHT_PLAN);
-        *PerfLockHeld = PerfScope->active != 0u ? TRUE : FALSE;
-
-        if (InterlockedCompareExchange(
-                &Adapter->PagingPoisoned, 0, 0) != 0 ||
-            InterlockedCompareExchange(
-                &Adapter->CompletionPoisoned, 0, 0) != 0 ||
-            InterlockedCompareExchange(
-                &Adapter->MailboxPoisoned, 0, 0) != 0 ||
-            Adapter->Stopping || !Adapter->Started ||
-            !Adapter->HardwarePrepared || !Adapter->FirmwareBooted ||
-            !Adapter->ContextBackendInstalled)
-            return STATUS_DEVICE_NOT_READY;
-
-        RtlZeroMemory(&refreshed, sizeof(refreshed));
-        status = AgxwResolveSubmitContextLocked(
-            Submit->hContext, Adapter, &refreshed);
-        if (!NT_SUCCESS(status))
-            return status;
-        if (refreshed.ContextId != context_id ||
-            refreshed.ContextGeneration != context_generation ||
-            refreshed.QueueGeneration != queue_generation ||
-            refreshed.VmId != vm_id)
-            return STATUS_INVALID_HANDLE;
-        *View = refreshed;
-        if (!NT_SUCCESS(drain_status) && drain_status != STATUS_RETRY)
-            return drain_status;
-    }
 }
 
 /* Poisoning completion is how a submit failure becomes a WHOLE-ADAPTER
@@ -7628,9 +7504,17 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
         status = STATUS_DEVICE_CONFIGURATION_ERROR;
         goto unlock;
     }
-    status = AgxwSubmitWaitForPriorEventsRetirementLocked(
-        adapter, pSubmitCommand, &view, prior_events, &perf_scope,
-        &perf_lock_held, &perf_lock_hold_start);
+    /* Match Asahi's submission model: an in-flight fragment/compute event is
+     * a firmware dependency, not a CPU admission fence. Snapshot it while
+     * DeviceLock freezes the queue ledger, then keep that same lock through
+     * plan construction and ntasi_agx_queue_prepare below. The prepared record
+     * prevents release_idle_slots() from releasing the snapshotted source slot
+     * while backing preparation temporarily drops DeviceLock. Thus an active
+     * source becomes the byte-exact firmware barrier Honeykrisp requested,
+     * while an already idle source contributes no barrier, without sleeping
+     * the submit thread for the preceding GPU job to retire. */
+    status = AgxwQueueQueryPriorEventsLocked(
+        adapter, view.ContextId, view.QueueGeneration, prior_events);
     if (!NT_SUCCESS(status))
         goto unlock;
     source.read64 = AgxwSubmitRead64;

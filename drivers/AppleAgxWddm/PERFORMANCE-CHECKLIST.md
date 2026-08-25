@@ -7,7 +7,31 @@ become performance claims.
 
 ## Current measured budget
 
-0.1.838 is the current hardware-loaded package. It keeps a read-retention
+0.1.860 is the current hardware-loaded package. It removes the CPU wait for a
+prior fragment/compute event to retire. The driver now matches Asahi's queue
+model: snapshot the live prior event, build the dependent plan, and create the
+prepared queue record in one uninterrupted `DeviceLock` epoch. That record
+pins the source event slot across the later lock drop, while the firmware
+barrier preserves the dependency itself.
+
+Three 300-frame submit-heavy pairs measured 1.092, 1.132, and 1.140 ms per
+extra submit, median **1.132 ms**, versus about 1.39 ms on 0.1.859. Across
+17,518 SubmitCommand calls, driver CPU averaged **0.791 ms/call**. Preflight
+fell from 0.761 ms on 0.1.859 to **0.030 ms**, with zero barrier sleeps. The
+remaining phase costs are final synchronization 0.381 ms, backing retention
+0.233 ms, publication 0.054 ms, materialization 0.052 ms, lock wait 0.034 ms,
+and setup/cleanup 0.008 ms combined. Final sync splits into direct publication
+0.133 ms, declared synchronization 0.117 ms, retained-plan work 0.110 ms, and
+executable validation 0.020 ms.
+
+The two-minute hardware gate completed 17,499 GPU submissions with zero paging
+failure, poison, transport wait, kick timeout, kick failure, or driver/service
+failure. The GPU node remained `CM_PROB_NONE` and DWM stayed alive. This is a
+hardware-positive default, but it is not the smoothness fix: the zero-extra-
+submit frame path still varied from 21 to 27 fps and spent 33-40 ms inside
+`Present`, so present/DWM pacing remains independently open.
+
+0.1.838 was the earlier read-retention reference. It keeps a read-retention
 snapshot across a committed level-0 page-table update only after proving the
 exact changed GPU-VA span is disjoint from every retained read range. The
 adapter reached the desktop with `CM_PROB_NONE`; DWM, Explorer, and Settings
@@ -240,6 +264,12 @@ completion drain passes, 4,618 of them empty, for only 1,571 real submissions.
   to explicit `HOST_CACHED`. Preserve explicit cached/readback allocations and
   all non-Honeykrisp tiler policy. The 0.1.824 Steam gate reduced WB-clean CPU
   99.0% and WB pages 99.3% versus 0.1.822.
+- [x] Stop synchronously waiting for the prior fragment/compute event to
+  retire. 0.1.860 snapshots the dependency and reserves it under one
+  uninterrupted `DeviceLock` epoch, matching Asahi's firmware-barrier model.
+  The median submit-heavy cost fell from about 1.39 to 1.132 ms, preflight fell
+  from 0.761 to 0.030 ms, and 17,499 hardware submissions completed without a
+  queue, barrier, paging, transport, or poison failure.
 
 ## Active hardware iteration
 
@@ -275,6 +305,19 @@ completion drain passes, 4,618 of them empty, for only 1,571 real submissions.
   live; no `0x1DB`, `0x101`, TDR, fault, poison, or display mismatch occurred.
 
 ## Remaining bottlenecks, in order
+
+- [ ] Collapse the remaining 0.381 ms final synchronization. Current shares
+  are direct publication 0.133 ms, declared synchronization 0.117 ms,
+  retained-plan work 0.110 ms, and executable validation 0.020 ms. Recovering
+  all avoidable work here is worth up to 48% of the current 0.791 ms driver
+  submit cost.
+- [ ] Remove the remaining 0.233 ms backing-retention walk by retaining exact
+  allocation/range ownership across stable mapping epochs. This is worth up to
+  29% of the current driver submit cost.
+- [ ] Root-cause the independent composed-present latency. With no artificial
+  extra submits, 0.1.860 still spends 33-40 ms in `Present` and delivers only
+  21-27 fps on a verified 120 Hz panel. Submit CPU is no longer large enough
+  to explain that ceiling.
 
 - [x] Re-gate the implemented DeviceLock-qualified per-page WC certificate.
   The controlled 0.1.828 bracket replayed 523,256 of 557,634 direct candidates
