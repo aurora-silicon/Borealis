@@ -1076,6 +1076,37 @@ AppleMtpEvtInterruptIsr(
     return TRUE;
 }
 
+static void
+AppleMtpDrainRx(
+    PAPPLE_MTP_DEVICE_CONTEXT Context
+    )
+{
+    ULONG available;
+    ULONG budget;
+
+    available = AppleMtpReadRegister(
+        &Context->Data, APPLE_DOCKCHANNEL_DATA_RX_COUNT);
+    budget = available < APPLE_MTP_HID_FIFO_SIZE ?
+             available : APPLE_MTP_HID_FIFO_SIZE;
+    while (budget >= sizeof(ULONG)) {
+        ULONG value = AppleMtpReadRegister(
+            &Context->Data, APPLE_DOCKCHANNEL_DATA_RX32);
+        AppleMtpPushRxByte(Context, (UCHAR)value);
+        AppleMtpPushRxByte(Context, (UCHAR)(value >> 8));
+        AppleMtpPushRxByte(Context, (UCHAR)(value >> 16));
+        AppleMtpPushRxByte(Context, (UCHAR)(value >> 24));
+        budget -= sizeof(ULONG);
+    }
+    while (budget != 0U) {
+        ULONG value = AppleMtpReadRegister(
+            &Context->Data, APPLE_DOCKCHANNEL_DATA_RX8);
+        AppleMtpPushRxByte(Context, (UCHAR)(value >> 8));
+        budget--;
+    }
+    AppleMtpWriteRegister(
+        &Context->Config, APPLE_DOCKCHANNEL_CONFIG_RX_THRESH, 1U);
+}
+
 VOID
 AppleMtpEvtInterruptDpc(
     WDFINTERRUPT Interrupt,
@@ -1084,8 +1115,6 @@ AppleMtpEvtInterruptDpc(
 {
     WDFDEVICE device = WdfInterruptGetDevice(Interrupt);
     PAPPLE_MTP_DEVICE_CONTEXT context = AppleMtpGetDeviceContext(device);
-    ULONG available;
-    ULONG budget;
     ULONG mask;
     uint32_t txBit;
     uint32_t rxBit;
@@ -1093,27 +1122,7 @@ AppleMtpEvtInterruptDpc(
     UNREFERENCED_PARAMETER(AssociatedObject);
     if (InterlockedCompareExchange(&context->Active, 1, 1) == 0)
         return;
-    available = AppleMtpReadRegister(
-        &context->Data, APPLE_DOCKCHANNEL_DATA_RX_COUNT);
-    budget = available < APPLE_MTP_HID_FIFO_SIZE ?
-             available : APPLE_MTP_HID_FIFO_SIZE;
-    while (budget >= sizeof(ULONG)) {
-        ULONG value = AppleMtpReadRegister(
-            &context->Data, APPLE_DOCKCHANNEL_DATA_RX32);
-        AppleMtpPushRxByte(context, (UCHAR)value);
-        AppleMtpPushRxByte(context, (UCHAR)(value >> 8));
-        AppleMtpPushRxByte(context, (UCHAR)(value >> 16));
-        AppleMtpPushRxByte(context, (UCHAR)(value >> 24));
-        budget -= sizeof(ULONG);
-    }
-    while (budget != 0U) {
-        ULONG value = AppleMtpReadRegister(
-            &context->Data, APPLE_DOCKCHANNEL_DATA_RX8);
-        AppleMtpPushRxByte(context, (UCHAR)(value >> 8));
-        budget--;
-    }
-    AppleMtpWriteRegister(
-        &context->Config, APPLE_DOCKCHANNEL_CONFIG_RX_THRESH, 1U);
+    AppleMtpDrainRx(context);
 
     /*
      * The ISR masked this level source before deferring.  Re-enable it only
@@ -2075,11 +2084,21 @@ AppleMtpEvtD0Entry(
             mask, APPLE_MTP_HID_DOCKCHANNEL_INDEX, 0, 1, &mask) !=
         AppleDockChannelSuccess)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
+    /*
+     * m1n1 deliberately hands Windows a FIFO that already contains INIT.
+     * Keep RX masked while we acknowledge old state and synchronously consume
+     * that first batch.  Depending on a threshold transition to generate a
+     * new edge loses enumeration when RX was already above the persisted
+     * threshold before KMDF connected the interrupt.
+     */
+    AppleMtpWriteRegister(
+        &context->Irq, APPLE_DOCKCHANNEL_IRQ_MASK_OFFSET, mask & ~rxBit);
     AppleMtpWriteRegister(
         &context->Irq, APPLE_DOCKCHANNEL_IRQ_FLAG_OFFSET, txBit | rxBit);
     AppleMtpWriteRegister(
         &context->Config, APPLE_DOCKCHANNEL_CONFIG_RX_THRESH, 1U);
     InterlockedExchange(&context->Active, 1);
+    AppleMtpDrainRx(context);
     AppleMtpWriteRegister(
         &context->Irq, APPLE_DOCKCHANNEL_IRQ_MASK_OFFSET, mask);
     WdfTimerStart(
