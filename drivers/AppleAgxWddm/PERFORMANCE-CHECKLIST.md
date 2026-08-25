@@ -7,7 +7,26 @@ become performance claims.
 
 ## Current measured budget
 
-0.1.868 is hardware-negative but gives the current clean submit profile and the
+0.1.869 is hardware-negative. Its matched triangle added 738 KMD submits and
+measured **0.951 ms KMD CPU/submit**: backing retention 0.513 ms/full submit,
+final synchronization 0.195 ms, materialization 0.080 ms, lock wait 0.069 ms,
+publication 0.055 ms, and preflight 0.033 ms. Retained-plan work alone was
+0.163 ms/full submit. The app reported 123.41 fps and 2.636 ms per `Present`,
+but only 109 physical presents completed in 4.862 seconds, or 22.42/s. The
+bracket copied 109.11 MiB into allocation shadows and generated 3,872
+scheduler DPCs. These are matched deltas, not since-boot totals.
+
+The bracket itself had no correctness failure, but a fresh Explorer exercise
+immediately afterward produced two stage-1003
+`STATUS_INVALID_IMAGE_FORMAT` submit rejections and four downstream
+`D3DERR_DEVICELOST` reports. The panel blacked out even though the GPU had zero
+outstanding fences and no TDR, firmware, kick, poison, or scanout failure.
+Stage 1003 is the compute-executable validation pass; instrument each of its
+fail-closed exits before changing synchronization. The opt-in BG/EOT producer
+records from a separate process were source/mapped-identical and nonzero, but
+they do not explain this compute failure.
+
+0.1.868 gives the preceding clean submit profile and the
 exact remaining stability boundary. Its matched 600-frame flip bracket added
 739 submits at **0.720 ms KMD CPU/submit**: backing retention 0.385 ms, final
 synchronization 0.145 ms, materialization 0.064 ms, lock wait 0.053 ms,

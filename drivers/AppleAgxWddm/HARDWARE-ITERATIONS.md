@@ -4888,3 +4888,53 @@ inside the A407 completion and no longer passes the phase counter.
   work, zero outstanding fences, and no TDR/fault/poison.
 - Evidence: `build/gputriage/repro-868/` and
   `build/gputriage/logs-20260825-174623-867-minimal-use-stage1104-hang/`.
+
+## 0.1.869 -- NEGATIVE: render producer is valid; compute validation rejects Explorer
+
+- Date: 2026-08-25.
+- Package state: sole display package `oem41.inf`, version `0.1.869.0`;
+  signed KMD SHA-256
+  `64B9F01358BC60D07E8297504D6FD3397D6D7A9B7FDE8D01F821AB82F379FD00`.
+  The 0.1.868 KMD source, Triton, DXVK, and ICD-manifest bytes stayed pinned.
+  The sole functional change was an opt-in Honeykrisp BG/EOT producer
+  fingerprint build, signed SHA-256
+  `D766F1265455D722925424A94AF9BF0A9A734AE284FB009C4DEB0E285C73409D`.
+- Producer result: an isolated 60-frame process with the logging switch in its
+  exact interactive environment compiled three dynamic BG/EOT programs. All
+  three had `main_offset=0`; compiler source and executable-pool mappings were
+  nonzero and byte-identical. Their source/mapped main FNV pairs were
+  `3d912f7a`, `f3802a52`, and `7c40b0bd`. This proves the normal single-threaded
+  compiler/upload path and also proves that Aurora's `+ main_offset` change is
+  a no-op for these programs. The dedicated file sink created an empty file
+  because its append-only handle could not acquire the byte-range lock; stderr
+  preserved the complete records, and the sink fix is built but was not part
+  of this hardware iteration.
+- Matched performance result: the 600-frame triangle added 738 KMD submits in
+  4.862 seconds. It reported 123.41 app fps and 2.636 ms per `Present`, while
+  only 109 physical presents completed, or 22.42/s. KMD CPU was **0.951
+  ms/submit**: backing retention 0.513 ms/full submit, final synchronization
+  0.195 ms, materialization 0.080 ms, lock wait 0.069 ms, publication 0.055 ms,
+  and preflight 0.033 ms. Retained-plan work was 0.163 ms/full submit. The
+  bracket copied 109.11 MiB into allocation shadows, 151.4 KiB/submit, and
+  generated 3,872 scheduler DPCs. No submission, TDR, firmware, kick, or
+  scanout failure occurred inside the bracket.
+- Stability result: **hardware-negative.** Immediately after a fresh Explorer
+  exercise, the panel blacked out. KMD recorded two Explorer-owned submit
+  rejections, first at entry 1154, stage 1003, with
+  `STATUS_INVALID_IMAGE_FORMAT`; four `D3DERR_DEVICELOST` reports followed.
+  This is the compute-executable validation pass, not the stage-1104 render
+  path instrumented by 0.1.868. At capture the GPU had completed 4,055
+  submissions, had zero outstanding fences, and showed zero TDR, firmware,
+  kick, poison, or scanout failure. Source visibility cycled off and back on.
+  The blackout was therefore the downstream DWM/DXGI response to the rejected
+  compute submits, not a wedged GPU or DCP.
+- Next gate: retain every fail-closed guard and add a failure-only discriminator
+  to every stage-1003 exit before changing synchronization. Separately, source
+  review proved that Honeykrisp's shared BG/EOT hash table, ralloc parent, and
+  shader pool are used concurrently without the existing cache lock under
+  legal parallel command-buffer recording; a serialized cache fix is prepared
+  as a distinct later hardware change.
+- Evidence: `build/gputriage/repro-869/`,
+  `build/gputriage/repro-869/triangle-bg-eot.stderr`,
+  `build/gputriage/repro-869/blackout-probe.txt`, and
+  `build/gputriage/logs-20260825-181623/`.
