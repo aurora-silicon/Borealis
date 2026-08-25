@@ -7,6 +7,24 @@ become performance claims.
 
 ## Current measured budget
 
+0.1.864 fixes Honeykrisp's odd-aligned 32-bit move encoding, and the former pack
+assertion did not recur on hardware. It is not a stable default yet. A desktop
+selection drag still exposed a separate first-submit failure at KMD stage 1104:
+the BG pipeline mapped correctly but its 128-byte executable read as zero. The
+declared v5 clean pass batches direct-page publication until the end of final
+synchronization, while KMD parses that indirect executable before the batch is
+published. dxgkrnl then removed the UMD device, DWM stopped presenting, and
+source visibility remained off. The immediate stability fix is an ordering
+split, not another page census: finish the existing clean-set publication batch
+before KMD readback, then use a new batch only for uncovered derived ranges.
+
+The clean 0.1.863 performance reference remains **0.962 ms per added submit**
+end to end and **0.203 ms KMD CPU per submit**. ETW now attributes **0.980 ms
+mean** and 93.8% of the critical submit-start interval to Honeykrisp waiting for
+one of only two command-staging slots. A tested 32-slot lazy ring is built in an
+isolated Mesa worktree and is the next performance iteration after the
+publication-order gate.
+
 0.1.862 is the current hardware-positive package. It makes ambiguous generic
 DXVK accesses fail closed while preserving exact ranges at proven read sites.
 The 0.1.861 rendering corruption was gone, the GPU stayed `CM_PROB_NONE`, and
@@ -313,6 +331,14 @@ completion drain passes, 4,618 of them empty, for only 1,571 real submissions.
 
 ## Active hardware iteration
 
+- [ ] Publish the v5 declared clean batch before KMD parses indirect pipeline
+  and executable memory. Preserve one final batch only for uncovered derived
+  ranges. Gate on zero stage-1104 failures and repeated desktop selection drags.
+- [ ] Expand Honeykrisp's two-slot staging ring to 32 lazy slots. ETW measured
+  its retire wait at 0.980 ms mean and 93.8% of the added-submit critical
+  interval. The isolated implementation has passed host, sanitizer, ABI, and
+  Windows PE gates but must follow the stability iteration.
+
 - [x] Publish the WC command-staging gather with the validated v5
   `HOST_WRITES_RELEASED` proof. The 0.1.820 baseline recorded exactly one local
   and one broadcast WC publication per submit; 0.1.821 must retain WC-first
@@ -345,6 +371,10 @@ completion drain passes, 4,618 of them empty, for only 1,571 real submissions.
   live; no `0x1DB`, `0x101`, TDR, fault, poison, or display mismatch occurred.
 
 ## Remaining bottlenecks, in order
+
+- [ ] Remove the two-slot command-staging retire wait. Its measured ceiling is
+  larger than all current KMD submit work combined; expect the added-submit path
+  to move from 0.962 ms toward the 0.203 ms KMD floor before later KMD work.
 
 - [ ] Collapse the remaining 0.381 ms final synchronization. Current shares
   are direct publication 0.133 ms, declared synchronization 0.117 ms,

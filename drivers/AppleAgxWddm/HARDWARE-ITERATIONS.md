@@ -4724,3 +4724,31 @@ inside the A407 completion and no longer passes the phase counter.
   Ten `D3DDDIERR_DEVICEREMOVED` bridge failures were recorded during the test
   process teardown and did not continue afterward. Preserve the latency fix and
   root-cause the newly exposed compositor/device-lifetime failure separately.
+
+## 0.1.864 -- NEGATIVE: legal unaligned moves, but executable publication is late
+
+- Date: 2026-08-25.
+- Compiler change: Honeykrisp now lowers an odd-aligned 32-bit physical-register
+  move into two legal 16-bit moves, ordering the halves to preserve both overlap
+  directions. The Asahi compiler suite passed, including disjoint GPR, stack,
+  uniform, forward-overlap, reverse-overlap, and widening controls.
+- Compiler result: the former `mov1 r1` pack assertion did not recur on either
+  hardware run. This fixes that invalid encoding and remains the default.
+- Stability result: **hardware-negative.** The first run blacked out during a
+  desktop selection drag. After a cold boot the same drag initially worked, then
+  blacked out again. DWM stayed alive and the GPU firmware reported no fault,
+  kick timeout, poison, or outstanding fence, but dxgkrnl left source visibility
+  off and Honeykrisp accumulated 20 downstream `D3DDDIERR_DEVICEREMOVED`
+  allocation failures.
+- Causal KMD evidence: the first rejected submit was entry 265, stage 1104,
+  `STATUS_INVALID_IMAGE_FORMAT`. The BG control stream mapped and named a valid
+  nonzero code offset, but KMD read all 128 executable bytes as zero. The v5
+  declared clean pass had staged direct-page publication, while the render-meta
+  validator read those bytes before `AgxwDirectFlushRunFinish` published the
+  batch. The later device-removal errors and visibility-off desktop are
+  downstream effects. Keep the all-zero guard; publish the declared clean batch
+  before any KMD indirect readback, then start a fresh batch for uncovered
+  derived ranges.
+- Evidence: `build/gputriage/logs-20260825-145829-864-drag-hang-2/` and the
+  matching v140 `agx-probe` capture. The driver reached 1,346 completed kicks
+  and 1,151 exact scanout completions before the second visible failure.
