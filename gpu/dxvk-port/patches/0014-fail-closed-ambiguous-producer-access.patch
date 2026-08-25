@@ -1,0 +1,37 @@
+From 5fbfd6d3f99b715b2d3adddbee1cbea9924f2077 Mon Sep 17 00:00:00 2001
+From: DjDeveloperr <hey@djdev.me>
+Date: Tue, 25 Aug 2026 13:52:52 -0400
+Subject: [PATCH] aurora: fail closed for ambiguous producer access
+
+DxvkAccess::Write is a lifetime hazard classification, not proof that a command
+never reads the resource. Publish producer state for every non-None generic
+access while keeping explicit command read sites byte-range precise.
+
+diff --git a/src/dxvk/dxvk_cmdlist.cpp b/src/dxvk/dxvk_cmdlist.cpp
+index 464572169..45cb2392d 100644
+--- a/src/dxvk/dxvk_cmdlist.cpp
++++ b/src/dxvk/dxvk_cmdlist.cpp
+@@ -515,7 +515,10 @@ namespace dxvk {
+   void DxvkCommandList::trackCpuProducer(
+           DxvkBuffer*            buffer,
+           DxvkAccess             access) {
+-    if (buffer && (access == DxvkAccess::Read || access == DxvkAccess::Move))
++    /* DxvkAccess is a lifetime hazard class. Write does not prove that the
++     * command cannot also read the resource, so only None can skip producer
++     * publication here. Exact command sites use the range overload below. */
++    if (buffer && access != DxvkAccess::None)
+       addCpuProducerRange(buffer->storage()->getBufferInfo());
+   }
+ 
+@@ -538,7 +541,7 @@ namespace dxvk {
+   void DxvkCommandList::trackCpuProducer(
+           DxvkImage*             image,
+           DxvkAccess             access) {
+-    if (image && (access == DxvkAccess::Read || access == DxvkAccess::Move))
++    if (image && access != DxvkAccess::None)
+       addCpuProducerRange(image->storage()->getBufferInfo());
+   }
+ 
+-- 
+2.50.1
+

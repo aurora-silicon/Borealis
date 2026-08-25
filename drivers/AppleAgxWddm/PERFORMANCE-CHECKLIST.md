@@ -7,6 +7,29 @@ become performance claims.
 
 ## Current measured budget
 
+0.1.862 is the current hardware-positive package. It makes ambiguous generic
+DXVK accesses fail closed while preserving exact ranges at proven read sites.
+The 0.1.861 rendering corruption was gone, the GPU stayed `CM_PROB_NONE`, and
+the bounded gate accumulated 2,658 GPU completions plus 510/510 completed
+scanouts with zero new TDR, poison, paging failure, kick failure, or crash dump.
+
+Its matched 120-frame pair measured **1.016 ms per extra submit**, preserving
+most of 0.1.861's unsafe 0.964 ms result and remaining about 10% below 0.1.860's
+1.132 ms median. KMD CPU averaged **0.703 ms per `SubmitCommand`** across 2,111
+calls. The remaining phase costs are final synchronization 0.362 ms, backing
+retention 0.170 ms, lock wait 0.050 ms, publication 0.043 ms, materialization
+0.042 ms, and preflight 0.030 ms. Within final synchronization, retained-plan
+work is 0.207 ms and render-executable validation is 0.152 ms; these are again
+the largest submit-side targets after restoring correctness.
+
+The larger smoothness defect is independent. The no-extra run emitted 121 app
+submits for 120 frames and the whole bracket saw 279 KMD submits for 140
+physical flips, yet `Present` consumed **44.339 ms/frame**. At approximately one
+app submit and two system-wide submits per displayed frame, even eliminating
+KMD submit CPU entirely cannot recover the missing 36 ms. Present turnaround is
+the first-priority profiling target while submit-side work continues in
+parallel.
+
 0.1.861 is hardware-negative despite a real submit-path reduction. Its private
 producer protocol measured 0.964 ms per extra submit and 0.519 ms of KMD CPU per
 `SubmitCommand`, but it exposed rendering corruption because DXVK's generic

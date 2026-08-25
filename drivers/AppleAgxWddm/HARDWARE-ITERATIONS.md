@@ -4668,3 +4668,33 @@ inside the A407 completion and no longer passes the phase counter.
   closed while exact read sites retain their range precision.
 - This also does not solve presentation pacing. The zero-extra path still spent
   **36.717 ms/frame** inside `Present`, about 27.2 fps on a verified 120 Hz mode.
+
+## 0.1.862 -- fail closed for ambiguous producer access
+
+- Date: 2026-08-25.
+- Root cause and change: `DxvkAccess` describes lifetime hazards; its `Write`
+  value does not prove that a recorded command never reads the object. Generic
+  non-`None` accesses now publish the allocation's producer state, while call
+  sites with proven command reads retain their exact byte ranges. This covers
+  the sampled swapchain cursor image and every other ambiguous generic access
+  without abandoning the 0.1.861 protocol.
+- Correctness: the previously visible rendering corruption was gone in the
+  hardware session. The GPU remained `CM_PROB_NONE`; DWM and Explorer remained
+  responsive; 2,658 GPU completions and 510/510 scanout completions accumulated
+  with zero TDR, poison, paging failure, kick timeout, kick failure, or new
+  crash dump.
+- Performance: one bounded 120-frame pair measured 44.339 ms in `Present` with
+  no extra submits and 60.587 ms with 16 extra submits per frame, or **1.016
+  ms/extra submit**. This preserves most of 0.1.861's 0.964 ms result and remains
+  about 10% below 0.1.860's 1.132 ms median. Across 2,111 `SubmitCommand` calls,
+  KMD CPU averaged **0.703 ms/call**: backing retention 0.170 ms, final
+  synchronization 0.362 ms, materialization 0.042 ms, publication 0.043 ms,
+  preflight 0.030 ms, and lock wait 0.050 ms. The fail-closed plan and render
+  executable passes account for 0.207 and 0.152 ms respectively.
+- Producer telemetry: the submit-heavy process reported 1,927 producer submits,
+  220,381,184 precise bytes, 45,023,232 conservative bytes, 6,565 worklist
+  candidates, and zero stale snapshots, full scans, or clean-vector fallbacks.
+- Present remains the dominant defect. The app emitted 121 submits for 120
+  frames in the no-extra run, while the whole bracket recorded 279 KMD submits
+  and 140 physical flips. Roughly one app submit and two system-wide submits per
+  displayed frame cannot explain **44.339 ms** spent inside `Present`.
