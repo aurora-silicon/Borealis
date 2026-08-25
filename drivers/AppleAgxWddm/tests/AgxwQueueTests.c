@@ -872,6 +872,119 @@ out:
     free(heaps);
 }
 
+static void test_persistent_queue_reservation_flush_pressure(void)
+{
+    struct ntasi_agx_heap_set *heaps =
+        (struct ntasi_agx_heap_set *)calloc(1, sizeof(*heaps));
+    struct ntasi_agx_heap_transaction *garbage =
+        (struct ntasi_agx_heap_transaction *)calloc(1, sizeof(*garbage));
+    struct ntasi_agx_heap_transaction *queue =
+        (struct ntasi_agx_heap_transaction *)calloc(1, sizeof(*queue));
+    struct agxw_queue_object_spec
+        specs[AGXW_QUEUE_OBJECT_COUNT + AGXW_QUEUE_BUFFER_OBJECT_COUNT];
+    struct ntasi_agx_heap_garbage_snapshot snapshot;
+    uint32_t required[NTASI_AGX_HEAP_CLASS_COUNT];
+    bool flush_required = false;
+    uint32_t index;
+
+    check(heaps != NULL && garbage != NULL && queue != NULL,
+          "queue-pressure storage allocates");
+    if (heaps == NULL || garbage == NULL || queue == NULL)
+        goto out;
+    check(ntasi_agx_heap_set_init(heaps, NULL) == NTASI_AGX_HEAP_SET_OK,
+          "queue-pressure heap set initializes");
+    check(ntasi_agx_heap_transaction_begin(heaps, garbage) ==
+              NTASI_AGX_HEAP_SET_OK,
+          "queue-pressure garbage transaction begins");
+    for (index = 0u; index < NTASI_AGX_HEAP_MAX_NODES - 7u; index++) {
+        struct ntasi_agx_heap_transaction_allocation allocation;
+
+        if (ntasi_agx_heap_transaction_reserve(
+                heaps, garbage, NTASI_AGX_HEAP_PRIVATE, 1u,
+                UINT64_C(0x80), UINT64_C(0x80), &allocation) !=
+            NTASI_AGX_HEAP_SET_OK)
+            break;
+    }
+    check(index == NTASI_AGX_HEAP_MAX_NODES - 7u,
+          "queue-pressure setup occupies 505 private nodes");
+    check(ntasi_agx_heap_transaction_publish(heaps, garbage) ==
+              NTASI_AGX_HEAP_SET_OK &&
+              ntasi_agx_heap_transaction_retire(heaps, garbage) ==
+                  NTASI_AGX_HEAP_SET_OK,
+          "retired private objects enter firmware quarantine");
+
+    agxw_queue_plan_build(specs);
+    agxw_queue_buffer_plan_build(&specs[AGXW_QUEUE_OBJECT_COUNT]);
+    check(agxw_queue_heap_node_requirements(
+              specs,
+              AGXW_QUEUE_OBJECT_COUNT + AGXW_QUEUE_BUFFER_OBJECT_COUNT,
+              required) == AGXW_QUEUE_OK &&
+              required[NTASI_AGX_HEAP_PRIVATE] == 8u &&
+              required[NTASI_AGX_HEAP_SHARED] == 13u,
+          "persistent queue requires eight private and thirteen shared nodes");
+    check(ntasi_agx_heap_garbage_flush_required(
+              heaps, required, &flush_required) ==
+                  NTASI_AGX_HEAP_SET_OK &&
+              flush_required,
+          "persistent queue detects private-node quarantine pressure");
+
+    check(ntasi_agx_heap_transaction_begin(heaps, queue) ==
+              NTASI_AGX_HEAP_SET_OK,
+          "unflushed persistent queue transaction begins");
+    for (index = 0u;
+         index < AGXW_QUEUE_OBJECT_COUNT + AGXW_QUEUE_BUFFER_OBJECT_COUNT;
+         index++) {
+        struct ntasi_agx_heap_transaction_allocation allocation;
+
+        if (ntasi_agx_heap_transaction_reserve(
+                heaps, queue,
+                (enum ntasi_agx_heap_class)specs[index].heap_class,
+                specs[index].role, specs[index].size,
+                specs[index].alignment, &allocation) !=
+            NTASI_AGX_HEAP_SET_OK)
+            break;
+    }
+    check(index == AGXW_QUEUE_OBJECT_COUNT + 2u,
+          "unflushed queue fails on its eighth private object");
+    check(ntasi_agx_heap_transaction_rollback(heaps, queue) ==
+              NTASI_AGX_HEAP_SET_OK,
+          "failed queue reservation rolls back atomically");
+
+    check(ntasi_agx_heap_garbage_snapshot(heaps, &snapshot) ==
+              NTASI_AGX_HEAP_SET_OK &&
+              snapshot.private_count == NTASI_AGX_HEAP_MAX_NODES - 7u &&
+              ntasi_agx_heap_garbage_collect(heaps, &snapshot) ==
+                  NTASI_AGX_HEAP_SET_OK,
+          "acknowledged firmware flush releases the quarantined prefix");
+    check(ntasi_agx_heap_transaction_begin(heaps, queue) ==
+              NTASI_AGX_HEAP_SET_OK,
+          "flushed persistent queue transaction begins");
+    for (index = 0u;
+         index < AGXW_QUEUE_OBJECT_COUNT + AGXW_QUEUE_BUFFER_OBJECT_COUNT;
+         index++) {
+        struct ntasi_agx_heap_transaction_allocation allocation;
+
+        if (ntasi_agx_heap_transaction_reserve(
+                heaps, queue,
+                (enum ntasi_agx_heap_class)specs[index].heap_class,
+                specs[index].role, specs[index].size,
+                specs[index].alignment, &allocation) !=
+            NTASI_AGX_HEAP_SET_OK)
+            break;
+    }
+    check(index == AGXW_QUEUE_OBJECT_COUNT + AGXW_QUEUE_BUFFER_OBJECT_COUNT &&
+              ntasi_agx_heap_transaction_publish(heaps, queue) ==
+                  NTASI_AGX_HEAP_SET_OK &&
+              ntasi_agx_heap_transaction_discard_unobserved(heaps, queue) ==
+                  NTASI_AGX_HEAP_SET_OK,
+          "firmware-cache collection admits the complete persistent queue");
+
+out:
+    free(queue);
+    free(garbage);
+    free(heaps);
+}
+
 int main(void)
 {
     test_read_retention_epoch_lifetime();
@@ -883,6 +996,7 @@ int main(void)
     test_persistent_buffer();
     test_shared_role_namespace();
     test_heap_transaction_and_generation_ledger();
+    test_persistent_queue_reservation_flush_pressure();
     printf("AgxwQueueTests: %u checks, %u failures\n", checks, failures);
     return failures == 0u ? 0 : 1;
 }

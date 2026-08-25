@@ -459,6 +459,32 @@ void agxw_queue_buffer_plan_build(
                    AGXW_QUEUE_NO_PIPE);
 }
 
+int agxw_queue_heap_node_requirements(
+    const struct agxw_queue_object_spec *specs,
+    uint32_t count,
+    uint32_t required[NTASI_AGX_HEAP_CLASS_COUNT])
+{
+    uint32_t index;
+
+    if (specs == NULL || required == NULL || count == 0u ||
+        count > NTASI_AGX_HEAP_SET_MAX_ALLOCATIONS)
+        return AGXW_QUEUE_ERR_ARGUMENT;
+    memset(required, 0,
+           sizeof(*required) * NTASI_AGX_HEAP_CLASS_COUNT);
+    for (index = 0u; index < count; index++) {
+        uint8_t heap_class = specs[index].heap_class;
+
+        if (heap_class >= NTASI_AGX_HEAP_CLASS_COUNT ||
+            required[heap_class] == UINT32_MAX) {
+            memset(required, 0,
+                   sizeof(*required) * NTASI_AGX_HEAP_CLASS_COUNT);
+            return AGXW_QUEUE_ERR_ARGUMENT;
+        }
+        required[heap_class]++;
+    }
+    return AGXW_QUEUE_OK;
+}
+
 static void agxw_queue_buffer_vm_add(
     struct agxw_queue_vm_object_spec *out, uint32_t *count,
     uint16_t role, enum ntasi_agx_vm_heap_class heap_class,

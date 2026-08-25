@@ -226,6 +226,10 @@ void agxw_queue_event_plan_build(
     struct agxw_queue_object_spec out[AGXW_QUEUE_EVENT_OBJECT_COUNT]);
 void agxw_queue_buffer_plan_build(
     struct agxw_queue_object_spec out[AGXW_QUEUE_BUFFER_OBJECT_COUNT]);
+int agxw_queue_heap_node_requirements(
+    const struct agxw_queue_object_spec *specs,
+    uint32_t count,
+    uint32_t required[NTASI_AGX_HEAP_CLASS_COUNT]);
 void agxw_queue_buffer_vm_plan_build(
     struct agxw_queue_vm_object_spec
         out[AGXW_QUEUE_BUFFER_VM_OBJECT_COUNT]);

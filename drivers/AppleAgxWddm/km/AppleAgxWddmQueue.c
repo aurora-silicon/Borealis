@@ -213,6 +213,11 @@ struct agxw_queue_operation_context {
     NTSTATUS PlatformStatus;
 };
 
+static NTSTATUS AgxwQueueHeapEnsureNodeCapacityForSpecsLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_reads_(Count) const struct agxw_queue_object_spec *Specs,
+    uint32_t Count);
+
 struct _AGXW_QUEUE_BACKEND_STATE {
     struct ntasi_agx_queue_store SubmissionStore;
     struct ntasi_agx_buffer_slot_allocator BufferSlots;
@@ -1481,6 +1486,16 @@ static NTSTATUS AgxwQueueReserveLocked(
     _Inout_ struct ntasi_agx_heap_transaction *Transaction)
 {
     uint32_t index;
+    NTSTATUS status;
+
+    /* Queue and Event objects use the same fixed-node heaps as submission
+     * backing. Private retirement stays quarantined until firmware drops its
+     * cached pointers, so persistent reservations need the same pressure
+     * flush as the submit path before opening a transaction. */
+    status = AgxwQueueHeapEnsureNodeCapacityForSpecsLocked(
+        Adapter, Specs, Count);
+    if (!NT_SUCCESS(status))
+        return status;
 
     if (ntasi_agx_heap_transaction_begin(
             Adapter->HeapSetState, Transaction) != NTASI_AGX_HEAP_SET_OK)
@@ -2709,19 +2724,17 @@ static NTSTATUS AgxwQueueHeapFlushFirmwareCacheLocked(
     return status;
 }
 
-static NTSTATUS AgxwQueueHeapEnsureNodeCapacityLocked(
+static NTSTATUS AgxwQueueHeapEnsureRequiredCapacityLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
-    _In_ const struct ntasi_agx_submission_memory_plan *Memory)
+    _In_reads_(NTASI_AGX_HEAP_CLASS_COUNT) const uint32_t *Required)
 {
     PAGXW_QUEUE_BACKEND_STATE state;
-    uint32_t required[NTASI_AGX_HEAP_CLASS_COUNT];
     bool flush_required = false;
-    uint32_t index;
-    int result;
     NTSTATUS status;
+    int result;
 
     if (Adapter == NULL || Adapter->QueueBackendState == NULL ||
-        Adapter->HeapSetState == NULL || Memory == NULL)
+        Adapter->HeapSetState == NULL || Required == NULL)
         return STATUS_INVALID_PARAMETER;
     state = Adapter->QueueBackendState;
     if (AgxwQueueHeapFlushPendingLocked(state)) {
@@ -2729,6 +2742,38 @@ static NTSTATUS AgxwQueueHeapEnsureNodeCapacityLocked(
         if (!NT_SUCCESS(status))
             return status;
     }
+    result = ntasi_agx_heap_garbage_flush_required(
+        Adapter->HeapSetState, Required, &flush_required);
+    if (result != NTASI_AGX_HEAP_SET_OK)
+        return STATUS_DEVICE_HARDWARE_ERROR;
+    if (!flush_required)
+        return STATUS_SUCCESS;
+    return AgxwQueueHeapFlushFirmwareCacheLocked(Adapter);
+}
+
+static NTSTATUS AgxwQueueHeapEnsureNodeCapacityForSpecsLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_reads_(Count) const struct agxw_queue_object_spec *Specs,
+    uint32_t Count)
+{
+    uint32_t required[NTASI_AGX_HEAP_CLASS_COUNT];
+
+    if (agxw_queue_heap_node_requirements(
+            Specs, Count, required) != AGXW_QUEUE_OK)
+        return STATUS_INVALID_PARAMETER;
+    return AgxwQueueHeapEnsureRequiredCapacityLocked(Adapter, required);
+}
+
+static NTSTATUS AgxwQueueHeapEnsureNodeCapacityLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ const struct ntasi_agx_submission_memory_plan *Memory)
+{
+    uint32_t required[NTASI_AGX_HEAP_CLASS_COUNT];
+    uint32_t index;
+
+    if (Adapter == NULL || Adapter->QueueBackendState == NULL ||
+        Adapter->HeapSetState == NULL || Memory == NULL)
+        return STATUS_INVALID_PARAMETER;
     RtlZeroMemory(required, sizeof(required));
     for (index = 0u; index < Memory->global_count; index++) {
         uint8_t heap_class = Memory->global[index].heap_class;
@@ -2738,13 +2783,7 @@ static NTSTATUS AgxwQueueHeapEnsureNodeCapacityLocked(
             return STATUS_INVALID_PARAMETER;
         required[heap_class]++;
     }
-    result = ntasi_agx_heap_garbage_flush_required(
-        Adapter->HeapSetState, required, &flush_required);
-    if (result != NTASI_AGX_HEAP_SET_OK)
-        return STATUS_DEVICE_HARDWARE_ERROR;
-    if (!flush_required)
-        return STATUS_SUCCESS;
-    return AgxwQueueHeapFlushFirmwareCacheLocked(Adapter);
+    return AgxwQueueHeapEnsureRequiredCapacityLocked(Adapter, required);
 }
 
 /* DeviceLock + PASSIVE_LEVEL. This is the exact shared-core transaction used
