@@ -2811,6 +2811,28 @@ static NTSTATUS AgxwQueueDestroyFirmwareContextLocked(
         return STATUS_INVALID_PARAMETER;
     if (!Runtime->FirmwareObserved || Runtime->DestroyAcknowledged)
         return STATUS_SUCCESS;
+
+    /* DeviceLock used to cover a 200 ms busy-poll below.  A firmware TIMEOUT
+     * halts AGX before publishing its Event message, and the completion path
+     * that clears halted and sets resume needs this same lock.  Context
+     * teardown could therefore wait for a DevCtrl rptr that halted firmware
+     * could not advance while excluding the only code that could resume it.
+     *
+     * The retained transaction already makes observation retry-safe.  Keep
+     * exactly one context-destroy transaction outstanding so dropping the
+     * lock between observations cannot overlap allocator garbage snapshots.
+     * The public DestroyContext retry loop drains completion while unlocked,
+     * sleeps for one millisecond, then observes this same after_wptr again. */
+    for (index = 0u; index < AGXW_MAX_CONTEXTS; index++) {
+        PAGXW_QUEUE_RUNTIME other =
+            Adapter->QueueBackendState->Queues[index];
+
+        if (other != NULL && other != Runtime &&
+            (other->ContextGarbageSnapshotted ||
+             other->ContextDestroy.state !=
+                 NTASI_AGX_DEVCTRL_DESTROY_IDLE))
+            return STATUS_DEVICE_BUSY;
+    }
     /* 0.1.428: TEARDOWN MUST ALWAYS BE ABLE TO MAKE PROGRESS.
      *
      * This single guard used to return STATUS_DEVICE_NOT_READY for two very
@@ -2946,8 +2968,7 @@ static NTSTATUS AgxwQueueDestroyFirmwareContextLocked(
         NTASI_AGX_DEVCTRL_DESTROY_SENT)
         return STATUS_INVALID_DEVICE_STATE;
 
-    for (index = 0u; index < AGXW_QUEUE_CONTEXT_DESTROY_POLL_LIMIT;
-         index++) {
+    {
         bool acknowledged;
 
         *FailureStage = 63u;
@@ -2958,11 +2979,9 @@ static NTSTATUS AgxwQueueDestroyFirmwareContextLocked(
             return STATUS_DEVICE_PROTOCOL_ERROR;
         if (acknowledged)
             goto collect;
-        KeStallExecutionProcessor(
-            AGXW_QUEUE_CONTEXT_DESTROY_STALL_USEC);
     }
     *FailureStage = 64u;
-    return STATUS_IO_TIMEOUT;
+    return STATUS_RETRY;
 
 collect:
     *FailureStage = 65u;

@@ -11,7 +11,10 @@
 #include "AppleAgxWddm.h"
 
 #define AGXW_CONTEXT_POOL_TAG 'CXGA'
-#define AGXW_CONTEXT_DESTROY_RETRY_LIMIT 250u
+/* Linux Asahi gives a DeviceControl command one second to retire.  Keep the
+ * same total budget, but spend it in one-millisecond lock-free slices so a
+ * firmware TIMEOUT can enter the completion path and resume the halted GPU. */
+#define AGXW_CONTEXT_DESTROY_RETRY_LIMIT 1000u
 #define AGXW_CONTEXT_DESTROY_RETRY_100NS (-10000LL)
 #define AGXW_CONTEXT_GDI_FLAG (1u << 1)
 #define AGXW_CONTEXT_VIRTUAL_ADDRESSING_FLAG (1u << 2)
