@@ -135,6 +135,13 @@ bool IsAppleAgxAdapter(const wchar_t *description) {
 // unattributable.
 static unsigned g_syncInterval = 1;
 static unsigned g_bufferCount = 3;
+// --borderless makes the window cover the whole panel with no frame. That is
+// the shape DWM can hand straight to the display hardware as an overlay plane
+// instead of compositing, so it is the only configuration in which MPO can
+// engage at all. A small windowed surface always needs composition.
+static bool g_borderless = false;
+static unsigned g_width = 800;
+static unsigned g_height = 600;
 static DXGI_FRAME_STATISTICS g_statsWarm = {};
 static bool g_statsWarmValid = false;
 static long long g_presentTicks = 0;
@@ -150,6 +157,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     const unsigned long parsedSync = std::wcstoul(syncArg + 7, &syncEnd, 10);
     if (syncEnd != syncArg + 7 && parsedSync <= 4ul)
       g_syncInterval = static_cast<unsigned>(parsedSync);
+  }
+  if (std::wcsstr(GetCommandLineW(), L"--borderless") != nullptr) {
+    g_borderless = true;
+    g_width = (unsigned)GetSystemMetrics(SM_CXSCREEN);
+    g_height = (unsigned)GetSystemMetrics(SM_CYSCREEN);
+    if (g_width == 0u || g_height == 0u) { g_width = 800; g_height = 600; }
   }
   const wchar_t *buffersArg = std::wcsstr(GetCommandLineW(), L"--buffers=");
   if (buffersArg) {
@@ -187,7 +200,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
 
   HWND hwnd = CreateWindowExW(
       0, wc.lpszClassName, L"DXVK D3D11 triangle (aarch64-w64-mingw32)",
-      WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 800, 600,
+      g_borderless ? WS_POPUP : WS_OVERLAPPEDWINDOW,
+      g_borderless ? 0 : CW_USEDEFAULT, g_borderless ? 0 : CW_USEDEFAULT,
+      (int)g_width, (int)g_height,
       nullptr, nullptr, hInstance, nullptr);
   if (!hwnd) {
     return Fail("CreateWindowExW", HRESULT_FROM_WIN32(GetLastError())) ? 0 : 1;
@@ -217,8 +232,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
   // rises until it meets the real limit. If fps does not move at all, the app is
   // not buffer starved and the wait is something else.
   scd.BufferCount = g_bufferCount;
-  scd.BufferDesc.Width = 800;
-  scd.BufferDesc.Height = 600;
+  scd.BufferDesc.Width = g_width;
+  scd.BufferDesc.Height = g_height;
   scd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
   scd.BufferDesc.RefreshRate.Numerator = 60;
   scd.BufferDesc.RefreshRate.Denominator = 1;
@@ -389,7 +404,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
   ID3D11Buffer *vbuf = nullptr;
   device->CreateBuffer(&vbd, &vinit, &vbuf);
 
-  D3D11_VIEWPORT vp = { 0.0f, 0.0f, 800.0f, 600.0f, 0.0f, 1.0f };
+  D3D11_VIEWPORT vp = { 0.0f, 0.0f, (float)g_width, (float)g_height, 0.0f, 1.0f };
 
   bool running = true;
   unsigned framesPresented = 0;

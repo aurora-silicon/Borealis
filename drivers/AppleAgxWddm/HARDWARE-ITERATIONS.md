@@ -4503,3 +4503,60 @@ inside the A407 completion and no longer passes the phase counter.
   FALSE` (0.1.591) because claiming TRUE stopped presents reaching the driver at
   all. The MPO2/MPO3 handlers are registered but never consulted. That is the
   structural lever, and it needs its own careful iteration.
+
+## 0.1.856 -- NEGATIVE: phase-locking the vsync notification to the real swap made it worse
+
+- Date: 2026-08-25.
+- Hypothesis, and it was a good one on paper: for a legacy flip the retirement
+  cookie reaches dxgkrnl only on a tick of the free-running vsync timer. That
+  timer runs at the panel period but at an arbitrary phase, so a cookie latched
+  just after a tick waits nearly a whole period. Measured on 0.1.855:
+  `present_stage_retire` 4.25 ms mean with `retire_vblanks` exactly 1.00 per
+  present -- half a period on average, purely from phase. The driver's own code
+  says it plainly: "the retirement cookie is now latched, but dxgkrnl has NOT
+  been told: for a legacy flip that only happens on the next tick of the
+  free-running vsync timer."
+- Change tested: publish the vsync notification immediately when DCP confirms the
+  swap (which IS the real vblank), and re-arm the periodic timer from that
+  instant so the notification is moved rather than duplicated and the long-run
+  rate stays the panel rate.
+- Hardware result: **a clear regression.** `refreshes_per_present` rose from 4.35
+  to 4.87 and 5.01 across two runs; app fps fell from ~24 to 22.18 and 20.95;
+  `present_ms` rose from 36.6 to 39.9 and 41.2.
+- Reading: DWM's frame pacing depends on the vsync signal arriving on a
+  *predictable cadence*, not on each notification being individually as prompt
+  as possible. Re-phasing the timer on every present makes the interval between
+  notifications irregular, and DWM responds by backing off. Promptness of one
+  cookie is worth less than regularity of the whole train.
+- Reverted. 0.1.855 remains the best build.
+
+## Where the present loop actually stands (measured, 0.1.855)
+
+- 4.35 panel refreshes per present at 120 Hz = 36.2 ms, confirmed independently
+  by DXGI's own `PresentRefreshCount` delta and by the app's `Present()` block
+  time (36.6 ms, against 0.047 ms doing everything else).
+- Driver share: **1.25 vblanks** -- `dcp` 5.09 ms (of which the d589 swap wait is
+  4.76 ms and is irreducible: a flip can only land at a vblank), `retire` 4.25 ms,
+  `map` 0.60 ms, `queue`+`drain` 0.05 ms.
+- dxgkrnl/DWM share: **~3.1 vblanks**, which is consistent with a standard
+  composed-windowed present pipeline. Nothing measured suggests the driver is
+  making DWM slow: vsync reaches dxgkrnl at the full panel rate with zero
+  coalesced and zero refused ticks, `retire_vblanks` is exactly 1.00, the flip
+  queue never accumulates, and `src_watchdog` is 0.
+- GPU: submit -> terminal completion 1.858 ms, idle ~92% of a run.
+- Aggregate headroom is real: two concurrent apps delivered 800 frames in 17.58 s
+  (45.5 fps aggregate) while each still ran at ~23 fps, so a single composed
+  present chain cannot fill this pipeline and the ceiling is per-chain latency,
+  not throughput.
+- Four further candidates were tested and rejected on evidence: vsync pacing
+  (`--sync=0` changes nothing), buffer starvation (2/3/6/12 buffers all ~36.5 ms),
+  deepening `max_outstanding_presents` (our flip queue never accumulates, so
+  dxgkrnl is not offering a second present), and the DCP ring worker's
+  `DelayedWorkQueue` hop (measured 0.023 ms, not the 4 ms the in-tree comment
+  implies).
+- MPO is a dead end for this workload and was abandoned: the MPO3 handlers are
+  implemented, registered, inside the `WDDM2_1` guard we satisfy, and
+  `SupportMultiPlaneOverlay` is TRUE -- yet `MPO checks=0`. dxgkrnl never asks,
+  because MPO only applies when a surface can go straight to the panel, which a
+  composed window never can. (`MPO_POLICY allow_flip=0` is a dead tunable: read
+  from the registry, never used to gate anything.)
