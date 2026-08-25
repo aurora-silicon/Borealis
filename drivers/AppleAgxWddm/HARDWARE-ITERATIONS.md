@@ -4698,3 +4698,29 @@ inside the A407 completion and no longer passes the phase counter.
   frames in the no-extra run, while the whole bracket recorded 279 KMD submits
   and 140 physical flips. Roughly one app submit and two system-wide submits per
   displayed frame cannot explain **44.339 ms** spent inside `Present`.
+
+## 0.1.863 -- native DXVK wakeups remove the timer-quantized Present stall
+
+- Date: 2026-08-25.
+- Root cause: clean ETW measured **32.159 ms** per redirected Present, of which
+  18.754 ms elapsed waiting for DXVK's submission worker and 13.207 ms waiting
+  for the GPU-fence notification. `DxgkPresent` itself took 0.073 ms and the app
+  issued 121 producer submissions for 120 frames. Both waits were quantized to
+  the 15.625-ms Windows timer tick because the lost-wake workaround polled every
+  DXVK condition with `Sleep(1)`.
+- Change: restore `SleepConditionVariableSRW` notification on the healthy path
+  with a finite timeout retained as lost-wake recovery. Brief lock contention
+  spins and yields; `Sleep(1)` remains only a rare sustained-starvation
+  backstop. The original forward-progress guarantee is preserved.
+- Performance: the matched 120-frame no-extra-submit run reduced Present from
+  32.159 to **1.555 ms**, a **20.7x** improvement. The 16-extra-submit run
+  measured 15.992 ms per Present, or **0.962 ms per extra submit**. The normal
+  run completed 121 producer submissions and 229 physical flips; the driver
+  stayed `CM_PROB_NONE` with caught-up submit and completion fences.
+- Stability result: not yet accepted. After the first high-rate run DWM stopped
+  submitting, dxgkrnl left source visibility off, and the panel was black while
+  the hardware cursor remained. There was no TDR, poison, paging failure, or
+  stuck GPU fence. Restarting DWM restored source visibility and presentation.
+  Ten `D3DDDIERR_DEVICEREMOVED` bridge failures were recorded during the test
+  process teardown and did not continue afterward. Preserve the latency fix and
+  root-cause the newly exposed compositor/device-lifetime failure separately.

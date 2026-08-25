@@ -354,10 +354,15 @@ completion drain passes, 4,618 of them empty, for only 1,571 real submissions.
 - [ ] Remove the remaining 0.233 ms backing-retention walk by retaining exact
   allocation/range ownership across stable mapping epochs. This is worth up to
   29% of the current driver submit cost.
-- [ ] Root-cause the independent composed-present latency. With no artificial
-  extra submits, 0.1.860 still spends 33-40 ms in `Present` and delivers only
-  21-27 fps on a verified 120 Hz panel. Submit CPU is no longer large enough
-  to explain that ceiling.
+- [x] Remove the timer-quantized composed-present stall. Clean 0.1.862 ETW split
+  32.159 ms into 18.754 ms waiting for DXVK submission publication and 13.207
+  ms waiting for fence notification, both caused by unconditional `Sleep(1)`
+  polling. 0.1.863 restored native condition wakes with finite lost-wake
+  recovery and reduced the same Present to 1.555 ms.
+- [ ] Fix the high-rate compositor/device-lifetime failure exposed by 0.1.863.
+  DWM can stop submitting and leave source visibility off without a TDR or
+  outstanding GPU fence; restarting DWM restores presentation. Preserve the
+  native-wake latency improvement while fixing this independent lifecycle path.
 
 - [x] Re-gate the implemented DeviceLock-qualified per-page WC certificate.
   The controlled 0.1.828 bracket replayed 523,256 of 557,634 direct candidates

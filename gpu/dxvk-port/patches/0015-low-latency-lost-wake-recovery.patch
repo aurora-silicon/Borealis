@@ -1,0 +1,120 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aurora Silicon <gpu@aurora.local>
+Date: Tue, 25 Aug 2026 14:30:00 -0400
+Subject: [PATCH] util: keep native wakes on the lost-wake recovery path
+
+ETW on the WDDM desktop localized 31.961 ms of every redirected Present to
+the explicit fence gate: 18.754 ms before the Signal command reached
+vkQueueSubmit2 and 13.207 ms waiting for GPU completion. Aurora's lost-wake
+workaround was the cause: every
+condition-variable wait unconditionally executed Sleep(1), which commonly
+means one 15.6 ms Windows timer tick rather than one millisecond.
+
+Retain the finite timeout that guarantees recovery from a missed native wake,
+but let WakeConditionVariable release a healthy waiter immediately.  Likewise,
+keep the try-lock recovery loops without putting every brief contention onto a
+timer tick: spin briefly, yield runnable work, and use Sleep(1) only as a rare
+starvation backstop after sustained contention.
+
+This preserves the forward-progress property that fixed the original Windows
+lost-wake hang while removing a timer quantum from the normal submission path.
+---
+ src/util/thread.h | 59 ++++++++++++++++++++++++++++++++++++++++++++---------------
+ 1 file changed, 44 insertions(+), 15 deletions(-)
+
+diff --git a/src/util/thread.h b/src/util/thread.h
+--- a/src/util/thread.h
++++ b/src/util/thread.h
+@@ -151,9 +151,16 @@ namespace dxvk {
+     mutex& operator = (const mutex&) = delete;
+ 
+     void lock() {
+-      while (!TryAcquireSRWLockExclusive(&m_lock)) {
+-        if (!SwitchToThread())
+-          Sleep(1);
++      uint32_t attempts = 0;
++      while (!TryAcquireSRWLockExclusive(&m_lock)) {
++        if (attempts++ < 64) {
++          YieldProcessor();
++        } else if (!SwitchToThread()) {
++          if ((attempts & 0x3ffu) == 0)
++            Sleep(1);
++          else
++            Sleep(0);
++        }
+       }
+     }
+ 
+@@ -191,16 +198,30 @@ namespace dxvk {
+     shared_mutex& operator = (const shared_mutex&) = delete;
+ 
+     void lock() {
+-      while (!TryAcquireSRWLockExclusive(&m_lock)) {
+-        if (!SwitchToThread())
+-          Sleep(1);
++      uint32_t attempts = 0;
++      while (!TryAcquireSRWLockExclusive(&m_lock)) {
++        if (attempts++ < 64) {
++          YieldProcessor();
++        } else if (!SwitchToThread()) {
++          if ((attempts & 0x3ffu) == 0)
++            Sleep(1);
++          else
++            Sleep(0);
++        }
+       }
+     }
+ 
+     void lock_shared() {
+-      while (!TryAcquireSRWLockShared(&m_lock)) {
+-        if (!SwitchToThread())
+-          Sleep(1);
++      uint32_t attempts = 0;
++      while (!TryAcquireSRWLockShared(&m_lock)) {
++        if (attempts++ < 64) {
++          YieldProcessor();
++        } else if (!SwitchToThread()) {
++          if ((attempts & 0x3ffu) == 0)
++            Sleep(1);
++          else
++            Sleep(0);
++        }
+       }
+     }
+ 
+@@ -255,9 +276,16 @@ namespace dxvk {
+     recursive_mutex& operator = (const recursive_mutex&) = delete;
+ 
+     void lock() {
+-      while (!TryEnterCriticalSection(&m_lock)) {
+-        if (!SwitchToThread())
+-          Sleep(1);
++      uint32_t attempts = 0;
++      while (!TryEnterCriticalSection(&m_lock)) {
++        if (attempts++ < 64) {
++          YieldProcessor();
++        } else if (!SwitchToThread()) {
++          if ((attempts & 0x3ffu) == 0)
++            Sleep(1);
++          else
++            Sleep(0);
++        }
+       }
+     }
+ 
+@@ -309,9 +337,10 @@ namespace dxvk {
+     }
+ 
+     void wait(std::unique_lock<dxvk::mutex>& lock) {
+-      lock.unlock();
+-      Sleep(1);
+-      lock.lock();
++      auto srw = lock.mutex()->native_handle();
++      /* A healthy notification returns immediately. The finite timeout is a
++       * legal spurious wake and remains the lost-wake recovery guarantee. */
++      (void)SleepConditionVariableSRW(&m_cond, srw, 1, 0);
+     }
+ 
+     template<typename Predicate>
+-- 
+2.50.1
