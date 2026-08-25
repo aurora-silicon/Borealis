@@ -4806,7 +4806,7 @@ inside the A407 completion and no longer passes the phase counter.
 - Evidence: `build/gputriage/866-blackout/probe.txt` and
   `build/gputriage/logs-20260825-155112-build/gputriage/866-blackout/logs/`.
 
-## 0.1.867 -- bounded positive: TDR submit race no longer bugchecks dxgkrnl
+## 0.1.867 -- NEGATIVE: 0x119 is gone, but BG executable rejection remains
 
 - Date: 2026-08-25.
 - Exact prior failure: the 0.1.866 crash was
@@ -4824,8 +4824,15 @@ inside the A407 completion and no longer passes the phase counter.
 - Hardware result: the exact 600-frame flip triangle completed at **146.45
   fps** with 744 KMD submissions. A following 20-second, 60-Hz GDI compositor
   repaint completed with 787 additional submissions and 763 exact presents.
-  DWM and Explorer remained responsive; no `0x119`, TDR event, submit failure,
-  firmware fault, poison, kick timeout, or scanout mismatch occurred.
+  DWM and Explorer remained responsive; no `0x119`, TDR event, firmware fault,
+  poison, kick timeout, or scanout mismatch occurred.
+- Correctness result: **hardware-negative.** Between the triangle bracket and
+  the compositor pre-capture, one Explorer-owned render submit failed at entry
+  1144, stage 1104, with `STATUS_INVALID_IMAGE_FORMAT`. Stage 1104 is the BG
+  meta-shader's all-zero executable guard. Later submissions and presentation
+  continued, so this is not the former fatal TDR race, but a rejected legal
+  desktop submit still disqualifies the build. Preserve the fail-closed guard
+  and attribute why executable publication/readback was stale or incomplete.
 - Recovery qualification remains open: neither bounded workload produced a
   firmware timeout, so the new negative-slot halt/recovery branch itself was
   not exercised on hardware. Do not call the timeout problem fully solved from
@@ -4836,4 +4843,5 @@ inside the A407 completion and no longer passes the phase counter.
   14,395 DPC requests for 787 submissions, and **3.06 GB** of read-
   synchronization traffic. Stability improved; the remaining synchronization,
   shadow, and work-admission costs remain active work.
-- Evidence: `build/gputriage/repro-867/`.
+- Evidence: `build/gputriage/repro-867/` and
+  `build/gputriage/logs-20260825-172535-867-stage1104/`.
