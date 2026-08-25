@@ -7,6 +7,24 @@ become performance claims.
 
 ## Current measured budget
 
+0.1.874 supplies the freshest complete cost attribution. It is not a stable
+package: Windows left source visibility off and the panel blacked out despite
+846/846 completed kicks, 690/690 flip presents, zero outstanding fences, and
+no TDR, GPU fault, poison, firmware-down transition, paging failure, or submit
+failure. Track that display/source-lifecycle defect separately from submission
+optimization.
+
+Across those 846 completed submissions, backing and ownership retention cost
+**1.799 ms/submit**: read retention 1.097 ms and write retention 0.362 ms were
+the named leaders. Final synchronization cost **0.574 ms/submit**, of which the
+retained-plan validation walk alone cost **0.508 ms**. Materialization cost
+**0.180 ms/submit** while clearing **3.89 MiB** of VM storage every time, and
+publication cost **0.119 ms/submit**. Completion processing acquired
+`DeviceLock` 11,358 times, or **13.43 lock epochs/submit**. Prioritize retained
+permission reuse, no-fail completion-driven backing admission, count-bounded
+materialization reuse, dirty-range publication, and completion batching in
+that order; re-rank with a matched hardware bracket after each isolated gate.
+
 0.1.873 passes the isolated executable-publication gate. It keeps exact
 end-of-record command-uploader publication and also republishes only the
 immutable dynamic BG/EOT ranges referenced by each completed command buffer.

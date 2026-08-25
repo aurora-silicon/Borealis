@@ -5111,3 +5111,41 @@ inside the A407 completion and no longer passes the phase counter.
   remain separate gates.
 - Evidence: `build/gputriage/repro-873/baseline-probe.txt` and
   `build/gputriage/repro-873/after-desktop-drag-probe.txt`.
+
+## 0.1.874 -- NEGATIVE: teardown lock inversion removed; source stays hidden
+
+- Date: 2026-08-25.
+- Package state: sole ranked package `oem60.inf`, version `0.1.874.0`;
+  signed KMD SHA-256
+  `070B0758B299371A4D351DE19ACB0C051D02714B21E09B9A2E27AE3C82D2A7E2`.
+  The pinned 0.1.873 render bundle was byte-identical, including Honeykrisp
+  SHA-256
+  `27241B66E95000010DAEBD3628AACFB335A680226D91411B9F0EFA68E145E946`.
+- Change: context teardown no longer holds `DeviceLock` while polling the exact
+  retained DestroyContext DeviceControl transaction. Each observation takes
+  the lock, snapshots the transaction, releases the lock, permits timeout
+  recovery to run, and retries after 1 ms within Asahi's one-second budget.
+  This removes the 0.1.872 lock inversion without resending or abandoning the
+  transaction.
+- Hardware result: **negative for full stability.** The cold boot reached the
+  desktop and accepted 875 submit DDIs. All 846 GPU kicks completed; 690/690
+  flip presents completed; the outstanding-fence census was empty. There was
+  no submit failure, TDR, GPU fault, poison, firmware-down transition, paging
+  failure, kick timeout, or kick failure. DWM and Explorer remained alive.
+  The panel nevertheless blacked out because source visibility advanced to
+  `on=5, off=5, last=0` and was never restored. This is a display/source-
+  lifecycle failure, not an execution hang.
+- Teardown result: two of five QueueDestroy entries observed transient stage-64
+  `STATUS_RETRY` (`0xC000022D`), while all 15 context, seven device, and three
+  process teardowns completed. The former 88-entry `STATUS_IO_TIMEOUT` storm did
+  not recur, but this boot did not produce the upstream firmware TIMEOUT needed
+  to exercise recovery through the corrected lock boundary. Keep the fix; do
+  not claim its timeout-recovery gate complete yet.
+- Fresh cost attribution across 846 completed submissions: backing/retention
+  averaged 1.799 ms/submit, including 1.097 ms read retention and 0.362 ms write
+  retention. Final synchronization averaged 0.574 ms, including 0.508 ms of
+  retained-plan validation. Materialization averaged 0.180 ms while clearing
+  3.89 MiB of VM storage per submit; publication averaged 0.119 ms. Completion
+  processing entered `DeviceLock` 11,358 times, or 13.43 entries per submit.
+- Evidence: `build/gputriage/874-blackout/live-probe.txt` and
+  `build/gputriage/874-blackout/process-events-shutdown.txt`.
