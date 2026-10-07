@@ -1,0 +1,79 @@
+; SPDX-License-Identifier: MIT
+; Source prototype. Requires the platform provider described in ../AppleCentauriCommon/WINDOWS.md.
+[Version]
+Signature = "$WINDOWS NT$"
+Class = Net
+ClassGuid = {4d36e972-e325-11ce-bfc1-08002be10318}
+Provider = %Provider%
+DriverVer = 10/07/2026,0.9.0.0
+CatalogFile = AppleCentauriWifi.cat
+PnpLockdown = 1
+
+[Manufacturer]
+%Provider% = Models,NT$ARCH$.10.0...26100
+[Models.NT$ARCH$.10.0...26100]
+%Description% = Install, AURORA\CENTAURI_ALPHA
+
+[Install.NT]
+CopyFiles = DriverFiles
+AddReg = NetworkRegistration
+Characteristics = 0x84
+; The enumerated child uses the native transport provider, not the PCI bus interface.
+BusType = 15
+*IfType = 6
+*MediaType = 0
+*PhysicalMediaType = 9
+NumberOfNetworkInterfaces = 1
+*IfConnectorPresent = 0
+*ConnectionType = 1
+*DirectionType = 0
+*AccessType = 2
+*HardwareLoopback = 0
+; Ethernet-framed manual WLAN adapter; no WifiCx/vWiFi bus declaration.
+
+[NetworkRegistration]
+HKR,Ndi,Service,0,"AppleCentauriWifi"
+HKR,Ndi,CoServices,0x00010000,"AppleCentauriWifi"
+; Binding tokens name a protocol edge, not the driver's NDIS API version.
+; Match the working M2 frontend and the Windows TCP/IP lower binding edge.
+HKR,Ndi\Interfaces,UpperRange,0,"ndis5"
+HKR,Ndi\Interfaces,LowerRange,0,"ethernet"
+
+[Install.NT.Services]
+AddService = AppleCentauriWifi,0x00000002,Service
+[Service]
+DisplayName = %Description%
+ServiceType = 1
+StartType = 3
+ErrorControl = 1
+ServiceBinary = %13%\AppleCentauriWifi.sys
+AddReg = StartupDiagnostic
+
+[StartupDiagnostic]
+HKR,Parameters,StartupStatus,0x00000001,00,00,00,00,00,00,00,00
+
+[Install.NT.Wdf]
+KmdfService = AppleCentauriWifi,Kmdf
+[Kmdf]
+KmdfLibraryVersion = $KMDFVERSION$
+
+[Install.NT.HW]
+AddReg = DevicePolicy
+[DevicePolicy]
+HKR,,DeviceCharacteristics,0x00010001,0x100
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)"
+; Device-specific REG_BINARY WifiAddress (6 bytes) and WifiCountry (2 ASCII bytes)
+; must be supplied from the target's identity/configuration. No shared defaults.
+
+[DriverFiles]
+AppleCentauriWifi.sys
+[DestinationDirs]
+DriverFiles = 13
+[SourceDisksNames]
+1 = %Disk%,,,
+[SourceDisksFiles]
+AppleCentauriWifi.sys = 1
+[Strings]
+Provider = "Aurora Silicon"
+Description = "Apple N1 Wi-Fi (manual configuration prototype)"
+Disk = "Aurora N1 driver source build"

@@ -1,0 +1,63 @@
+{
+  "tested": {
+    "bundle": "v13-bth-inbox",
+    "control": "v14-crash-info",
+    "wifi": "v13-receive-filter",
+    "bluetooth": "v5-bthx-contract"
+  },
+  "observed": {
+    "country": "CA",
+    "association_success": true,
+    "ipv4_interface_present": true,
+    "ipv6_interface_present": true,
+    "gateway_ping_sent": 3,
+    "gateway_ping_received": 3,
+    "public_ping_target": "1.1.1.1",
+    "public_ping_sent": 3,
+    "public_ping_received": 3,
+    "http_host": "www.msftconnecttest.com",
+    "http_path": "/connecttest.txt",
+    "http_error": 0,
+    "http_status": 200,
+    "http_bytes": 22,
+    "http_expected_body_match": true,
+    "post_http_tx_submitted": 332,
+    "post_http_tx_completed": 332,
+    "post_http_tx_failed": 0,
+    "post_http_rx_delivered": 2377,
+    "post_http_rx_dropped": 4,
+    "post_http_faulted": false,
+    "packet_filter": 11,
+    "filter_changes": 10,
+    "multicast_count": 10,
+    "bth_standard_local_radio_query": true,
+    "credential_ram_file_deleted": true,
+    "bugcheck": [
+      "0x0",
+      "0x0",
+      "0x0",
+      "0x0",
+      "0x0"
+    ]
+  },
+  "limitations": [
+    "Single-boot IP/DNS/HTTP qualification; not a throughput or soak test",
+    "No HTTPS validation; guest clock remains baseline2024",
+    "Manual scan/association control, not native Windows WLAN/WiFiCx frontend",
+    "No Bluetooth pairing/profile/audio or suspend/resume qualification",
+    "Automatic N1 startup/package integration remains pending"
+  ],
+  "files": {
+    "frontend-exercise.log": "38adb2c4b1ee39e2d82b10627acd4526fbaca2cab8b873dbed58b8003d1f0953",
+    "private-connect-result.json": "0acb2101aa687f7643fe5d9a4701fecdd01464dd22d09692e188a946a7e78201",
+    "dhcp-renew.log": "99fbffdad7d3a77ae5cf0ec1ff7897ef689181a64b8efca9e257551b2bb78dd5",
+    "network-reachability.log": "a1e908ea9ae86a3c7205495fa23ad8047bfb3e3e73ebcd947598a90214d81d99",
+    "http-bth-qualification.log": "9c7756ec01fc95ea60c193746deeb18d14e5cd4c342bc711d8bbaf52091cbf2c",
+    "final-interface-inspection.log": "59e86cb605c6cfb9aee20c168b90058011932fd5546a258c51279a92c5bbc779",
+    "boot/cdc1.log": "00767ce5c3eb371313374d257f668df0703fc3414fa9515141f9a14139d51cf0",
+    "boot/live-bugcheck.json": "861095d1ba5090caf4b13c39987aade04e96063c21c7eb86afd88f02fe855403",
+    "recovery.json": "31ebf943d99b932ae87025d95fa8523ff14821c321007f95a13e767d8ec9897e",
+    "n1-held-reset.json": "f695bb1fc3a2bfd3e9bd410ffc97622042a29cdec28ebe0d69f3fce4cc9f4e4f"
+  },
+  "redaction": "Network identity and private IP addresses omitted; file hashes refer to retained originals."
+}

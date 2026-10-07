@@ -1,0 +1,96 @@
+; SPDX-License-Identifier: MIT
+; Persistent ACPI firmware/DART owner plus PCI Control personality.
+[Version]
+Signature = "$WINDOWS NT$"
+Class = System
+ClassGuid = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider = %Provider%
+DriverVer = 10/07/2026,0.14.0.0
+CatalogFile = AppleCentauriControl.cat
+PnpLockdown = 1
+
+[Manufacturer]
+%Provider% = Models,NT$ARCH$.10.0...26100
+[Models.NT$ARCH$.10.0...26100]
+%Description% = Install, PCI\VEN_106B&DEV_1900
+%Description% = Install, PCI\VEN_106B&DEV_1901
+%AlphaDescription% = AlphaInstall, PCI\VEN_106B&DEV_1902
+%BetaDescription% = BetaInstall, PCI\VEN_106B&DEV_1903
+%PlatformDescription% = PlatformInstall, ACPI\AURO0100
+
+[PlatformInstall.NT]
+CopyFiles = DriverFiles
+[PlatformInstall.NT.Services]
+AddService = AppleCentauriControl,0x00000002,Service
+[PlatformInstall.NT.Wdf]
+KmdfService = AppleCentauriControl,Kmdf
+[PlatformInstall.NT.HW]
+AddReg = PlatformPolicy
+[PlatformPolicy]
+HKR,,DeviceCharacteristics,0x00010001,0x100
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)"
+
+[Install.NT]
+CopyFiles = DriverFiles
+
+[Install.NT.Services]
+AddService = AppleCentauriControl,0x00000002,Service
+[Service]
+DisplayName = %Description%
+ServiceType = 1
+StartType = 3
+ErrorControl = 1
+ServiceBinary = %13%\AppleCentauriControl.sys
+
+[Install.NT.Wdf]
+KmdfService = AppleCentauriControl,Kmdf
+[Kmdf]
+KmdfLibraryVersion = $KMDFVERSION$
+
+[Install.NT.HW]
+AddReg = DevicePolicy
+[DevicePolicy]
+HKR,,DeviceCharacteristics,0x00010001,0x100
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)"
+HKR,"Interrupt Management\MessageSignaledInterruptProperties",MSISupported,0x00010001,1
+HKR,"Interrupt Management\MessageSignaledInterruptProperties",MessageNumberLimit,0x00010001,4
+
+[AlphaInstall.NT]
+CopyFiles = DriverFiles
+[AlphaInstall.NT.Services]
+AddService = AppleCentauriControl,0x00000002,Service
+[AlphaInstall.NT.Wdf]
+KmdfService = AppleCentauriControl,Kmdf
+[AlphaInstall.NT.HW]
+AddReg = PlatformPolicy,AlphaPolicy
+[AlphaPolicy]
+HKR,"Interrupt Management\MessageSignaledInterruptProperties",MSISupported,0x00010001,1
+HKR,"Interrupt Management\MessageSignaledInterruptProperties",MessageNumberLimit,0x00010001,16
+
+[BetaInstall.NT]
+CopyFiles = DriverFiles
+[BetaInstall.NT.Services]
+AddService = AppleCentauriControl,0x00000002,Service
+[BetaInstall.NT.Wdf]
+KmdfService = AppleCentauriControl,Kmdf
+[BetaInstall.NT.HW]
+AddReg = PlatformPolicy,BetaPolicy
+[BetaPolicy]
+HKR,"Interrupt Management\MessageSignaledInterruptProperties",MSISupported,0x00010001,1
+HKR,"Interrupt Management\MessageSignaledInterruptProperties",MessageNumberLimit,0x00010001,2
+
+[DriverFiles]
+AppleCentauriControl.sys
+[DestinationDirs]
+DriverFiles = 13
+[SourceDisksNames]
+1 = %Disk%,,,
+[SourceDisksFiles]
+AppleCentauriControl.sys = 1
+[Strings]
+Provider = "Aurora Silicon"
+Description = "Apple N1 Control"
+PlatformDescription = "Apple N1 platform firmware and DMA owner"
+AlphaDescription = "Apple N1 Alpha native transport"
+BetaDescription = "Apple N1 Beta native transport"
+Disk = "Aurora N1 driver source build"

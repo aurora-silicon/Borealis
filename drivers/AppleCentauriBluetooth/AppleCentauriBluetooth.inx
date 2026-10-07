@@ -1,0 +1,53 @@
+; SPDX-License-Identifier: MIT
+; Source prototype. Requires the platform provider described in ../AppleCentauriCommon/WINDOWS.md.
+[Version]
+Signature = "$WINDOWS NT$"
+Class = Bluetooth
+ClassGuid = {e0cbf06c-cd8b-4647-bb8a-263b43f0f974}
+Provider = %Provider%
+DriverVer = 10/07/2026,0.5.0.0
+CatalogFile = AppleCentauriBluetooth.cat
+PnpLockdown = 1
+
+[Manufacturer]
+%Provider% = Models,NT$ARCH$.10.0...26100
+[Models.NT$ARCH$.10.0...26100]
+%Description% = Install, AURORA\CENTAURI_BETA
+
+[Install.NT]
+CopyFiles = DriverFiles
+
+[Install.NT.Services]
+AddService = AppleCentauriBluetooth,0x00000002,Service
+[Service]
+DisplayName = %Description%
+ServiceType = 1
+StartType = 3
+ErrorControl = 1
+ServiceBinary = %13%\AppleCentauriBluetooth.sys
+
+[Install.NT.Wdf]
+KmdfService = AppleCentauriBluetooth,Kmdf
+[Kmdf]
+KmdfLibraryVersion = $KMDFVERSION$
+
+[Install.NT.HW]
+AddReg = DevicePolicy
+[DevicePolicy]
+HKR,,DeviceCharacteristics,0x00010001,0x100
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)"
+; Device-specific REG_BINARY BluetoothAddress (6 bytes in display/network order)
+; must be supplied from the target's identity/configuration. No shared defaults.
+
+[DriverFiles]
+AppleCentauriBluetooth.sys
+[DestinationDirs]
+DriverFiles = 13
+[SourceDisksNames]
+1 = %Disk%,,,
+[SourceDisksFiles]
+AppleCentauriBluetooth.sys = 1
+[Strings]
+Provider = "Aurora Silicon"
+Description = "Apple N1 Bluetooth transport prototype"
+Disk = "Aurora N1 driver source build"
