@@ -57,7 +57,9 @@ handoff code is included; memory stress and all-18-CPU operation are unfinished.
   DNS-based HTTP fetch passed in one boot. TX submitted/completed was 332/332
   with zero failures; RX delivered 2377 with four drops and no latched fault.
   The guest had a stale clock, so HTTPS was not tested. Native Windows WLAN UI,
-  automatic startup, reconnect, throughput, soak and safe DMA teardown are pending.
+  reconnect, throughput, soak and safe DMA teardown are pending. Automatic
+  initialization subsequently passed two cold boots using `tools/internal/n1`;
+  association remains a separate private manual request.
 - Bluetooth standard local-radio discovery passed during Wi-Fi traffic.
   Pairing, HID/audio profiles, SCO transport and suspend/resume are not qualified.
 

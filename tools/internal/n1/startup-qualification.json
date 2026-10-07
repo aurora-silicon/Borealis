@@ -1,0 +1,94 @@
+{
+  "date": "2026-10-07",
+  "automatic_startup_cold_boots_passed": 2,
+  "startup_helper_sha256": "a9b66112edc5c9f2a3b7cf21b3f6a3954521a63ae1b79e7df7151c88de4da8ca",
+  "runs": {
+    "windows-n1-control-v27-autostart-before-network": {
+      "candidate": "bundle v15; startup helper v1; unchanged qualified driver binaries",
+      "automatic_startup": true,
+      "serial_driver_uploads": 0,
+      "serial_firmware_initializations": 0,
+      "association": "Private manual WPA2 request after automatic initialization",
+      "country": "CA",
+      "dhcp_ipv4": true,
+      "ipv6_interface": true,
+      "gateway_ping": [
+        3,
+        3
+      ],
+      "internet_ping": [
+        3,
+        3
+      ],
+      "http": {
+        "status": 200,
+        "bytes": 22,
+        "expected_body": true
+      },
+      "wifi": {
+        "tx_submitted": 188,
+        "tx_completed": 188,
+        "tx_failed": 0,
+        "rx_delivered": 721,
+        "rx_dropped": 0,
+        "faulted": false
+      },
+      "bluetooth_local_radio": true,
+      "credential_ram_file_deleted": true,
+      "files": {
+        "autostart-observation.log": "37b22037ccf33ce2a351a421f783b83b7b2ef11b135a0cdc343250ef5d92ff98",
+        "autostart-observed.json": "860126f87d5dba43add1d6f425fc444414c6c638be1bf865f63b3d644ce42abe",
+        "private-connect-result.json": "141fa9c1d64ef8397472db5a0de4b7151a5ad19b5870bd6ac257ca8e2204ac0d",
+        "dhcp-renew.log": "011c0ebed6d557d0172f89ab0b535c78b5fa15f38076e661f101b1ad084fa880",
+        "network-http-bth.log": "1945d8eaa02b5d83d9afacd13a125345391448e335a2372bd92827d9cd091e66",
+        "boot/cdc1-events.jsonl": "69a48fe5d502bd65314c602ec461890cd092790518609adc58107ee6841859fa",
+        "recovery.json": "73b06a200e97c79f11300cc426b34be78baa7e6a9795ad0968bc451b96c6de90",
+        "n1-held-reset.json": "583e8065a035664d166aa2085f91a39d03ec6d135c149a84f5fdf136d5a1243f",
+        "boot/live-bugcheck.json": "5cc5d58ed368cd8dcc71fd3a04d357d58c97d47cb19d8aedc9e9883b5f3a951a"
+      },
+      "limitations": [
+        "One cold boot so far",
+        "Manual association, not native Windows WLAN UI",
+        "No pairing/profile/audio qualification",
+        "No HTTPS, throughput/soak or power-lifecycle qualification"
+      ],
+      "bugcheck": [
+        "0x0",
+        "0x0",
+        "0x0",
+        "0x0",
+        "0x0"
+      ],
+      "qualification_sha256": "0c27bec72c0fd5f30257104c56310014575882ea79bd24fd2d38e8802a3f7ddb"
+    },
+    "windows-n1-control-v28-autostart-repeat": {
+      "automatic_startup": true,
+      "cold_boot_repeat": true,
+      "wifi_ready": true,
+      "wifi_faulted": false,
+      "wifi_bss_count": 10,
+      "bluetooth_local_radio": true,
+      "association_repeated": false,
+      "serial_driver_uploads": 0,
+      "files": {
+        "autostart-observed.json": "860126f87d5dba43add1d6f425fc444414c6c638be1bf865f63b3d644ce42abe",
+        "autostart-observation.log": "740d3925c4e22493eeefff4d2308a5bf21ffbec699965f99c204956e0ed4cdf0",
+        "boot/cdc1-events.jsonl": "6a7585e218a2bdd329bbab53e65ed2d07cc5d9bd3f1a7d87a377de3d67401b83",
+        "recovery.json": "b5c753e1f8945c55aca00e20413e5506613aa07a928a05cb2e7587ae597c2f84",
+        "n1-held-reset.json": "dbd4d4dbdbd54b2fed1b5a36f892cd02d8402ee1a33f4020682f1d1928bcb60b",
+        "boot/live-bugcheck.json": "54b707ad524708787ba9d1b95f3f2d3316598e95a77711699dda38ffad9cd642"
+      },
+      "bugcheck": [
+        "0x0",
+        "0x0",
+        "0x0",
+        "0x0",
+        "0x0"
+      ],
+      "qualification_sha256": "4df677b46c3bb716e319a099d9cbf4e94d77c03db37de079a36c67b45831e231"
+    }
+  },
+  "scope": "Automatic cold initialization and standard radio discovery passed twice; IP/DNS/HTTP on v27 after a private manual association. Not Bluetooth remote discovery/pairing, native WLAN UI, throughput or power-lifecycle qualification.",
+  "publication_exe_sha256": "47f89f957ffa49320e4c8d709e9b4df5dc1e70c3b13374bf527f5b40226f11c6",
+  "publication_difference": "Only the four-byte COFF timestamp is normalized to zero; all other bytes match the twice-tested executable."
+}
