@@ -22,6 +22,7 @@ build_and_run() {
 
 compiler=${CC:-cc}
 build_and_run "$compiler" dart AppleDartCore.c AppleDartCoreTests.c
+build_and_run "$compiler" dart-x1n1 AppleDartX1n1Core.c AppleDartX1n1CoreTests.c
 build_and_run "$compiler" sart AppleSartCore.c AppleSartCoreTests.c
 "$compiler" -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
     "$root/AppleSartCore.c" "$root/AppleSartRuntimeCore.c" \
@@ -72,6 +73,8 @@ build_and_run "$compiler" sart AppleSartCore.c AppleSartCoreTests.c
 "$out/dart-telemetry"
 
 if command -v clang >/dev/null 2>&1; then
+    build_and_run clang dart-x1n1-sanitize AppleDartX1n1Core.c AppleDartX1n1CoreTests.c \
+        -fsanitize=address,undefined
     build_and_run clang dart-sanitize AppleDartCore.c AppleDartCoreTests.c \
         -fsanitize=address,undefined
     build_and_run clang sart-sanitize AppleSartCore.c AppleSartCoreTests.c \

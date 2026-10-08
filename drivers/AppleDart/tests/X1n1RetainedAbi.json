@@ -1,0 +1,319 @@
+{
+  "schema": 1,
+  "name": "Windows x1n1 sptm2mmio retained DART query",
+  "mmio_version": 1,
+  "features": {
+    "DART": 0,
+    "NVME_NATIVE_ADDR": 4,
+    "DART_RETAINED": 5
+  },
+  "legacy_linux_warning": "The saved Linux fork uses bit4 for DART_RETAINED. Windows preserves bit4 for published NVMe support and requires bit5; bit4 alone is rejected before any query.",
+  "producer_status": "Local Windows x1n1 candidate implements read-only retained queries behind feature bit5. Capture is opt-in; display controller mutations are rejected after capture. No WDDM takeover is enabled.",
+  "operations": {
+    "9": {
+      "input": [
+        "sid"
+      ],
+      "output": [
+        "sid",
+        "root_level",
+        "run_count",
+        "dva_base",
+        "dva_size",
+        "query_abi_1"
+      ]
+    },
+    "10": {
+      "input": [
+        "sid",
+        "run_index"
+      ],
+      "output": [
+        "sid",
+        "run_index",
+        "dva",
+        "granted_guest_ipa_or_UINT64_MAX",
+        "size",
+        "attrs"
+      ]
+    }
+  },
+  "batch": {
+    "header_bytes": 16,
+    "op_bytes": 64,
+    "reader_max_ops": 32,
+    "completion": "count unchanged, flags zero, status zero, done equal count, every op ret zero and request identity unchanged"
+  },
+  "source_reference": {
+    "file": "x1n1 src/sptm.c, sptm_hv_dart_op from retained-DART Linux snapshot",
+    "sha256": "b68f95c721e34a3663bdbc7b158f36386be2d7b07ce9e5ab8133c2756a936d49"
+  },
+  "platform_rules": [
+    "MMIO alias must be a translated platform resource.",
+    "Create/read/destroy are passive-level setup operations; serialize queries.",
+    "Snapshot is immutable and invalid across guest reset.",
+    "Unknown IPA runs remain reserved and never become CPU pointers.",
+    "Read-only discovery never emits init/enable/disable/attach/map/unmap.",
+    "Free-range search covers retained reservations only; dynamic allocator must maintain its own ledger."
+  ],
+  "current_m5_reference": {
+    "source": "saved m5-all-dcp.dtb; not yet a Windows resource grant",
+    "internal_dcp": {
+      "dart_id": 19,
+      "sids": [
+        23
+      ]
+    },
+    "internal_scanout": {
+      "dart_id": 18,
+      "sids": [
+        0,
+        16
+      ]
+    },
+    "dva_base": "0x10000000000",
+    "dva_size": "0x30000000000"
+  },
+  "validation": [
+    "Host mock checks complete/partial/error batches and ABI rejection.",
+    "65 retained runs need three run batches at max_ops32, plus metadata queries.",
+    "Malformed/overlapping/wrapping run sets rejected before publication.",
+    "Common mapping search rejects conflicting aliases.",
+    "Free-range selection compared with page bitmap oracle across 2860 combinations.",
+    "ASan/UBSan and ARM64 WDK compile/link passed.",
+    "Cross-repository host sanitizer test links the actual Windows reader to the actual native query producer."
+  ],
+  "hardware_tested": false,
+  "native_hardware_evidence": {
+    "date": "2026-10-08",
+    "stage_elf_sha256": "1004359dd75bc77a7201046f52b9f37b26d7b6b8987d102bbe0b9bd8a534450b",
+    "stage_package_sha256": "e58cbec2f8b9e38b8f60dc683cf5ab15bffb424ec2cc1d22fc58528a50a918f7",
+    "runtime_context_version": 9,
+    "build_options": [
+      "USE_CLANG=1",
+      "ARCH=aarch64-linux-gnu-",
+      "SPTM_HV_PORT=1",
+      "USB_GUEST_HOSTS=1",
+      "BUILDSTD=1"
+    ],
+    "snapshots": [
+      {
+        "dart": 19,
+        "sid": 23,
+        "root_level": 0,
+        "run_count": 9,
+        "dva_base": "0x10000000000",
+        "dva_size": 3298534883328
+      },
+      {
+        "dart": 18,
+        "sid": 0,
+        "root_level": 0,
+        "run_count": 3,
+        "dva_base": "0x10000000000",
+        "dva_size": 3298534883328
+      },
+      {
+        "dart": 18,
+        "sid": 16,
+        "root_level": 0,
+        "run_count": 1,
+        "dva_base": "0x10000000000",
+        "dva_size": 3298534883328
+      }
+    ],
+    "all_runs_ungranted": true,
+    "reason": "Probe did not configure guest RAM or grant firmware carveouts. Unknown backing correctly remained UINT64_MAX.",
+    "scope": "Direct host calls into the native capture/query producer; no guest dispatch or Windows kernel wrapper execution.",
+    "recovery_verified": true,
+    "n1_perst_verified": true,
+    "ports_free": true
+  },
+  "hardware_tested_note": "Native capture and CPU grant installation passed; guest execution, Windows platform wrapper and WDDM integration remain untested.",
+  "native_cpu_grant_evidence": {
+    "schema": 1,
+    "date": "2026-10-08",
+    "scope": "Native SPTM retained DART capture and guest CPU mapping setup only; no guest dispatched, Windows provider executed, RTKit session adopted, or display takeover attempted.",
+    "stage_elf_sha256": "d2575ca12dac27636858513f52fe4d5c91fc1efc772b6299180b73d7d0b3ea4b",
+    "stage_package_sha256": "52c42a3c5e619d51efb23c5e6b41191bbc2937f05ac865c3f8876ccea33f7284",
+    "build_options": [
+      "USE_CLANG=1",
+      "ARCH=aarch64-linux-gnu-",
+      "SPTM_HV_PORT=1",
+      "USB_GUEST_HOSTS=1",
+      "BUILDSTD=1"
+    ],
+    "default_enabled": false,
+    "query_feature_bit": 5,
+    "runtime_context_version": 9,
+    "native_capture_passed": true,
+    "native_cpu_mapping_setup_passed": true,
+    "guest_access_tested": false,
+    "guest_ram_bytes": 1073741824,
+    "grant_regions": [
+      {
+        "pa": "0x10fd228c000",
+        "ipa": "0x100000000",
+        "size": 131072,
+        "pte": "0x7ff"
+      },
+      {
+        "pa": "0x10fd2db0000",
+        "ipa": "0x100020000",
+        "size": 32768,
+        "pte": "0x7ff"
+      },
+      {
+        "pa": "0x10fd310c000",
+        "ipa": "0x100028000",
+        "size": 23756800,
+        "pte": "0x7d7"
+      },
+      {
+        "pa": "0x10fd47b4000",
+        "ipa": "0x1016d0000",
+        "size": 68173824,
+        "pte": "0x7ff"
+      }
+    ],
+    "grant_bytes": 92094464,
+    "snapshots": [
+      {
+        "dart": 19,
+        "sid": 23,
+        "runs": [
+          {
+            "dva": "0x100014b8000",
+            "ipa": "0xffffffffffffffff",
+            "size": 12582912,
+            "attrs": "0xfff0000000001"
+          },
+          {
+            "dva": "0x100020e4000",
+            "ipa": "0xffffffffffffffff",
+            "size": 3538944,
+            "attrs": "0xfff0000000001"
+          },
+          {
+            "dva": "0x10002444000",
+            "ipa": "0xffffffffffffffff",
+            "size": 786432,
+            "attrs": "0xfff0000000001"
+          },
+          {
+            "dva": "0x10002504000",
+            "ipa": "0x100028000",
+            "size": 91930624,
+            "attrs": "0xfff0000000001"
+          },
+          {
+            "dva": "0x10007cb0000",
+            "ipa": "0xffffffffffffffff",
+            "size": 16384,
+            "attrs": "0xfff0000000001"
+          },
+          {
+            "dva": "0x10007cb4000",
+            "ipa": "0xffffffffffffffff",
+            "size": 9994240,
+            "attrs": "0xfff0000000005"
+          },
+          {
+            "dva": "0x1000863c000",
+            "ipa": "0xffffffffffffffff",
+            "size": 11550720,
+            "attrs": "0xfff0000000001"
+          },
+          {
+            "dva": "0x10009140000",
+            "ipa": "0x100000000",
+            "size": 131072,
+            "attrs": "0xfff0000000001"
+          },
+          {
+            "dva": "0x10009160000",
+            "ipa": "0x100020000",
+            "size": 32768,
+            "attrs": "0xfff0000000001"
+          }
+        ]
+      },
+      {
+        "dart": 18,
+        "sid": 0,
+        "runs": [
+          {
+            "dva": "0x100020e4000",
+            "ipa": "0xffffffffffffffff",
+            "size": 3538944,
+            "attrs": "0xfff0000000003"
+          },
+          {
+            "dva": "0x10002504000",
+            "ipa": "0x100028000",
+            "size": 91930624,
+            "attrs": "0xfff0000000003"
+          },
+          {
+            "dva": "0x10007cb0000",
+            "ipa": "0xffffffffffffffff",
+            "size": 16384,
+            "attrs": "0xfff0000000003"
+          }
+        ]
+      },
+      {
+        "dart": 18,
+        "sid": 16,
+        "runs": [
+          {
+            "dva": "0x10002444000",
+            "ipa": "0xffffffffffffffff",
+            "size": 786432,
+            "attrs": "0xfff0000000003"
+          }
+        ]
+      }
+    ],
+    "state_after_install": 3,
+    "repeat_install_idempotent": true,
+    "private_runs_remain_ungranted": true,
+    "mapping_options": {
+      "normal_cached": 0,
+      "framebuffer_normal_nc": 1,
+      "all_shared_buffers_execute_never": true
+    },
+    "mmio_ipa_base": "0x6e000000",
+    "mmio_page_offsets": [
+      "0x0",
+      "0x8000",
+      "0x10000",
+      "0x20000"
+    ],
+    "firmware_dart_mutation_allowed": false,
+    "window": {
+      "terminal": true,
+      "probe_exit": 0,
+      "recovery_verified": true,
+      "n1_verified": true,
+      "utc": "2026-10-08T03:43:09.601258+00:00",
+      "wrapper_pid": 1921708,
+      "probe_pid": 1921775,
+      "ports_free": true,
+      "elapsed_seconds": 18.028512007003883
+    },
+    "receipt_sha256": {
+      "probe/result.json": "bd0251b17c7de625fba19db092e31351f24241774260a587473db5202a35ba49",
+      "window.json": "48bfcfe54bef44d710b3725d01bc557412252b5ab869cf7993bd7db8128ca09c",
+      "recovery.json": "0bb30a58e4475789757d118043298a0b5978931617c1d88d9913ddf1aa6a0e09",
+      "n1-held-reset.json": "faff642cb148fc8358435c2fde2eab2d13f9907f3f3220167807185b2b618e8a"
+    },
+    "pending": [
+      "Guest CPU access and Windows kernel platform reader",
+      "Mu resource handoff",
+      "Live RTKit/IOMFB adoption and v27 callbacks",
+      "Ownership adoption for dynamic DART mutation",
+      "Hardware WDDM display takeover"
+    ]
+  }
+}

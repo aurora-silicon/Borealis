@@ -63,6 +63,8 @@ if [[ -n ${AGXW_EXTRA_DEFINES:-} ]]; then
 fi
 sources=(
     "$driver/../AppleDart/AppleDartCore.c"
+    "$driver/../AppleDart/AppleDartX1n1Core.c"
+    "$driver/../AppleDart/AppleDartX1n1Platform.c"
     "$driver/../AppleDart/AppleDartHandoffCore.c"
     "$driver/../AppleDart/AppleDartInheritedLookupCore.c"
     "$driver/../AppleDart/AppleDartT8110HandoffMmioCore.c"
@@ -75,6 +77,7 @@ sources=(
     "$driver/../AppleDcp/AppleDcpDcpepCore.c"
     "$driver/../AppleDcp/AppleDcpDcpepRuntimeCore.c"
     "$driver/../AppleDcp/AppleDcpIomfbCore.c"
+    "$driver/../AppleDcp/AppleDcpIomfbV27Core.c"
     "$driver/../AppleRtkit/AppleAfkCore.c"
     "$driver/../AppleRtkit/AppleAfkRuntimeCore.c"
     "$driver/../AppleRtkit/AppleAscCore.c"

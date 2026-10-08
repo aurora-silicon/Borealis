@@ -69,6 +69,8 @@
     <ClCompile Include="AppleDisplayTransactionCore.c" />
     <ClCompile Include="AppleDisplayIsrCore.c" />
     <ClCompile Include="..\AppleDart\AppleDartCore.c" />
+    <ClCompile Include="..\AppleDart\AppleDartX1n1Core.c" />
+    <ClCompile Include="..\AppleDart\AppleDartX1n1Platform.c" />
     <ClCompile Include="..\AppleDart\AppleDartHandoffCore.c" />
     <ClCompile Include="..\AppleDart\AppleDartInheritedLookupCore.c" />
     <ClCompile Include="..\AppleDart\AppleDartT8110HandoffMmioCore.c" />
@@ -81,6 +83,7 @@
     <ClCompile Include="..\AppleDcp\AppleDcpDcpepCore.c" />
     <ClCompile Include="..\AppleDcp\AppleDcpDcpepRuntimeCore.c" />
     <ClCompile Include="..\AppleDcp\AppleDcpIomfbCore.c" />
+    <ClCompile Include="..\AppleDcp\AppleDcpIomfbV27Core.c" />
     <ClCompile Include="..\AppleRtkit\AppleAfkCore.c" />
     <ClCompile Include="..\AppleRtkit\AppleAfkRuntimeCore.c" />
     <ClCompile Include="..\AppleRtkit\AppleAscCore.c" />
@@ -109,6 +112,8 @@
     <ClInclude Include="AppleDisplayIsrCore.h" />
     <ClInclude Include="AppleDisplayGpuInterface.h" />
     <ClInclude Include="..\AppleDart\AppleDartCore.h" />
+    <ClInclude Include="..\AppleDart\AppleDartX1n1Core.h" />
+    <ClInclude Include="..\AppleDart\AppleDartX1n1Platform.h" />
     <ClInclude Include="..\AppleDart\AppleDartHandoffCore.h" />
     <ClInclude Include="..\AppleDart\AppleDartInheritedLookupCore.h" />
     <ClInclude Include="..\AppleDart\AppleDartT8110HandoffMmioCore.h" />
@@ -121,6 +126,7 @@
     <ClInclude Include="..\AppleDcp\AppleDcpDcpepCore.h" />
     <ClInclude Include="..\AppleDcp\AppleDcpDcpepRuntimeCore.h" />
     <ClInclude Include="..\AppleDcp\AppleDcpIomfbCore.h" />
+    <ClInclude Include="..\AppleDcp\AppleDcpIomfbV27Core.h" />
     <ClInclude Include="..\AppleRtkit\AppleAfkCore.h" />
     <ClInclude Include="..\AppleRtkit\AppleAfkRuntimeCore.h" />
     <ClInclude Include="..\AppleRtkit\AppleAscCore.h" />
