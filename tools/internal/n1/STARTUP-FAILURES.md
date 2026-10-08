@@ -47,3 +47,21 @@ also passed manual association, DHCP/IP/DNS/HTTP with 188/188 TX completions,
 zero TX failures, 721 RX deliveries and zero drops. Both bugcheck captures
 were zero. These results close the cold-start ordering gate only; Bluetooth
 remote discovery, pairing and lifecycle behavior require their own tests.
+
+## Redundant device restart (v36)
+
+The package installed successfully, but the following unconditional PCI restart
+returned `ERROR_SUCCESS_REBOOT_REQUIRED` (3010), aborting the startup batch.
+Read-only control status showed phase 3, one bound physical owner, no DMA
+publication and no ROM/runtime/reset/expose attempt; PnP reported Started.
+The first invocation of the existing firmware helper from that verified state
+completed, and BLE delivered 132 callbacks. The failed batch and its marker were
+preserved; no firmware mutation was retried.
+
+The corrected batch omits the redundant restart. Before any firmware command,
+the helper waits at most 30 seconds for its read-only, version-checked phase-3
+contract, then applies the existing no-prior-attempt/publication checks. This
+does not treat 3010 as success or retry installation. The v37 and v38 cold boots
+both completed automatic startup and BLE/Classic discovery without a serial
+initialization call. The local helper, script and receipt hashes are recorded
+in the startup/scan qualification files.

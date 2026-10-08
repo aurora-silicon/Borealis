@@ -107,6 +107,7 @@ fi
 if [[ $kind != Control ]]; then
     sources+=( "$project_dir/drivers/AppleCentauriCommon/Centauri.c" "$project_dir/drivers/AppleCentauriCommon/CentauriService.c" )
 fi
+if [[ $kind == Bluetooth ]]; then sources+=( "$driver/CentauriBluetoothHci.c" ); fi
 extra_libs=( "$wdk_lib/ksecdd.lib" )
 if [[ $kind == Wifi ]]; then
     sources+=( "$driver/CentauriWifiRadio.c" "$project_dir/drivers/AppleCentauriCommon/CentauriWifiRxCore.c" )

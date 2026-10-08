@@ -7,6 +7,9 @@ call X:\mtp\install-bth-catalog.cmd
 if errorlevel 1 goto failed
 call X:\mtp\install-frontends.cmd
 if errorlevel 1 goto failed
+set AURORA_N1_STAGE=le-enumerator-install
+call X:\mtp\install-bthle.cmd
+if errorlevel 1 goto failed
 set AURORA_N1_STAGE=control-install
 cd /d X:\mtp
 trust-test-certs.exe
@@ -16,8 +19,6 @@ if errorlevel 1 goto failed
 signtool.exe sign /fd SHA256 /f OEM_Test_Cert_2017.pfx /p "" AppleCentauriControl.cat
 if errorlevel 1 goto failed
 pnputil /add-driver AppleCentauriControl.inf /install
-if errorlevel 1 goto failed
-pnputil /restart-device /deviceid "PCI\VEN_106B&DEV_1900"
 if errorlevel 1 goto failed
 set AURORA_N1_STAGE=firmware-startup
 X:\n1\ControlStartup.exe

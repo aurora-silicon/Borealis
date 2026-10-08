@@ -2,6 +2,8 @@
 #include "../AppleCentauriCommon/Centauri.h"
 #include <bthxddi.h>
 #include <bcrypt.h>
+#include "CentauriBluetoothHci.h"
+#include "CentauriBluetoothIoctl.h"
 
 typedef struct _BT_RING {
     USHORT Id, Slots, Footer, Head, Post;
@@ -11,6 +13,7 @@ typedef struct _BT_RING {
 typedef struct _BT_DEVICE {
     CEN_DEVICE Bus;
     CEN_SERVICE Service;
+    CEN_BT_DIAGNOSTIC Diagnostic;
     WDFQUEUE Reads[2];
     WDFQUEUE IoQueue;
     CEN_FIFO Rx[2], Tx[3];
@@ -80,6 +83,21 @@ static NTSTATUS BtOpenRings(BT_DEVICE *B) {
     return STATUS_SUCCESS;
 }
 
+static BOOLEAN BtScanOpcode(USHORT Opcode) {
+    return Opcode==0x0401 || Opcode==0x0402 || Opcode==0x200b ||
+        Opcode==0x200c || Opcode==0x2041 || Opcode==0x2042;
+}
+static VOID BtNoteCommand(BT_DEVICE *B,USHORT Opcode) {
+    B->Diagnostic.CommandsSent++;
+    switch(Opcode) {
+    case 0x0401:B->Diagnostic.InquiryCommands++;break;
+    case 0x200b:B->Diagnostic.LeLegacyParamCommands++;break;
+    case 0x200c:B->Diagnostic.LeLegacyEnableCommands++;break;
+    case 0x2041:B->Diagnostic.LeExtParamCommands++;break;
+    case 0x2042:B->Diagnostic.LeExtEnableCommands++;break;
+    default:break;
+    }
+}
 static NTSTATUS BtSend(BT_DEVICE *B, ULONG RingIndex, const UCHAR *Packet, ULONG Length) {
     BT_RING *r = &B->Rings[RingIndex];
     USHORT tail = CenIndex(&B->Bus, 1, r->Id);
@@ -97,6 +115,7 @@ static NTSTATUS BtSend(BT_DEVICE *B, ULONG RingIndex, const UCHAR *Packet, ULONG
         B->HrbPending = TRUE;
     }
     CenPut32(d, 1u | (Length << 8)); CenPut16(d + 12, (USHORT)(r->Head + 1));
+    if(RingIndex==0)BtNoteCommand(B,CenGet16(Packet));
     r->Head = next; BtPost(B, r, next); return STATUS_SUCCESS;
 }
 
@@ -116,6 +135,38 @@ static VOID BtNormalizeEvent(BT_DEVICE *B, UCHAR *P, ULONG Length) {
         B->LinkType[CenGet16(P + 3) & 0xfff] = 0;
     }
 }
+/* One copy into an available host FIFO slot, then normalize before publication.
+ * Preserve the M2 ownership rule; never edit the device-visible RX descriptor.
+ * Bus.Lock serializes link/diagnostic state, Q.Lock publishes the FIFO entry. */
+static BOOLEAN BtEnqueueEvent(BT_DEVICE *B,const UCHAR *Packet,ULONG Length) {
+    CEN_FIFO *q=&B->Rx[0];KIRQL irql;ULONG next;CEN_PACKET *slot;
+    CEN_BT_REPORT_COUNTS reports;USHORT opcode=0;UCHAR completion=0;
+    if(!Length || Length>CEN_MAX_PACKET)return FALSE;
+    KeAcquireSpinLock(&q->Lock,&irql);next=(q->Write+1)%CEN_FIFO_COUNT;
+    if(next==q->Read) {
+        B->Diagnostic.FifoBackpressure++;
+        KeReleaseSpinLock(&q->Lock,irql);return FALSE;
+    }
+    slot=&q->Packets[q->Write];slot->Length=Length;
+    RtlCopyMemory(slot->Bytes,Packet,Length);
+    BtNormalizeEvent(B,slot->Bytes,Length);
+    reports=CenBtNormalizeScanReports(slot->Bytes,Length);
+    B->Diagnostic.ExtendedReports+=reports.Reports;
+    B->Diagnostic.PhyFixedReports+=reports.PhyFixed;
+    B->Diagnostic.ScanResponseFixedReports+=reports.ScanResponseFixed;
+    B->Diagnostic.TruncatedReportEvents+=reports.Truncated;
+    if(Length>=6 && slot->Bytes[0]==0x0e) {
+        opcode=CenGet16(slot->Bytes+3);completion=slot->Bytes[5];
+    } else if(Length==6 && slot->Bytes[0]==0x0f) {
+        opcode=CenGet16(slot->Bytes+4);completion=slot->Bytes[2];
+    }
+    if(BtScanOpcode(opcode)) {
+        B->Diagnostic.ScanReplies++;B->Diagnostic.LastScanOpcode=opcode;
+        B->Diagnostic.LastScanStatus=completion;
+    }
+    B->Diagnostic.EventsQueued++;q->Write=next;
+    KeReleaseSpinLock(&q->Lock,irql);return TRUE;
+}
 static NTSTATUS BtReceive(BT_DEVICE *B) {
     ULONG i;
     if (!CenHealthy(&B->Bus)) return B->Bus.LastError;
@@ -132,7 +183,7 @@ static NTSTATUS BtReceive(BT_DEVICE *B) {
             if (i == 3) {
                 if (wire < 2 || wire != 2u + packet[1])
                     return CenFault(&B->Bus, STATUS_DEVICE_PROTOCOL_ERROR);
-                length = wire; BtNormalizeEvent(B, packet, length);
+                length = wire;
             } else if (i == 4 || i == 5) {
                 if (wire < 4) return CenFault(&B->Bus, STATUS_DEVICE_PROTOCOL_ERROR);
                 length = 4u + CenGet16(packet + 2);
@@ -145,7 +196,8 @@ static NTSTATUS BtReceive(BT_DEVICE *B) {
                 }
             } else length = wire;
             /* Never silently lose HCI credits/events on a full software FIFO. */
-            if (i <= 5 && !CenFifoPush(&B->Rx[i == 3 ? 0 : 1], packet, length)) break;
+            if(i==3 && !BtEnqueueEvent(B,packet,length))break;
+            if((i==4 || i==5) && !CenFifoPush(&B->Rx[1],packet,length))break;
             r->Head = (USHORT)((r->Head + 1) % r->Slots);
             BtFill(B, r, r->Post); r->Post = (USHORT)((r->Post + 1) % r->Slots);
             BtPost(B, r, r->Post);
@@ -234,6 +286,7 @@ static VOID BtServiceReads(BT_DEVICE *B, ULONG Type) {
             RtlZeroMemory(out,required);out->Type=(UCHAR)(Type?HciPacketAclData:HciPacketEvent);
             out->DataLen=B->Scratch.Length;RtlCopyMemory(out->Data,B->Scratch.Bytes,B->Scratch.Length);
             CenFifoPop(&B->Rx[Type]);
+            if(!Type)B->Diagnostic.EventsDelivered++;
         }
         RtlSecureZeroMemory(&B->Scratch,sizeof(B->Scratch));
         WdfWaitLockRelease(B->Bus.Lock);
@@ -452,11 +505,36 @@ NTSTATUS BtRelease(WDFDEVICE Device, WDFCMRESLIST Resources) {
         if (b->Reads[i]) WdfIoQueuePurgeSynchronously(b->Reads[i]);
     return CenRelease(&b->Bus);
 }
+EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL BtDiagnosticIoctl;
+VOID BtDiagnosticIoctl(WDFQUEUE Queue,WDFREQUEST Request,size_t Out,size_t In,ULONG Code) {
+    BT_DEVICE *b=BtGet(WdfIoQueueGetDevice(Queue));CEN_BT_DIAGNOSTIC *out;
+    NTSTATUS status=STATUS_INVALID_DEVICE_REQUEST;
+    UNREFERENCED_PARAMETER(Out);UNREFERENCED_PARAMETER(In);
+    if(Code==IOCTL_CEN_BT_DIAGNOSTIC) {
+        status=WdfRequestRetrieveOutputBuffer(Request,sizeof(*out),(PVOID *)&out,NULL);
+        if(NT_SUCCESS(status)) {
+            if(!b->Bus.Lock)status=STATUS_DEVICE_NOT_READY;
+            else {
+                WdfWaitLockAcquire(b->Bus.Lock,NULL);*out=b->Diagnostic;
+                out->Size=sizeof(*out);out->Version=1;out->Ready=b->Ready;
+                out->Faulted=b->Bus.Faulted;out->LastStatus=(ULONG)b->Bus.LastError;
+                WdfWaitLockRelease(b->Bus.Lock);
+            }
+        }
+    }
+    WdfRequestCompleteWithInformation(Request,status,NT_SUCCESS(status)?sizeof(*out):0);
+}
 NTSTATUS BtAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init) {
     WDFDEVICE device; WDF_OBJECT_ATTRIBUTES attributes;
     WDF_PNPPOWER_EVENT_CALLBACKS callbacks;
-    BT_DEVICE *b; ULONG i; NTSTATUS status;
+    BT_DEVICE *b; ULONG i; NTSTATUS status;WDF_IO_QUEUE_CONFIG diagnosticQueue;
+    DECLARE_CONST_UNICODE_STRING(name,L"\\Device\\AppleCentauriBluetooth");
+    DECLARE_CONST_UNICODE_STRING(link,L"\\DosDevices\\AppleCentauriBluetooth");
+    DECLARE_CONST_UNICODE_STRING(sddl,L"D:P(A;;GA;;;SY)(A;;GA;;;BA)");
     UNREFERENCED_PARAMETER(Driver);
+    status=WdfDeviceInitAssignName(Init,&name);if(!NT_SUCCESS(status))return status;
+    status=WdfDeviceInitAssignSDDLString(Init,&sddl);if(!NT_SUCCESS(status))return status;
+    WdfDeviceInitSetCharacteristics(Init,FILE_DEVICE_SECURE_OPEN,TRUE);
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&callbacks);
     callbacks.EvtDevicePrepareHardware = BtPrepare; callbacks.EvtDeviceReleaseHardware = BtRelease;
     callbacks.EvtDeviceD0Entry = BtEnter; callbacks.EvtDeviceD0Exit = BtExit;
@@ -469,7 +547,12 @@ NTSTATUS BtAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init) {
     for (i = 0; i < 2; ++i) {
         CenFifoInitialize(&b->Rx[i]);
     }
-    return CenServiceCreate(device,&b->Service,BtService,b);
+    status=CenServiceCreate(device,&b->Service,BtService,b);if(!NT_SUCCESS(status))return status;
+    WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&diagnosticQueue,WdfIoQueueDispatchSequential);
+    diagnosticQueue.PowerManaged=WdfTrue;diagnosticQueue.EvtIoDeviceControl=BtDiagnosticIoctl;
+    status=WdfIoQueueCreate(device,&diagnosticQueue,WDF_NO_OBJECT_ATTRIBUTES,WDF_NO_HANDLE);
+    if(!NT_SUCCESS(status))return status;
+    return WdfDeviceCreateSymbolicLink(device,&link);
 }
 NTSTATUS DriverEntry(PDRIVER_OBJECT Driver, PUNICODE_STRING Registry) {
     WDF_DRIVER_CONFIG config; WDF_DRIVER_CONFIG_INIT(&config, BtAdd);

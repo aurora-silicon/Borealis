@@ -90,5 +90,85 @@
   },
   "scope": "Automatic cold initialization and standard radio discovery passed twice; IP/DNS/HTTP on v27 after a private manual association. Not Bluetooth remote discovery/pairing, native WLAN UI, throughput or power-lifecycle qualification.",
   "publication_exe_sha256": "47f89f957ffa49320e4c8d709e9b4df5dc1e70c3b13374bf527f5b40226f11c6",
-  "publication_difference": "Only the four-byte COFF timestamp is normalized to zero; all other bytes match the twice-tested executable."
+  "publication_difference": "Only the four-byte COFF timestamp is normalized to zero; all other bytes match the twice-tested executable.",
+  "owner_readiness_revision": {
+    "automatic_startup_cold_boots_passed": 2,
+    "startup_helper_sha256": "f73f6726f62d965294307ec4b73e80563488c99a04ab316972cbc838067651df",
+    "startup_script_sha256": "52a69e3ceeccf744eb07912c3e96dbc981e271646c3283624decc3eb3eed18f0",
+    "scope": "Automatic cold startup without redundant PCI restart, read-only cold owner wait, one-shot firmware controls, Wi-Fi scan and BLE/Classic discovery. Association/IP/HTTP not repeated in these two boots.",
+    "runs": {
+      "v37": {
+        "automatic_n1_startup": true,
+        "control_startup_sha256": "f73f6726f62d965294307ec4b73e80563488c99a04ab316972cbc838067651df",
+        "redundant_pci_restart_removed": true,
+        "readonly_cold_owner_wait": true,
+        "mutating_controls_retried": false,
+        "serial_frontend_uploads": false,
+        "manual_firmware_start": false,
+        "section_proxy_in_boot_hive": true,
+        "added_winmetadata_or_resolver": false,
+        "ble_callback_counts": [
+          107,
+          116
+        ],
+        "ble_callback_errors": [
+          0,
+          0
+        ],
+        "classic_device_count": 1,
+        "faulted": false,
+        "fifo_backpressure": 0,
+        "bugcheck": [
+          "0x0",
+          "0x0",
+          "0x0",
+          "0x0",
+          "0x0"
+        ],
+        "pairing_qualified": false,
+        "receipts": {
+          "autostart-observer.log": "fd0a07759d765dea69bd53223dca6a304bb08ebc7bea6654c6f2adbcdb8c7e19",
+          "cold-discovery.log": "428b9f444e04c7d1f6d159982b510bd537d4022ce321342fe9bbc05304bc3f11",
+          "boot/live-bugcheck.json": "c69a4985c4b53dd6bd5c35b9012bb72909e2b391e506419c8d53c20cb4476cd7",
+          "recovery.json": "f8765fa9a8267d635e8e56c38937d056968181713285537874a94ee63871b37b",
+          "n1-held-reset.json": "de7a016d2e2cb3b053d81d43bcae0df8e89198f64ffe3aff326a3834289da843"
+        }
+      },
+      "v38": {
+        "automatic_n1_startup": true,
+        "control_startup_sha256": "f73f6726f62d965294307ec4b73e80563488c99a04ab316972cbc838067651df",
+        "redundant_pci_restart_removed": true,
+        "readonly_cold_owner_wait": true,
+        "mutating_controls_retried": false,
+        "serial_frontend_uploads": false,
+        "manual_firmware_start": false,
+        "section_proxy_in_boot_hive": true,
+        "added_winmetadata_or_resolver": false,
+        "ble_callback_counts": [
+          129
+        ],
+        "ble_callback_errors": [
+          0
+        ],
+        "classic_device_count": 1,
+        "faulted": false,
+        "fifo_backpressure": 0,
+        "bugcheck": [
+          "0x0",
+          "0x0",
+          "0x0",
+          "0x0",
+          "0x0"
+        ],
+        "pairing_qualified": false,
+        "receipts": {
+          "autostart-observer.log": "d6c651f0250c9fa2e76066cf22b2e865afe942955aee14a101beab446a9c098d",
+          "cold-discovery.log": "dd2999167d12787fb2f39469ccdf1d717c11130dd5a63abe91a1b14988f032c9",
+          "boot/live-bugcheck.json": "7eb98fe428f48cd0d8599fb0793b56f8954e02c176d17fd42a3d40a62085bbf5",
+          "recovery.json": "f6aceacd333719d3412e12932b4b21e9fbdab9fef56eef913396c4a6de1a2231",
+          "n1-held-reset.json": "be9069f05786d963faac86dee45836d80161269db1ad9a058776331cba22f0c9"
+        }
+      }
+    }
+  }
 }

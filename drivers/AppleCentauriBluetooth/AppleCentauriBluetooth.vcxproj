@@ -33,6 +33,9 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="AppleCentauriBluetooth.c" />
+    <ClCompile Include="CentauriBluetoothHci.c" />
+    <ClInclude Include="CentauriBluetoothHci.h" />
+    <ClInclude Include="CentauriBluetoothIoctl.h" />
     <ClCompile Include="..\AppleCentauriCommon\Centauri.c" />
     <ClCompile Include="..\AppleCentauriCommon\CentauriService.c" />
     <ClInclude Include="..\AppleCentauriCommon\CentauriNative.h" />

@@ -65,7 +65,23 @@ void mainCRTStartup(void)
 {
     static CEN_CONTROL_STATUS s;
     ULONGLONG deadline;
-    required_status(&s,"cold-preflight");
+    /* Driver installation can complete before the physical owner binds. Wait
+     * for its read-only readiness contract instead of restarting an already
+     * Started PCI device. No firmware command is issued during this wait. */
+    deadline=GetTickCount64()+30000;
+    for(;;) {
+        if(status(&s)) {
+            if(s.Phase==3)break;
+            if(s.RomAttempted || s.RomPublished || s.RuntimeAttempted ||
+               s.RuntimePublished || s.ResetRequestState || s.ExposedRadios || s.DmaPoisoned)
+                fail("cold-preflight",ERROR_INVALID_STATE);
+        } else if(GetLastError()==ERROR_REVISION_MISMATCH) {
+            fail("cold-status-abi",ERROR_REVISION_MISMATCH);
+        }
+        if(GetTickCount64()>=deadline)fail("cold-owner-timeout",WAIT_TIMEOUT);
+        Sleep(200);
+    }
+    field("phase=",s.Phase);field("runtime_phase=",s.RuntimePhase);
     if(s.Phase!=3 || s.RomAttempted || s.RomPublished || s.RuntimeAttempted ||
        s.RuntimePublished || s.ResetRequestState || s.ExposedRadios || s.DmaPoisoned)
         fail("cold-preflight",ERROR_INVALID_STATE);

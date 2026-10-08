@@ -8,11 +8,12 @@ The frontends borrow their BARs, receive interrupt notifications and allocate
 DART-backed memory through independently retained core leases. They no longer
 query the original September platform interface below.
 
-Core v14, Wi-Fi v13 and Bluetooth v5 passed the hardware results recorded
+Core v14, Wi-Fi v13 and Bluetooth v5/v6 passed the scoped hardware results recorded
 below. They build and link as ARM64 KMDF images with warnings as errors.
 The software children advertise a PNP bus, not a PCI interface they do not
-implement. The caller still explicitly requests ROM reset, runtime startup
-and child exposure; automatic N1 startup/package integration is pending.
+implement. The one-attempt WinPE startup helper requests ROM reset, runtime
+startup and child exposure automatically, then verifies both radio frontends.
+See [startup and scan qualification](../../tools/internal/n1/README.md).
 
 `CentauriService.c` replaces the radio polling timers with interrupt-driven
 work items. Startup/command waits use events and bounded deadlines. DMA
@@ -68,10 +69,24 @@ also created an empty-work feedback loop. The corrected queue path measured
 13 drain calls before scanning versus 113,759 previously, with no polling timer
 or reduced queue capacity. These counts are not throughput measurements.
 
-Native Windows WLAN/WiFiCx integration, automatic startup, repeated connection
+Native Windows WLAN/WiFiCx integration, repeated connection
 lifecycle, sustained throughput, suspend/resume and safe runtime DMA quiescence
 remain unfinished. HTTPS was not tested; the guest clock still used the older
 WinPE baseline date. The following early-run notes are historical.
+
+Automatic startup passed two cold boots with v5 and subsequent v6 boots.
+Bluetooth v6 passed repeated standard Classic discovery with a real peer and
+successful HCI inquiry replies. Completing WinPE's `bthserv` runtime and all 17
+activation registrations allowed BLE scan start/stop to reach N1 successfully;
+the LE Enumerator also starts. Restoring the missing advertisement-section
+`InProcHandler32` COM registration on v35 then produced 108 and 123 BLE
+callbacks in consecutive scans. ETW had identified `0x80040154` while unpacking
+the sections before that change. The minimal fix passed subsequent cold-image
+discovery. Removing a redundant PnP restart and waiting for the already-bound
+cold owner also passed two automatic boots, with BLE and Classic discovery on
+both. No transport workaround was needed.
+These results do not qualify pairing, profiles, simultaneous network throughput,
+or radio power/removal transitions.
 
 The v12/v2 run started the Bluetooth parent, opened Beta rings at exec2/IPC2,
 and enumerated its HCI child. Wi-Fi failed AddDevice with STATUS_NOT_SUPPORTED

@@ -1,0 +1,297 @@
+{
+  "hardware": "J714s M5 Pro",
+  "date": "2026-10-07",
+  "driver_signed_sha256": "b07fe49e3ca5e009df0224b374173e0805dfa231c730f73bb6a07870ec08f350",
+  "automatic_n1_startup_before_wpeinit": true,
+  "classic_scan_calls": 2,
+  "classic_peers_per_call": [
+    1,
+    1
+  ],
+  "classic_hci_inquiry_commands": 2,
+  "classic_hci_successful_scan_replies": 2,
+  "ready": true,
+  "faulted": false,
+  "fifo_backpressure": 0,
+  "ble_api_last_operation": "Start",
+  "ble_probe_timed_out": true,
+  "le_scan_commands": 0,
+  "extended_advertising_reports": 0,
+  "ble_report_fix_hardware_qualified": false,
+  "pairing_tested": false,
+  "wpeinit_wait_root_cause_known": false,
+  "wait_snapshot": "Non-atomic control context and bounded frame-pointer chain from the probe itself; COM/RPC activation of IGapRssiFilterConfigurationStatics",
+  "bugcheck_parameters": [
+    "0x0",
+    "0x0",
+    "0x0",
+    "0x0",
+    "0x0"
+  ],
+  "receipts": {
+    "autostart-observation.log": "7c7f95d9e4b413bfb90582559bf0d057df42625190603a0e909e1658108ed23a",
+    "classic-scan.log": "ab5611f4683b02b19e4644467eb1946b3122951bd67459d1129479b3c8c468fe",
+    "classic-repeat.log": "93e6a7e55251bd0f1f4b22d09c4c30e824da2b866f207243f9cad4739bdfcd97",
+    "ble-scan.log": "3f2f7979702862442848e86f144869139a0c41a43696eac34cddde32adc18d4c",
+    "ble-wait-trace.log": "1d537bad5ab432e7cea6b008df4ee67cccde6bf3476f2c1f0ab22e00a6c30ae7",
+    "boot/live-bugcheck.json": "5aef2732ce98dcdc50aedbfdd2363ac31a066c8f60453dcf7357e40db6ca92a4",
+    "recovery.json": "7548a30a227e63bd672ac34b28271a66c0d3472463e99a2fb778871c09eed3cd",
+    "n1-held-reset.json": "5ab32ad5ad5b1f3a7bbbd143fb5aa48c2d4846019082a4c849c7968d0ff834b7"
+  },
+  "subsequent_v32": {
+    "automatic_n1_startup": true,
+    "dynamic_bluetooth_service_loaded_in_bthserv": true,
+    "dynamic_module_loader_error": 0,
+    "le_enumerator_initial_problem": 28,
+    "le_enumerator_live_install_started": true,
+    "bthserv_stop_start_succeeded": true,
+    "ble_wait_persists_after_service_restart": true,
+    "ble_scan_commands_sent": 0,
+    "driver_ready": true,
+    "driver_faulted": false,
+    "ble_qualified": false,
+    "bugcheck": [
+      "0x0",
+      "0x0",
+      "0x0",
+      "0x0",
+      "0x0"
+    ],
+    "next_step": "Inspect Bluetooth broker initialization and factory registration; no transport scan command yet",
+    "receipts": {
+      "autostart-observation.log": "2241a1c4b30be7305be3082691ccee6c78765765f5389cd20820f73a4267aceb",
+      "ble-scan.log": "133b10e74ccc3307e7bf6d4dbee1ccd255cfbe30371c9b97faa46b422d4c7f58",
+      "runtime-modules-loader.log": "a8f106b617b91f18e30ab2e245bd009c837fdf3c7febb8809c7a04d7ec1f512b",
+      "bluetooth-pnp.log": "5ff077fcfacf97494b53b52cb06f034d334478d5e236bad3f6cdb385edceed0c",
+      "le-enumerator-install.log": "bdb4eb56c76a3aabaed508d35799691cceaad128e6de9244bbb4c421fc8417c2",
+      "ble-after-enumerator.log": "133b10e74ccc3307e7bf6d4dbee1ccd255cfbe30371c9b97faa46b422d4c7f58",
+      "service-stop.log": "142a06755f1d92334ea2dd2d52150c8b9eb55c0b04e2f6ae90a9a809b07e217f",
+      "ble-after-service-restart.log": "82a50bbc84d02e84aed7a35f9aff3d3e36e887d6fda31209fae82838b4442f79",
+      "boot/live-bugcheck.json": "c4afa174a77355230da39e55818ded66f4641e9b04973e6af50cf211db05c8ab",
+      "recovery.json": "7b2bbcca411571395ffc5bc6fd9c256b5b9fe926a0257161eaed457987d64416",
+      "n1-held-reset.json": "b96032b99e385d1cdb4fee5f0713d67504db090e41179a09a54e6f6f17fe0b8d"
+    }
+  },
+  "subsequent_v33": {
+    "automatic_n1_startup": true,
+    "all_donor_bthserv_classes": 17,
+    "le_enumerator_preinstalled": true,
+    "ble_api_start_stop_completed": true,
+    "ble_requests": 2,
+    "ble_extended_advertisements_allowed_second_probe": true,
+    "actual_controller_scan_mode": "legacy",
+    "successful_scan_replies_before_classic": 5,
+    "le_enable_disable_commands": 4,
+    "ble_app_reports": 0,
+    "hci_events_queued_after_scans": 274,
+    "hci_events_delivered_after_scans": 269,
+    "rf_report_delivery_qualified": false,
+    "classic_device_count_after_ble": 1,
+    "faulted": false,
+    "fifo_backpressure": 0,
+    "bugcheck": [
+      "0x0",
+      "0x0",
+      "0x0",
+      "0x0",
+      "0x0"
+    ],
+    "next_step": "Diagnostic-only HCI event-code/subevent counters and last LE event prefix",
+    "receipts": {
+      "autostart-observation.log": "cbed28e47b9d9039dbecb7c945ab3ab4007422bb7a8af224904322804c9f7cfa",
+      "ble-scan.log": "a76fbaa8d42408c85f0bb4c45b2067ae0ce830af0d7a9add7e5b07213237083c",
+      "ble-extended-scan.log": "47a18c5ac47738d21c6b4e3814bee701479d8505494e1196bdb1f793b4e12365",
+      "classic-after-ble.log": "e4a18860a566c8e0721b9479f6f9fc2529c04e441423d0e170e174008e376403",
+      "boot/live-bugcheck.json": "b98e07268eeb994ddb6be9dace3e6d57572768e033f65c79b2c4b76e52ca61d2",
+      "recovery.json": "c5f3ae5b0871dfa3289c2e04acb87fb961833843ea5a8ad06a3b4df5d92202e0",
+      "n1-held-reset.json": "3b827108496e6e9a78ceae64af9b9a12a7201b5bca458e5213215422cff08f5d"
+    }
+  },
+  "subsequent_v34": {
+    "diagnostic_only": true,
+    "production_driver_unchanged": true,
+    "performance_cost_unmeasured": true,
+    "ble_callback_calls": 0,
+    "ble_callback_error": 0,
+    "hci_le_legacy_reports": 229,
+    "hci_le_subevent": 2,
+    "captured_report_valid_length": true,
+    "captured_report_rssi": -96,
+    "captured_report_payload_bytes": 19,
+    "driver_faulted": false,
+    "fifo_backpressure": 0,
+    "bugcheck": [
+      "0x0",
+      "0x0",
+      "0x0",
+      "0x0",
+      "0x0"
+    ],
+    "next_step": "Matching WinMetadata/resolver candidate with production BT v6; investigate Windows callback path",
+    "receipts": {
+      "ble-event-snapshot.log": "a0ef3101061fab0bf9af76da4ca695033d978c828a47eabfe6b4b9d50a267d53",
+      "ble-callback-snapshot.log": "af8b1304926ebaaa6e282dc4b77fbf45bdefa2f2a51bf9c3f477d1d2c85ff622",
+      "boot/live-bugcheck.json": "bbfc2cda07f50c27aa044b1720a93a10411048911264c1606a25022c4726f446",
+      "recovery.json": "b32fc9460253ddf0e895cc6dbaa80dbb520aa30017f0d3831e62a73dee630f41",
+      "n1-held-reset.json": "a2f9a294a53183a73f96f5ca8b0fb43ddf8faea08e596d134e7985f20cc76be1"
+    }
+  },
+  "subsequent_v35": {
+    "automatic_n1_startup": true,
+    "production_bt_driver": "v6",
+    "metadata_lookup_after_forwarded_dll": 0,
+    "metadata_alone_restored_callbacks": false,
+    "pre_fix_ble_callbacks": 0,
+    "etw_error": "0x80040154 REGDB_E_CLASSNOTREG during advertisement section unmarshal",
+    "missing_clsid": "{7EB885F2-6277-4257-932E-4C4C65C1240A}",
+    "missing_registration_kind": "InProcHandler32",
+    "live_single_registration_fix": true,
+    "ble_callback_counts": [
+      108,
+      123
+    ],
+    "ble_callback_errors": [
+      0,
+      0
+    ],
+    "classic_device_count_after_ble": 1,
+    "faulted": false,
+    "fifo_backpressure": 0,
+    "bugcheck": [
+      "0x0",
+      "0x0",
+      "0x0",
+      "0x0",
+      "0x0"
+    ],
+    "cold_image_fix_qualified": false,
+    "pairing_qualified": false,
+    "next_step": "Cold boot v24 based on v21 with single COM handler addition and callback probe, without WinMetadata/resolver additions",
+    "receipts": {
+      "autostart-observer.log": "59fa773ccb288a78348aa64baf0896435449edd1e3f9ba3fd3d9fec6e7a2c09b",
+      "ble-metadata-scan.log": "1655e7111cb1ba1e3fbce7dfb90054c9892ebaa8ab376cdfb2c4d06c596f4dbe",
+      "runtime-load-v3.log": "366e41b85eaaa408c6c25f8afcecdbbc0e4dd46b8a1932d471d86624de76166b",
+      "ble-after-romd.log": "f06107e5d9c08caffce1cc5d397322b6346bed6879080012466f17cbde9fe9f7",
+      "ble-after-metadata-restart.log": "3fa635bfab85df717844435398b176399a1412151bf4ed625829baccc7a0863d",
+      "ble-etw-wpp-full.log": "a40281c651035b3d455c5935d06ddd11e658cf277d124ca99c5ac47e0f2362f4",
+      "runtime-activation.log": "78ac86085c8b42f8750d00f3255000d7f417236048a94559f5ba6fb10d17163b",
+      "section-proxy-before.log": "bbca4b42d49c9883b86b957a1b4c0e4abcc413f7d47baeb57e0a2dbde5cf063a",
+      "ble-after-section-proxy.log": "91eb5523f0216aa6c6b2753047e8e0761f8a46551cc707357c747a71b772f0a0",
+      "ble-repeat-classic.log": "3f69978d8d192c770f8437f5037dc3c043b8786fc78035606d492d255fe18b1f",
+      "boot/live-bugcheck.json": "b12a99eef97b80cc0c7fe0a10e4b592be2fb28159d12fa959b3e5af3bf779fbc",
+      "recovery.json": "6ccfd07ac29499227935966cecaf956d4a9a46e6841384bbe2975e5b3a2ac316",
+      "n1-held-reset.json": "8ac9ca6f997656d263a9e58a9cad3957f96cdc49cc75ac967d329690e7ca7e2f"
+    }
+  },
+  "subsequent_v36": {
+    "automatic_n1_startup": false,
+    "startup_failure_stage": "control-install",
+    "startup_failure_error": 3010,
+    "failure_operation": "redundant pnputil restart-device after physical owner already Started",
+    "readonly_preflight": {
+      "phase": 3,
+      "owner_bind_count": 1,
+      "rom_attempted": 0,
+      "runtime_attempted": 0,
+      "reset_request_state": 0,
+      "exposed_radios": 0
+    },
+    "first_firmware_start_after_preflight": true,
+    "firmware_mutation_retried": false,
+    "minimal_com_fix_in_boot_image": true,
+    "added_winmetadata_or_resolver": false,
+    "ble_callback_count": 132,
+    "ble_callback_error": 0,
+    "driver_faulted": false,
+    "fifo_backpressure": 0,
+    "bugcheck": [
+      "0x0",
+      "0x0",
+      "0x0",
+      "0x0",
+      "0x0"
+    ],
+    "pairing_qualified": false,
+    "next_step": "v25 removes redundant device restart, waits for readonly cold owner phase3 before one-shot firmware startup; cold automatic path pending",
+    "receipts": {
+      "autostart-observer.log": "408a2b63094ce525293a63e26e03b7cb1117b6d082209ca19846f1c6119959e6",
+      "startup-failure-pnp.log": "a5c70a0bfd10fdcab6f2e8bd404cf1b7289af9d12815822da024e734574d90e9",
+      "first-firmware-start-ble.log": "80a41b21572d82842fb8a275cae53bc7d6b1c47234011c0f97d94de6365fa26d",
+      "boot/live-bugcheck.json": "0267b48cc1d25203752282c00155b3282e748ca3ec2a78bf651f16b766d63291",
+      "recovery.json": "907d544099e3ab3925af4d6e9c4101512c753217abacb3d213e660fe9af5def5",
+      "n1-held-reset.json": "3bfa726d6661019eeb6095cdf7b6b675ff0bbfeb903e8218556facb173c7adcf"
+    }
+  },
+  "subsequent_v37": {
+    "automatic_n1_startup": true,
+    "control_startup_sha256": "f73f6726f62d965294307ec4b73e80563488c99a04ab316972cbc838067651df",
+    "redundant_pci_restart_removed": true,
+    "readonly_cold_owner_wait": true,
+    "mutating_controls_retried": false,
+    "serial_frontend_uploads": false,
+    "manual_firmware_start": false,
+    "section_proxy_in_boot_hive": true,
+    "added_winmetadata_or_resolver": false,
+    "ble_callback_counts": [
+      107,
+      116
+    ],
+    "ble_callback_errors": [
+      0,
+      0
+    ],
+    "classic_device_count": 1,
+    "faulted": false,
+    "fifo_backpressure": 0,
+    "bugcheck": [
+      "0x0",
+      "0x0",
+      "0x0",
+      "0x0",
+      "0x0"
+    ],
+    "pairing_qualified": false,
+    "receipts": {
+      "autostart-observer.log": "fd0a07759d765dea69bd53223dca6a304bb08ebc7bea6654c6f2adbcdb8c7e19",
+      "cold-discovery.log": "428b9f444e04c7d1f6d159982b510bd537d4022ce321342fe9bbc05304bc3f11",
+      "boot/live-bugcheck.json": "c69a4985c4b53dd6bd5c35b9012bb72909e2b391e506419c8d53c20cb4476cd7",
+      "recovery.json": "f8765fa9a8267d635e8e56c38937d056968181713285537874a94ee63871b37b",
+      "n1-held-reset.json": "de7a016d2e2cb3b053d81d43bcae0df8e89198f64ffe3aff326a3834289da843"
+    }
+  },
+  "subsequent_v38": {
+    "automatic_n1_startup": true,
+    "control_startup_sha256": "f73f6726f62d965294307ec4b73e80563488c99a04ab316972cbc838067651df",
+    "redundant_pci_restart_removed": true,
+    "readonly_cold_owner_wait": true,
+    "mutating_controls_retried": false,
+    "serial_frontend_uploads": false,
+    "manual_firmware_start": false,
+    "section_proxy_in_boot_hive": true,
+    "added_winmetadata_or_resolver": false,
+    "ble_callback_counts": [
+      129
+    ],
+    "ble_callback_errors": [
+      0
+    ],
+    "classic_device_count": 1,
+    "faulted": false,
+    "fifo_backpressure": 0,
+    "bugcheck": [
+      "0x0",
+      "0x0",
+      "0x0",
+      "0x0",
+      "0x0"
+    ],
+    "pairing_qualified": false,
+    "receipts": {
+      "autostart-observer.log": "d6c651f0250c9fa2e76066cf22b2e865afe942955aee14a101beab446a9c098d",
+      "cold-discovery.log": "dd2999167d12787fb2f39469ccdf1d717c11130dd5a63abe91a1b14988f032c9",
+      "boot/live-bugcheck.json": "7eb98fe428f48cd0d8599fb0793b56f8954e02c176d17fd42a3d40a62085bbf5",
+      "recovery.json": "f6aceacd333719d3412e12932b4b21e9fbdab9fef56eef913396c4a6de1a2231",
+      "n1-held-reset.json": "be9069f05786d963faac86dee45836d80161269db1ad9a058776331cba22f0c9"
+    }
+  }
+}
