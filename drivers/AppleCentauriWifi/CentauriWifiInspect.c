@@ -64,6 +64,15 @@ void mainCRTStartup(void)
             field("multicast_count=",f.MulticastCount);
         } else field("wifi_filter_info_error=",GetLastError());
     }
+    {
+        CEN_WIFI_SESSION_INFO s;DWORD got=0;
+        if(DeviceIoControl(h,IOCTL_CEN_WIFI_SESSION_INFO,0,0,&s,sizeof(s),&got,0) && got==sizeof(s) && s.Version==1) {
+            field("link_generation=",s.Generation);field("used_session=",s.UsedSession);
+            field("disconnect_pending=",s.DisconnectPending);field("disconnect_events=",s.DisconnectEvents);
+            field("disconnect_count=",s.DisconnectCount);field("outstanding_tx=",s.OutstandingTx);
+            field("reply_wire_command=",s.ReplyWireCommand);field("last_disconnect_status=",(ULONG)s.LastDisconnectStatus);
+        } else field("wifi_session_info_error=",GetLastError());
+    }
     CloseHandle(h);
     if(size!=sizeof(status)||status.Version!=CEN_WIFI_ABI){text("status ABI mismatch\r\n");ExitProcess(6);}
     field("ready=",status.Ready);field("connected=",status.Connected);field("faulted=",status.Faulted);field("last_status=",(ULONG)status.LastStatus);

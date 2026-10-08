@@ -1,0 +1,52 @@
+{
+  "schema": 1,
+  "utc": "2026-10-08T01:59:02.089606+00:00",
+  "platform": "J714s/M5 Pro",
+  "run": "windows-n1-control-v40-wifi-reconnect",
+  "candidate": "Wi-Fi v14 / driver0.10.0.0; core v14; Bluetooth v6",
+  "scope": "Explicit WPA2 disconnect, rescan and reconnect in one RAM WinPE boot; existing rings retained",
+  "automatic_startup": true,
+  "source_snapshot_verified": true,
+  "initial_scan_networks": 11,
+  "rescan_networks": 11,
+  "connections": 2,
+  "http_expected_body_passes": 3,
+  "asynchronous_disconnects": 2,
+  "idle_disconnect_reply_status": 326,
+  "final_tx_submitted": 456,
+  "final_tx_completed": 456,
+  "final_tx_failed": 0,
+  "ble_reports_while_wifi_connected": 112,
+  "ble_callback_errors": 0,
+  "bluetooth_fifo_backpressure": 0,
+  "bugcheck": [
+    0,
+    0,
+    0,
+    0,
+    0
+  ],
+  "signed_wifi_sys_sha256": "30b1f91dc1737a90a4a2dc1270f3c637a6c3082dfb1f7f251157a90d88204d2c",
+  "evidence_sha256": {
+    "connect-1-network.log": "6943f6d53cea11ace0fc25e97ae0817d3021a7722bddbf801d5df1ac9c8a3450",
+    "connect-2-network.log": "664cf3b5356bad45ae957a11683a0bbcc2606b5a6ea7aca974a52cde91d7797a",
+    "disconnect-1.log": "1d997f56e68ebf4ac771378d379a144e87e52696b374905aa9c7a46bbfcc12e2",
+    "disconnect-2.log": "677752e7d243436772b8be857a7eb2b7080eb814cc61550d444a1000ab184146",
+    "disconnect-idle.log": "660750d7662e40a92f6f67cde3696145159f64be7dc482b595dd42b7b63b8f6a",
+    "coexist-wifi.log": "af57fb651d0a4c5459493304aee1376667223c70f5d0631ba5f35214253d0da7",
+    "coexist-result.log": "75235bab1985cf8f32aef3b0f099f690c045af131308c4cf8a092eb7cfd7e1e2",
+    "frontend-exercise.log": "557f4fcfbd8ec94c1113e8a8b7064fcec66081ba9189de32b5d423791b4ab94a"
+  },
+  "recovery_verified": true,
+  "remaining": [
+    "Native WLAN/WiFiCx integration and host-key API",
+    "Automatic reconnect/roaming",
+    "Suspend/resume and sustained throughput",
+    "Bluetooth pairing/profiles"
+  ],
+  "not_claimed": [
+    "Exact race reproduction for a TX gather spanning link transitions",
+    "Authentication-failure/timeout teardown injection",
+    "Broad performance qualification"
+  ]
+}

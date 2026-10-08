@@ -164,17 +164,18 @@ Wi-Fi includes the ten-byte clientdata extension on every data-ring open,
 CR76/vector192 for transmit completions and CR15/vector207 for receives. TX
 uses the normal TR25 queue, carries native preparation **4 in bits 17:15**,
 and treats the completion cookie as the last entry in a coalesced batch. The
-low byte of the inline completion word supplies TX status. RX strips the
-measured padding and refuses undecoded extended prefixes. It does not claim
+low byte of the inline completion word supplies TX status. RX validates the
+legacy and Native27 extended-prefix bounds before stripping the measured
+padding. It does not claim
 checksum offload or send CPU addresses to the device.
 
 The station identity is sent to configure-interface and to all three address
 positions in start-interface TLV385. WPA2 association includes a legal
 single-PSK/single-CCMP RSN element with the observed AP capability bits,
-PMF indication, the measured 12-byte non-MLO defaults, and the five nonzero
+PMF indication, the measured 14-byte Native27 non-MLO defaults, and the five nonzero
 supplicant timer values (260/6000/2000/15000/300). The PMK and passphrase are
 not printed or returned by a status request. Command bit 30 is excluded from
-response identity matching. Link-up requires successful ConnectComplete;
+response identity matching but preserved for asynchronous teardown. Link-up requires successful ConnectComplete;
 an association event or accepted connect command alone is insufficient.
 
 Bluetooth configures all 15 native ring resources. BTHX carries only HCI
@@ -246,8 +247,15 @@ derives the 32-byte PMK using PBKDF2-HMAC-SHA1 with 4096 iterations and the
 SSID bytes as salt. Once the driver reports link-up, Windows owns DHCP/IP.
 The utility does not install the driver, change boot settings or save secrets.
 
-This version permits one association attempt per device lifetime and refuses
-automatic reconnection. It supports 2.4/5-GHz WPA2-PSK/CCMP only. WifiCx/WDI,
+An explicit successful disconnect permits another scan and association in the
+same device session. Asynchronous command acknowledgements wait for event 4,
+and outstanding TX ownership must return within the five-second teardown
+deadline. The driver retains the existing DMA rings and indices. An ambiguous
+teardown disables further association until platform recovery. A TX generation
+check under the existing FIFO lock prevents packets gathered across a link
+transition from entering the next connection.
+
+The driver supports 2.4/5-GHz WPA2-PSK/CCMP only. Automatic reconnection, WifiCx/WDI,
 Windows WLAN profiles, WPA3, enterprise authentication, roaming, 6 GHz/MLO,
 power save, wake and suspend/resume remain outside this implementation.
 The NetAdapterCx capability ceiling is 1 Gbit/s; the live link speed is reported

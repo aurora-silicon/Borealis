@@ -55,8 +55,17 @@ VOID WifiSetReceiveFilter(NETADAPTER Adapter, NETRECEIVEFILTER Filter) {
 }
 
 VOID WifiLink(WIFI_DEVICE *W, BOOLEAN Connected) {
-    NET_ADAPTER_LINK_STATE state;
-    W->Connected = Connected;
+    NET_ADAPTER_LINK_STATE state; KIRQL irql;
+    /* Use the existing TX FIFO lock to order link changes against enqueue.
+     * A packet gathered across a disconnect/reconnect belongs to the old
+     * connection even if the new connection is already up when copy ends. */
+    KeAcquireSpinLock(&W->Tx.Lock, &irql);
+    if (W->Connected != Connected) {
+        InterlockedIncrement(&W->LinkGeneration);
+        W->Connected = Connected;
+    }
+    KeReleaseSpinLock(&W->Tx.Lock, irql);
+    if (!Connected) { CenFifoClear(&W->Tx); CenFifoClear(&W->Rx); }
     if (!W->Adapter) return;
     if (Connected)
         NET_ADAPTER_LINK_STATE_INIT(&state, NDIS_LINK_SPEED_UNKNOWN,
@@ -144,6 +153,7 @@ VOID WifiAdvanceTx(NETPACKETQUEUE Queue) {
     NET_RING *fragments = NetRingCollectionGetFragmentRing(rings);
     ULONG index = packets->BeginIndex, fragmentEnd = fragments->BeginIndex;
     BOOLEAN submitted = FALSE;
+    LONG generation = InterlockedCompareExchange(&w->LinkGeneration, 0, 0);
     if (q->Cancelled) { WifiCancel(Queue); return; }
     InterlockedExchange(&w->TxBlocked,0);
     while (index != packets->EndIndex) {
@@ -161,11 +171,26 @@ VOID WifiAdvanceTx(NETPACKETQUEUE Queue) {
             }
             fi = NetRingIncrementIndex(fragments, fi);
         }
-        if (valid && length >= 14 && w->Connected && !w->Stopping) {
-            if (!CenFifoPush(&w->Tx, q->Packet.Bytes, length)) {
+        if (valid && length >= 14) {
+            KIRQL irql; ULONG next; BOOLEAN accepted = FALSE, full = FALSE;
+            /* Same single FIFO lock/copy as CenFifoPush, with the link epoch
+             * checked inside it. No extra packet copy or nested spin lock. */
+            KeAcquireSpinLock(&w->Tx.Lock, &irql);
+            next = (w->Tx.Write + 1) % CEN_FIFO_COUNT;
+            if (w->Connected && !w->Stopping && generation == w->LinkGeneration) {
+                full = next == w->Tx.Read;
+                if (!full) {
+                    w->Tx.Packets[w->Tx.Write].Length = length;
+                    RtlCopyMemory(w->Tx.Packets[w->Tx.Write].Bytes, q->Packet.Bytes, length);
+                    w->Tx.Write = next; accepted = TRUE;
+                }
+            }
+            KeReleaseSpinLock(&w->Tx.Lock, irql);
+            if (full) {
                 InterlockedExchange(&w->TxBlocked,1);break;
             }
-            submitted = TRUE;
+            if (accepted) submitted = TRUE;
+            else packet->Ignore = 1;
         } else packet->Ignore = 1;
         /* Ownership transfers after copying into bounded driver storage.
          * Firmware completion statistics are recorded separately. */
@@ -261,6 +286,18 @@ VOID WifiIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutputLength, size_t I
         d->Version=1;d->PacketFilter=(ULONG)InterlockedCompareExchange(&w->PacketFilter,0,0);
         d->Changes=(ULONG)InterlockedCompareExchange(&w->FilterChanges,0,0);
         d->MulticastCount=(ULONG)InterlockedCompareExchange(&w->MulticastCount,0,0);
+        info=sizeof(*d);break;
+    }
+    case IOCTL_CEN_WIFI_SESSION_INFO: {
+        CEN_WIFI_SESSION_INFO *d; ULONG i;
+        status=WdfRequestRetrieveOutputBuffer(Request,sizeof(*d),(PVOID *)&d,&size);
+        if(!NT_SUCCESS(status))break;
+        RtlZeroMemory(d,sizeof(*d));d->Version=1;
+        d->Generation=(ULONG)InterlockedCompareExchange(&w->LinkGeneration,0,0);
+        d->UsedSession=w->UsedSession;d->DisconnectPending=w->DisconnectPending;
+        d->DisconnectEvents=w->DisconnectEvents;d->DisconnectCount=w->DisconnectCount;
+        d->ReplyWireCommand=w->ReplyWireCommand;d->LastDisconnectStatus=w->LastDisconnectStatus;
+        for(i=0;i<RTL_NUMBER_OF(w->TxBusy);++i)d->OutstandingTx+=!!w->TxBusy[i];
         info=sizeof(*d);break;
     }
     case IOCTL_CEN_WIFI_PROGRESS: {

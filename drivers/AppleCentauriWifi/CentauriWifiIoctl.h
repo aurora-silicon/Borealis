@@ -67,3 +67,11 @@ typedef struct _CEN_WIFI_PROGRESS {
 typedef struct _CEN_WIFI_FILTER_INFO {
     ULONG Version, PacketFilter, Changes, MulticastCount;
 } CEN_WIFI_FILTER_INFO;
+
+/* Read-only link lifecycle evidence. No peer, packet, key or DMA address. */
+#define IOCTL_CEN_WIFI_SESSION_INFO CTL_CODE(FILE_DEVICE_UNKNOWN, 0xa19, METHOD_BUFFERED, FILE_READ_ACCESS)
+typedef struct _CEN_WIFI_SESSION_INFO {
+    ULONG Version, Generation, UsedSession, DisconnectPending;
+    ULONG DisconnectEvents, DisconnectCount, OutstandingTx, ReplyWireCommand;
+    LONG LastDisconnectStatus;
+} CEN_WIFI_SESSION_INFO;

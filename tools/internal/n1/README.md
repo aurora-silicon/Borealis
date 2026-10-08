@@ -40,7 +40,16 @@ private manual WPA2 association, DHCP, source-bound pings and DNS-based HTTP.
 Both captures had zero bugcheck parameters. `startup-qualification.json` records
 the results and original receipt hashes; `STARTUP-FAILURES.md` explains the
 initial boot-order failure. This helper does not complete native Windows WLAN/WiFiCx,
-reconnect, suspend/resume or Bluetooth pairing/profile support.
+automatic reconnect, suspend/resume or Bluetooth pairing/profile support.
+
+Build `WifiInspect` for read-only transport and link-session counters, `WifiScan`
+for an explicit scan, and `WifiDisconnect` for one administrative disconnect
+request. The disconnect helper never retries or restarts the driver. The v14
+Wi-Fi driver supports explicit disconnect/rescan/reconnect in the same firmware
+session; see the [driver qualification](../../../drivers/AppleCentauriWifi/README.md).
+When staging a generic build INF, preserve the target-specific `WifiAddress`
+and `WifiCountry` provisioning from the qualified package. A missing address
+causes AddDevice phase 5 to refuse the device before transport initialization.
 
 ## Bluetooth scan diagnostics
 

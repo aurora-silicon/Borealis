@@ -5,9 +5,11 @@ out=${OUT_DIR:?Set OUT_DIR}
 wdk=${WDK_ROOT:?Set WDK_ROOT}
 sdk=${SDK_ROOT:?Set SDK_ROOT}
 program=${1:-ControlStartup}
-case "$program" in ControlStartup|BluetoothClassicScan|BluetoothLeScan|BluetoothDiagnosticInspect|WinpeRuntimeInspect|BluetoothRuntimeLoad|BluetoothTrace) ;; *) echo "Unknown program: $program" >&2; exit 2;; esac
+case "$program" in ControlStartup|BluetoothClassicScan|BluetoothLeScan|BluetoothDiagnosticInspect|WinpeRuntimeInspect|BluetoothRuntimeLoad|BluetoothTrace|WifiInspect|WifiScan|WifiDisconnect) ;; *) echo "Unknown program: $program" >&2; exit 2;; esac
 source=$root/$program.c
 extra=()
+if [[ $program == WifiInspect || $program == WifiScan ]]; then source=$root/../../../drivers/AppleCentauriWifi/CentauriWifiInspect.c; fi
+if [[ $program == WifiScan ]]; then extra+=(/DCEN_RUN_WIFI_SCAN=1); fi
 if [[ $program == BluetoothLeScan ]]; then source=$root/$program.cpp; extra+=(/std:c++17 /GR- /clang:-Wno-extern-c-compat); fi
 if [[ $program == BluetoothLeScan && ${BLE_WAIT_TRACE:-0} == 1 ]]; then extra+=(/DBLUETOOTH_SCAN_WAIT_TRACE=1); fi
 if [[ $program == BluetoothLeScan && ${BLE_EXTENDED:-0} == 1 ]]; then extra+=(/DBLUETOOTH_SCAN_EXTENDED=1); fi

@@ -83,35 +83,21 @@ static NTSTATUS WifiDataStart(WIFI_DEVICE *W) {
 /* Parse only bounded beacon IEs, never the vendor frame-length field that
  * includes a stripped FCS on the measured firmware. */
 static VOID WifiBeacon(WIFI_DEVICE *W, const UCHAR *Payload, ULONG Size) {
-    CEN_WIFI_BSS bss; const UCHAR *frame, *ie; ULONG frameSize, pos, i;
-    BOOLEAN psk = FALSE, ccmp = FALSE;
+    CEN_WIFI_BSS bss; struct apple_wifi_bss_view view; ULONG i; LONG rssi;
     if (Size < 0x60 + 36) return;
-    frame = Payload + 0x60; frameSize = Size - 0x60;
-    if ((CenGet16(frame) & 0xfc) != 0x80 && (CenGet16(frame) & 0xfc) != 0x50) return;
-    RtlZeroMemory(&bss, sizeof(bss)); RtlCopyMemory(bss.Bssid, frame + 16, 6);
-    bss.Rssi = (CHAR)Payload[0x16] > (CHAR)Payload[0x17] ? (CHAR)Payload[0x16] : (CHAR)Payload[0x17];
-    for (pos = 36; pos + 2 <= frameSize;) {
-        ULONG size = frame[pos + 1]; ie = frame + pos + 2;
-        if (size > frameSize - pos - 2) return;
-        if (frame[pos] == 0 && size <= 32) {
-            bss.SsidLength = (UCHAR)size; RtlCopyMemory(bss.Ssid, ie, size);
-        } else if ((frame[pos] == 3 || frame[pos] == 61) && size) bss.Channel = ie[0];
-        else if (frame[pos] == 48 && size >= 8 && CenGet16(ie) == 1) {
-            ULONG n, q = 8; USHORT count = CenGet16(ie + 6);
-            /* Group cipher CCMP, then a bounded pairwise list and AKM list. */
-            if (CenGet32(ie + 2) != 0x04ac0f00u || count > (size - q) / 4) goto next;
-            for (n = 0; n < count; ++n, q += 4) if (CenGet32(ie + q) == 0x04ac0f00u) ccmp = TRUE;
-            if (size - q < 2) goto next;
-            count = CenGet16(ie + q); q += 2;
-            if (count > (size - q) / 4) goto next;
-            for (n = 0; n < count; ++n, q += 4) if (CenGet32(ie + q) == 0x02ac0f00u) psk = TRUE;
-            if (size - q >= 2) bss.RsnCapabilities = CenGet16(ie + q);
-        }
-next:
-        pos += size + 2;
-    }
-    if (!bss.Channel) return;
-    bss.Band = bss.Channel <= 14 ? 0 : 1; bss.Wpa2Ccmp = psk && ccmp;
+    rssi = (CHAR)Payload[0x16] > (CHAR)Payload[0x17] ? (CHAR)Payload[0x16] : (CHAR)Payload[0x17];
+    if (!AppleWifiParseBssFrame(Payload + 0x60, Size - 0x60, rssi, &view)) return;
+    /* The native frontend needs the original body/IEs for Windows' BSS and
+     * security selection. Notify it before the bounded manual-API cache so
+     * that cache capacity cannot silently cap OS scan indications. */
+    if (W->ScanSink) W->ScanSink(W->ScanSinkContext, &view);
+    RtlZeroMemory(&bss, sizeof(bss));
+    RtlCopyMemory(bss.Bssid, view.Bssid, sizeof(bss.Bssid));
+    bss.Rssi = (CHAR)view.RssiDbm; bss.Channel = view.Channel;
+    bss.Band = view.BandGhz == 2 ? 0 : 1;
+    bss.SsidLength = view.SsidLength;
+    RtlCopyMemory(bss.Ssid, view.Ssid, view.SsidLength);
+    bss.RsnCapabilities = view.RsnCapabilities; bss.Wpa2Ccmp = view.Wpa2PskCcmp;
     for (i = 0; i < W->Scan.Count; ++i)
         if (RtlCompareMemory(W->Scan.Entries[i].Bssid, bss.Bssid, 6) == 6) break;
     if (i == CEN_BSS_LIMIT) return;
@@ -127,23 +113,30 @@ static NTSTATUS WifiControlDrain(WIFI_DEVICE *W) {
             USHORT slot = W->RxNext[ring], length, status;
             UCHAR *d = W->Bus.Window.Va + ControlTr(ring) + slot * 16;
             UCHAR *p = W->Bus.Window.Va + ControlBuffers[ring] + slot * 2048;
-            ULONG command;
+            ULONG command, wireCommand;
             if (!(*(volatile UCHAR *)(d + 15) & 4)) break;
             KeMemoryBarrier(); length = CenGet16(p + 0x10);
             if (length < 24 || length > 2048) return CenFault(&W->Bus, STATUS_DEVICE_PROTOCOL_ERROR);
-            command = CenGet32(p + 0x14) & ~(1u << 30); status = CenGet16(p + 0xe);
+            wireCommand = CenGet32(p + 0x14);
+            command = wireCommand & ~(1u << 30); status = CenGet16(p + 0xe);
             if (ring == 4) WifiBeacon(W, p + 24, length - 24);
             else if (command & 0x80000000u) {
                 switch (command) {
                 case 0x80000030: ++W->ChannelsSeen; break;
                 case 0x80000005: ++W->ScansDone; break;
                 case 0x80000000: W->ConnectDone = TRUE; W->ConnectStatus = status; break;
-                case 0x80000003: case 0x80000004: W->DisconnectDone = TRUE; WifiLink(W, FALSE); break;
+                case 0x80000004:
+                    W->DisconnectPending = FALSE; ++W->DisconnectEvents;
+                    /* Event 3 also loses the link, but only event 4 completes
+                     * the asynchronous disconnect command (Linux/native). */
+                    __fallthrough;
+                case 0x80000003: W->DisconnectDone = TRUE; WifiLink(W, FALSE); break;
                 default: break;
                 }
             } else {
                 W->ReplyValid = TRUE; W->ReplySequence = CenGet16(p + 0x12);
                 W->ReplyCommand = command; W->ReplyStatus = status;
+                W->ReplyWireCommand = wireCommand;
             }
             W->RxNext[ring] = (USHORT)((slot + 1) % ControlSlots[ring]);
             WifiPostControl(W, ring, W->RxPost[ring]);
@@ -459,13 +452,42 @@ out:
 }
 NTSTATUS WifiDisconnect(WIFI_DEVICE *W) {
     UCHAR payload[16] = {0};
-    NTSTATUS status;
-    WifiLink(W, FALSE); CenFifoClear(&W->Tx); CenFifoClear(&W->Rx);
+    NTSTATUS status; UINT64 deadline; ULONG i; BOOLEAN outstanding;
+    if (!W->Ready || W->Bus.Faulted || W->Stopping) return STATUS_DEVICE_NOT_READY;
+    WifiLink(W, FALSE);
     CenPut16(payload, 3); /* Deauthentication: station is leaving. */
     CenPut16(payload + 8, 328); CenPut16(payload + 10, 4);
+    CenPut32(payload + 12, 10); /* Native disconnectCommon reason, not 802.11 reason. */
+    W->DisconnectPending = TRUE; W->DisconnectDone = FALSE;
     status = WifiCommand(W, 131073, payload, sizeof(payload));
-    if (status == STATUS_DEVICE_PROTOCOL_ERROR && W->ReplyStatus == 326) status = STATUS_SUCCESS;
-    /* TR25 lifecycle/reconnection is deliberately not guessed. A fresh
-     * platform lease is required before another association in this version. */
-    W->Ready = FALSE; return status;
+    if (status == STATUS_DEVICE_PROTOCOL_ERROR && W->ReplyStatus == 326) {
+        /* Explicit firmware response: already disconnected. */
+        status = STATUS_SUCCESS; W->DisconnectPending = FALSE;
+    } else if (NT_SUCCESS(status) && !(W->ReplyWireCommand & (1u << 30))) {
+        W->DisconnectPending = FALSE;
+    }
+    deadline = CenNow() + 5000;
+    while (NT_SUCCESS(status)) {
+        CenInterruptCheckpoint(&W->Bus);
+        if (W->Stopping) { status = STATUS_CANCELLED; break; }
+        status = WifiPoll(W); if (!NT_SUCCESS(status)) break;
+        outstanding = FALSE;
+        for (i = 0; i < RTL_NUMBER_OF(W->TxBusy); ++i) outstanding |= W->TxBusy[i];
+        if (!W->DisconnectPending && !outstanding) break;
+        if (CenNow() >= deadline) { status = CenFault(&W->Bus, STATUS_IO_TIMEOUT); break; }
+        status = CenAwaitInterrupt(&W->Bus, deadline);
+        if (status == STATUS_IO_TIMEOUT) status = STATUS_SUCCESS; /* Final drain before deadline. */
+        else if (!NT_SUCCESS(status)) status = CenFault(&W->Bus, status);
+    }
+    W->LastDisconnectStatus = status;
+    if (NT_SUCCESS(status)) {
+        /* Linux retains the data rings across associations. Preserve every
+         * DMA index/cookie; all old TX ownership was returned above. */
+        W->UsedSession = FALSE; W->ConnectDone = FALSE; W->DisconnectDone = FALSE;
+        ++W->DisconnectCount;
+    } else {
+        /* Never reopen/reuse a ring after an ambiguous teardown. */
+        W->Ready = FALSE;
+    }
+    return status;
 }

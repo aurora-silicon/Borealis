@@ -110,7 +110,7 @@ fi
 if [[ $kind == Bluetooth ]]; then sources+=( "$driver/CentauriBluetoothHci.c" ); fi
 extra_libs=( "$wdk_lib/ksecdd.lib" )
 if [[ $kind == Wifi ]]; then
-    sources+=( "$driver/CentauriWifiRadio.c" "$project_dir/drivers/AppleCentauriCommon/CentauriWifiRxCore.c" )
+    sources+=( "$driver/CentauriWifiRadio.c" "$project_dir/drivers/AppleCentauriCommon/CentauriWifiRxCore.c" "$project_dir/drivers/AppleWifiCommon/WifiBss.c" )
     extra_libs+=( "$wdk_lib/netcx/kmdf/adapter/2.5/netadaptercxstub.lib" "$wdk_lib/ndis.lib" )
 fi
 objects=()

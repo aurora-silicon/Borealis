@@ -11,4 +11,13 @@ October 7, 2026 (`windows-n1-control-v25-receive-filter`). This is a single-boot
 transport result; throughput, power transitions and native WLAN integration
 remain unqualified.
 
+The v14 candidate additionally passed automatic startup, connection, explicit
+asynchronous disconnect, a new scan, and a second connection in the same RAM
+WinPE boot (`windows-n1-control-v40-wifi-reconnect`). Both connections passed a
+DNS-based HTTP response check. At the second check, all 259 submitted TX packets
+had completed with zero TX failures. The existing rings were retained across
+the link transition. This tests explicit reconnect, not automatic roaming or
+suspend/resume. The [redacted qualification](../../tools/internal/n1/wifi-reconnect-qualification.json)
+records final counters, the Bluetooth coexistence observation and evidence hashes.
+
 Read [current implementation and limits](../AppleCentauriCommon/WINDOWS.md).
