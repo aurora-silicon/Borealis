@@ -5,7 +5,7 @@ Signature = "$WINDOWS NT$"
 Class = System
 ClassGuid = {4D36E97D-E325-11CE-BFC1-08002BE10318}
 Provider = %ProviderName%
-DriverVer = 07/24/2026,0.1.0.0
+DriverVer = 11/06/2026,0.2.0.0
 CatalogFile = AppleCpuFreq.cat
 PnpLockdown = 1
 
@@ -22,7 +22,7 @@ AppleCpuFreq.sys = 1,,
 %ManufacturerName% = Models,NT$ARCH$.10.0...26100
 
 [Models.NT$ARCH$.10.0...26100]
-%AppleCpuFreq.DeviceDesc% = AppleCpuFreq_Install, ACPI\NTAS0031
+%AppleCpuFreq.DeviceDesc% = AppleCpuFreq_Install, ACPI\AURA8142
 
 [AppleCpuFreq_Install.NT]
 CopyFiles = DriverCopyFiles
@@ -32,6 +32,12 @@ AppleCpuFreq.sys
 
 [AppleCpuFreq_Install.NT.Services]
 AddService = AppleCpuFreq, %SPSVCINST_ASSOCSERVICE%, AppleCpuFreq_Service
+
+[AppleCpuFreq_Install.NT.Wdf]
+KmdfService = AppleCpuFreq, AppleCpuFreq_Wdf
+
+[AppleCpuFreq_Wdf]
+KmdfLibraryVersion = 1.33
 
 [AppleCpuFreq_Service]
 DisplayName = %AppleCpuFreq.ServiceDesc%
@@ -45,5 +51,5 @@ SPSVCINST_ASSOCSERVICE = 0x00000002
 ProviderName = "Aurora Silicon"
 ManufacturerName = "Aurora Silicon"
 DiskName = "Aurora Silicon Apple CPU frequency scaling driver"
-AppleCpuFreq.DeviceDesc = "Apple SoC CPU frequency scaling (DVFS)"
+AppleCpuFreq.DeviceDesc = "J813 CPU frequency control (bounded diagnostic DVFS)"
 AppleCpuFreq.ServiceDesc = "Apple SoC CPU frequency scaling driver"

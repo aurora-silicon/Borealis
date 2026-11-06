@@ -64,6 +64,7 @@ DRIVERS = {
 }
 
 HOST_BUILD = {
+    "cpu-freq": "build-apple-cpufreq-macos.sh",
     "aic-hal": "build-aic2-halext-macos.sh",
     "bcm-bluetooth": "build-apple-bcm-bluetooth-macos.sh",
     "bcm-wifi": "build-apple-bcm-wifi-macos.sh",
@@ -106,6 +107,7 @@ VERIFY = {
 }
 
 TEST = {
+    "cpu-freq": "../../../tests/e2e/cpufreq-driver.py",
     "bcm-wireless": "test-apple-bcm-wireless-core.sh",
     "centauri-wireless": "../../../tests/e2e/centauri-build.py",
     "centauri-platform": "../../../tests/e2e/centauri-platform.py",

@@ -1,172 +1,339 @@
 /* SPDX-License-Identifier: MIT */
-
 #include "AppleCpuFreq.h"
 
-static NTSTATUS
-AppleCpuFreqMapResource(
-    PAPPLE_CPUFREQ_MMIO_CONTEXT Mmio,
-    PCM_PARTIAL_RESOURCE_DESCRIPTOR Descriptor
-    )
-{
-    if (Descriptor->u.Memory.Length == 0)
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
+/* Public GPL-2.0+ OR MIT t8142-j813-thermal.dtsi at Linux
+ * 08fdca6772eb6a27be6291bdec0ced7a937a4cf0. Index+1 is the firmware level;
+ * P17/P18 must not be sorted by frequency. */
+static const ULONG OppKHz[2][APPLE_CPUFREQ_MAX_OPPS] = {
+    {972000, 1152000, 1584000, 1992000, 2352000, 2700000, 2964000, 3048000},
+    {1308000, 1608000, 1932000, 2220000, 2508000, 2820000, 3072000, 3300000, 3516000, 3720000, 3876000,
+     4020000, 4176000, 4248000, 4272000, 4332000, 4428000, 4416000, 4464000}};
+static const ULONG OppCount[2] = {8, 19};
+static const ULONG HandoffCeilingKHz[2] = {1152000, 3720000};
+static const ULONGLONG ControllerBase[2] = {0x210e20000ull, 0x211e20000ull};
+C_ASSERT(sizeof(APPLE_CPUFREQ_SET_REQUEST) == 24);
+C_ASSERT(sizeof(APPLE_CPUFREQ_SET_RESULT) == 40);
+C_ASSERT(sizeof(APPLE_CPUFREQ_CLUSTER_INFO) == 112);
+C_ASSERT(sizeof(APPLE_CPUFREQ_QUERY_RESULT) == 240);
 
-    Mmio->Length = Descriptor->u.Memory.Length;
-    Mmio->Base = MmMapIoSpaceEx(Descriptor->u.Memory.Start,
-                                Descriptor->u.Memory.Length,
-                                PAGE_READWRITE | PAGE_NOCACHE);
-    return Mmio->Base != NULL ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
+/* All hardware access is under the passive-level device lock. The fixed
+ * iteration budget bounds polling even with a frozen firmware counter.
+ * A bus abort is not recoverable here: the opt-in firmware owner must admit
+ * live controllers before enumerating this driver. */
+static NTSTATUS WaitIdle(APPLE_CPUFREQ_CLUSTER *Cluster, ULONGLONG *Value, uint32_t *Reads)
+{
+    ULONG attempt;
+    for (attempt = 0; attempt <= APPLE_CPUFREQ_POLL_LIMIT; ++attempt)
+    {
+        *Value = READ_REGISTER_ULONG64((volatile ULONGLONG *)(Cluster->Base + APPLE_CPUFREQ_CMD_OFFSET));
+        ++*Reads;
+        Cluster->LastCommand = *Value;
+        if (!ntasi_cpufreq_pstate_busy(*Value))
+            return STATUS_SUCCESS;
+        if (attempt != APPLE_CPUFREQ_POLL_LIMIT)
+            KeStallExecutionProcessor(APPLE_CPUFREQ_POLL_US);
+    }
+    return STATUS_IO_TIMEOUT;
 }
-
-static VOID
-AppleCpuFreqUnmapResource(
-    PAPPLE_CPUFREQ_MMIO_CONTEXT Mmio
-    )
+static ULONG Level(ULONGLONG Command)
 {
-    if (Mmio->Base != NULL) {
-        MmUnmapIoSpace(Mmio->Base, Mmio->Length);
-        Mmio->Base = NULL;
-        Mmio->Length = 0;
+    return ntasi_cpufreq_pstate_decode(&ntasi_cpufreq_params_single, Command);
+}
+static VOID Unmap(PAPPLE_CPUFREQ_CONTEXT Context)
+{
+    ULONG c;
+    Context->Ready = FALSE;
+    for (c = 0; c < APPLE_CPUFREQ_CLUSTER_COUNT; ++c)
+    {
+        if (Context->Clusters[c].Base != NULL)
+            MmUnmapIoSpace(Context->Clusters[c].Base, APPLE_CPUFREQ_PAGE_SIZE);
+        RtlZeroMemory(&Context->Clusters[c], sizeof(Context->Clusters[c]));
     }
 }
-
-/*
- * NEEDS-HARDWARE: this is the entry point a power-management IOCTL or a
- * processor-idle/CPPC callback would eventually call to move a cluster to a
- * new P-state, using AppleCpuFreqCore.h's ntasi_cpufreq_pstate_encode() /
- * ntasi_cpufreq_pstate_busy() to build and poll the CLUSTER_PSTATE register
- * value. It is deliberately not wired to any real MMIO read/write yet:
- *   - the mapped MMIO base's relationship to a specific CPU cluster
- *     (E-cluster vs. P-cluster, which die) is not known without the real
- *     ACPI _CRS/_DSD description of the M5 Pro's NTAS0031 device;
- *   - Context->Params (which of the three encode/decode shapes applies) is
- *     never set for the same reason -- see AppleCpuFreqCore.h's discussion of
- *     why T6050 is not yet a named cpufreq.c chip_id case.
- * Guessing either would risk writing CLUSTER_PSTATE with the wrong field
- * layout on real silicon, so this returns STATUS_NOT_IMPLEMENTED rather than
- * a placeholder P-state write.
- */
-NTSTATUS
-AppleCpuFreqSetClusterPState(
-    PAPPLE_CPUFREQ_CONTEXT Context,
-    ULONG PStateIndex
-    )
-{
-    UNREFERENCED_PARAMETER(PStateIndex);
-
-    if (Context->Cluster.Base == NULL || Context->Params == NULL)
-        return STATUS_NOT_IMPLEMENTED; // NEEDS-HARDWARE: cluster base/params unresolved
-
-    return STATUS_NOT_IMPLEMENTED; // NEEDS-HARDWARE: MMIO read/modify/write + busy-poll not hooked up
-}
-
-NTSTATUS
-DriverEntry(
-    PDRIVER_OBJECT DriverObject,
-    PUNICODE_STRING RegistryPath
-    )
+NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 {
     WDF_DRIVER_CONFIG config;
-
     WDF_DRIVER_CONFIG_INIT(&config, AppleCpuFreqEvtDeviceAdd);
-    return WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES,
-                           &config, WDF_NO_HANDLE);
+    return WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &config, WDF_NO_HANDLE);
 }
-
-NTSTATUS
-AppleCpuFreqEvtDeviceAdd(
-    WDFDRIVER Driver,
-    PWDFDEVICE_INIT DeviceInit
-    )
+NTSTATUS AppleCpuFreqEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
 {
     WDF_OBJECT_ATTRIBUTES attributes;
     WDF_PNPPOWER_EVENT_CALLBACKS callbacks;
-    PAPPLE_CPUFREQ_CONTEXT context;
+    WDF_IO_QUEUE_CONFIG queue;
+    UNICODE_STRING sddl;
     WDFDEVICE device;
+    PAPPLE_CPUFREQ_CONTEXT context;
     NTSTATUS status;
-
     UNREFERENCED_PARAMETER(Driver);
-
+    RtlInitUnicodeString(&sddl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)");
+    WdfDeviceInitSetCharacteristics(DeviceInit, FILE_DEVICE_SECURE_OPEN | FILE_AUTOGENERATED_DEVICE_NAME,
+                                    TRUE);
+    status = WdfDeviceInitAssignSDDLString(DeviceInit, &sddl);
+    if (!NT_SUCCESS(status))
+        return status;
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&callbacks);
     callbacks.EvtDevicePrepareHardware = AppleCpuFreqEvtPrepareHardware;
     callbacks.EvtDeviceReleaseHardware = AppleCpuFreqEvtReleaseHardware;
+    callbacks.EvtDeviceD0Entry = AppleCpuFreqEvtD0Entry;
+    callbacks.EvtDeviceD0Exit = AppleCpuFreqEvtD0Exit;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &callbacks);
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, APPLE_CPUFREQ_CONTEXT);
+    attributes.ExecutionLevel = WdfExecutionLevelPassive;
     status = WdfDeviceCreate(&DeviceInit, &attributes, &device);
     if (!NT_SUCCESS(status))
         return status;
-
     context = AppleCpuFreqGetContext(device);
     context->Device = device;
-    context->Params = NULL; // NEEDS-HARDWARE: chip_id -> pstate_params mapping unresolved
-    return STATUS_SUCCESS;
+    WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
+    attributes.ParentObject = device;
+    status = WdfWaitLockCreate(&attributes, &context->Lock);
+    if (!NT_SUCCESS(status))
+        return status;
+    status = WdfDeviceCreateDeviceInterface(device, &GUID_DEVINTERFACE_APPLE_CPUFREQ, NULL);
+    if (!NT_SUCCESS(status))
+        return status;
+    WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&queue, WdfIoQueueDispatchSequential);
+    queue.EvtIoDeviceControl = AppleCpuFreqEvtIoDeviceControl;
+    return WdfIoQueueCreate(device, &queue, WDF_NO_OBJECT_ATTRIBUTES, WDF_NO_HANDLE);
 }
-
-NTSTATUS
-AppleCpuFreqEvtPrepareHardware(
-    WDFDEVICE Device,
-    WDFCMRESLIST ResourcesRaw,
-    WDFCMRESLIST ResourcesTranslated
-    )
+NTSTATUS AppleCpuFreqEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesRaw,
+                                        WDFCMRESLIST ResourcesTranslated)
 {
     PAPPLE_CPUFREQ_CONTEXT context = AppleCpuFreqGetContext(Device);
-    ULONG count = WdfCmResourceListGetCount(ResourcesTranslated);
-    ULONG index;
-    NTSTATUS status = STATUS_SUCCESS;
-    BOOLEAN mapped = FALSE;
-
+    PCM_PARTIAL_RESOURCE_DESCRIPTOR descriptors[2] = {NULL, NULL};
+    ULONG i, c;
+    NTSTATUS status = STATUS_DEVICE_CONFIGURATION_ERROR;
     UNREFERENCED_PARAMETER(ResourcesRaw);
-    context->MemoryResourceCount = 0;
-    RtlZeroMemory(&context->Cluster, sizeof(context->Cluster));
-
-    /*
-     * NEEDS-HARDWARE: the ACPI\NTAS0031 companion device's _CRS is not yet
-     * defined, so we do not know how many memory resources it will expose
-     * (one CLUSTER_PSTATE-bearing region per cluster, per the ADT-derived
-     * layout AppleCpuFreqCore.h describes) or how to tell them apart. This
-     * maps only the first CmResourceTypeMemory descriptor found, as a
-     * placeholder for "hardware is present"; it does not claim to know that
-     * region is any particular cluster's base.
-     */
-    for (index = 0; index < count; index++) {
-        PCM_PARTIAL_RESOURCE_DESCRIPTOR descriptor =
-            WdfCmResourceListGetDescriptor(ResourcesTranslated, index);
-
-        if (descriptor == NULL)
-            continue;
-        if (descriptor->Type != CmResourceTypeMemory)
-            continue;
-
-        context->MemoryResourceCount++;
-        if (mapped)
-            continue;
-
-        status = AppleCpuFreqMapResource(&context->Cluster, descriptor);
-        if (!NT_SUCCESS(status))
-            goto Exit;
-        mapped = TRUE;
-    }
-
-    if (!mapped) {
-        status = STATUS_DEVICE_CONFIGURATION_ERROR;
+    WdfWaitLockAcquire(context->Lock, NULL);
+    if (context->Clusters[0].Base != NULL || context->Clusters[1].Base != NULL)
+    {
+        status = STATUS_DEVICE_NOT_READY;
         goto Exit;
     }
-
+    /* Validate the complete exclusive resource set before mapping anything. */
+    if (WdfCmResourceListGetCount(ResourcesTranslated) != 2)
+        goto Exit;
+    for (i = 0; i < 2; ++i)
+    {
+        PCM_PARTIAL_RESOURCE_DESCRIPTOR d = WdfCmResourceListGetDescriptor(ResourcesTranslated, i);
+        if (d == NULL || d->Type != CmResourceTypeMemory ||
+            d->ShareDisposition != CmResourceShareDeviceExclusive ||
+            d->Flags != CM_RESOURCE_MEMORY_READ_WRITE || d->u.Memory.Length != APPLE_CPUFREQ_PAGE_SIZE)
+            goto Exit;
+        for (c = 0; c < 2; ++c)
+            if ((ULONGLONG)d->u.Memory.Start.QuadPart == ControllerBase[c])
+                break;
+        if (c == 2 || descriptors[c] != NULL)
+            goto Exit;
+        descriptors[c] = d;
+    }
+    for (c = 0; c < 2; ++c)
+    {
+        context->Clusters[c].Base = MmMapIoSpaceEx(descriptors[c]->u.Memory.Start, APPLE_CPUFREQ_PAGE_SIZE,
+                                                   PAGE_READWRITE | PAGE_NOCACHE);
+        if (context->Clusters[c].Base == NULL)
+        {
+            Unmap(context);
+            status = STATUS_INSUFFICIENT_RESOURCES;
+            goto Exit;
+        }
+    }
+    status = STATUS_SUCCESS;
 Exit:
-    if (!NT_SUCCESS(status))
-        AppleCpuFreqUnmapResource(&context->Cluster);
+    WdfWaitLockRelease(context->Lock);
     return status;
 }
-
-NTSTATUS
-AppleCpuFreqEvtReleaseHardware(
-    WDFDEVICE Device,
-    WDFCMRESLIST ResourcesTranslated
-    )
+NTSTATUS AppleCpuFreqEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
 {
     PAPPLE_CPUFREQ_CONTEXT context = AppleCpuFreqGetContext(Device);
-
-    UNREFERENCED_PARAMETER(ResourcesTranslated);
-    AppleCpuFreqUnmapResource(&context->Cluster);
+    ULONG c;
+    uint32_t reads = 0;
+    ULONGLONG value;
+    NTSTATUS status = STATUS_DEVICE_NOT_READY;
+    UNREFERENCED_PARAMETER(PreviousState);
+    WdfWaitLockAcquire(context->Lock, NULL);
+    context->Ready = FALSE;
+    for (c = 0; c < 2; ++c)
+    {
+        APPLE_CPUFREQ_CLUSTER *cluster = &context->Clusters[c];
+        ULONG level, khz;
+        if (cluster->Base == NULL)
+        {
+            status = STATUS_DEVICE_NOT_READY;
+            goto Exit;
+        }
+        status = WaitIdle(cluster, &value, &reads);
+        if (!NT_SUCCESS(status))
+            goto Exit;
+        level = Level(value);
+        if (level == 0 || level > OppCount[c])
+        {
+            status = STATUS_DEVICE_DATA_ERROR;
+            goto Exit;
+        }
+        khz = OppKHz[c][level - 1];
+        cluster->BootLevel = level;
+        cluster->CeilingKHz = khz < HandoffCeilingKHz[c] ? khz : HandoffCeilingKHz[c];
+        cluster->Faulted = FALSE;
+    }
+    context->Ready = TRUE;
+    status = STATUS_SUCCESS;
+Exit:
+    WdfWaitLockRelease(context->Lock);
+    return status;
+}
+NTSTATUS AppleCpuFreqEvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
+{
+    PAPPLE_CPUFREQ_CONTEXT context = AppleCpuFreqGetContext(Device);
+    UNREFERENCED_PARAMETER(TargetState);
+    WdfWaitLockAcquire(context->Lock, NULL);
+    context->Ready = FALSE;
+    WdfWaitLockRelease(context->Lock);
     return STATUS_SUCCESS;
+}
+NTSTATUS AppleCpuFreqEvtReleaseHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesTranslated)
+{
+    PAPPLE_CPUFREQ_CONTEXT context = AppleCpuFreqGetContext(Device);
+    UNREFERENCED_PARAMETER(ResourcesTranslated);
+    WdfWaitLockAcquire(context->Lock, NULL);
+    Unmap(context);
+    WdfWaitLockRelease(context->Lock);
+    return STATUS_SUCCESS;
+}
+static NTSTATUS Query(PAPPLE_CPUFREQ_CONTEXT Context, APPLE_CPUFREQ_QUERY_RESULT *Result)
+{
+    ULONG c, i;
+    uint32_t reads = 0;
+    RtlZeroMemory(Result, sizeof(*Result));
+    Result->Version = APPLE_CPUFREQ_ABI_VERSION;
+    Result->Size = sizeof(*Result);
+    Result->Flags = APPLE_CPUFREQ_FLAG_COMMANDED_ONLY;
+    Result->ClusterCount = 2;
+    for (c = 0; c < 2; ++c)
+    {
+        APPLE_CPUFREQ_CLUSTER *cluster = &Context->Clusters[c];
+        APPLE_CPUFREQ_CLUSTER_INFO *info = &Result->Clusters[c];
+        NTSTATUS status;
+        info->Flags = APPLE_CPUFREQ_FLAG_COMMANDED_ONLY;
+        if (cluster->Faulted)
+        {
+            info->Flags |= APPLE_CPUFREQ_FLAG_FAULTED;
+            info->Command = cluster->LastCommand;
+        }
+        else
+        {
+            status = WaitIdle(cluster, &info->Command, &reads);
+            if (!NT_SUCCESS(status))
+                return status;
+        }
+        info->BootLevel = cluster->BootLevel;
+        info->CeilingKHz = cluster->CeilingKHz;
+        info->CurrentLevel = Level(info->Command);
+        if (info->CurrentLevel == 0 || info->CurrentLevel > OppCount[c])
+            return STATUS_DEVICE_DATA_ERROR;
+        info->CurrentKHz = OppKHz[c][info->CurrentLevel - 1];
+        info->OppCount = OppCount[c];
+        for (i = 0; i < OppCount[c]; ++i)
+            info->OppKHz[i] = OppKHz[c][i];
+    }
+    return STATUS_SUCCESS;
+}
+static NTSTATUS Set(PAPPLE_CPUFREQ_CONTEXT Context, const APPLE_CPUFREQ_SET_REQUEST *Request,
+                    APPLE_CPUFREQ_SET_RESULT *Result)
+{
+    APPLE_CPUFREQ_CLUSTER *cluster;
+    uint64_t command;
+    NTSTATUS status;
+    if (Request->Version != APPLE_CPUFREQ_ABI_VERSION || Request->Size != sizeof(*Request) ||
+        Request->Reserved[0] != 0 || Request->Reserved[1] != 0 || Request->Cluster >= 2 ||
+        Request->Level == 0 || Request->Level > OppCount[Request->Cluster])
+        return STATUS_INVALID_PARAMETER;
+    cluster = &Context->Clusters[Request->Cluster];
+    if (cluster->Faulted)
+        return STATUS_DEVICE_NOT_READY;
+    if (OppKHz[Request->Cluster][Request->Level - 1] > cluster->CeilingKHz)
+        return STATUS_ACCESS_DENIED;
+    RtlZeroMemory(Result, sizeof(*Result));
+    Result->Version = APPLE_CPUFREQ_ABI_VERSION;
+    Result->Size = sizeof(*Result);
+    Result->Cluster = Request->Cluster;
+    Result->Level = Request->Level;
+    Result->Flags = APPLE_CPUFREQ_FLAG_COMMANDED_ONLY;
+    status = WaitIdle(cluster, &Result->Before, &Result->PollReads);
+    Result->After = Result->Before;
+    if (!NT_SUCCESS(status))
+        return status;
+    if (Level(Result->Before) == Request->Level)
+        return STATUS_SUCCESS;
+    if (ntasi_cpufreq_pstate_encode(&ntasi_cpufreq_params_single, Result->Before, Request->Level,
+                                    OppCount[Request->Cluster] + 1, &command) != NTASI_CPUFREQ_OK)
+        return STATUS_INVALID_PARAMETER;
+    WRITE_REGISTER_ULONG64((volatile ULONGLONG *)(cluster->Base + APPLE_CPUFREQ_CMD_OFFSET), command);
+    Result->Flags |= APPLE_CPUFREQ_FLAG_COMMAND_WRITTEN;
+    status = WaitIdle(cluster, &Result->After, &Result->PollReads);
+    if (NT_SUCCESS(status) && Level(Result->After) != Request->Level)
+        status = STATUS_DEVICE_DATA_ERROR;
+    if (!NT_SUCCESS(status))
+    {
+        cluster->Faulted = TRUE;
+        Result->Flags |= APPLE_CPUFREQ_FLAG_FAULTED;
+    }
+    return status;
+}
+VOID AppleCpuFreqEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request, SIZE_T OutputBufferLength,
+                                    SIZE_T InputBufferLength, ULONG IoControlCode)
+{
+    PAPPLE_CPUFREQ_CONTEXT context = AppleCpuFreqGetContext(WdfIoQueueGetDevice(Queue));
+    APPLE_CPUFREQ_SET_REQUEST input;
+    PVOID buffer;
+    NTSTATUS status;
+    SIZE_T size, information = 0;
+    if (IoControlCode == IOCTL_APPLE_CPUFREQ_SET)
+    {
+        if (InputBufferLength != sizeof(input))
+        {
+            status = STATUS_INVALID_PARAMETER;
+            goto Complete;
+        }
+        status = WdfRequestRetrieveInputBuffer(Request, sizeof(input), &buffer, NULL);
+        if (!NT_SUCCESS(status))
+            goto Complete;
+        input = *(APPLE_CPUFREQ_SET_REQUEST *)buffer; /* Buffered input/output alias. */
+        size = sizeof(APPLE_CPUFREQ_SET_RESULT);
+    }
+    else if (IoControlCode == IOCTL_APPLE_CPUFREQ_QUERY)
+    {
+        if (InputBufferLength != 0)
+        {
+            status = STATUS_INVALID_PARAMETER;
+            goto Complete;
+        }
+        size = sizeof(APPLE_CPUFREQ_QUERY_RESULT);
+    }
+    else
+    {
+        status = STATUS_INVALID_DEVICE_REQUEST;
+        goto Complete;
+    }
+    if (OutputBufferLength < size)
+    {
+        status = STATUS_BUFFER_TOO_SMALL;
+        goto Complete;
+    }
+    status = WdfRequestRetrieveOutputBuffer(Request, size, &buffer, NULL);
+    if (!NT_SUCCESS(status))
+        goto Complete;
+    WdfWaitLockAcquire(context->Lock, NULL);
+    if (!context->Ready)
+        status = STATUS_DEVICE_NOT_READY;
+    else if (IoControlCode == IOCTL_APPLE_CPUFREQ_QUERY)
+        status = Query(context, buffer);
+    else
+        status = Set(context, &input, buffer);
+    if (NT_SUCCESS(status))
+        information = size;
+    WdfWaitLockRelease(context->Lock);
+Complete:
+    WdfRequestCompleteWithInformation(Request, status, information);
 }

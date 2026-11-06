@@ -52,6 +52,7 @@
     <ClCompile Include="AppleCpuFreq.c" />
     <ClCompile Include="AppleCpuFreqCore.c" />
     <ClInclude Include="AppleCpuFreq.h" />
+    <ClInclude Include="AppleCpuFreqIoctl.h" />
     <ClInclude Include="AppleCpuFreqCore.h" />
     <Inf Include="AppleCpuFreq.inx">
       <Architecture>$(InfArch)</Architecture>

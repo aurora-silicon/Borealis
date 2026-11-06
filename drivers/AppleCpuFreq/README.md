@@ -1,100 +1,44 @@
-# Apple CPU Frequency Scaling Driver (AppleCpuFreq)
+# J813 CPU frequency control
 
-ARM64 KMDF scaffold for `ACPI\NTAS0031`, the Apple SoC CPU cluster
-dynamic-voltage-and-frequency-scaling (DVFS) device. It follows the shape set
-by `AppleSpiHid`/`AppleSpi3Diag`: an m1n1-derived, host-tested portable core
-module (`AppleCpuFreqCore.c/.h`) plus a thin, explicitly-stubbed KMDF
-integration layer (`AppleCpuFreq.c/.h`).
+`AppleCpuFreq` is an ARM64 KMDF driver for the opt-in `ACPI\AURA8142` J813/T8142 device. It performs real, bounded 64-bit requests to the two shared CPU cluster controllers. It replaces the former `NTAS0031` scaffold that mapped one unidentified resource and returned `STATUS_NOT_IMPLEMENTED`.
 
-## What is ported and tested
+This is a diagnostic DVFS interface, not an automatic Windows PEP. There is no CPU boost policy or measured-MHz claim. A command echo only establishes the requested firmware level; physical execution-rate and thermal measurements are still required before hardware qualification or merge.
 
-`AppleCpuFreqCore.c/.h` is the WindowsASi `apple-cpufreq-core` seam, carried
-over essentially verbatim (same function names, same constants, same MIT
-SPDX header and m1n1 provenance comments — only the file names and the
-`#include` changed). It models Apple's CPU cluster DVFS register, ported from
-the MIT-licensed m1n1 driver (`repos/m1n1/src/cpufreq.c`):
+## Firmware ownership contract
 
-- One 64-bit `CLUSTER_PSTATE` register per CPU cluster, offset `0x20020` from
-  that cluster's MMIO base, and every bitfield of it (`BUSY`, `SET`,
-  `M1_APSC_DIS`/`M2_APSC_DIS`, `UNK_M1`/`UNK_M2`, `DESIRED1`, `DESIRED2`,
-  `DESIRED1_S5L8960X`, `APSC_BUSY`, `FIXED_FREQ_PLL_RECLOCK`), transcribed
-  verbatim from `cpufreq.c:10-22`.
-- The three P-state encode/decode shapes `set_pstate()`/
-  `pstate_reg_to_pstate()` use across chip generations (`GEN_S5L8960X`,
-  `GEN_DUAL`, `GEN_SINGLE`) — see `AppleCpuFreqCore.h` for the full
-  chip-generation table.
-- `ntasi_cpufreq_pstate_encode()` — the exact register value a P-state switch
-  writes, with bounds rejection (hardware field-width overflow, and an
-  optional ADT-supplied `table_size` bound) instead of silent truncation.
-- `ntasi_cpufreq_pstate_decode()`, `ntasi_cpufreq_pstate_needs_switch()`,
-  `ntasi_cpufreq_pstate_busy()`, `ntasi_cpufreq_apsc_busy()`.
-- Cluster base-address arithmetic (`origin + index * stride`), with the
-  stride left as a parameter because it is chip-specific (m1n1's own static
-  tables use different strides for different chips — see the header comment).
+Firmware must validate J813 identity and the public OPP table, finish its own CPU initialization, and exclusively hand both controllers to Windows. The resources are exactly two exclusive read/write, noncached 4 KiB memory pages at `0x210e20000` (E) and `0x211e20000` (P). The driver identifies resources by address, so their order does not matter. Extra, truncated, duplicated, shared, or unrecognized resources fail before any MMIO mapping. There is no fallback match for other Apple chips.
 
-**Not modeled, because `cpufreq.c` itself doesn't do it:** any Hz-to-pstate
-table, any tick/clock-based timeout arithmetic beyond the pinned
-`CLUSTER_SWITCH_TIMEOUT = 400` constant, the `cpu-apsc`/`ppt-thrtl` feature
-toggle table, or T6050 (M5 Pro) cluster base addresses / chip-generation
-grouping — T6050 is not yet a named `chip_id` case in `cpufreq.c`, so which of
-the three encode/decode shapes applies to it is inferred from the M2-onward
-pattern (`GEN_SINGLE`), not read out of the source. See the header comment
-block in `AppleCpuFreqCore.h` for the full provenance discussion, including
-the GPL `apple-soc-cpufreq.c` cross-check (read only for behavioral
-confirmation of field widths — no code copied from it).
+The command is at offset `0x20` within each page. T8142 uses PS1 bits 4:0, SET bit 25, and BUSY bit 31. Requests preserve all other bits, including the older PS2 field. Each busy wait permits 200 two-microsecond stalls and 201 reads; a set can perform one wait before and one after its write. A post-write timeout or failed echo blocks further commands to that cluster until a fresh D0 admission. Bus-abort recovery is not provided: the firmware handoff must admit live registers.
 
-Run the host tests with:
+At D0 entry the driver reads each boot level and imposes a ceiling equal to the lower of that level's frequency and E 1152 MHz / P 3720 MHz. Initialization, query, D0 exit and removal never change frequency. Re-admission at a lower state does not automatically restore a higher ceiling. The Linux table has 8 E and 19 P entries; P17 and P18 are intentionally not sorted by frequency. SMC retains voltage, PLL and thermal ownership.
+
+The control interface allows only administrators and SYSTEM. Its power-managed sequential queue runs at passive level; a device lock serializes the queue with mapping and power callbacks. `AppleCpuFreqIoctl.h` defines fixed-size versioned buffered messages. Cluster IDs name shared E/P controllers, not Windows logical processor indices. A short output buffer cannot trigger a write.
+
+## Build and validation
+
+From the repository root on the existing macOS cross toolchain:
 
 ```sh
-sh tests/run-host-tests.sh
+AURORA_ASAHI_WORKSPACE=/path/to/asahi-workspace tools/driver build cpu-freq
+python3 tests/e2e/cpufreq-driver.py --out build/cpufreq-replay-new
 ```
 
-The runner builds `AppleCpuFreqCore.c` + `tests/AppleCpuFreqCoreTests.c` with
-strict warnings (`-std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror`) via
-`cc`, then repeats under Clang ASan/UBSan when `clang` is available. This is
-the acceptance gate for this driver.
+The build uses the existing Microsoft WDK/SDK 26100.6584 packages and KMDF 1.33. It compiles and links the actual ARM64 driver and `cpufreq-control.exe`. It does not sign or install them. `SHA256SUMS.txt` binds the resulting SYS, PDB, INF and client. A normal Windows WDK build is also available through `Build-Arm64.ps1` / `AppleCpuFreq.vcxproj`; the native client is built by the macOS script.
 
-## What is a stub (KMDF integration layer)
+The lifecycle replay compiles actual `AppleCpuFreq.c` and `AppleCpuFreqCore.c` with substituted WDF/OS/MMIO services under ASan/UBSan. It runs DeviceAdd, resource admission, D0, buffered IOCTLs, timeout/error paths and removal, then drives the real native client through DeviceIoControl into the driver with substituted Win32 services; its trace records every 64-bit MMIO read/write and its receipt hashes source, compiler command and artifacts. Client cases cover complete/partial output and failures before and after mutation. This proves behavior in the stated model, not Windows PnP timing, real register access or physical frequency changes. The older field-helper tests remain supplemental coverage for other generations and are not this driver's acceptance gate.
 
-`AppleCpuFreq.c/.h` is new glue code (MIT, not ported) modeled on
-`AppleSpi3Diag.c`'s `DriverEntry`/`EvtDeviceAdd`/`EvtDevicePrepareHardware`/
-`EvtDeviceReleaseHardware` shape. It is intentionally minimal and honest about
-what it does not know yet:
+## Explicit Windows use
 
-- `AppleCpuFreqEvtPrepareHardware` maps the first `CmResourceTypeMemory`
-  resource the PnP manager hands it, purely to prove a device is present. It
-  does **not** know how many memory resources `ACPI\NTAS0031`'s real `_CRS`
-  will expose (one per CPU cluster, going by the ADT-derived layout the core
-  module describes) or which region is which cluster — that is marked
-  `// NEEDS-HARDWARE:` in the source.
-- `Context->Params` (which of `ntasi_cpufreq_params_s5l8960x/_dual/_single`
-  applies) is left `NULL`. Setting it requires a chip-identification path
-  (ADT `compatible`/ACPI `_HID`-adjacent `_DSD`, or similar) that does not
-  exist yet — also `// NEEDS-HARDWARE:`.
-- `AppleCpuFreqSetClusterPState()`, the entry point that would actually build
-  and write a `CLUSTER_PSTATE` value via the ported core logic, returns
-  `STATUS_NOT_IMPLEMENTED` rather than performing a real MMIO read/write. No
-  register offset, cluster base, or chip-generation value is guessed.
-
-The `.inx` declares `Class = System`, enumerates on `ACPI\NTAS0031`, and does
-not install a lower filter (unlike `AppleSpi3Diag`, which needs `vhf` for
-HID) — this driver has no VHF dependency, so `AppleCpuFreq.vcxproj` does not
-link `vhfkm.lib`.
-
-**The `.vcxproj`/KMDF build is unverified on this macOS host** — there is no
-WDK here to build it against. That is expected per `_SCAFFOLD_SPEC.md`;
-`sh tests/run-host-tests.sh` passing is this driver's acceptance gate, not a
-successful `msbuild.exe` run. From a Visual Studio Developer Command Prompt
-with the Windows 11 WDK installed:
+After the separately reviewed firmware device and driver package are deployed, run an elevated command prompt:
 
 ```text
-powershell -ExecutionPolicy Bypass -File .\Build-Arm64.ps1
+cpufreq-control.exe > query-before.jsonl
+cpufreq-control.exe set 0 1 > e-level1.jsonl
+cpufreq-control.exe set 0 2 > e-level2.jsonl
+cpufreq-control.exe set 1 9 > p-level9.jsonl
+cpufreq-control.exe set 1 10 > p-level10.jsonl
 ```
 
-## Provenance and license
+Each set must fit the reported ceiling. No arguments only queries. The tool refuses multiple interfaces, validates the reply ABI and emits before/set/after records; a failed request exits nonzero without retry. Incomplete output is retried only for the unwritten suffix; an output error before SET prevents mutation, and an error after SET forces nonzero exit. It does not install anything or automatically restore a state. Keep the executable/package hashes with these logs. Test a fixed workload pinned to a separately established processor-to-cluster mapping at two admitted levels, record elapsed time and temperatures, then explicitly return to an admitted prior level. Task Manager's frequency display and command echo alone are insufficient evidence.
 
-`AppleCpuFreqCore.c/.h` is ported from the MIT-licensed m1n1 driver
-(`repos/m1n1/src/cpufreq.c`), via the WindowsASi `apple-cpufreq-core` seam.
-The KMDF integration layer (`AppleCpuFreq.c/.h`), `.inx`, `.vcxproj`, and
-build script are new glue code, also MIT. No GPL Linux source is copied into
-this driver.
+See [J813-DVFS.md](J813-DVFS.md) for the failure model, public source references and the remaining PEP integration requirements.

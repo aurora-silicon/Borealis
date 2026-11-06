@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Compile and replay the real KMDF driver's lifecycle with traced OS/MMIO services."""
+import argparse
+import hashlib
+import json
+import pathlib
+import shutil
+import subprocess
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", type=pathlib.Path, required=True)
+    args = parser.parse_args()
+    out = args.out.resolve()
+    out.mkdir(parents=True, exist_ok=False)
+    compiler = shutil.which("clang")
+    if not compiler:
+        raise SystemExit("clang is required")
+    sources = [ROOT / "tests/e2e/cpufreq-driver-host.c",
+               ROOT / "drivers/AppleCpuFreq/AppleCpuFreqCore.c"]
+    inputs = sources + [ROOT / "tools/cpufreq-control.c", pathlib.Path(__file__).resolve()] + list((ROOT / "tests/e2e/cpufreq-wdf").glob("*.h")) + [
+        ROOT / "drivers/AppleCpuFreq" / name for name in
+        ("AppleCpuFreq.c", "AppleCpuFreq.h", "AppleCpuFreqCore.h", "AppleCpuFreqIoctl.h")]
+    command = [compiler, "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-unknown-pragmas",
+               "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g",
+               "-I", str(ROOT / "tests/e2e/cpufreq-wdf"), *map(str, sources),
+               "-o", str(out / "replay")]
+    receipt = {"schema": 1, "command": command, "scope": "production KMDF lifecycle; simulated OS/MMIO",
+               "hardware_qualified": False, "input_sha256": {str(p.relative_to(ROOT)): digest(p) for p in inputs}}
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=60)
+        (out / "compile.log").write_text(result.stdout + result.stderr)
+        receipt["compile_returncode"] = result.returncode
+        if result.returncode == 0:
+            result = subprocess.run([str(out / "replay")], capture_output=True, text=True, timeout=15)
+            (out / "trace.jsonl").write_text(result.stdout)
+            (out / "stderr.log").write_text(result.stderr)
+            receipt["run_returncode"] = result.returncode
+            events = []
+            malformed = []
+            for line_no, line in enumerate(result.stdout.splitlines(), 1):
+                try:
+                    events.append(json.loads(line))
+                except json.JSONDecodeError:
+                    malformed.append(line_no)
+            receipt["malformed_lines"] = malformed
+            receipt["passed_scenarios"] = [e["case"] for e in events if e.get("event") == "pass"]
+            receipt["mmio_write_count"] = sum(e.get("event") == "write64" for e in events)
+            receipt["complete"] = bool(events and not malformed and
+                                       events[-1].get("result") == "pass" and result.returncode == 0)
+    except subprocess.TimeoutExpired as exc:
+        receipt["timeout_seconds"] = exc.timeout
+        (out / "timeout-stdout.bin").write_bytes(exc.stdout or b"")
+        (out / "timeout-stderr.bin").write_bytes(exc.stderr or b"")
+    except OSError as exc:
+        receipt["error"] = str(exc)
+    receipt["artifact_sha256"] = {p.name: digest(p) for p in out.iterdir() if p.is_file()}
+    (out / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
+    print(json.dumps({"complete": receipt.get("complete", False), "scenarios": len(receipt.get("passed_scenarios", [])),
+                      "receipt": str(out / "receipt.json")}))
+    return 0 if receipt.get("complete") else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
