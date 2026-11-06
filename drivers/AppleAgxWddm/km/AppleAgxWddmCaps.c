@@ -129,9 +129,10 @@ static NTSTATUS AgxwQueryGpuMmuCaps(const DXGKARG_QUERYADAPTERINFO *Query)
      * that AppleAgxGpu already maps and journals writes into (uat.c). */
     mmu->PageTableUpdateMode = DXGK_PAGETABLEUPDATE_CPU_VIRTUAL;
 
-    /* UAT AP bits give read-only; UXN/PXN give no-execute. */
+    /* GPU R/W uses the combined UAT AP/UXN/PXN matrix. Those XN bits
+     * do not establish shader execute permission, so do not claim GPU NX. */
     mmu->ReadOnlyMemorySupported = 1;
-    mmu->NoExecuteMemorySupported = 1;
+    mmu->NoExecuteMemorySupported = 0;
     mmu->CacheCoherentMemorySupported = 1;
 
     /* We own TLB invalidation: TLBI ASIDE1OS + DSB SY, per ASID. The existing
@@ -145,7 +146,7 @@ static NTSTATUS AgxwQueryGpuMmuCaps(const DXGKARG_QUERYADAPTERINFO *Query)
     mmu->LargePageSupported = 0;
     mmu->DualPteSupported = 0;
     mmu->ZeroInPteSupported = 0;
-    mmu->PageTableUpdateRequireAddressSpaceIdle = 0;
+    mmu->PageTableUpdateRequireAddressSpaceIdle = 1;
 
     return STATUS_SUCCESS;
 }
@@ -153,10 +154,10 @@ static NTSTATUS AgxwQueryGpuMmuCaps(const DXGKARG_QUERYADAPTERINFO *Query)
 /* ---------------------------------------------------------------------------
  * DXGKQAITYPE_PAGETABLELEVELDESC
  *
- * Level 0 is the leaf. 11 + 11 + 3 index bits + 14 page bits == 39, which is
- * how VidMm can derive the 16 KiB page size. Whether it does is the largest
- * open question in the design -- see CONTRACT.md SS4.6 and SS11 item 1. The
- * contract is written so that the answer does not change userspace either way.
+ * Level 0 has 13 logical index bits at 4 KiB granularity. Four entries
+ * coalesce into one 16 KiB UAT descriptor: 12 + 13 + 11 + 3 == 39.
+ * Microsoft documents this exact larger-hardware-page arrangement in
+ * DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE. Root storage is CPU-page sized.
  * ------------------------------------------------------------------------- */
 
 static NTSTATUS AgxwQueryPageTableLevelDesc(PAGXW_ADAPTER Adapter,
@@ -182,7 +183,11 @@ static NTSTATUS AgxwQueryPageTableLevelDesc(PAGXW_ADAPTER Adapter,
     }
 
     switch (in->LevelIndex) {
-    case 0: /* leaf: maps 16 KiB pages, 2048 entries x 8 bytes */
+    case 0: /* 8192 logical 4 KiB entries -> 2048 hardware 16 KiB entries */
+        desc->PageTableIndexBitCount = AGXW_PT_INDEX_BITS + 2;
+        desc->PageTableSizeInBytes = (UINT)AGXW_PAGE_SIZE;
+        desc->PageTableAlignmentInBytes = (UINT)AGXW_PAGE_SIZE;
+        break;
     case 1: /* mid: 2048 entries x 8 bytes */
         desc->PageTableIndexBitCount = AGXW_PT_INDEX_BITS;
         desc->PageTableSizeInBytes = (UINT)AGXW_PAGE_SIZE;
@@ -191,7 +196,7 @@ static NTSTATUS AgxwQueryPageTableLevelDesc(PAGXW_ADAPTER Adapter,
     case 2: /* root: only 3 index bits are decoded, so 8 entries x 8 bytes */
         desc->PageTableIndexBitCount = AGXW_PT_ROOT_INDEX_BITS;
         desc->PageTableSizeInBytes =
-            (UINT)((1u << AGXW_PT_ROOT_INDEX_BITS) * sizeof(UINT64));
+            PAGE_SIZE;
         desc->PageTableAlignmentInBytes = (UINT)AGXW_PAGE_SIZE;
         break;
     default:

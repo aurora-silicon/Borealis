@@ -18,21 +18,11 @@
  *               CacheCoherent,PageAddress}      pxn,attridx,sh,ng}
  *      PageAddress is paddr >> 12              OFFSET field is paddr >> 14
  *
- * The 4 KiB/16 KiB reconciliation is the whole reason this file exists, and it
- * is the largest open risk in CONTRACT.md (SS4.6, SS11 item 1). The design makes
- * the risk invisible to userspace: contract rule G1 forces every bind to 16 KiB
- * granularity, so whichever way VidMm behaves, this layer absorbs it.
- *
- *   - If VidMm honours the 16 KiB page derived from our level descriptors, each
- *     DXGK_PTE is already one UAT PTE and the group size is 1.
- *   - If VidMm insists on 4 KiB, four consecutive DXGK_PTEs coalesce into one
- *     UAT PTE. That is sound ONLY IF the four physical pages are contiguous and
- *     carry identical protection -- which agxw_pte_group_coalesce() CHECKS
- *     rather than assumes. AppleAgxGpu allocates with SkipBytes=0x4000 and
- *     MM_ALLOCATE_REQUIRE_CONTIGUOUS_CHUNKS (ioctl_gem.c:166-317), so the
- *     property holds for our allocations; a violation means someone introduced
- *     a differently-backed allocation and must fail loudly, not silently map
- *     the wrong physical page.
+ * VidMm always supplies logical 4 KiB entries in this non-large-page mode.
+ * Four physically contiguous entries with identical protection form one UAT
+ * entry. The DDI validates this condition on every update; the KMDF allocator
+ * cannot guarantee the backing chosen by VidMm. Incomplete groups are refused.
+ * See integration/agx-wddm-paging/FAILURE-MODEL.md for the tested boundary.
  *
  * DEPENDENCIES: agxw_contract.h, agx-uat-core/agx_uat.h, <stdint.h>. No WDK,
  * no windows.h -- so the whole thing is host-testable, which for page-table
@@ -53,8 +43,7 @@ extern "C" {
  *
  * Deliberately NOT the WDK's DXGK_PTE: including d3dukmdt.h would drag Windows
  * into a core that is host-tested. km/AppleAgxWddmPaging.c converts field by
- * field and _Static_asserts the WDK struct's size, so a WDK change that alters
- * DXGK_PTE fails the build instead of silently mistranslating.
+ * field. The integration replay compiles and executes the real WDK structure.
  *
  * Field provenance, MEASURED d3dukmdt.h:315-340:
  *   Valid:1 Zero:1 CacheCoherent:1 ReadOnly:1 NoExecute:1 Segment:5
@@ -70,26 +59,19 @@ struct agxw_dxgk_pte {
     uint8_t read_only;
     uint8_t no_execute;
     uint8_t large_page;
-    uint8_t segment; /* must be AGXW_SEGMENT_APERTURE when valid */
+    uint8_t segment; /* zero: physical system memory; other segments unresolved */
 };
 
-/* MAIR indices, from the UAT core's own documentation of uat.py:21-37.
- * Index 0 is Normal (write-back cached), 1 is Device (uncached). */
+/* Public Linux pgtable.rs memory attributes for cached/shared system RAM. */
 #define AGXW_UAT_ATTR_NORMAL 0u
-#define AGXW_UAT_ATTR_DEVICE 1u
-
-/* ARMv8 AP[2:1] as UAT uses it: 0 = RW, 2 = RO (uat.py:60-71 and the
- * permission matrices at :86-116). */
-#define AGXW_UAT_AP_RW 0u
-#define AGXW_UAT_AP_RO 2u
+#define AGXW_UAT_ATTR_SHARED 2u
 
 /* Inner-shareable. */
 #define AGXW_UAT_SH_INNER 3u
 
 /*
- * How many consecutive DXGK_PTEs make up one UAT PTE. Settled at runtime by
- * what VidMm actually does, not at compile time -- see the header comment.
- * Only 1 and AGXW_PAGES_PER_UAT_PAGE (4) are legal.
+ * Number of entries in an encoding group. The production DDI always uses
+ * four for leaf updates and one for non-leaf table-pointer validation.
  */
 #define AGXW_PTE_GROUP_NATIVE_16K 1u
 #define AGXW_PTE_GROUP_COALESCE_4K AGXW_PAGES_PER_UAT_PAGE

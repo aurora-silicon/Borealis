@@ -91,6 +91,7 @@ cflags=(
 sources=(
     "$driver_dir/km/AppleAgxWddm.c"
     "$driver_dir/km/AppleAgxWddmCaps.c"
+    "$driver_dir/km/AppleAgxWddmPaging.c"
     "$driver_dir/km/AppleAgxWddmEscape.c"
     "$driver_dir/km/AppleAgxWddmProbe.c"
     "$driver_dir/core/agxw_contract.c"

@@ -1,14 +1,11 @@
 <!-- SPDX-License-Identifier: MIT -->
 # Caps probe — hardware measurement request
 
-**What this answers:** whether dxgkrnl on Windows 11 ARM64 (10.0.26200) accepts
-a **WDDM 2.0 GpuMmu** adapter whose page-table geometry implies a **16 KiB
-page**, and whether it then engages the GpuMmu path.
-
-That is `CONTRACT.md §11` items 1–2 and `README.md §3.0` — **the largest open
-architectural risk in this driver**, and the one that gates task #11's entire
-userspace GPU-VA model. If the answer is no, the WDDM 2.0 decision reopens and
-the fallback is the WDDM 1.3 aperture/patch model the UTM prior art shipped.
+**What this answers:** whether dxgkrnl engages the reported GpuMmu path.
+The descriptors now report logical 4 KiB leaf indices coalesced into 16 KiB
+hardware pages, as required by Microsoft's UpdatePageTable contract. The old
+question about native 16 KiB DDI pages is resolved by that contract, not by a
+probe. Actual backing/residency and full miniport operation remain unqualified.
 
 **Why it is worth running now:** it needs no working GPU.
 

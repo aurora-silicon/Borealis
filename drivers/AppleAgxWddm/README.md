@@ -6,18 +6,12 @@ A `DxgkInitialize`-based WDDM render miniport for **Apple M2 Pro (G14S B1)**,
 
 > ## Proof level
 >
-> **This directory has never been loaded by dxgkrnl and cannot be, yet.**
->
-> - `core/` — **host-tested.** 219 checks across three gates (contract 148,
->   page-table translation 59, INF registration 12), clean under ASan/UBSan.
-> - `km/` — **compiles and links** to an ARM64 PE against the pinned
->   WDK 26100.6584, with `displib.lib`/`DxgkInitialize` proven linked. Nothing
->   in it has executed.
-> - `AppleAgxWddm.inx` — **never installed.**
-> - `DxgkDdiStartDevice` returns `STATUS_NOT_IMPLEMENTED`. That is deliberate
->   and it is the honest state: no hardware layer is wired yet.
->
-> Nothing here renders anything.
+> This miniport has not been qualified under dxgkrnl or on an Apple GPU.
+> CPU-virtual UpdatePageTable now translates real WDK requests into UAT tables;
+> the ARM64 production code passes the repeatable [paging replay](../../integration/agx-wddm-paging/README.md).
+> The normal WDK build also compiles and links. Full start remains disabled.
+> Allocation/residency, segment translation, ASID invalidation, firmware and
+> submission integration are still required. This change does not render.
 
 The kernel↔userspace ABI is **[`CONTRACT.md`](CONTRACT.md)** — read that first
 if you are writing userspace against this. It is at **v2**; the change log is at
@@ -140,8 +134,8 @@ asymmetry and I am not going to pretend otherwise. It is priced in
 `CONTRACT.md §11` items 1–2, and both are Stage 2 tests.
 
 **What would make me switch** — stated so it is falsifiable rather than
-defended: if Stage 2 shows VidMm will not accept a 16 KiB page **and** the 4 KiB
-coalescing fallback also fails, GpuMmu is unavailable to us and WDDM 1.3 becomes
+defended: if Stage 2 shows actual VidMm residency cannot provide
+representable 16 KiB physical groups, GpuMmu is unavailable to us and WDDM 1.3 becomes
 the only shipping-shaped option. In that event consequence 1 above becomes the
 project's central problem, and it would be worth reconsidering the whole
 userspace-addressing model rather than patching around it. Nothing else moves
@@ -329,9 +323,9 @@ escapes.
 
 - **Verified by:** allocate → map at a chosen VA → CPU-write → unmap. And
   specifically: **does `ReserveGpuVirtualAddress` honour `BaseAddress`?** and
-  **does VidMm accept a 16 KiB page?** (`CONTRACT.md §11` items 1–2).
-- **Offline?** The page-conversion and validation arithmetic is host-tested now.
-  The VidMm behaviour questions need hardware.
+  **does VidMm backing remain representable as 16 KiB physical groups?** (`CONTRACT.md §11` items 1–2).
+- **Offline?** The real WDK paging callback now runs under ARM64 QEMU and
+  feeds a three-level UAT walk. Allocation/residency behavior needs hardware.
 
 ### Stage 3 — execution → **`\\.\AGXKMD` retires**
 

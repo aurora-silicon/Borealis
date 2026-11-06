@@ -7,18 +7,10 @@
  *
  * WHY A CAPS-PROBE MODE EXISTS
  * ----------------------------
- * The largest open risk in this driver is not a GPU question at all -- it is
- * whether dxgkrnl on Windows 11 ARM64 accepts a WDDM 2.0 GpuMmu adapter whose
- * page-table geometry implies a 16 KiB page (CONTRACT.md SS4.6, SS11 items 1-2).
- * That question gates task #11's whole userspace-addressing model, and if the
- * answer is no, the architecture changes.
- *
- * It is answerable WITHOUT the GPU working, because it is decided entirely by
- * DxgkDdiQueryAdapterInfo during adapter start: dxgkrnl either accepts the
- * reported DXGK_DRIVERCAPS / DXGK_GPUMMUCAPS / DXGK_PAGE_TABLE_LEVEL_DESC and
- * starts the adapter, or it does not. No MMIO, no firmware, no initdata, no
- * AppleAgxGpu. So it is also independent of the currently-broken GPU initdata
- * boot chain.
+ * The probe measures dxgkrnl capability negotiation without starting the
+ * GPU. VidMm supplies logical 4 KiB PTEs; the driver groups four into each
+ * 16 KiB UAT entry. Real allocation/residency and hardware invalidation remain
+ * unqualified. A successful capability query proves none of those paths.
  *
  * Caps-probe mode is therefore a deliberately inert adapter: it starts, answers
  * capability queries, records what dxgkrnl asked for, and REFUSES everything

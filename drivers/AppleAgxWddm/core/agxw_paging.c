@@ -39,60 +39,27 @@ int agxw_pte_prot_from_dxgk(const struct agxw_dxgk_pte *pte,
     if ((driver_protection & ~(uint64_t)AGXW_VAPROT_ALL) != 0) {
         return -1;
     }
-    /* One segment exists (CONTRACT.md SS5.3). A PTE naming any other segment is
-     * VidMm describing memory this driver never reported. */
-    if (pte->segment != AGXW_SEGMENT_APERTURE) {
+    /* Only physical system-memory PTEs are resolvable until the WDDM
+     * aperture residency map exists. Segment offsets are not CPU PAs. */
+    if (pte->segment != 0 || pte->large_page || pte->zero || pte->no_execute ||
+        (driver_protection & ~(uint64_t)(AGXW_VAPROT_USC | AGXW_VAPROT_WRITE_ONLY))) {
         return -1;
     }
-    /* We report LargePageSupported = 0, so VidMm must never set this. If it
-     * does, our geometry assumptions are wrong and mapping anyway would map the
-     * wrong amount of memory. */
-    if (pte->large_page) {
+    if (pte->read_only && (driver_protection & AGXW_VAPROT_WRITE_ONLY)) {
         return -1;
     }
-
-    prot_out->os = 1;  /* host OS owns the page; firmware pages are context 0 */
-    prot_out->ng = 1;  /* per-ASID TLB entry: every user VM is its own ASID */
+    /* Public Linux pgtable.rs PROT_GPU_{RO,WO,RW}: AP controls GPU vs
+     * firmware ownership, and UXN/PXN encode GPU R/W, not shader execute.
+     * Keep firmware excluded. A USC mapping is still GPU-readable memory. */
+    prot_out->os = 1;
+    prot_out->ng = 1;
     prot_out->sh = AGXW_UAT_SH_INNER;
-
-    /* Cacheability. DXGK_PTE.CacheCoherent is VidMm's request; the allocation's
-     * AGXW_ALLOC_WRITEBACK decided the CPU-side mapping at create time and the
-     * two must agree, which the miniport checks at CreateAllocation. */
-    prot_out->attridx =
-        pte->cache_coherent ? AGXW_UAT_ATTR_NORMAL : AGXW_UAT_ATTR_DEVICE;
-
-    /*
-     * Read/write. AGXW_VAPROT_WRITE_ONLY exists because WDDM's protection has
-     * no write-only encoding and AGX's AP bits do; it cannot combine with
-     * ReadOnly, which would be a direct contradiction.
-     */
-    if ((driver_protection & AGXW_VAPROT_WRITE_ONLY) != 0) {
-        if (pte->read_only) {
-            return -1;
-        }
-        prot_out->ap = AGXW_UAT_AP_RW;
-    } else {
-        prot_out->ap = pte->read_only ? AGXW_UAT_AP_RO : AGXW_UAT_AP_RW;
-    }
-
-    /*
-     * Execute. UXN/PXN are "execute NEVER", so they are the inverse of
-     * permission -- an easy sign error, hence the explicit spelling.
-     *
-     * Only a USC range is executable. Everything else is data, and marking data
-     * executable on a GPU whose shader fetch shares this page table is exactly
-     * the mistake worth refusing by construction.
-     */
-    if ((driver_protection & AGXW_VAPROT_USC) != 0) {
-        if (pte->no_execute) {
-            return -1; /* the caller asked for both executable and not */
-        }
-        prot_out->uxn = 0;
-        prot_out->pxn = 0;
-    } else {
-        prot_out->uxn = 1;
-        prot_out->pxn = 1;
-    }
+    prot_out->ap = 2;
+    prot_out->uxn = (uint8_t)(!pte->read_only &&
+                             !(driver_protection & AGXW_VAPROT_WRITE_ONLY));
+    prot_out->pxn = (uint8_t)((driver_protection & AGXW_VAPROT_WRITE_ONLY) != 0);
+    prot_out->attridx = pte->cache_coherent ? AGXW_UAT_ATTR_NORMAL :
+                                             AGXW_UAT_ATTR_SHARED;
 
     return 0;
 }
@@ -134,10 +101,8 @@ int agxw_pte_group_coalesce(const struct agxw_dxgk_pte *group,
     /*
      * The coalescing safety check. Four 4 KiB PTEs may become one 16 KiB UAT
      * PTE only if they describe four physically contiguous pages with identical
-     * attributes. AppleAgxGpu's MM_ALLOCATE_REQUIRE_CONTIGUOUS_CHUNKS backing
-     * guarantees that for our allocations -- but "guaranteed elsewhere" is not
-     * a reason to skip the check here, because the failure mode is mapping the
-     * wrong physical page into a GPU address space.
+     * attributes. VidMm backing is not
+     * allocated by AppleAgxGpu, so no physical contiguity is assumed.
      */
     for (i = 1; i < group_size; i++) {
         struct ntasi_agx_uat_prot other;

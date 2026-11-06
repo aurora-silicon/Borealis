@@ -30,14 +30,7 @@ build_and_run agxw-contract \
     "$root/core/agxw_contract.c" \
     "$root/tests/AgxwContractTests.c"
 
-# Page-table translation. -I into AppleAgxGpu's UAT core on purpose: this layer
-# translates for that core rather than reimplementing it, and building against
-# the real header is what proves the seam.
-build_and_run agxw-paging \
-    -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
-    "$root/core/agxw_paging.c" \
-    "$root/../AppleAgxGpu/cores/agx-uat-core/agx_uat.c" \
-    "$root/tests/AgxwPagingTests.c"
+# Paging is exercised through the real WDK DDI by integration/agx-wddm-paging/run.py.
 
 build_and_run agxw-scanout \
     "$root/core/agxw_scanout.c" \
@@ -66,15 +59,6 @@ if command -v clang >/dev/null 2>&1; then
         "$root/tests/AgxwContractTests.c" \
         -o "$out/agxw-contract-sanitize"
     "$out/agxw-contract-sanitize"
-
-    clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
-        -fsanitize=address,undefined -fno-omit-frame-pointer \
-        -I "$root/core" -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
-        "$root/core/agxw_paging.c" \
-        "$root/../AppleAgxGpu/cores/agx-uat-core/agx_uat.c" \
-        "$root/tests/AgxwPagingTests.c" \
-        -o "$out/agxw-paging-sanitize"
-    "$out/agxw-paging-sanitize"
 
     clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
         -fsanitize=address,undefined -fno-omit-frame-pointer \

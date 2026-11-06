@@ -121,4 +121,6 @@ NTSTATUS AgxwEscape(_In_ PAGXW_ADAPTER Adapter,
 NTSTATUS AgxwQueryAdapterInfo(_In_ PAGXW_ADAPTER Adapter,
                               _In_ CONST DXGKARG_QUERYADAPTERINFO *Query);
 
+NTSTATUS AgxwBuildPagingBuffer(HANDLE hAdapter, DXGKARG_BUILDPAGINGBUFFER *Args);
+
 #endif /* APPLE_AGX_WDDM_H */

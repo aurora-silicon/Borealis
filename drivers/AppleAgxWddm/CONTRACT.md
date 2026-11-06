@@ -256,11 +256,12 @@ typedef struct _AGXW_ALLOC_PRIVATE {
 } AGXW_ALLOC_PRIVATE;      /* 32 bytes */
 ```
 
-**Rounding is not optional.** The KMD rounds `size` up to 16 KiB and backs it
-with `MmAllocatePagesForMdlEx(..., SkipBytes = 0x4000, MM_ALLOCATE_FULLY_REQUIRED
-| MM_ALLOCATE_REQUIRE_CONTIGUOUS_CHUNKS)` (MEASURED, `ioctl_gem.c:166-317`).
-That flag combination is what guarantees every 16 KiB group of host 4 KiB pages
-is physically contiguous and 16 KiB-aligned — which is load-bearing for §4.6.
+**Rounding is not optional.** The intended allocation size/alignment is 16 KiB.
+Allocation creation remains unimplemented in this miniport. AppleAgxGpu's KMDF
+allocator uses contiguous 16 KiB chunks, but that does not establish the backing
+VidMm will choose. The paging DDI checks physical contiguity and rejects a group
+it cannot represent. A WDDM residency/segment implementation must solve backing
+ownership before full mode can be enabled.
 
 ### 3.3 `LOW_VA` and `EXEC` are **not** allocation flags — please re-read
 
@@ -485,7 +486,7 @@ VirtualAddressBitCount        = 39      /* UAT_IAS, MEASURED pgtable.rs:63 */
 PageTableLevelCount           = 3       /* UAT_LEVELS, MEASURED pgtable.rs:60 */
 PageTableUpdateMode           = DXGK_PAGETABLEUPDATE_CPU_VIRTUAL
 ReadOnlyMemorySupported       = 1       /* UAT AP bits */
-NoExecuteMemorySupported      = 1       /* UAT UXN/PXN */
+NoExecuteMemorySupported      = 0       /* GPU NX not established */
 ZeroInPteSupported            = 0
 ExplicitPageTableInvalidation = 1       /* we own TLBI ASIDE1OS */
 CacheCoherentMemorySupported  = 1
@@ -497,13 +498,13 @@ LargePageSupported            = 0       /* v0.1 */
 
 | Level | `PageTableIndexBitCount` | `PageTableSizeInBytes` | VA bits covered |
 | --- | --- | --- | --- |
-| 0 (leaf) | 11 | 16384 | 14…24 |
+| 0 (logical leaf) | 13 | 16384 | 12…24 |
 | 1 | 11 | 16384 | 25…35 |
-| 2 (root) | 3 | 64 | 36…38 |
+| 2 (root) | 3 | 4096 | 36…38 |
 
-11 + 11 + 3 = 25; 39 − 25 = **14** ⇒ 16 KiB page. Consistent with
-`UAT_PGBIT = 14`, `UAT_LVBIT = UAT_PGBIT − PTE_BIT = 11`
-(MEASURED `pgtable.rs:39,47-54`).
+12 page bits + 13 + 11 + 3 index bits = 39. Leaf indices are logical
+4 KiB entries; each four-entry group produces one 16 KiB hardware mapping.
+Only eight root descriptors are used, but the allocation is CPU-page sized.
 
 ### 4.2 Total GPU VA space layout
 
@@ -628,43 +629,24 @@ BaseAddress}` with a units change.
 
 **Units: the header says 4 KB pages. Read §4.6 before you write that code.**
 
-### 4.6 The 16 KiB / 4 KiB problem — the biggest risk in this document
+### 4.6 Logical 4 KiB entries and physical 16 KiB pages
 
-**MEASURED facts, both of them:**
+Microsoft's [UpdatePageTable contract](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmddi/ns-d3dkmddi-_dxgk_buildpagingbuffer_updatepagetable)
+explicitly describes 16 KiB GPU pages represented by four logical 4 KiB entries.
+There is no native-16-KiB DDI alternative to discover at runtime.
 
-- AGX UAT page size is **16 KiB**: `UAT_PGBIT = 14` (`pgtable.rs:39`),
-  `NTASI_AGX_UAT_PAGE_SIZE (1u << 14)` (`agx_uat.h:68`).
-- WDDM's GpuMmu PTE is documented at **4 KiB**: `D3DDDI_MAPGPUVIRTUALADDRESS`
-  says "4 KB pages"; `DXGK_PTE.PageAddress` says "High 52 bits of 64 bit
-  physical address. **Low 12 bits are zero**" (`d3dukmdt.h:315-340`); and
-  `DXGK_PTE_PAGE_SIZE` offers only `_4KB` and `_64KB` (`d3dukmdt.h:305-309`).
+Rule G1 remains: reservations and binds must be 16 KiB aligned/sized. The
+CPU-virtual paging DDI stages every update before publishing any descriptor.
+It requires complete four-entry groups, contiguous and 16 KiB aligned physical
+pages, and identical protection. Invalid groups unmap; mixed valid/invalid
+groups fail. Repeated invalid entries initialize whole tables without reading
+past the single source entry. Unrepresentable groups fail without partial writes.
 
-I cannot resolve this without hardware. So the contract is designed to make it
-**invisible to you either way**:
-
-> **Contract rule G1.** All GPU VA reservations, bind base addresses, bind
-> offsets and bind sizes MUST be multiples of **16384 bytes** (`OffsetInPages`
-> and `SizeInPages` multiples of **4**). The miniport rejects anything else with
-> `STATUS_INVALID_PARAMETER`.
-
-Honeykrisp already satisfies this — `agx_va_alloc` aligns to the page size and
-`drm_asahi_gem_bind_op` requires page-aligned `offset`/`range`/`addr`
-(MEASURED `kmd_uapi.h:302-304`). So rule G1 costs you nothing today, and it
-lets the miniport take either escape route:
-
-- **If VidMm honours the derived 16 KiB page** (from the §4.1 level
-  descriptors), the leaf PTE is a real UAT PTE and there is nothing to do.
-- **If VidMm insists on 4 KiB granularity**, the miniport coalesces each group
-  of four consecutive `DXGK_PTE`s into one UAT PTE. This is only sound if the
-  four host pages are physically contiguous — **and they are**, because
-  `MmAllocatePagesForMdlEx` is called with `SkipBytes = 0x4000` and
-  `MM_ALLOCATE_REQUIRE_CONTIGUOUS_CHUNKS` (MEASURED `ioctl_gem.c:166-317`), and
-  `ntasi_agx_bo_pfns_to_uat_pages()` already validates exactly that grouping
-  (`cores/agx-bo-backing-core/`).
-
-**Neither outcome changes a line of your code.** That is the point of rule G1.
-It is also why §3.6 refuses `ExistingSysMem`: arbitrary user pages would break
-the contiguity that the fallback depends on.
+Current scope is physical system-memory PTEs (segment zero), not unresolved
+aperture offsets. Upper-level entries encode aligned table pointers. Segment
+translation, allocation/residency, CopyPageTableEntries and real per-ASID
+FlushTlb remain unimplemented. No paging completion or TLB success is invented.
+Full mode remains disabled; this integration is validated offline only.
 
 ### 4.7 Protection bits
 
@@ -700,8 +682,14 @@ enum agxw_va_protection {          /* -> D3DDDI_*::DriverProtection */
 `agxw_va_protection_validate()` enforces the legal combinations (§3.5) and is
 host-tested; call it yourself to pre-validate and get the identical answer.
 
-The miniport turns these into UAT `{os, ap, uxn, pxn, attridx, nG}` exactly as
-`AgxkmdUatProtFromBindFlags` does today (MEASURED `uat.c:300-318`).
+The implemented paging subset accepts ordinary RO/RW, WRITE_ONLY and USC.
+SINGLE_PAGE and TIMESTAMP require additional ownership/state and are refused.
+Public Linux uses AP=2 with UXN/PXN=00, 01 and 10 for GPU-only RO, WO and RW.
+These are GPU access bits, not a proven shader-execution permission. The miniport
+reports NoExecuteMemorySupported=0 and refuses NoExecute PTEs. USC remains a
+placement marker and does not revoke GPU readability. Data is cached or shared
+system RAM, never Device memory. A future firmware timestamp mapping must be
+implemented separately, rather than silently granting firmware access here.
 
 ### 4.8 Paging fences
 
@@ -1175,10 +1163,12 @@ Rules:
 
 Ordered by how much of your code it would invalidate.
 
-1. **VidMm may not accept a 16 KiB page in GpuMmu mode** (§4.6). Impact on you:
-   **zero**, by construction — rule G1 makes both outcomes identical from
-   userspace. Impact on me: a page-coalescing layer in `BuildPagingBuffer`.
-   *Tested at Stage 2.*
+1. **Backing and residency remain hardware-gated.** The documented logical
+   4 KiB / physical 16 KiB translation is implemented, but VidMm's allocation
+   placement must still supply representable groups and a real aperture map.
+   Discontiguous groups fail closed; offline translation does not prove that
+   an actual dxgkrnl allocation/residency workload will satisfy this contract.
+
 2. **`ReserveGpuVirtualAddress` may not honour `BaseAddress` as mandatory**
    (§4.3). Impact on you: **potentially large** — if VidMm relocates
    reservations, `agx_va_alloc` cannot own addresses and we would have to invert
