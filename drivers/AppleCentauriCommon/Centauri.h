@@ -27,7 +27,7 @@ typedef struct _CEN_PLATFORM_INTERFACE {
     ULONG ChipId;
     ULONG BoardId; /* 813 for J813; not an ADT register address. */
     ULONG FirmwareProfile;
-    /* Acquire boots Control and supplies the function's memory-swap image.
+    /* Acquire ensures Control has booted and supplied the memory-swap image.
      * It returns an exclusive lease with exec=2 and IPC=0, with no old DMA
      * context live. Control and its allocations stay pinned until all leases
      * are released. Prepare may return DEVICE_NOT_READY while Control boots. */

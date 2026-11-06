@@ -13,6 +13,7 @@ PnpLockdown = 1
 %Provider% = Models,NT$ARCH$.10.0...26100
 [Models.NT$ARCH$.10.0...26100]
 %Description% = Install, PCI\VEN_106B&DEV_1903
+%Description% = Install, AURORA\N1BETA
 
 [Install.NT]
 CopyFiles = DriverFiles

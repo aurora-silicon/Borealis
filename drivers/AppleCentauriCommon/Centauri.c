@@ -238,7 +238,9 @@ NTSTATUS CenStop(CEN_DEVICE *C) {
     C->Running = FALSE;
     /* IPC shutdown on Beta has aborted on Linux. Do not guess an IPC stop
      * command and then free memory. Only the platform owner can drain DMA. */
-    if (C->Lease && C->Published && !C->Platform.Quiesce(C->Lease))
+    /* An acquired lease also owns allocations before IPC publication. Failed
+     * PrepareHardware must release them through the same quiescence gate. */
+    if (C->Lease && !C->Platform.Quiesce(C->Lease))
         return CenFault(C, STATUS_DEVICE_HARDWARE_ERROR);
     C->Published = FALSE; return STATUS_SUCCESS;
 }

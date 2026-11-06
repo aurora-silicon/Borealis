@@ -3,7 +3,7 @@
 This target integrates the T8142 work imported from `OtherResources/Windows On
 Silicon` with Aurora's existing build and boot supervisor.
 
-The current gate is intentionally narrow:
+The `launch-uefi.sh` gate is intentionally narrow:
 
 - hardware: MacBook Air M5, `Mac17,3`, board `J813`;
 - m1n1 source: sibling `m1n1`;
@@ -11,8 +11,12 @@ The current gate is intentionally narrow:
 - profile: `uefi-shell-aic`; and
 - expected result: visible UEFI shell or a useful m1n1/Mu trace.
 
-It does not yet accept a WinPE image and does not claim Windows boots. Build and
-validate without touching hardware:
+This launcher's UEFI-only scope is not the overall Windows status. Later
+hardware work demonstrated Windows installation/internal-SSD boot and built-in
+keyboard/trackpad input (commits `c04f0ac` and `0b36f7b`). See the
+[Windows continuation](../../docs/j813-windows-bringup.md) for remaining work
+and current target ownership. Build and validate this UEFI profile without
+touching hardware:
 
 ```sh
 export AURORADBG_TARGET=j813

@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""Verify an unsigned N1 build against its sources and pinned dependencies."""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+REPO = Path(__file__).resolve().parents[3]
+DEVICES = {"AppleCentauriWifi": "PCI\\VEN_106B&DEV_1902", "AppleCentauriBluetooth": "PCI\\VEN_106B&DEV_1903",
+           "AppleCentauriBus": "ACPI\\AURA8130"}
+
+
+def digest(path):
+    value = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            value.update(chunk)
+    return value.hexdigest()
+
+
+def verify(out):
+    receipt = json.loads((out / "build-receipt.json").read_text())
+    if receipt.get("schema_version") != 3 or receipt.get("result") != "kernel-consumers-platform-bus-and-library-built":
+        raise ValueError("unrecognized build receipt")
+    for flag in ("hardware_accessed", "hardware_qualified", "signed"):
+        if receipt.get(flag) is not False:
+            raise ValueError(f"receipt incorrectly claims {flag}")
+    if receipt.get("platform_provider_implemented") is not True:
+        raise ValueError("receipt does not identify the built platform provider")
+    expected = {f"{name}/{name}.{ext}" for name in DEVICES for ext in ("sys", "inf")}
+    expected.add("AppleCentauriPlatform/AppleCentauriPlatform.lib")
+    if set(receipt["artifacts"]) != expected:
+        raise ValueError("receipt must contain all three drivers, their INFs and the platform library")
+    for category, base in (("artifacts", out), ("sources", REPO), ("tools", None),
+                           ("libraries", None), ("headers", None)):
+        entries = receipt[category]
+        if not entries:
+            raise ValueError(f"missing {category} fingerprints")
+        for name, expected_hash in entries.items():
+            path = Path(name) if base is None else base / name
+            if base and not path.resolve().is_relative_to(base):
+                raise ValueError(f"path escapes {category}: {name}")
+            if digest(path) != expected_hash:
+                raise ValueError(f"hash mismatch in {category}: {name}")
+    readobj = os.environ.get("LLVM_READOBJ", "/opt/homebrew/opt/llvm/bin/llvm-readobj")
+    if str(Path(readobj).resolve()) not in receipt["tools"]:
+        raise ValueError("PE inspector is not a fingerprinted build tool")
+    archive = out / "AppleCentauriPlatform/AppleCentauriPlatform.lib"
+    info = subprocess.run([readobj, "--file-headers", "--symbols", str(archive)],
+                          text=True, capture_output=True, check=True).stdout
+    if info.count("Machine: IMAGE_FILE_MACHINE_ARM64") != 3:
+        raise ValueError("platform library must contain three ARM64 objects")
+    for symbol in ("cen_core_init", "cen_core_boot", "cen_core_shutdown", "CenPlatformProviderDescribe",
+                   "CenPlatformProviderBindRadio", "CenPlatformProviderStop", "cen_pcie_cycle", "cen_pcie_quiet"):
+        if f"Name: {symbol}\n" not in info:
+            raise ValueError(f"missing platform library symbol: {symbol}")
+    for name, device in DEVICES.items():
+        binary = out / name / (name + ".sys")
+        result = subprocess.run([readobj, "--file-headers", "--coff-imports", str(binary)],
+                                text=True, capture_output=True, check=True)
+        headers = result.stdout
+        for required in ("IMAGE_FILE_MACHINE_ARM64", "IMAGE_SUBSYSTEM_NATIVE",
+                         "Name: WDFLDR.SYS", "Name: ntoskrnl.exe",
+                         "IMAGE_DLL_CHARACTERISTICS_GUARD_CF",
+                         "IMAGE_DLL_CHARACTERISTICS_NX_COMPAT"):
+            if required not in headers:
+                raise ValueError(f"{name}: missing {required}")
+        if re.search(r"AddressOfEntryPoint: 0x0\s", headers):
+            raise ValueError(f"{name}: no driver entry point")
+        if "IMAGE_DLL_CHARACTERISTICS_TERMINAL_SERVER_AWARE" in headers:
+            raise ValueError(f"{name}: user-mode PE flag")
+        imports = re.findall(r"^  Name: (.+)$", headers, re.MULTILINE)
+        if {entry.lower() for entry in imports} - {"ntoskrnl.exe", "hal.dll", "wdfldr.sys", "ksecdd.sys", "cng.sys"}:
+            raise ValueError(f"{name}: unexpected driver imports: {imports}")
+        if name.endswith("Wifi"):
+            if "Symbol: WdfVersionBindClass" not in headers or "NetAdapterCx".encode("utf-16le") not in binary.read_bytes():
+                raise ValueError("missing NetAdapterCx class binding")
+        elif name.endswith("Bluetooth") and "Symbol: BCryptGenRandom" not in headers:
+            raise ValueError("missing Bluetooth cryptographic random provider")
+        elif name.endswith("Bus") and "Symbol: BCryptHash" not in headers:
+            raise ValueError("missing bus firmware hash provider")
+        inf = (out / name / (name + ".inf")).read_text()
+        for required in (device, "Models.NTarm64.10.0...26100",
+                         f"ServiceBinary = %13%\\{name}.sys", "KmdfLibraryVersion = 1.33"):
+            if required not in inf:
+                raise ValueError(f"{name}: INF missing {required}")
+        if re.search(r"\$[A-Z][A-Z0-9_]*\$", inf):
+            raise ValueError(f"{name}: unresolved INF token")
+    print(json.dumps({"result": "verified", "artifacts": receipt["artifacts"],
+                      "hardware_qualified": False}, sort_keys=True))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", type=Path, required=True)
+    args = parser.parse_args()
+    try:
+        verify(args.out.resolve())
+    except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
+        print(error, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

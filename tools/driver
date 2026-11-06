@@ -24,6 +24,8 @@ DRIVERS = {
     "bcm-bluetooth": "AppleBcmBluetooth",
     "bcm-common": "AppleBcmCommon",
     "bcm-wifi": "AppleBcmWifi",
+    "centauri-wireless": "AppleCentauriCommon",
+    "centauri-platform": "AppleCentauriCommon",
     "clk": "AppleClk",
     "cpu-freq": "AppleCpuFreq",
     "dapf": "AppleDapf",
@@ -65,6 +67,8 @@ HOST_BUILD = {
     "aic-hal": "build-aic2-halext-macos.sh",
     "bcm-bluetooth": "build-apple-bcm-bluetooth-macos.sh",
     "bcm-wifi": "build-apple-bcm-wifi-macos.sh",
+    "centauri-wireless": "build-apple-centauri.py",
+    "centauri-platform": "build-apple-centauri.py",
     "dart": "build-apple-dart-macos.sh",
     "nvme": "build-apple-nvme-macos.sh",
 }
@@ -88,6 +92,8 @@ PACKAGE = {
 
 VERIFY = {
     "bcm-wireless": "verify-apple-bcm-wireless-pair-package.sh",
+    "centauri-wireless": "verify-apple-centauri.py",
+    "centauri-platform": "verify-apple-centauri.py",
     "dart": "verify-apple-dart-package.sh",
     "display": "verify-apple-display-package.sh",
     "kbd-backlight": "verify-apple-kbd-backlight-package.sh",
@@ -101,6 +107,8 @@ VERIFY = {
 
 TEST = {
     "bcm-wireless": "test-apple-bcm-wireless-core.sh",
+    "centauri-wireless": "../../../tests/e2e/centauri-build.py",
+    "centauri-platform": "../../../tests/e2e/centauri-platform.py",
 }
 
 

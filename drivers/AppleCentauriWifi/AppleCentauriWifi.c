@@ -36,7 +36,9 @@ VOID WifiLink(WIFI_DEVICE *W, BOOLEAN Connected) {
     if (!W->Adapter) return;
     if (Connected)
         NET_ADAPTER_LINK_STATE_INIT(&state, NDIS_LINK_SPEED_UNKNOWN,
-            MediaConnectStateConnected, MediaDuplexStateFull);
+            MediaConnectStateConnected, MediaDuplexStateFull,
+            NetAdapterPauseFunctionTypeUnsupported,
+            NetAdapterAutoNegotiationFlagNone);
     else NET_ADAPTER_LINK_STATE_INIT_DISCONNECTED(&state);
     NetAdapterSetLinkState(W->Adapter, &state);
 }

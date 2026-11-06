@@ -1,0 +1,48 @@
+; SPDX-License-Identifier: MIT
+; Requires Mu's exclusive J813 N1 controller handoff. No PCI-root filter install.
+[Version]
+Signature = "$WINDOWS NT$"
+Class = System
+ClassGuid = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider = %Provider%
+DriverVer = 11/06/2026,0.2.0.0
+CatalogFile = AppleCentauriBus.cat
+PnpLockdown = 1
+[Manufacturer]
+%Provider% = Models,NT$ARCH$.10.0...26100
+[Models.NT$ARCH$.10.0...26100]
+%Description% = Install, ACPI\AURA8130
+[Install.NT]
+CopyFiles = DriverFiles
+[Install.NT.Services]
+AddService = AppleCentauriBus,0x00000002,Service
+[Service]
+DisplayName = %Description%
+ServiceType = 1
+StartType = 3
+ErrorControl = 1
+ServiceBinary = %13%\AppleCentauriBus.sys
+[Install.NT.Wdf]
+KmdfService = AppleCentauriBus,Kmdf
+[Kmdf]
+KmdfLibraryVersion = $KMDFVERSION$
+[Install.NT.HW]
+AddReg = DevicePolicy
+[DevicePolicy]
+HKR,,DeviceCharacteristics,0x00010001,0x100
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)"
+; Provision FirmwareSha256 (32-byte REG_BINARY) from the authorized image.
+; The image must already exist at System32\drivers\AppleN1-25G76.ftab.
+; There is deliberately no default hash or redistributable firmware here.
+[DriverFiles]
+AppleCentauriBus.sys
+[DestinationDirs]
+DriverFiles = 13
+[SourceDisksNames]
+1 = %Disk%,,,
+[SourceDisksFiles]
+AppleCentauriBus.sys = 1
+[Strings]
+Provider = "Aurora Silicon"
+Description = "Apple N1 exclusive J813 bus (experimental)"
+Disk = "Aurora N1 driver build"
