@@ -67,8 +67,10 @@ def build(out: Path) -> None:
         lib / name for name in ("ntoskrnl.lib", "hal.lib", "libcntpr.lib",
                                "ksecdd.lib", "cng.lib", "bufferoverflowfastfailk.lib")]
     netlib = lib / "netcx/kmdf/adapter/2.5/netadaptercxstub.lib"
+    control_libraries = [sdk / "um/arm64" / name for name in
+                         ("kernel32.Lib", "shell32.lib", "bcrypt.lib", "BufferOverflowU.lib")]
     for path in [Path(compiler), Path(linker), Path(readobj), Path(librarian), inc / "km/wdm.h",
-                 inc / "km/netcx/kmdf/adapter/2.5/netadaptercx.h", *libraries, netlib]:
+                 inc / "km/netcx/kmdf/adapter/2.5/netadaptercx.h", *libraries, netlib, *control_libraries]:
         if not path.is_file():
             raise RuntimeError(f"missing dependency: {path}")
     # Refuse reuse: an old success receipt must never survive a failed build.
@@ -78,6 +80,10 @@ def build(out: Path) -> None:
     platform_sources = [REPO / "drivers/AppleCentauriCommon" / name
                         for name in ("CentauriPlatformCore.c", "CentauriPlatformWdf.c", "CentauriPcieCore.c")]
     source_paths.update(platform_sources)
+    control_source = REPO / "drivers/AppleCentauriWifi/CentauriWifiControl.c"
+    source_paths.add(control_source)
+    control_runtime = control_source.with_name("CentauriControlRuntime.c")
+    source_paths.add(control_runtime)
     for component, names in COMPONENTS.items():
         source_paths.update(REPO / "drivers" / component / name for name in names)
         source_paths.add(REPO / "drivers" / component / (component + ".inx"))
@@ -108,9 +114,9 @@ def build(out: Path) -> None:
     artifacts = {}
     headers_used = {inc / "km/wdm.h"}
 
-    def compile_source(source, target):
+    def compile_source(source, target, compile_flags=None):
         obj = target / (source.stem + ".obj")
-        output = run([compiler, *flags, f"/Fo{obj}", "--", str(source)], log)
+        output = run([compiler, *(flags if compile_flags is None else compile_flags), f"/Fo{obj}", "--", str(source)], log)
         for line in output.splitlines():
             if line.startswith("Note: including file:"):
                 headers_used.add(Path(line.split("Note: including file:", 1)[1].strip()).resolve())
@@ -165,6 +171,29 @@ def build(out: Path) -> None:
         inf.write_text(text)
         for path in (binary, inf):
             artifacts[str(path.relative_to(out))] = digest(path)
+    # The administrator utility is a real user-mode executable, not kernel
+    # code and not a file silently omitted from the package/receipt.
+    control_flags = ["--target=aarch64-pc-windows-msvc", "/nologo", "/c", "/W4", "/WX",
+                     "/showIncludes", "/GS", "/guard:cf", "/Zl", "/Oi", "/O2", "/std:c17", "/Brepro",
+                     "/D_ARM64_", "/D_WIN64", "/D_WIN32_WINNT=0x0A00"]
+    control_flags += [f"/clang:-Wno-{name}" for name in
+                      ("unknown-pragmas", "ignored-attributes", "nonportable-include-path", "pragma-pack")]
+    control_flags += [arg for path in (sdkinc / "um", sdkinc / "shared", inc / "km/crt")
+                      for arg in ("-imsvc", str(path))]
+    target = out / "AppleCentauriWifi"
+    obj = compile_source(control_source, target, control_flags)
+    runtime_obj = compile_source(control_runtime, target, control_flags)
+    binary = target / "CentauriWifiControl.exe"
+    run([linker, "/machine:arm64", "/subsystem:console,10.0", "/osversion:10.0", "/guard:cf",
+         "/nodefaultlib", "/entry:CentauriWifiControlEntry", "/timestamp:0", "/Brepro",
+         "/dynamicbase", "/nxcompat", f"/out:{binary}", obj, runtime_obj, *map(str, control_libraries)], log)
+    headers = run([readobj, "--file-headers", "--coff-imports", str(binary)], log)
+    for required in ("IMAGE_FILE_MACHINE_ARM64", "IMAGE_SUBSYSTEM_WINDOWS_CUI", "Name: KERNEL32.dll",
+                     "Name: SHELL32.dll", "Name: bcrypt.dll", "Symbol: BCryptDeriveKeyPBKDF2"):
+        if required not in headers:
+            raise RuntimeError(f"control utility: missing {required}")
+    (target / "control-pe.txt").write_text(headers)
+    artifacts[str(binary.relative_to(out))] = digest(binary)
     dependency_headers = {}
     for path in sorted(headers_used):
         if path.is_relative_to(REPO) and not path.is_relative_to(out):
@@ -174,20 +203,20 @@ def build(out: Path) -> None:
     if source_paths != initial_sources.keys() or any(digest(p) != sha for p, sha in initial_sources.items()):
         raise RuntimeError("source changed during compilation; no success receipt published")
     receipt = {
-        "schema_version": 3, "result": "kernel-consumers-platform-bus-and-library-built",
+        "schema_version": 4, "result": "centauri-drivers-platform-and-control-built",
         "hardware_accessed": False, "platform_provider_implemented": True,
         "hardware_qualified": False, "signed": False,
         "platform_core_implemented": True,
         "limitations": ["Exclusive Mu ACPI handoff required; bus driver unqualified", "No device installation or execution",
-                        "No InfVerif or catalog signing", "Wi-Fi control utility not linked"],
+                        "No InfVerif or catalog signing", "No Windows WLAN Settings integration"],
         "artifacts": artifacts,
         "sources": {str(p.relative_to(REPO)): digest(p) for p in sorted(source_paths)},
         "tools": {str(Path(p).resolve()): digest(Path(p)) for p in (compiler, linker, readobj, librarian)},
-        "libraries": {str(p): digest(p) for p in [*libraries, netlib]},
+        "libraries": {str(p): digest(p) for p in [*libraries, netlib, *control_libraries]},
         "headers": dependency_headers,
     }
     (out / "build-receipt.json").write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
-    print(f"Built unsigned N1 bus, radio consumers and ARM64 platform library; hardware unqualified: {out}")
+    print(f"Built unsigned N1 bus, radio consumers, platform library and Wi-Fi control executable; hardware unqualified: {out}")
 
 
 def main() -> int:

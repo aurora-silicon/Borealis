@@ -25,7 +25,7 @@ def digest(path):
 
 def verify(out):
     receipt = json.loads((out / "build-receipt.json").read_text())
-    if receipt.get("schema_version") != 3 or receipt.get("result") != "kernel-consumers-platform-bus-and-library-built":
+    if receipt.get("schema_version") != 4 or receipt.get("result") != "centauri-drivers-platform-and-control-built":
         raise ValueError("unrecognized build receipt")
     for flag in ("hardware_accessed", "hardware_qualified", "signed"):
         if receipt.get(flag) is not False:
@@ -34,8 +34,9 @@ def verify(out):
         raise ValueError("receipt does not identify the built platform provider")
     expected = {f"{name}/{name}.{ext}" for name in DEVICES for ext in ("sys", "inf")}
     expected.add("AppleCentauriPlatform/AppleCentauriPlatform.lib")
+    expected.add("AppleCentauriWifi/CentauriWifiControl.exe")
     if set(receipt["artifacts"]) != expected:
-        raise ValueError("receipt must contain all three drivers, their INFs and the platform library")
+        raise ValueError("receipt must contain all three drivers, INFs, platform library and Wi-Fi control executable")
     for category, base in (("artifacts", out), ("sources", REPO), ("tools", None),
                            ("libraries", None), ("headers", None)):
         entries = receipt[category]
@@ -91,6 +92,20 @@ def verify(out):
                 raise ValueError(f"{name}: INF missing {required}")
         if re.search(r"\$[A-Z][A-Z0-9_]*\$", inf):
             raise ValueError(f"{name}: unresolved INF token")
+    control = out / "AppleCentauriWifi/CentauriWifiControl.exe"
+    headers = subprocess.run([readobj, "--file-headers", "--coff-imports", str(control)],
+                             text=True, capture_output=True, check=True).stdout
+    for required in ("IMAGE_FILE_MACHINE_ARM64", "IMAGE_SUBSYSTEM_WINDOWS_CUI", "Symbol: DeviceIoControl",
+                     "Symbol: BCryptDeriveKeyPBKDF2", "Symbol: ReadConsoleW", "Symbol: SetConsoleMode",
+                     "IMAGE_DLL_CHARACTERISTICS_GUARD_CF", "IMAGE_DLL_CHARACTERISTICS_NX_COMPAT"):
+        if required not in headers:
+            raise ValueError(f"Wi-Fi control executable missing {required}")
+    imports = re.findall(r"^  Name: (.+)$", headers, re.MULTILINE)
+    if any(name.lower() not in {"kernel32.dll", "shell32.dll", "bcrypt.dll", "ntdll.dll"}
+           and not name.lower().startswith("api-ms-win-crt-") for name in imports):
+        raise ValueError(f"unexpected user-mode imports: {imports}")
+    if re.search(r"AddressOfEntryPoint: 0x0\s", headers):
+        raise ValueError("Wi-Fi control executable has no entry point")
     print(json.dumps({"result": "verified", "artifacts": receipt["artifacts"],
                       "hardware_qualified": False}, sort_keys=True))
 

@@ -9,4 +9,9 @@ before building or attempting installation. The Control/DART core, PCIe reset
 core and KMDF adapter compile with the AppleCentauriBus owner and its hardware
 callbacks. Mu ownership handoff and Windows runtime qualification remain. The kernel
 driver builds for ARM64 and passes the command-level build E2E. It has not
-been installed or run on hardware; the console utility is not yet built.
+been installed or run on hardware. The same build now produces an ARM64
+`CentauriWifiControl.exe` for explicit status, scan, connect and disconnect.
+The utility requires an administrator's interactive Windows console for
+association; it accepts no password argument or password file. Its real
+command flow is exercised offline, while Windows/firmware execution remains
+unqualified. See [build, provisioning and acceptance](../../docs/j813-wifi-control-integration.md).

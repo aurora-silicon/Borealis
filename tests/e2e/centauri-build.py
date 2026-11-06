@@ -64,6 +64,14 @@ def main():
                 success=False, message="hash mismatch in artifacts")
     finally:
         artifact.write_bytes(original)
+    utility = first / "AppleCentauriWifi/CentauriWifiControl.exe"
+    original = utility.read_bytes()
+    try:
+        utility.write_bytes(original + b"tamper")
+        command("control-artifact-tamper-refused", ["verify", "centauri-wireless", "--out", str(first)],
+                success=False, message="hash mismatch in artifacts")
+    finally:
+        utility.write_bytes(original)
     source = fixture / "drivers/AppleCentauriWifi/AppleCentauriWifi.c"
     original = source.read_bytes()
     try:
@@ -75,6 +83,17 @@ def main():
                 success=False, message="deliberate E2E compiler failure")
         if (failed / "build-receipt.json").exists():
             raise RuntimeError("failed compilation published a success receipt")
+    finally:
+        source.write_bytes(original)
+    source = fixture / "drivers/AppleCentauriWifi/CentauriWifiControl.c"
+    original = source.read_bytes()
+    try:
+        source.write_bytes(original + b"\n#error deliberate control compiler failure\n")
+        failed = out / "failed-control-build"
+        command("control-compile-error-refused", ["build", "centauri-wireless", "--out", str(failed)],
+                success=False, message="deliberate control compiler failure")
+        if (failed / "build-receipt.json").exists():
+            raise RuntimeError("failed utility compilation published a success receipt")
     finally:
         source.write_bytes(original)
     try:
@@ -90,7 +109,7 @@ def main():
             success=False, env=env, message="missing dependency")
     command("restored-build-verified", ["verify", "centauri-wireless", "--out", str(first)])
     report = {"result": "passed", "hardware_accessed": False, "hardware_qualified": False,
-              "scope": "Real WDK compile/link and receipt verification; no driver execution",
+              "scope": "Real WDK/SDK compile/link and driver/control receipt verification; no Windows execution",
               "cases": outcomes, "source": str(fixture)}
     (out / "e2e-result.json").write_text(json.dumps(report, indent=2) + "\n")
     print(f"PASS: {len(outcomes)} build/verification checks; evidence: {out / 'e2e-result.json'}")

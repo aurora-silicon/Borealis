@@ -9,7 +9,10 @@ artifact/source tamper rejection. The Control/DART core and KMDF adapter build
 as an ARM64 library linked into the new `AppleCentauriBus.sys`. The offline
 models pass 26 Control/DART and 13 PCIe reset/drain scenarios under ASan/UBSan.
 No driver has been installed or executed.
-The Wi-Fi console utility still requires a separate user-mode build.
+The same build now includes the ARM64 Wi-Fi console utility and verifies its
+user-mode imports, entry point and artifact hash. See
+[control integration](../../docs/j813-wifi-control-integration.md) for its
+offline command-flow evidence and outstanding hardware prerequisites.
 
 The protocol baseline remains N1 25G76 from native Linux bring-up. J813 is
 available for the authorized Aura -> Mu -> Windows continuation. Driver and
