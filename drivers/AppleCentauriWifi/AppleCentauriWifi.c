@@ -207,7 +207,7 @@ VOID WifiIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutputLength, size_t I
     }
     case IOCTL_CEN_WIFI_SCAN:
         status = WdfRequestRetrieveOutputBuffer(Request, sizeof(w->Scan), &output, &size);
-        if (NT_SUCCESS(status)) status = WifiScan(w);
+        if (NT_SUCCESS(status)) status = WifiScan(w, Request);
         if (NT_SUCCESS(status)) { RtlCopyMemory(output, &w->Scan, sizeof(w->Scan)); info = sizeof(w->Scan); }
         break;
     case IOCTL_CEN_WIFI_CONNECT:

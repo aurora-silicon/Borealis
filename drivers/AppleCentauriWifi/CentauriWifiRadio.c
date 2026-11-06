@@ -77,14 +77,17 @@ static NTSTATUS WifiDataStart(WIFI_DEVICE *W) {
 static VOID WifiBeacon(WIFI_DEVICE *W, const UCHAR *Payload, ULONG Size) {
     CEN_WIFI_BSS bss; const UCHAR *frame, *ie; ULONG frameSize, pos, i;
     BOOLEAN psk = FALSE, ccmp = FALSE;
-    if (Size < 0x60 + 36) return;
+    CEN_SCAN_BSS *record; LARGE_INTEGER now;
+    if (!WifiScanActive(W)) return;
+    if (Size < 0x60 + 36 || Size - 0x60 > CEN_SCAN_FRAME_MAX) goto invalid;
     frame = Payload + 0x60; frameSize = Size - 0x60;
-    if ((CenGet16(frame) & 0xfc) != 0x80 && (CenGet16(frame) & 0xfc) != 0x50) return;
+    if ((CenGet16(frame) & 0xff) != 0x80 && (CenGet16(frame) & 0xff) != 0x50) goto invalid;
+    if ((CenGet16(frame) & 0xc700) || (frame[16] & 1)) goto invalid;
     RtlZeroMemory(&bss, sizeof(bss)); RtlCopyMemory(bss.Bssid, frame + 16, 6);
     bss.Rssi = (CHAR)Payload[0x16] > (CHAR)Payload[0x17] ? (CHAR)Payload[0x16] : (CHAR)Payload[0x17];
     for (pos = 36; pos + 2 <= frameSize;) {
         ULONG size = frame[pos + 1]; ie = frame + pos + 2;
-        if (size > frameSize - pos - 2) return;
+        if (size > frameSize - pos - 2) goto invalid;
         if (frame[pos] == 0 && size <= 32) {
             bss.SsidLength = (UCHAR)size; RtlCopyMemory(bss.Ssid, ie, size);
         } else if ((frame[pos] == 3 || frame[pos] == 61) && size) bss.Channel = ie[0];
@@ -102,12 +105,22 @@ static VOID WifiBeacon(WIFI_DEVICE *W, const UCHAR *Payload, ULONG Size) {
 next:
         pos += size + 2;
     }
-    if (!bss.Channel) return;
+    if (pos != frameSize || !bss.Channel) goto invalid;
     bss.Band = bss.Channel <= 14 ? 0 : 1; bss.Wpa2Ccmp = psk && ccmp;
     for (i = 0; i < W->Scan.Count; ++i)
         if (RtlCompareMemory(W->Scan.Entries[i].Bssid, bss.Bssid, 6) == 6) break;
-    if (i == CEN_BSS_LIMIT) return;
+    if (i == CEN_BSS_LIMIT) { ++W->ScanState.DroppedEntries; return; }
     W->Scan.Entries[i] = bss; if (i == W->Scan.Count) ++W->Scan.Count;
+    record = &W->ScanState.Entries[i]; record->Bss = bss;
+    record->MonotonicMs = CenNow(); KeQuerySystemTime(&now);
+    record->SystemTime = (ULONGLONG)now.QuadPart;
+    record->Revision = ++W->ScanState.Revision;
+    record->FrameLength = frameSize;
+    record->ProbeResponse = (CenGet16(frame) & 0xff) == 0x50;
+    RtlCopyMemory(record->Frame, frame, frameSize);
+    return;
+invalid:
+    ++W->ScanState.InvalidFrames;
 }
 
 static NTSTATUS WifiControlDrain(WIFI_DEVICE *W) {
@@ -127,14 +140,29 @@ static NTSTATUS WifiControlDrain(WIFI_DEVICE *W) {
             else if (command & 0x80000000u) {
                 switch (command) {
                 case 0x80000030: ++W->ChannelsSeen; break;
-                case 0x80000005: ++W->ScansDone; break;
+                case 0x80000005:
+                    ++W->ScansDone;
+                    if (WifiScanActive(W) && status) W->ScanState.TerminalStatus = status;
+                    break;
                 case 0x80000000: W->ConnectDone = TRUE; W->ConnectStatus = status; break;
+                case 0x80000001:
+                    W->AssociationStatus = status; ++W->AssociationEvents;
+                    W->AssociationTime = CenNow(); break;
                 case 0x80000003: case 0x80000004: W->DisconnectDone = TRUE; WifiLink(W, FALSE); break;
                 default: break;
                 }
             } else {
                 W->ReplyValid = TRUE; W->ReplySequence = CenGet16(p + 0x12);
                 W->ReplyCommand = command; W->ReplyStatus = status;
+                /* Preserve the expected scan ACK across unrelated replies in
+                 * this drain. A failing duplicate cannot erase an error. */
+                CEN_SCAN_STATE *s = &W->ScanState;
+                if (((s->Phase == CenScanStartAck && command == 65551) ||
+                     (s->Phase == CenScanStopAck && command == 65537)) &&
+                    W->ReplySequence == s->Sequence) {
+                    s->AckValid = TRUE;
+                    if (status) s->AckStatus = status;
+                }
             }
             W->RxNext[ring] = (USHORT)((slot + 1) % ControlSlots[ring]);
             WifiPostControl(W, ring, W->RxPost[ring]);
@@ -150,9 +178,10 @@ static NTSTATUS WifiControlDrain(WIFI_DEVICE *W) {
     }
     CenDoorbell(&W->Bus, 0x1004, 1); return STATUS_SUCCESS;
 }
-static NTSTATUS WifiCommand(WIFI_DEVICE *W, ULONG Id, const VOID *Payload, USHORT Size) {
+static NTSTATUS WifiCommandStart(WIFI_DEVICE *W, ULONG Id, const VOID *Payload, USHORT Size,
+                                USHORT *Sequence) {
     USHORT slot = W->CommandHead, next = (USHORT)((slot + 1) % 64), sequence;
-    UCHAR *p, *d; NTSTATUS status; UINT64 deadline;
+    UCHAR *p, *d;
     if (Size > 2024 || (Size && !Payload)) return STATUS_INVALID_PARAMETER;
     if (CenIndex(&W->Bus, 1, 1) >= 64) return CenFault(&W->Bus, STATUS_DEVICE_PROTOCOL_ERROR);
     if (next == CenIndex(&W->Bus, 1, 1)) return STATUS_DEVICE_BUSY;
@@ -167,6 +196,13 @@ static NTSTATUS WifiCommand(WIFI_DEVICE *W, ULONG Id, const VOID *Payload, USHOR
     CenPut16(d + 12, (USHORT)(slot + 1));
     W->ReplyValid = FALSE; W->CommandHead = next;
     CenPublish(&W->Bus, 3, 1, next); CenDoorbell(&W->Bus, 0x1004, 1);
+    *Sequence = sequence;
+    return STATUS_SUCCESS;
+}
+static NTSTATUS WifiCommand(WIFI_DEVICE *W, ULONG Id, const VOID *Payload, USHORT Size) {
+    USHORT sequence; NTSTATUS status; UINT64 deadline;
+    status = WifiCommandStart(W, Id, Payload, Size, &sequence);
+    if (!NT_SUCCESS(status)) return status;
     deadline = CenNow() + 1500;
     do {
         if (!CenHealthy(&W->Bus)) return W->Bus.LastError;
@@ -277,35 +313,105 @@ NTSTATUS WifiRadioStart(WIFI_DEVICE *W) {
     if (NT_SUCCESS(s)) { CenDelay(1000); s = WifiDataStart(W); }
     return s;
 }
-NTSTATUS WifiScan(WIFI_DEVICE *W) {
+BOOLEAN WifiScanActive(const WIFI_DEVICE *W) {
+    return W->ScanState.Phase != CenScanIdle && W->ScanState.Phase != CenScanDone;
+}
+static NTSTATUS WifiScanFinish(WIFI_DEVICE *W, NTSTATUS Status, BOOLEAN Ambiguous) {
+    if (Ambiguous) Status = CenFault(&W->Bus, Status);
+    if (NT_SUCCESS(Status) && W->ScanState.DroppedEntries) Status = STATUS_BUFFER_OVERFLOW;
+    W->ScanState.Status = Status; W->ScanState.Phase = CenScanDone;
+    return Status;
+}
+static NTSTATUS WifiScanChunk(WIFI_DEVICE *W) {
     UCHAR scan[14] = {1, 0, 0, 0x80, 0, 2, 0, 0x10, 110, 0, 110, 0, 0, 0};
-    ULONG chunk; NTSTATUS status = STATUS_SUCCESS;
-    if (!W->Ready || W->Connected || W->UsedSession) return STATUS_INVALID_DEVICE_STATE;
-    W->Scan.Count = 0;
-    for (chunk = 0; chunk < 3; ++chunk) {
-        ULONG channels = W->ChannelsSeen, done = W->ScansDone;
-        BOOLEAN stopped = FALSE; UINT64 deadline;
-        scan[0] = (UCHAR)(chunk + 1); status = WifiCommand(W, 65551, scan, sizeof(scan));
-        if (!NT_SUCCESS(status)) return status;
-        deadline = CenNow() + 8000;
-        do {
-            if (W->Stopping) return STATUS_CANCELLED;
-            status = WifiPoll(W); if (!NT_SUCCESS(status)) return status;
-            if (!stopped && W->ChannelsSeen - channels >= 8) {
-                status = WifiCommand(W, 65537, NULL, 0); if (!NT_SUCCESS(status)) return status;
-                stopped = TRUE;
-            }
-            if (W->ScansDone != done) break;
-            CenDelay(1);
-        } while (CenNow() < deadline);
-        if (W->ScansDone == done) {
-            (VOID)WifiCommand(W, 65537, NULL, 0);
-            return CenFault(&W->Bus, STATUS_IO_TIMEOUT);
+    CEN_SCAN_STATE *s = &W->ScanState; NTSTATUS status; ULONGLONG now = CenNow();
+    scan[0] = (UCHAR)(s->Chunk + 1);
+    s->ChannelsBase = W->ChannelsSeen; s->DoneBase = W->ScansDone;
+    s->AckValid = FALSE; s->AckStatus = s->TerminalStatus = 0;
+    status = WifiCommandStart(W, 65551, scan, sizeof(scan), &s->Sequence);
+    if (!NT_SUCCESS(status)) return WifiScanFinish(W, status, FALSE);
+    s->CommandDeadline = now + 1500; s->ChunkDeadline = now + 8000;
+    s->Phase = CenScanStartAck; return STATUS_PENDING;
+}
+NTSTATUS WifiScanBegin(WIFI_DEVICE *W, ULONG BudgetMs) {
+    if (WifiScanActive(W)) return STATUS_DEVICE_BUSY;
+    if (!W->Ready || W->Stopping || (W->UsedSession && !W->Connected))
+        return STATUS_INVALID_DEVICE_STATE;
+    if (!CenHealthy(&W->Bus))
+        return NT_SUCCESS(W->Bus.LastError) ? STATUS_DEVICE_NOT_READY : W->Bus.LastError;
+    if (!BudgetMs || BudgetMs > CEN_SCAN_BUDGET_MS) return STATUS_INVALID_PARAMETER;
+    RtlZeroMemory(&W->ScanState, sizeof(W->ScanState));
+    W->Scan.Version = CEN_WIFI_ABI; W->Scan.Count = 0;
+    W->ScanState.OverallDeadline = CenNow() + BudgetMs;
+    W->ScanState.Status = STATUS_PENDING;
+    return WifiScanChunk(W);
+}
+VOID WifiScanCancel(WIFI_DEVICE *W) {
+    if (WifiScanActive(W) && !W->ScanState.Cancelled) {
+        W->ScanState.Cancelled = TRUE; W->ScanState.CancelStatus = STATUS_CANCELLED;
+    }
+}
+VOID WifiScanBindWindows(WIFI_DEVICE *W, USHORT PortId, ULONG TransactionId) {
+    W->ScanState.PortId = PortId; W->ScanState.TransactionId = TransactionId;
+}
+static NTSTATUS WifiScanChunkDone(WIFI_DEVICE *W) {
+    CEN_SCAN_STATE *s = &W->ScanState;
+    if (s->Cancelled) return WifiScanFinish(W, s->CancelStatus, FALSE);
+    if (++s->Chunk == 3) return WifiScanFinish(W, STATUS_SUCCESS, FALSE);
+    return WifiScanChunk(W);
+}
+NTSTATUS WifiScanStep(WIFI_DEVICE *W) {
+    CEN_SCAN_STATE *s = &W->ScanState; ULONGLONG now = CenNow(); NTSTATUS status;
+    if (!WifiScanActive(W)) return s->Status;
+    if (!CenHealthy(&W->Bus)) return WifiScanFinish(W,
+        NT_SUCCESS(W->Bus.LastError) ? STATUS_DEVICE_NOT_READY : W->Bus.LastError, FALSE);
+    if (W->Stopping) WifiScanCancel(W);
+    if (!s->Cancelled && (now >= s->OverallDeadline || now >= s->ChunkDeadline)) {
+        s->Cancelled = TRUE; s->CancelStatus = STATUS_IO_TIMEOUT;
+    }
+    if (s->Phase == CenScanStartAck || s->Phase == CenScanStopAck) {
+        if (s->AckValid) {
+            if (s->AckStatus) return WifiScanFinish(W, STATUS_DEVICE_PROTOCOL_ERROR, TRUE);
+            s->Phase = s->Phase == CenScanStartAck ? CenScanRunning : CenScanStopping;
+        } else {
+            if (now >= s->CommandDeadline) return WifiScanFinish(W, STATUS_IO_TIMEOUT, TRUE);
+            return STATUS_PENDING;
         }
+    }
+    if (W->ScansDone != s->DoneBase) {
+        if (s->TerminalStatus || W->ScansDone - s->DoneBase != 1)
+            return WifiScanFinish(W, STATUS_DEVICE_PROTOCOL_ERROR, TRUE);
+        return WifiScanChunkDone(W);
+    }
+    if (s->Phase == CenScanStopping) {
+        if (now >= s->CommandDeadline) return WifiScanFinish(W, STATUS_IO_TIMEOUT, TRUE);
+        return STATUS_PENDING;
+    }
+    if (s->Cancelled || W->ChannelsSeen - s->ChannelsBase >= 8) {
+        s->AckValid = FALSE; s->AckStatus = 0;
+        status = WifiCommandStart(W, 65537, NULL, 0, &s->Sequence);
+        if (!NT_SUCCESS(status)) return WifiScanFinish(W, status, TRUE);
+        s->CommandDeadline = now + 1500; s->Phase = CenScanStopAck;
+    }
+    return STATUS_PENDING;
+}
+/* Compatibility adapter for the existing synchronous IOCTL. The scan engine
+ * itself never waits; a future WiFiCx owner drives Begin/Step from its worker.
+ * This wrapper services cancellation while waiting. Its IOCTL owner holds
+ * Bus.Lock for the whole call, preventing timer queue notifications, so it
+ * must not scan an already-connected adapter. */
+NTSTATUS WifiScan(WIFI_DEVICE *W, WDFREQUEST Request) {
+    if (W->Connected) return STATUS_INVALID_DEVICE_STATE;
+    NTSTATUS status = WifiScanBegin(W, CEN_SCAN_BUDGET_MS);
+    while (status == STATUS_PENDING) {
+        if (Request && WdfRequestIsCanceled(Request)) WifiScanCancel(W);
+        status = WifiPoll(W);
+        if (!NT_SUCCESS(status)) return WifiScanFinish(W, status, FALSE);
+        status = WifiScanStep(W);
+        if (status == STATUS_PENDING) CenDelay(1);
     }
     return status;
 }
-
 static BOOLEAN WifiTlv(UCHAR *Buffer, USHORT *Used, USHORT Tag, const VOID *Value, USHORT Length) {
     if (*Used > 1024 || Length > 1024u - *Used || 1024u - *Used - Length < 4) return FALSE;
     CenPut16(Buffer + *Used, Tag); CenPut16(Buffer + *Used + 2, Length);
@@ -320,7 +426,7 @@ NTSTATUS WifiConnect(WIFI_DEVICE *W, const CEN_WIFI_CONNECT *R) {
     USHORT used = 130, slot; ULONG i; UINT64 deadline; NTSTATUS status;
     if (R->Version != CEN_WIFI_ABI || !R->SsidLength || R->SsidLength > 32 ||
         R->PassphraseLength < 8 || R->PassphraseLength > 63) return STATUS_INVALID_PARAMETER;
-    if (!W->Ready || W->Connected || W->UsedSession) return STATUS_INVALID_DEVICE_STATE;
+    if (!W->Ready || W->Connected || W->UsedSession || WifiScanActive(W)) return STATUS_INVALID_DEVICE_STATE;
     for (i = 0; i < W->Scan.Count; ++i) {
         CEN_WIFI_BSS *b = &W->Scan.Entries[i];
         if (RtlCompareMemory(b->Bssid, R->Bssid, 6) == 6 && b->SsidLength == R->SsidLength &&
@@ -372,6 +478,7 @@ out:
 NTSTATUS WifiDisconnect(WIFI_DEVICE *W) {
     UCHAR payload[16] = {0};
     NTSTATUS status;
+    if (WifiScanActive(W)) return STATUS_DEVICE_BUSY;
     WifiLink(W, FALSE); CenFifoClear(&W->Tx); CenFifoClear(&W->Rx);
     CenPut16(payload, 3); /* Deauthentication: station is leaving. */
     CenPut16(payload + 8, 328); CenPut16(payload + 10, 4);

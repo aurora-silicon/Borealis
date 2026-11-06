@@ -4,7 +4,7 @@
 
 J813 uses Apple N1, called Centauri/Proxima by its machine interfaces. This is
 not a MediaTek MT79xx port. The public Linux reference is
-[`linux-aurora` commit 9f4a5246489ae953de67eab1717f3a6e992f80f8](https://github.com/aurora-silicon/linux-aurora/tree/9f4a5246489ae953de67eab1717f3a6e992f80f8/drivers/net/wireless/apple/centauri),
+[`linux` commit efa93c24e38da07318b5eb79c8a7ac562125effc](https://github.com/aurora-silicon/linux/tree/efa93c24e38da07318b5eb79c8a7ac562125effc/drivers/net/wireless/apple/centauri),
 whose availability was verified through GitHub before this work. The previous
 Windows protocol reference 78828af3d92757f15a2fae3eeac3ed1e31d17970 is also
 public in that repository. No Apple firmware or proprietary source is added.

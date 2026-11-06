@@ -15,3 +15,8 @@ The utility requires an administrator's interactive Windows console for
 association; it accepts no password argument or password file. Its real
 command flow is exercised offline, while Windows/firmware execution remains
 unqualified. See [build, provisioning and acceptance](../../docs/j813-wifi-control-integration.md).
+
+The scan backend now has nonblocking begin/step/cancel operations and retains
+bounded raw beacon/probe frames for the real WDK scan TLV encoder. The legacy
+CLI remains synchronous and rejects scans while connected; native WifiCx
+registration remains disabled. See [the scan contract and replay](../../docs/j813-wifi-async-scan.md).

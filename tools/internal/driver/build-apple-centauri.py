@@ -14,7 +14,7 @@ import sys
 
 REPO = Path(__file__).resolve().parents[3]
 COMPONENTS = {
-    "AppleCentauriWifi": ["AppleCentauriWifi.c", "CentauriWifiRadio.c"],
+    "AppleCentauriWifi": ["AppleCentauriWifi.c", "CentauriWifiRadio.c", "CentauriWifiScanTlv.cpp"],
     "AppleCentauriBluetooth": ["AppleCentauriBluetooth.c"],
     "AppleCentauriBus": ["AppleCentauriBus.c"],
 }
@@ -67,10 +67,11 @@ def build(out: Path) -> None:
         lib / name for name in ("ntoskrnl.lib", "hal.lib", "libcntpr.lib",
                                "ksecdd.lib", "cng.lib", "bufferoverflowfastfailk.lib")]
     netlib = lib / "netcx/kmdf/adapter/2.5/netadaptercxstub.lib"
+    scanlib = lib / "wlan/2.0/WificxTLVGenParse.lib"
     control_libraries = [sdk / "um/arm64" / name for name in
                          ("kernel32.Lib", "shell32.lib", "bcrypt.lib", "BufferOverflowU.lib")]
     for path in [Path(compiler), Path(linker), Path(readobj), Path(librarian), inc / "km/wdm.h",
-                 inc / "km/netcx/kmdf/adapter/2.5/netadaptercx.h", *libraries, netlib, *control_libraries]:
+                 inc / "km/netcx/kmdf/adapter/2.5/netadaptercx.h", *libraries, netlib, scanlib, *control_libraries]:
         if not path.is_file():
             raise RuntimeError(f"missing dependency: {path}")
     # Refuse reuse: an old success receipt must never survive a failed build.
@@ -97,7 +98,7 @@ def build(out: Path) -> None:
     (shim / "wdm.h").write_text((inc / "km/wdm.h").read_text().replace("&##_variable", "&_variable"))
     includes = [shim, wdk / "Include/wdf/kmdf/1.33",
                 inc / "km/netcx/kmdf/adapter/2.5", sdkinc / "shared/netcx/shared/1.0",
-                inc / "km/crt", inc / "km", inc / "shared",
+                inc / "km/crt", inc / "km", inc / "shared", inc / "km/wlan/2.0",
                 sdkinc / "shared", sdkinc / "ucrt"]
     flags = ["--target=aarch64-pc-windows-msvc", "/nologo", "/c", "/W4", "/WX", "/showIncludes",
              "/kernel", "/GS", "/guard:cf", "/Zl", "/std:c17", "/Brepro",
@@ -142,10 +143,11 @@ def build(out: Path) -> None:
             sources.append(REPO / "drivers/AppleCentauriCommon/Centauri.c")
         objects = []
         for source in sources:
-            objects.append(compile_source(source, target))
+            cpp_flags = ["/std:c++17" if arg == "/std:c17" else arg for arg in flags] + ["/GR-", "/EHs-c-"]
+            objects.append(compile_source(source, target, cpp_flags if source.suffix == ".cpp" else None))
             source_paths.add(source)
         binary = target / (component + ".sys")
-        linked = libraries + ([netlib] if component.endswith("Wifi") else [])
+        linked = libraries + ([netlib, scanlib] if component.endswith("Wifi") else [])
         if component == "AppleCentauriBus":
             linked = [*linked, archive]
         run([linker, "/driver", "/machine:arm64", "/subsystem:native,10.0",
@@ -212,7 +214,7 @@ def build(out: Path) -> None:
         "artifacts": artifacts,
         "sources": {str(p.relative_to(REPO)): digest(p) for p in sorted(source_paths)},
         "tools": {str(Path(p).resolve()): digest(Path(p)) for p in (compiler, linker, readobj, librarian)},
-        "libraries": {str(p): digest(p) for p in [*libraries, netlib, *control_libraries]},
+        "libraries": {str(p): digest(p) for p in [*libraries, netlib, scanlib, *control_libraries]},
         "headers": dependency_headers,
     }
     (out / "build-receipt.json").write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
