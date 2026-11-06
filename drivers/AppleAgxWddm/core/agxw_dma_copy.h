@@ -16,6 +16,7 @@
 
 #include "agx_uat.h"
 #include "agxw_contract.h"
+#include "agxw_profile.h"
 
 #if defined(__cplusplus)
 extern "C" {
@@ -71,6 +72,16 @@ int agxw_dma_fetch_command(
     size_t cmdbuf_capacity,
     struct agxw_dma_header *header_out,
     uint64_t *failure_va);
+
+int agxw_dma_copy_from_gpu_profile(
+    const struct agxw_hardware_profile *profile,
+    const struct agxw_dma_copy_source *source, uint64_t gpu_va,
+    void *destination, size_t size, uint64_t *failure_va);
+int agxw_dma_fetch_command_profile(
+    const struct agxw_hardware_profile *profile,
+    const struct agxw_dma_copy_source *source, uint64_t gpu_va,
+    uint32_t declared_size, void *cmdbuf_out, size_t cmdbuf_capacity,
+    struct agxw_dma_header *header_out, uint64_t *failure_va);
 
 #if defined(__cplusplus)
 }

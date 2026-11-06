@@ -1452,7 +1452,13 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
     if (agxw_start_policy_for_mode(adapter->StartMode, &adapter->StartPolicy) != 0) {
         return STATUS_INVALID_DEVICE_STATE;
     }
+    {
+        NTSTATUS profileStatus = AgxwSelectHardwareProfile(adapter);
+        if (!NT_SUCCESS(profileStatus))
+            return profileStatus;
+    }
     agxw_probe_init(&adapter->Probe, adapter->StartMode);
+    adapter->Probe.reported_va_bits = AgxwHardwareProfile(adapter)->uat.l0_bit;
     pnpRestart = adapter->PnpRetainedStop;
     /* A PnP restart must POWER-CYCLE the GPU, not reuse the retained epoch.
      *

@@ -8275,7 +8275,8 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
     AgxwSubmitDiagCaptureDmaPathLocked(
         adapter, &source,
         (uint64_t)pSubmitCommand->DmaBufferVirtualAddress);
-    result = agxw_dma_fetch_command(
+    result = agxw_dma_fetch_command_profile(
+        AgxwHardwareProfile(adapter),
         &source, (uint64_t)pSubmitCommand->DmaBufferVirtualAddress,
         pSubmitCommand->DmaBufferSize, cmdbuf, cmdbuf_capacity,
         &header, &failure_va);

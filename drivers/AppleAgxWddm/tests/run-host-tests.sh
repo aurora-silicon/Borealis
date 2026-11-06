@@ -78,6 +78,7 @@ build_and_run agxw-dma-copy \
     -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
     "$root/core/agxw_contract.c" \
     "$root/core/agxw_dma_copy.c" \
+    "$root/core/agxw_profile.c" \
     "$root/../AppleAgxGpu/cores/agx-uat-core/agx_uat.c" \
     "$root/tests/AgxwDmaCopyTests.c"
 
@@ -161,6 +162,8 @@ build_and_run agxw-kernel-policy \
 
 build_and_run agxw-vm \
     "$root/core/agxw_vm.c" \
+    -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
+    "$root/core/agxw_profile.c" \
     "$root/tests/AgxwVmTests.c"
 
 # Context identity owns a real retain on agxw_vm and delegates persistent
@@ -169,6 +172,8 @@ build_and_run agxw-context \
     -I "$root/../AppleAgxGpu/cores/agx-cmdstream-core" \
     "$root/core/agxw_contract.c" \
     "$root/core/agxw_vm.c" \
+    -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
+    "$root/core/agxw_profile.c" \
     "$root/core/agxw_context.c" \
     "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_cmdstream.c" \
     "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_queue.c" \
@@ -328,6 +333,7 @@ if command -v clang >/dev/null 2>&1; then
         -I "$root/core" -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
         "$root/core/agxw_contract.c" \
         "$root/core/agxw_dma_copy.c" \
+    "$root/core/agxw_profile.c" \
         "$root/../AppleAgxGpu/cores/agx-uat-core/agx_uat.c" \
         "$root/tests/AgxwDmaCopyTests.c" \
         -o "$out/agxw-dma-copy-sanitize"
@@ -455,6 +461,8 @@ if command -v clang >/dev/null 2>&1; then
         -fsanitize=address,undefined -fno-omit-frame-pointer \
         -I "$root/core" \
         "$root/core/agxw_vm.c" \
+    -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
+    "$root/core/agxw_profile.c" \
         "$root/tests/AgxwVmTests.c" \
         -o "$out/agxw-vm-sanitize"
     "$out/agxw-vm-sanitize"
@@ -465,6 +473,8 @@ if command -v clang >/dev/null 2>&1; then
         -I "$root/../AppleAgxGpu/cores/agx-cmdstream-core" \
         "$root/core/agxw_contract.c" \
         "$root/core/agxw_vm.c" \
+    -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
+    "$root/core/agxw_profile.c" \
         "$root/core/agxw_context.c" \
         "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_cmdstream.c" \
         "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_queue.c" \

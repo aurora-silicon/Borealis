@@ -80,11 +80,6 @@ struct agxw_adapter_perfdata_caps_wire {
 #define AGXW_QAI_ADAPTERPERFDATA UINT32_C(25)
 #define AGXW_QAI_ADAPTERPERFDATA_CAPS UINT32_C(26)
 #define AGXW_QAI_GPUVERSION UINT32_C(27)
-#define AGXW_GPU_VERSION_NAME_LENGTH 32u
-struct agxw_gpu_version_wire {
-    WCHAR BiosVersion[AGXW_GPU_VERSION_NAME_LENGTH];
-    WCHAR GpuArchitecture[AGXW_GPU_VERSION_NAME_LENGTH];
-};
 
 _Static_assert(sizeof(struct agxw_node_perfdata_wire) == 40u,
                "node performance wire ABI drift");
@@ -92,8 +87,6 @@ _Static_assert(sizeof(struct agxw_adapter_perfdata_wire) == 56u,
                "adapter performance wire ABI drift");
 _Static_assert(sizeof(struct agxw_adapter_perfdata_caps_wire) == 32u,
                "adapter performance caps wire ABI drift");
-_Static_assert(sizeof(struct agxw_gpu_version_wire) == 128u,
-               "GPU version wire ABI drift");
 
 /* ---------------------------------------------------------------------------
  * DXGKQAITYPE_DRIVERCAPS
@@ -357,7 +350,7 @@ static NTSTATUS AgxwQueryDriverCaps(PAGXW_ADAPTER Adapter,
  * DXGKQAITYPE_GPUMMUCAPS -- the AGX UAT, described to VidMm
  * ------------------------------------------------------------------------- */
 
-static NTSTATUS AgxwQueryGpuMmuCaps(const DXGKARG_QUERYADAPTERINFO *Query)
+static NTSTATUS AgxwQueryGpuMmuCaps(PAGXW_ADAPTER Adapter, const DXGKARG_QUERYADAPTERINFO *Query)
 {
     /* Reaching here at all is half the answer the caps probe exists to get:
      * dxgkrnl only asks for GPUMMUCAPS when it is considering the GpuMmu path. */
@@ -403,6 +396,7 @@ static NTSTATUS AgxwQueryGpuMmuCaps(const DXGKARG_QUERYADAPTERINFO *Query)
     mmu->DualPteSupported = 0;
     mmu->ZeroInPteSupported = 0;
     mmu->PageTableUpdateRequireAddressSpaceIdle = 0;
+    AgxwProfileMmuCaps(Adapter, mmu);
 
     return STATUS_SUCCESS;
 }
@@ -439,31 +433,7 @@ static NTSTATUS AgxwQueryPageTableLevelDesc(PAGXW_ADAPTER Adapter,
         return STATUS_INVALID_PARAMETER;
     }
 
-    switch (in->LevelIndex) {
-    case 0: /* leaf: 8192 logical 4 KiB PTEs -> 2048 UAT entries */
-        desc->PageTableIndexBitCount =
-            AGXW_PT_INDEX_BITS + (AGXW_PAGE_BITS - 12u);
-        desc->PageTableSizeInBytes = (UINT)AGXW_PAGE_SIZE;
-        desc->PageTableAlignmentInBytes = (UINT)AGXW_PAGE_SIZE;
-        break;
-    case 1: /* mid: 2048 entries x 8 bytes */
-        desc->PageTableIndexBitCount = AGXW_PT_INDEX_BITS;
-        desc->PageTableSizeInBytes = (UINT)AGXW_PAGE_SIZE;
-        desc->PageTableAlignmentInBytes = (UINT)AGXW_PAGE_SIZE;
-        break;
-    case 2: /* eight decoded entries, padded to one physical UAT page */
-        desc->PageTableIndexBitCount = AGXW_PT_ROOT_INDEX_BITS;
-        desc->PageTableSizeInBytes = (UINT)AGXW_PAGE_SIZE;
-        desc->PageTableAlignmentInBytes = (UINT)AGXW_PAGE_SIZE;
-        break;
-    default:
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    /* Page tables live in the same aperture segment as everything else. */
-    desc->PageTableSegmentId = AGXW_SEGMENT_APERTURE;
-    desc->PagingProcessPageTableSegmentId = AGXW_SEGMENT_APERTURE;
-    return STATUS_SUCCESS;
+    return AgxwProfileLevelDesc(Adapter, in->LevelIndex, desc);
 }
 
 /* ---------------------------------------------------------------------------
@@ -4317,23 +4287,6 @@ static NTSTATUS AgxwQueryAdapterPerfDataCaps(
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS AgxwQueryGpuVersion(
-    const DXGKARG_QUERYADAPTERINFO *Query)
-{
-    struct agxw_gpu_version_wire *version;
-    static const WCHAR bios[] = L"m1n1/Mu";
-    static const WCHAR architecture[] = L"Apple T6020 G14S";
-
-    if (Query->OutputDataSize < sizeof(*version)) {
-        return STATUS_BUFFER_TOO_SMALL;
-    }
-    version = (struct agxw_gpu_version_wire *)Query->pOutputData;
-    RtlZeroMemory(version, Query->OutputDataSize);
-    RtlCopyMemory(version->BiosVersion, bios, sizeof(bios));
-    RtlCopyMemory(version->GpuArchitecture, architecture,
-                  sizeof(architecture));
-    return STATUS_SUCCESS;
-}
 
 /* ------------------------------------------------------------------------- */
 
@@ -4361,7 +4314,7 @@ NTSTATUS AgxwQueryAdapterInfo(PAGXW_ADAPTER Adapter,
         break;
     case DXGKQAITYPE_GPUMMUCAPS:
         agxw_probe_note_query(&Adapter->Probe, AGXW_PROBE_QAI_GPUMMUCAPS);
-        status = AgxwQueryGpuMmuCaps(Query);
+        status = AgxwQueryGpuMmuCaps(Adapter, Query);
         break;
     case DXGKQAITYPE_PAGETABLELEVELDESC:
         agxw_probe_note_query(&Adapter->Probe, AGXW_PROBE_QAI_PAGETABLELEVELDESC);
@@ -4407,7 +4360,7 @@ NTSTATUS AgxwQueryAdapterInfo(PAGXW_ADAPTER Adapter,
     case AGXW_QAI_GPUVERSION:
         agxw_probe_note_query(
             &Adapter->Probe, AGXW_PROBE_QAI_GPUVERSION);
-        status = AgxwQueryGpuVersion(Query);
+        status = AgxwQueryGpuVersion(Adapter, Query);
         break;
     default:
         /* Refuse rather than zero-fill: a zero-filled cap block reads as a

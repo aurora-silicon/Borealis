@@ -1,0 +1,53 @@
+{
+  "method": "anonymous HTTPS with no authorization header",
+  "inputs": [
+    {
+      "repo": "linux",
+      "commit": "e50ba38b24140fc0751b811ea093c8f843bcec76",
+      "path": "drivers/gpu/drm/asahi/m5/drm.rs",
+      "url": "https://raw.githubusercontent.com/aurora-silicon/linux/e50ba38b24140fc0751b811ea093c8f843bcec76/drivers/gpu/drm/asahi/m5/drm.rs",
+      "sha256": "d1b26bb5cd3cdc3747d465f6b59bf3de2bca52dd13709220c11ad465e271e509",
+      "git_blob": "7252236924f91ea02360ace265dc9a208697717b"
+    },
+    {
+      "repo": "linux",
+      "commit": "e50ba38b24140fc0751b811ea093c8f843bcec76",
+      "path": "drivers/gpu/drm/asahi/m5/vm_layout.rs",
+      "url": "https://raw.githubusercontent.com/aurora-silicon/linux/e50ba38b24140fc0751b811ea093c8f843bcec76/drivers/gpu/drm/asahi/m5/vm_layout.rs",
+      "sha256": "88616d01f96b22b532f8f1fa70ec7da7cfec5a03496b4e9598d3c67f0c9d84b6",
+      "git_blob": "19a6593736112681c31d42219060266a5263ac74"
+    },
+    {
+      "repo": "linux",
+      "commit": "e50ba38b24140fc0751b811ea093c8f843bcec76",
+      "path": "drivers/gpu/drm/asahi/pgtable.rs",
+      "url": "https://raw.githubusercontent.com/aurora-silicon/linux/e50ba38b24140fc0751b811ea093c8f843bcec76/drivers/gpu/drm/asahi/pgtable.rs",
+      "sha256": "ca3557b9a1c8c421b131fb7cb8a252ad510f8d1648208164ec6e9ea730e4c7ab",
+      "git_blob": "0f915607cb1f4c185d4df942e87d9315247fc7dc"
+    },
+    {
+      "repo": "linux",
+      "commit": "e50ba38b24140fc0751b811ea093c8f843bcec76",
+      "path": "drivers/gpu/drm/asahi/m5/live_boot.rs",
+      "url": "https://raw.githubusercontent.com/aurora-silicon/linux/e50ba38b24140fc0751b811ea093c8f843bcec76/drivers/gpu/drm/asahi/m5/live_boot.rs",
+      "sha256": "6685175785c11a2d6cd839130d33425dc11d17d883f8249513ce549dee495873",
+      "git_blob": "89bf0b08c712473b643ece360ec736e59604041f"
+    },
+    {
+      "repo": "linux",
+      "commit": "e50ba38b24140fc0751b811ea093c8f843bcec76",
+      "path": "drivers/gpu/drm/asahi/m5/resources.rs",
+      "url": "https://raw.githubusercontent.com/aurora-silicon/linux/e50ba38b24140fc0751b811ea093c8f843bcec76/drivers/gpu/drm/asahi/m5/resources.rs",
+      "sha256": "134c996d4913b45a39ea55fe47e0e4bee5932f42111620e101e1c8f96c14ae26",
+      "git_blob": "30d94f4d9714808ebd770dc853dd096aea72af6f"
+    },
+    {
+      "repo": "mesa",
+      "commit": "3d7e4883c9f34189a067fab8691b31d11fabc5cd",
+      "path": "src/asahi/lib/agx_m5_va.h",
+      "url": "https://raw.githubusercontent.com/aurora-silicon/mesa/3d7e4883c9f34189a067fab8691b31d11fabc5cd/src/asahi/lib/agx_m5_va.h",
+      "sha256": "e6b0e5ef5115c04614a6c3a01274c6a3b60ac864be1d65436584d8af6f95c4fa",
+      "git_blob": "186a83989236d49d293be120a8d388072613a6b4"
+    }
+  ]
+}

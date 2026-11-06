@@ -17,6 +17,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "agxw_profile.h"
 
 #if defined(__cplusplus)
 extern "C" {
@@ -83,6 +84,14 @@ struct agxw_vm_backend {
 
 void agxw_vm_table_init(struct agxw_vm_table *table);
 void agxw_vm_description_init(struct agxw_vm_description *description);
+int agxw_vm_description_init_profile(struct agxw_vm_description *description,
+                                     const struct agxw_hardware_profile *profile);
+
+int agxw_vm_create_profile(const struct agxw_hardware_profile *profile,
+                   struct agxw_vm_table *table,
+                   const struct agxw_vm_backend *backend,
+                   const struct agxw_vm_description *description,
+                   uint32_t *out_vm_id, int32_t *out_backend_status);
 
 int agxw_vm_create(struct agxw_vm_table *table,
                    const struct agxw_vm_backend *backend,

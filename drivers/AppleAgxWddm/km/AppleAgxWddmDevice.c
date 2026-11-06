@@ -162,7 +162,7 @@ NTSTATUS AgxwCreateDevice(HANDLE hAdapter,
         return STATUS_NO_MEMORY;
     }
 
-    agxw_vm_description_init(&description);
+    (void)agxw_vm_description_init_profile(&description, AgxwHardwareProfile(adapter));
     description.runtime_device_cookie = (uint64_t)(ULONG_PTR)runtime_handle;
     description.process_cookie = (uint64_t)(ULONG_PTR)pCreateDevice->hKmdProcess;
     description.pasid = pCreateDevice->Pasid;
@@ -201,7 +201,7 @@ NTSTATUS AgxwCreateDevice(HANDLE hAdapter,
                               pCreateDevice);
         return STATUS_SUCCESS;
     }
-    result = agxw_vm_create(&adapter->VmTable, &adapter->VmBackend,
+    result = agxw_vm_create_profile(AgxwHardwareProfile(adapter), &adapter->VmTable, &adapter->VmBackend,
                             &description, &vm_id, &backend_status);
     if (result != AGXW_VM_OK) {
         if (!AgxwProcessDeviceDereferenceLocked(

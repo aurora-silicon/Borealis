@@ -18,14 +18,21 @@ static int agxw_vm_id_valid(uint32_t vm_id)
 }
 
 static int agxw_vm_description_valid(
-    const struct agxw_vm_description *description)
+    const struct agxw_vm_description *description,
+    const struct agxw_hardware_profile *profile)
 {
-    if (description == NULL || description->kernel_start >= description->kernel_end) {
+    if (!agxw_profile_valid(profile) || description == NULL || description->kernel_start >= description->kernel_end) {
         return 0;
     }
     if ((description->kernel_start & (AGXW_VM_PAGE_SIZE - 1u)) != 0u ||
         (description->kernel_end & (AGXW_VM_PAGE_SIZE - 1u)) != 0u) {
         return 0;
+    }
+    if (profile->id == AGXW_PROFILE_J813) {
+        /* The command reader excludes this exact reservation. Variable M5
+         * arenas need per-VM range propagation before they can be admitted. */
+        return description->kernel_start == profile->private_start &&
+               description->kernel_end == profile->private_end;
     }
     if (description->kernel_end - description->kernel_start <
         AGXW_VM_KERNEL_SIZE) {
@@ -52,15 +59,23 @@ void agxw_vm_table_init(struct agxw_vm_table *table)
 
 void agxw_vm_description_init(struct agxw_vm_description *description)
 {
-    if (description == NULL) {
-        return;
-    }
-    agxw_vm_zero(description, (uint32_t)sizeof(*description));
-    description->kernel_start = AGXW_VM_KERNEL_START;
-    description->kernel_end = AGXW_VM_ADDRESS_END;
+    (void)agxw_vm_description_init_profile(description, agxw_profile_lookup(AGXW_PROFILE_G14));
 }
 
-int agxw_vm_create(struct agxw_vm_table *table,
+int agxw_vm_description_init_profile(struct agxw_vm_description *description,
+                                     const struct agxw_hardware_profile *profile)
+{
+    if (description == NULL || !agxw_profile_valid(profile)) {
+        return -1;
+    }
+    agxw_vm_zero(description, (uint32_t)sizeof(*description));
+    description->kernel_start = profile->private_start;
+    description->kernel_end = profile->private_end;
+    return 0;
+}
+
+int agxw_vm_create_profile(const struct agxw_hardware_profile *profile,
+                   struct agxw_vm_table *table,
                    const struct agxw_vm_backend *backend,
                    const struct agxw_vm_description *description,
                    uint32_t *out_vm_id,
@@ -77,7 +92,7 @@ int agxw_vm_create(struct agxw_vm_table *table,
         *out_backend_status = 0;
     }
     if (table == NULL || description == NULL || out_vm_id == NULL ||
-        out_backend_status == NULL || !agxw_vm_description_valid(description)) {
+        out_backend_status == NULL || !agxw_vm_description_valid(description, profile)) {
         return AGXW_VM_ERR_ARGUMENT;
     }
     if (!agxw_vm_backend_valid(backend)) {
@@ -210,4 +225,13 @@ int agxw_vm_release(struct agxw_vm_table *table, uint32_t vm_id)
     }
     slot->live_references--;
     return AGXW_VM_OK;
+}
+
+int agxw_vm_create(struct agxw_vm_table *table,
+                   const struct agxw_vm_backend *backend,
+                   const struct agxw_vm_description *description,
+                   uint32_t *out_vm_id, int32_t *out_backend_status)
+{
+    return agxw_vm_create_profile(agxw_profile_lookup(AGXW_PROFILE_G14), table,
+        backend, description, out_vm_id, out_backend_status);
 }
