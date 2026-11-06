@@ -6,7 +6,7 @@ This is a diagnostic DVFS interface, not an automatic Windows PEP. There is no C
 
 ## Firmware ownership contract
 
-Firmware must validate J813 identity and the public OPP table, finish its own CPU initialization, and exclusively hand both controllers to Windows. The resources are exactly two exclusive read/write, noncached 4 KiB memory pages at `0x210e20000` (E) and `0x211e20000` (P). The driver identifies resources by address, so their order does not matter. Extra, truncated, duplicated, shared, or unrecognized resources fail before any MMIO mapping. There is no fallback match for other Apple chips.
+Firmware must validate J813 identity and the exact observed firmware OPP table, finish its own CPU initialization, and exclusively hand both controllers to Windows. The resources are exactly two exclusive read/write, noncached 4 KiB memory pages at `0x210e20000` (E) and `0x211e20000` (P). The driver identifies resources by address, so their order does not matter. Extra, truncated, duplicated, shared, or unrecognized resources fail before any MMIO mapping. There is no fallback match for other Apple chips.
 
 The command is at offset `0x20` within each page. T8142 uses PS1 bits 4:0, SET bit 25, and BUSY bit 31. Requests preserve all other bits, including the older PS2 field. Each busy wait permits 200 two-microsecond stalls and 201 reads; a set can perform one wait before and one after its write. A post-write timeout or failed echo blocks further commands to that cluster until a fresh D0 admission. Bus-abort recovery is not provided: the firmware handoff must admit live registers.
 

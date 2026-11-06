@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: MIT */
 #include "AppleCpuFreq.h"
 
-/* Public GPL-2.0+ OR MIT t8142-j813-thermal.dtsi at Linux
- * 08fdca6772eb6a27be6291bdec0ced7a937a4cf0. Index+1 is the firmware level;
- * P17/P18 must not be sorted by frequency. */
+/* Frequencies from the retained J813 PMGR ADT, independently checked against
+ * the firmware handoff. See docs/validation/j813-cpu-opp-20261106.json.
+ * Index+1 is the firmware level; P17/P18 must not be frequency-sorted. */
 static const ULONG OppKHz[2][APPLE_CPUFREQ_MAX_OPPS] = {
     {972000, 1152000, 1584000, 1992000, 2352000, 2700000, 2964000, 3048000},
     {1308000, 1608000, 1932000, 2220000, 2508000, 2820000, 3072000, 3300000, 3516000, 3720000, 3876000,

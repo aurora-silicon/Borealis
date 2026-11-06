@@ -1,0 +1,46 @@
+{
+  "schema": 1,
+  "source": "J813 hardware PMGR ADT, retained from this bring-up",
+  "source_adt_sha256": "e3f8b820b8d7c6021d44e0babb18751bb265f8753d2b00bcbde2cd8501c3facb",
+  "measurement": false,
+  "level_mapping": "Firmware index plus one; command-state readback is not measured MHz",
+  "clusters": {
+    "E": {
+      "property": "voltage-states1-sram",
+      "khz_by_level_1_based": [
+        972000,
+        1152000,
+        1584000,
+        1992000,
+        2352000,
+        2700000,
+        2964000,
+        3048000
+      ]
+    },
+    "P": {
+      "property": "voltage-states5-sram",
+      "khz_by_level_1_based": [
+        1308000,
+        1608000,
+        1932000,
+        2220000,
+        2508000,
+        2820000,
+        3072000,
+        3300000,
+        3516000,
+        3720000,
+        3876000,
+        4020000,
+        4176000,
+        4248000,
+        4272000,
+        4332000,
+        4428000,
+        4416000,
+        4464000
+      ]
+    }
+  }
+}

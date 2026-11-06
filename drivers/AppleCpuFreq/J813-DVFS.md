@@ -4,7 +4,7 @@
 
 The current driver maps one unidentified MMIO resource and always returns NOT_IMPLEMENTED for a state change. J813 needs two explicitly identified cluster controllers and firmware performance levels, not a fabricated MHz counter. The next slice provides real bounded command transactions and a diagnostic Windows control interface; it does not register a PEP or claim automatic Windows power policy.
 
-Public references are Linux commit 08fdca6772eb6a27be6291bdec0ced7a937a4cf0 (`drivers/cpufreq/apple-soc-cpufreq.c` and `arch/arm64/boot/dts/apple/t8142-j813-thermal.dtsi`) and the existing MIT m1n1-derived field helpers. Linux requests firmware performance levels; SMC owns voltage. T8142 uses only PS1 bits 4:0, SET 25 and BUSY 31. Its status-register frequency layout is not established, so readback means commanded frequency only. The P-state list is not strictly frequency sorted (P17 is 4428 MHz, P18 is 4416 MHz).
+The public register reference is Linux commit `33bec4016c466985bfbb5ff4c2089fcab8242dcf`, `drivers/cpufreq/apple-soc-cpufreq.c`, alongside the existing MIT m1n1-derived field helpers. The exact frequency ladder is independently extracted from the retained J813 hardware ADT. Linux requests firmware performance levels; SMC owns voltage. T8142 uses only PS1 bits 4:0, SET 25 and BUSY 31. Its status-register frequency layout is not established, so readback means commanded frequency only. The P-state list is not strictly frequency sorted (P17 is 4428 MHz, P18 is 4416 MHz).
 
 Failures to cover before production edits:
 
@@ -13,7 +13,7 @@ Failures to cover before production edits:
 - Busy hardware must be polled with a fixed 2 us/400 us bound, including a frozen-counter case; no unbounded spin is allowed. Preserve all unrelated command bits and never write the older PS2 field on T8142.
 - A write that times out or does not echo the requested level must not report success and must latch that cluster unavailable until the next hardware admission. Pre-write busy rejection must perform no write.
 - A supported command is not a measured clock transition. Reports must explicitly mark commanded-only frequency and retain raw before/after registers and polling counts for hardware verification.
-- No full-boost policy is established for this fanless platform without SMC thermal integration. The initial allowed frequency ceiling is the lower of the admitted boot level and public conservative handoff ceiling (E1152MHz, P3720MHz). Compare frequencies, not numeric level ordering. No initialization, query, power-down or removal path changes frequency automatically.
+- No full-boost policy is established for this fanless platform without SMC thermal integration. The initial allowed frequency ceiling is the lower of the admitted boot level and conservative handoff ceiling (E1152MHz, P3720MHz). Compare frequencies, not numeric level ordering. No initialization, query, power-down or removal path changes frequency automatically.
 - Power exit/removal must block later requests and unmap every mapped page. Repeated preparation and failures cannot leave stale state, stale ceiling or mapped resources.
 - Buffered IOCTL input/output may alias; validate/copy the complete input before constructing a response. Short output buffers must never cause a frequency change.
 
@@ -25,7 +25,9 @@ The native control tool must require an explicit `set <cluster> <level>` command
 
 ## Provenance and ownership audit
 
-The OPP data is independently represented from the dual-licensed public [J813 Linux table](https://github.com/aurora-silicon/linux-aurora/blob/08fdca6772eb6a27be6291bdec0ced7a937a4cf0/arch/arm64/boot/dts/apple/t8142-j813-thermal.dtsi). The [Linux CPU controller driver](https://github.com/aurora-silicon/linux-aurora/blob/08fdca6772eb6a27be6291bdec0ced7a937a4cf0/drivers/cpufreq/apple-soc-cpufreq.c) establishes T8142's single PS1 field and the absence of a qualified status-frequency layout. Its GPL implementation is not copied. The existing MIT m1n1-derived bit helpers are reused. The new WDF lifecycle and client code are independent MIT implementations.
+The [public Linux CPU controller driver](https://github.com/aurora-silicon/linux/blob/33bec4016c466985bfbb5ff4c2089fcab8242dcf/drivers/cpufreq/apple-soc-cpufreq.c) establishes T8142's single PS1 field, SET/BUSY bits and command-state readback. Its GPL implementation is not copied. The existing MIT m1n1-derived bit helpers are reused. The new WDF lifecycle and client code are independent MIT implementations.
+
+The frequency data comes from the device's retained PMGR ADT, with its source hash and extracted entries in [the OPP observation](../../docs/validation/j813-cpu-opp-20261106.json). These are firmware table values, not measured execution rates. The public Linux J813 DTS at that revision has different OPP entries/indexing and must not replace the exact firmware table admitted by Aura. An earlier documentation link pointed into the private `linux-aurora` repository; it was not public provenance and has been replaced by the independently verified public register reference and hardware observation.
 
 The live ADT table shape is `/arm-io/pmgr` properties `voltage-states1-sram` (64 bytes, eight entries) and `voltage-states5-sram` (152 bytes, nineteen entries). Each entry is `{little-endian u32 kHz, little-endian u32 mV}` and entry zero maps to firmware level one. The firmware owner must validate frequencies before publishing this version of the device; the driver never modifies voltage values.
 
