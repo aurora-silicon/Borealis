@@ -9,7 +9,7 @@ typedef struct
 } WDFDEVICE_INIT, *PWDFDEVICE_INIT;
 typedef struct
 {
-    CM_PARTIAL_RESOURCE_DESCRIPTOR d[4];
+    CM_PARTIAL_RESOURCE_DESCRIPTOR d[8];
     ULONG count;
 } *WDFCMRESLIST;
 typedef struct

@@ -21,12 +21,19 @@ def main():
     args = parser.parse_args()
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=False)
+    fixture = ROOT / "tests/e2e/cpufreq-wdf/j813-resource-map.json"
+    capture = json.loads(fixture.read_text())
+    raw = bytes.fromhex(capture["cm_resource_list_hex"])
+    if len(raw) != capture["length"] or hashlib.sha256(raw).hexdigest() != capture["sha256"]:
+        raise SystemExit("captured resource bytes do not match their evidence hash")
+    captured_binary = out / "captured-cm-resource-list.bin"
+    captured_binary.write_bytes(raw)
     compiler = shutil.which("clang")
     if not compiler:
         raise SystemExit("clang is required")
     sources = [ROOT / "tests/e2e/cpufreq-driver-host.c",
                ROOT / "drivers/AppleCpuFreq/AppleCpuFreqCore.c"]
-    inputs = sources + [ROOT / "tools/cpufreq-control.c", pathlib.Path(__file__).resolve()] + list((ROOT / "tests/e2e/cpufreq-wdf").glob("*.h")) + [
+    inputs = sources + [fixture, ROOT / "tools/cpufreq-control.c", pathlib.Path(__file__).resolve()] + list((ROOT / "tests/e2e/cpufreq-wdf").glob("*.h")) + [
         ROOT / "drivers/AppleCpuFreq" / name for name in
         ("AppleCpuFreq.c", "AppleCpuFreq.h", "AppleCpuFreqCore.h", "AppleCpuFreqIoctl.h")]
     command = [compiler, "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-unknown-pragmas",
@@ -34,13 +41,13 @@ def main():
                "-I", str(ROOT / "tests/e2e/cpufreq-wdf"), *map(str, sources),
                "-o", str(out / "replay")]
     receipt = {"schema": 1, "command": command, "scope": "production KMDF lifecycle; simulated OS/MMIO",
-               "hardware_qualified": False, "input_sha256": {str(p.relative_to(ROOT)): digest(p) for p in inputs}}
+               "hardware_qualified": False, "captured_resource_sha256": capture["sha256"], "input_sha256": {str(p.relative_to(ROOT)): digest(p) for p in inputs}}
     try:
         result = subprocess.run(command, capture_output=True, text=True, timeout=60)
         (out / "compile.log").write_text(result.stdout + result.stderr)
         receipt["compile_returncode"] = result.returncode
         if result.returncode == 0:
-            result = subprocess.run([str(out / "replay")], capture_output=True, text=True, timeout=15)
+            result = subprocess.run([str(out / "replay"), str(captured_binary)], capture_output=True, text=True, timeout=15)
             (out / "trace.jsonl").write_text(result.stdout)
             (out / "stderr.log").write_text(result.stderr)
             receipt["run_returncode"] = result.returncode

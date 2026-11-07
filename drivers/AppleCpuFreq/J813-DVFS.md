@@ -50,3 +50,39 @@ Independent review identified a control-client evidence failure: Win32 `WriteFil
 The production driver/client lifecycle replay passes 24 scenarios under ASan/UBSan, with all MMIO transactions and hashes retained in its receipt. The client partial-output regression failed against the prior production implementation before the output-latch fix. Both the ARM64 KMDF driver and native Windows client compile and link with warnings treated as errors. The driver disassembly uses a 64-bit load/store at the narrowed controller page's offset 0x20 and the WDK register-access barriers.
 
 These are source and build results. This revision has not been installed or run on J813; no physical frequency transition, power/thermal result, Windows PnP lifecycle or automatic scaling qualification is claimed. The separate Aura/Mu handoff must be reviewed and tested with the exact driver package before merging.
+
+
+## Captured Windows resource-admission failure (2026-11-06)
+
+Failure model recorded before the resource-loop change: the real J813 device
+returned Code 10 / STATUS_DEVICE_CONFIGURATION_ERROR before any frequency
+write. Its captured CM_RESOURCE_LIST contains four entries: two exact exclusive
+read/write, noncacheable 4 KiB Memory resources at 0x210e20000 and 0x211e20000,
+interleaved with two CmResourceTypeDevicePrivate entries. The old callback
+rejects the list solely because its total descriptor count is not two.
+The sanitized, hash-bound capture is
+`tests/e2e/cpufreq-wdf/j813-resource-map.json`.
+
+The intended boundary is two unique admitted MMIO pages, with at most eight
+total descriptors. Device-private entries are opaque bus metadata: skip them,
+without using their flags or payload as a driver contract. A Microsoft KMDF
+sample likewise excludes private entries when counting hardware resources:
+[nic_init.c at cc4d9c5396db0c2f4c4cd9800f640624e5a0ac56](https://github.com/microsoft/Windows-driver-samples/blob/cc4d9c5396db0c2f4c4cd9800f640624e5a0ac56/general/pcidrv/kmdf/HW/nic_init.c#L608).
+
+Replay requirements and failure cases:
+
+- Decode the actual captured bytes into the existing production DeviceAdd,
+  PrepareHardware, D0, query IOCTL and removal replay. The old driver must fail
+  that capture; the corrected driver must map exactly two pages and perform no
+  frequency writes during admission/query.
+- Accept reordered descriptors and opaque private payload/flag changes, including
+  the eight-descriptor bound. Do not require the observed private payload shape.
+- Reject no descriptors, one descriptor and more than eight descriptors before
+  walking the list. Reject missing/duplicate/extra memory pages, wrong base or
+  length, shared or non-read/write memory, and every non-memory kind except
+  DevicePrivate. Each rejection must happen before map/read/write operations.
+- Preserve existing lifecycle, timeout, map-failure cleanup, readback, ceiling,
+  IOCTL and real client-to-driver replay coverage. These are host replays with
+  OS/MMIO substitutes; actual Windows driver restart remains root-owned E2E.
+- Rebuild ARM64 against the actual WDK, keep native subsystem 10.0, and bump INF
+  DriverVer to 0.2.0.1 so the signed replacement can be selected deterministically.

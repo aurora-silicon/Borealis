@@ -6,6 +6,8 @@
 #include "AppleCpuFreqCore.h"
 #include "AppleCpuFreqIoctl.h"
 #define APPLE_CPUFREQ_PAGE_SIZE 0x1000u
+/* Two MMIO pages plus bounded opaque bus metadata. */
+#define APPLE_CPUFREQ_MAX_RESOURCE_DESCRIPTORS 8u
 #define APPLE_CPUFREQ_CMD_OFFSET 0x20u
 #define APPLE_CPUFREQ_POLL_US 2u
 #define APPLE_CPUFREQ_POLL_LIMIT 200u

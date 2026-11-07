@@ -102,7 +102,7 @@ NTSTATUS AppleCpuFreqEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Resources
 {
     PAPPLE_CPUFREQ_CONTEXT context = AppleCpuFreqGetContext(Device);
     PCM_PARTIAL_RESOURCE_DESCRIPTOR descriptors[2] = {NULL, NULL};
-    ULONG i, c;
+    ULONG i, c, count;
     NTSTATUS status = STATUS_DEVICE_CONFIGURATION_ERROR;
     UNREFERENCED_PARAMETER(ResourcesRaw);
     WdfWaitLockAcquire(context->Lock, NULL);
@@ -111,13 +111,19 @@ NTSTATUS AppleCpuFreqEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Resources
         status = STATUS_DEVICE_NOT_READY;
         goto Exit;
     }
-    /* Validate the complete exclusive resource set before mapping anything. */
-    if (WdfCmResourceListGetCount(ResourcesTranslated) != 2)
+    /* Validate every MMIO descriptor before mapping. ACPI can interleave
+     * opaque device-private metadata, which is not another hardware range. */
+    count = WdfCmResourceListGetCount(ResourcesTranslated);
+    if (count < 2 || count > APPLE_CPUFREQ_MAX_RESOURCE_DESCRIPTORS)
         goto Exit;
-    for (i = 0; i < 2; ++i)
+    for (i = 0; i < count; ++i)
     {
         PCM_PARTIAL_RESOURCE_DESCRIPTOR d = WdfCmResourceListGetDescriptor(ResourcesTranslated, i);
-        if (d == NULL || d->Type != CmResourceTypeMemory ||
+        if (d == NULL)
+            goto Exit;
+        if (d->Type == CmResourceTypeDevicePrivate)
+            continue;
+        if (d->Type != CmResourceTypeMemory ||
             d->ShareDisposition != CmResourceShareDeviceExclusive ||
             d->Flags != CM_RESOURCE_MEMORY_READ_WRITE || d->u.Memory.Length != APPLE_CPUFREQ_PAGE_SIZE)
             goto Exit;
@@ -128,6 +134,8 @@ NTSTATUS AppleCpuFreqEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Resources
             goto Exit;
         descriptors[c] = d;
     }
+    if (descriptors[0] == NULL || descriptors[1] == NULL)
+        goto Exit;
     for (c = 0; c < 2; ++c)
     {
         context->Clusters[c].Base = MmMapIoSpaceEx(descriptors[c]->u.Memory.Start, APPLE_CPUFREQ_PAGE_SIZE,

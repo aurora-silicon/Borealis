@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "target": "J813",
+  "windows_version": "10.0.26200",
+  "instance_id": "ACPI\\AURA8142\\0",
+  "source": "Native Windows PnP Manager resource map; raw and translated values identical",
+  "response_sha256": "79edb2d17b5210ec7bf2f8035de0e1c9fa869e54489837ed4ab6f5d5bbea5690",
+  "transport_receipt_sha256": "b4329f5b43839b7c814c86ffcfbc087fc401b2dc716d04fdf1c9065074ebdeaf",
+  "registry_type": 8,
+  "length": 100,
+  "sha256": "acee542929b6a4fc99b6b7ea92c8c4115b74fcacc01f64b7fc9e2e7bf4ee938c",
+  "cm_resource_list_hex": "010000000f000000000000000100010004000000030100000000e21002000000001000000000000081010060030000000000e2100200000000000000030100000000e21102000000001000000000000081010060030000000000e2110200000000000000",
+  "scope": "Captured descriptors only; no MMIO values or device identifiers beyond public ACPI ID/ranges"
+}

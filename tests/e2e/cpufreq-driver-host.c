@@ -8,7 +8,7 @@ static WDF_PNPPOWER_EVENT_CALLBACKS pnp;
 static WDF_IO_QUEUE_CONFIG queue;
 static struct
 {
-    CM_PARTIAL_RESOURCE_DESCRIPTOR d[4];
+    CM_PARTIAL_RESOURCE_DESCRIPTOR d[8];
     ULONG count;
 } resources;
 static struct
@@ -18,7 +18,7 @@ static struct
     NTSTATUS status;
 } request;
 static uint64_t registers[2][512];
-static unsigned reads, writes, stalls, maps, unmaps, fail_map, busy_reads;
+static unsigned reads, writes, stalls, maps, unmaps, fail_map, busy_reads, descriptor_gets;
 static bool drop_write, busy_after_write, locked;
 static const char *scenario;
 
@@ -99,7 +99,8 @@ ULONG WdfCmResourceListGetCount(WDFCMRESLIST r)
 }
 PCM_PARTIAL_RESOURCE_DESCRIPTOR WdfCmResourceListGetDescriptor(WDFCMRESLIST r, ULONG i)
 {
-    return i < r->count ? &r->d[i] : NULL;
+    ++descriptor_gets;
+    return i < r->count && i < 8 ? &r->d[i] : NULL;
 }
 WDFDEVICE WdfIoQueueGetDevice(WDFQUEUE q)
 {
@@ -183,7 +184,7 @@ static void reset(const char *name)
     memset(&dev, 0, sizeof(dev));
     memset(registers, 0, sizeof(registers));
     memset(&resources, 0, sizeof(resources));
-    reads = writes = stalls = maps = unmaps = fail_map = busy_reads = 0;
+    reads = writes = stalls = maps = unmaps = fail_map = busy_reads = descriptor_gets = 0;
     drop_write = busy_after_write = locked = false;
     registers[0][4] = (1ull << 42) | 0xa000 | 2;
     registers[1][4] = (1ull << 42) | 0xb000 | 10;
@@ -419,11 +420,124 @@ static void client_scenarios(void)
     finish();
 }
 
-int main(void)
+
+/* Decode the retained native ARM64 CM_RESOURCE_LIST, whose partial descriptors
+ * are pack(4), stride 20. This preserves every type/share/flag and payload;
+ * it does not filter private entries before calling the production callback. */
+static uint64_t little_endian(const unsigned char *p, unsigned size)
+{
+    uint64_t value = 0;
+    for (unsigned i = 0; i < size; ++i)
+        value |= (uint64_t)p[i] << (8 * i);
+    return value;
+}
+static void load_captured_resources(const char *path)
+{
+    unsigned char raw[20 + 8 * 20];
+    FILE *stream = fopen(path, "rb");
+    assert(stream != NULL);
+    size_t size = fread(raw, 1, sizeof(raw), stream);
+    assert(!ferror(stream) && fgetc(stream) == EOF);
+    assert(fclose(stream) == 0);
+    assert(size >= 20 && little_endian(raw, 4) == 1);
+    resources.count = (ULONG)little_endian(raw + 16, 4);
+    assert(resources.count <= 8 && size == 20 + resources.count * 20);
+    for (unsigned i = 0; i < resources.count; ++i)
+    {
+        const unsigned char *d = raw + 20 + i * 20;
+        resources.d[i].Type = d[0];
+        resources.d[i].ShareDisposition = d[1];
+        resources.d[i].Flags = (uint16_t)little_endian(d + 2, 2);
+        resources.d[i].u.Memory.Start.QuadPart = little_endian(d + 4, 8);
+        resources.d[i].u.Memory.Length = (ULONG)little_endian(d + 12, 4);
+    }
+}
+static void captured_query_lifecycle(void)
+{
+    NTSTATUS status = prepare();
+    event("prepare-status", 0, (uint32_t)status);
+    fflush(stdout); /* retain the failed admission in the old-driver artifact */
+    assert(status == STATUS_SUCCESS);
+    assert(pnp.EvtDeviceD0Entry(&dev, 0) == STATUS_SUCCESS);
+    assert(maps == 2 && writes == 0);
+    assert(call(IOCTL_APPLE_CPUFREQ_QUERY, NULL, 0, sizeof(APPLE_CPUFREQ_QUERY_RESULT)) == STATUS_SUCCESS);
+    assert(writes == 0);
+    finish();
+    assert(writes == 0);
+}
+static void captured_resource_scenarios(const char *path)
+{
+    reset("captured-windows-acpi-private-metadata");
+    load_captured_resources(path);
+    captured_query_lifecycle();
+
+    reset("private-metadata-opaque-and-reordered");
+    load_captured_resources(path);
+    CM_PARTIAL_RESOURCE_DESCRIPTOR tmp = resources.d[0];
+    resources.d[0] = resources.d[3];
+    resources.d[3] = tmp;
+    for (unsigned i = 0; i < resources.count; ++i)
+        if (resources.d[i].Type == CmResourceTypeDevicePrivate)
+        {
+            memset(&resources.d[i], 0xff, sizeof(resources.d[i]));
+            resources.d[i].Type = CmResourceTypeDevicePrivate;
+        }
+    captured_query_lifecycle();
+
+    reset("private-metadata-at-descriptor-bound");
+    resources.count = 8;
+    for (unsigned i = 2; i < 8; ++i)
+        resources.d[i].Type = CmResourceTypeDevicePrivate;
+    captured_query_lifecycle();
+
+    static const char *bad_names[] = {
+        "captured-missing-memory", "captured-duplicate-memory", "captured-wrong-base",
+        "captured-wrong-length", "captured-shared-memory", "captured-readonly-memory",
+        "captured-unexpected-interrupt", "captured-unexpected-large-memory",
+        "captured-extra-memory", "captured-private-only"
+    };
+    for (unsigned kind = 0; kind < sizeof(bad_names) / sizeof(bad_names[0]); ++kind)
+    {
+        reset(bad_names[kind]);
+        load_captured_resources(path);
+        switch (kind)
+        {
+        case 0: resources.d[2].Type = CmResourceTypeDevicePrivate; break;
+        case 1: resources.d[2] = resources.d[0]; break;
+        case 2: resources.d[2].u.Memory.Start.QuadPart += 4096; break;
+        case 3: resources.d[2].u.Memory.Length = 8192; break;
+        case 4: resources.d[2].ShareDisposition = 3; break;
+        case 5: resources.d[2].Flags = 1; break;
+        case 6: resources.d[1].Type = 2; break;
+        case 7: resources.d[1].Type = 7; break;
+        case 8: resources.d[1] = resources.d[0]; break;
+        case 9:
+            for (unsigned i = 0; i < resources.count; ++i)
+                resources.d[i].Type = CmResourceTypeDevicePrivate;
+            break;
+        }
+        assert(prepare() == STATUS_DEVICE_CONFIGURATION_ERROR);
+        assert(!maps && !reads && !writes);
+        event("pass", kind, 0);
+    }
+    static const ULONG bad_counts[] = {0, 1, 9, UINT32_MAX};
+    for (unsigned i = 0; i < sizeof(bad_counts) / sizeof(bad_counts[0]); ++i)
+    {
+        reset("descriptor-count-out-of-bounds");
+        resources.count = bad_counts[i];
+        assert(prepare() == STATUS_DEVICE_CONFIGURATION_ERROR);
+        assert(!descriptor_gets && !maps && !reads && !writes);
+        event("pass", 0, bad_counts[i]);
+    }
+}
+
+int main(int argc, char **argv)
 {
     WDF_DRIVER_CONFIG ignored;
     (void)ignored;
+    assert(argc == 2);
     assert(DriverEntry(NULL, NULL) == 0);
+    captured_resource_scenarios(argv[1]);
     reset("lifecycle-real-command");
     start();
     uint64_t before = registers[0][4];

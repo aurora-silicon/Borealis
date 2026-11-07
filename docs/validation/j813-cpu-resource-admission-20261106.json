@@ -1,0 +1,69 @@
+{
+  "schema": 1,
+  "result": "captured-regression-reproduced-and-corrected-offline",
+  "physical_observation": {
+    "instance_id": "ACPI\\AURA8142\\0",
+    "problem_code": 10,
+    "problem_status": "0xc0000182",
+    "descriptor_count": 4,
+    "descriptor_types": [
+      3,
+      129,
+      3,
+      129
+    ],
+    "memory_count": 2,
+    "captured_cm_resource_list_sha256": "acee542929b6a4fc99b6b7ea92c8c4115b74fcacc01f64b7fc9e2e7bf4ee938c",
+    "source_response_sha256": "79edb2d17b5210ec7bf2f8035de0e1c9fa869e54489837ed4ab6f5d5bbea5690"
+  },
+  "admission_policy": {
+    "total_descriptors_min": 2,
+    "total_descriptors_max": 8,
+    "ignored_type": "CmResourceTypeDevicePrivate",
+    "private_payload_contract": false,
+    "required_memory_count": 2,
+    "required_memory_bases": [
+      "0x210e20000",
+      "0x211e20000"
+    ],
+    "memory_length": 4096,
+    "share_disposition": 1,
+    "flags": 0,
+    "all_other_resource_types_rejected": true,
+    "all_descriptors_validated_before_mapping": true
+  },
+  "baseline": {
+    "driver_source_sha256": "f9fa28fb3ca9edf4d3b9184b0066082980ead8b3e0c338958bfbca1f3fab76ad",
+    "receipt_sha256": "909aecaeba33e366196db8419213da266ad597e3a9ab99af43e10f40fb6fc2a9",
+    "compile_exit": 0,
+    "replay_exit": -6,
+    "captured_admission_failed": true,
+    "map_read_write_events": 0
+  },
+  "candidate": {
+    "driver_source_sha256": "69269a240a6d8c6647536f12483a8920e7fc6ec9c47d1a5e95df6fe39cd6a348",
+    "receipt_sha256": "fd529a4014b2bdf06107af487bb4e4db4e325c12b82a367bf9c94d8eb96b8d77",
+    "compile_exit": 0,
+    "replay_exit": 0,
+    "passed_scenarios": 41,
+    "asan_ubsan": true,
+    "captured_admission_maps": 2,
+    "captured_admission_and_query_writes": 0
+  },
+  "native_build": {
+    "unsigned_sys_sha256": "143386b33d4a342b4156edd0505f9277a0f6620e6b4220c8454ca1680676010a",
+    "inf_sha256": "a4b2ec30373120c80157632cfb32ca0844102713daa001daa599fe5b021e2811",
+    "inf_version": "0.2.0.1",
+    "native_subsystem": [
+      10,
+      0
+    ],
+    "driver_pe_receipt_sha256": "8201dc639926c263d63edf2fb8890cb22f8f0bc742a135d6eee688ae5e4973f3",
+    "client_pe_receipt_sha256": "567161e8ba050832945f0e0a965a6fe62559909e000e616fef6916dea3ea801c"
+  },
+  "limitations": [
+    "Host replay substitutes OS and MMIO services",
+    "The corrected driver has not yet been installed or started on Windows",
+    "No physical frequency transition performed by this task"
+  ]
+}

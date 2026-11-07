@@ -57,6 +57,7 @@ typedef struct
 #define PAGE_READWRITE 4
 #define PAGE_NOCACHE 0x200
 #define CmResourceTypeMemory 3
+#define CmResourceTypeDevicePrivate 0x81
 #define CmResourceShareDeviceExclusive 1
 #define CM_RESOURCE_MEMORY_READ_WRITE 0
 #define FILE_DEVICE_SECURE_OPEN 0x100
