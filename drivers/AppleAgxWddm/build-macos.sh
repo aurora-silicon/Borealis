@@ -156,6 +156,7 @@ sources=(
     "$driver_dir/core/agxw_history.c"
     "$driver_dir/core/agxw_lifecycle.c"
     "$driver_dir/core/agxw_kernel_uat.c"
+    "$driver_dir/core/agxw_g17_graph.c"
     "$driver_dir/core/agxw_kernel_policy.c"
     "$driver_dir/core/agxw_memory.c"
     "$driver_dir/core/agxw_paging.c"

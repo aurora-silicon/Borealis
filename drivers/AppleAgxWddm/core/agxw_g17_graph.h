@@ -1,0 +1,91 @@
+/* SPDX-License-Identifier: MIT */
+#ifndef AGXW_G17_GRAPH_H
+#define AGXW_G17_GRAPH_H
+#include "agxw_kernel_uat.h"
+#define AGXW_G17_OBJECT_COUNT 15u
+#define AGXW_G17_MAPPING_COUNT 43u
+#define AGXW_G17_MAX_OBJECT_PAGES 94u
+#define AGXW_G17_PROFILE_25G76 UINT32_C(0x32354776)
+enum agxw_g17_object_id
+{
+    AGXW_G17_PRIMARY_INITDATA,
+    AGXW_G17_SECONDARY_INITDATA,
+    AGXW_G17_PRIVATE_CLUSTER,
+    AGXW_G17_SHARED_CLUSTER,
+    AGXW_G17_REGION_A,
+    AGXW_G17_REGION_C,
+    AGXW_G17_FWCTL,
+    AGXW_G17_PB_DESCRIPTOR,
+    AGXW_G17_UMA_DESCRIPTOR,
+    AGXW_G17_QOS,
+    AGXW_G17_AON_PTD,
+    AGXW_G17_COMPLETION_0,
+    AGXW_G17_COMPLETION_1,
+    AGXW_G17_COMPLETION_2,
+    AGXW_G17_COMPLETION_3
+};
+enum agxw_g17_state
+{
+    AGXW_G17_EMPTY,
+    AGXW_G17_PREPARED,
+    AGXW_G17_BOUND,
+    AGXW_G17_PUBLISHED,
+    AGXW_G17_RETAINED
+};
+enum agxw_g17_result
+{
+    AGXW_G17_OK,
+    AGXW_G17_ARGUMENT = -1,
+    AGXW_G17_ALLOCATION = -2,
+    AGXW_G17_MAPPING = -3,
+    AGXW_G17_CLEANUP = -4,
+    AGXW_G17_OWNERSHIP = -5
+};
+struct agxw_g17_buffer
+{
+    void *cpu;
+    uint64_t *pages;
+    uint64_t cookie;
+    uint32_t page_count;
+};
+struct agxw_g17_ops
+{
+    void *context;
+    /* Sole-owner, pre-publication API. Return writable normal RAM, one exact
+     * 16-KiB physical page per entry, stable metadata and unique ownership.
+     * The backend must not alias these allocations with its page tables or
+     * other clients, and must not start/register firmware from any callback. */
+    /* Failure must leave a zero buffer. A nonzero failure result is retained. */
+    int (*allocate)(void *, uint32_t object, uint32_t pages, struct agxw_g17_buffer *);
+    /* Failure leaves ownership/metadata unchanged; success consumes it. */
+    int (*release)(void *, struct agxw_g17_buffer *);
+    /* Complete CPU->device cache visibility and ordering before returning. */
+    int (*sync)(void *, const struct agxw_g17_buffer *);
+};
+struct agxw_g17_object_info
+{
+    uint64_t va;
+    uint32_t bytes;
+    uint32_t protection;
+};
+struct agxw_g17_graph
+{
+    struct agxw_g17_ops ops;
+    struct agxw_g17_buffer buffers[AGXW_G17_OBJECT_COUNT];
+    struct agxw_kernel_uat_mapper *mapper;
+    enum agxw_g17_state state;
+    uint32_t owned_count, mapped_count;
+    int platform_error;
+};
+const struct agxw_g17_object_info *agxw_g17_object(uint32_t object);
+void agxw_g17_graph_init(struct agxw_g17_graph *);
+int agxw_g17_graph_build(struct agxw_g17_graph *, const struct agxw_g17_ops *,
+                         uint32_t firmware_profile, uint64_t timestamp);
+int agxw_g17_graph_bind(struct agxw_g17_graph *, struct agxw_kernel_uat_mapper *,
+                        struct ntasi_agx_uat_path_snapshot *, size_t journal_count);
+int agxw_g17_graph_release(struct agxw_g17_graph *,
+                           struct ntasi_agx_uat_path_snapshot *, size_t journal_count);
+/* Records external publication/uncertainty; does not publish. No release or
+ * invented drain proof exists for these states in this slice. */
+int agxw_g17_graph_retain(struct agxw_g17_graph *, int published);
+#endif

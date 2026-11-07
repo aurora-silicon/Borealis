@@ -21,6 +21,30 @@ static int agxw_kernel_uat_page_valid(
            (page->physical_address >> 48) == 0u && page->cpu_cookie != 0u;
 }
 
+/* G14 compatibility is unchanged; G17 requires its measured 42-bit OAS. */
+static int agxw_kernel_uat_geometry_valid(const struct ntasi_agx_uat_params *p) {
+    return p != NULL &&
+           ((p->l0_bit == 39u && p->oas == 0u) || (p->l0_bit == 42u && p->oas == 42u));
+}
+static int agxw_kernel_uat_physical_valid(const struct agxw_kernel_uat_mapper *mapper,
+                                          uint64_t address, uint64_t size) {
+    unsigned bits = mapper->geometry_id == 1u ? 42u : 48u;
+    if (mapper->geometry_id > 1u)
+        return 0;
+    uint64_t limit = UINT64_C(1) << bits;
+    return address < limit && size <= limit - address;
+}
+static int agxw_kernel_uat_canonical(const struct agxw_kernel_uat_mapper *mapper,
+                                     uint64_t address, uint64_t size) {
+    uint64_t limit = UINT64_C(1) << 42;
+    if (mapper->geometry_id == 0u)
+        return 1;
+    if (mapper->geometry_id != 1u)
+        return 0;
+    return size != 0u && size - 1u <= UINT64_MAX - address &&
+           ((address < limit && size <= limit - address) || address >= ~(limit - 1u));
+}
+
 static int agxw_kernel_uat_ops_complete(
     const struct agxw_kernel_uat_ops *ops)
 {
@@ -107,7 +131,8 @@ static struct agxw_kernel_uat_table *agxw_kernel_uat_import_table(
     uint64_t base;
     int32_t status;
 
-    if (mapper == NULL || mapper->ops.resolve_page == NULL) {
+    if (mapper == NULL || mapper->ops.resolve_page == NULL ||
+        !agxw_kernel_uat_physical_valid(mapper, physical_address, sizeof(uint64_t))) {
         return NULL;
     }
     base = physical_address &
@@ -124,6 +149,8 @@ static struct agxw_kernel_uat_table *agxw_kernel_uat_import_table(
         return NULL;
     }
     if (!agxw_kernel_uat_page_valid(&page) ||
+        !agxw_kernel_uat_physical_valid(mapper, page.physical_address,
+                                        NTASI_AGX_UAT_PAGE_SIZE) ||
         page.physical_address != base ||
         agxw_kernel_uat_find_table(mapper, base) != NULL) {
         return NULL;
@@ -169,16 +196,15 @@ static int agxw_kernel_uat_add_root(
     return AGXW_KERNEL_UAT_OK;
 }
 
-int agxw_kernel_uat_configure(
-    struct agxw_kernel_uat_mapper *mapper,
-    const struct agxw_kernel_uat_page *ttbr0_root,
-    const struct agxw_kernel_uat_page *ttbr1_root,
-    uint64_t allowed_start, uint64_t allowed_limit)
-{
+int agxw_kernel_uat_configure_geometry(struct agxw_kernel_uat_mapper *mapper,
+                                       const struct agxw_kernel_uat_page *ttbr0_root,
+                                       const struct agxw_kernel_uat_page *ttbr1_root,
+                                       uint64_t allowed_start, uint64_t allowed_limit,
+                                       const struct ntasi_agx_uat_params *geometry) {
     int result;
 
-    if (mapper == NULL || ttbr0_root == NULL || ttbr1_root == NULL ||
-        allowed_start >= allowed_limit ||
+    if (!agxw_kernel_uat_geometry_valid(geometry) || mapper == NULL ||
+        ttbr0_root == NULL || ttbr1_root == NULL || allowed_start >= allowed_limit ||
         (allowed_start & (NTASI_AGX_UAT_PAGE_SIZE - 1u)) != 0u ||
         (allowed_limit & (NTASI_AGX_UAT_PAGE_SIZE - 1u)) != 0u) {
         return AGXW_KERNEL_UAT_ERR_ARGUMENT;
@@ -191,6 +217,12 @@ int agxw_kernel_uat_configure(
         mapper->recovery_required != 0u) {
         return AGXW_KERNEL_UAT_ERR_STATE;
     }
+    if (!agxw_kernel_uat_page_valid(ttbr0_root) ||
+        !agxw_kernel_uat_page_valid(ttbr1_root) ||
+        (geometry->oas && ((ttbr0_root->physical_address >> geometry->oas) ||
+                           (ttbr1_root->physical_address >> geometry->oas))))
+        return AGXW_KERNEL_UAT_ERR_ARGUMENT;
+    mapper->geometry_id = geometry->l0_bit == 42u ? 1u : 0u;
     result = agxw_kernel_uat_add_root(mapper, ttbr0_root);
     if (result != AGXW_KERNEL_UAT_OK) {
         return result;
@@ -474,7 +506,9 @@ static int agxw_kernel_uat_read64(void *context, uint64_t physical_address,
     int32_t status;
 
     if (mapper == NULL || out_value == NULL ||
-        (physical_address & 7u) != 0u) {
+        (mapper->geometry_id == 1u && mapper->recovery_required) ||
+        (physical_address & 7u) != 0u ||
+        !agxw_kernel_uat_physical_valid(mapper, physical_address, sizeof(uint64_t))) {
         return -1;
     }
     table = agxw_kernel_uat_find_table(mapper, physical_address);
@@ -507,7 +541,9 @@ static int agxw_kernel_uat_write64(void *context, uint64_t physical_address,
     uint64_t offset;
     int32_t status;
 
-    if (mapper == NULL || (physical_address & 7u) != 0u) {
+    if (mapper == NULL || (mapper->geometry_id == 1u && mapper->recovery_required) ||
+        (physical_address & 7u) != 0u ||
+        !agxw_kernel_uat_physical_valid(mapper, physical_address, sizeof(uint64_t))) {
         return -1;
     }
     table = agxw_kernel_uat_find_table(mapper, physical_address);
@@ -531,6 +567,20 @@ static int agxw_kernel_uat_write64(void *context, uint64_t physical_address,
     return 0;
 }
 
+/* Preserve evidence of an allocator contract violation. The ambiguous page
+ * is deliberately not releasable; recovery blocks every further transaction. */
+static void agxw_kernel_uat_quarantine_page(struct agxw_kernel_uat_mapper *mapper,
+                                            struct agxw_kernel_uat_table *table,
+                                            const struct agxw_kernel_uat_page *page,
+                                            unsigned level) {
+    table->page = *page;
+    table->level = (uint8_t)level;
+    table->in_use = 1;
+    table->owned = 0;
+    mapper->table_count++;
+    mapper->recovery_required = 1;
+}
+
 static int agxw_kernel_uat_alloc_page(void *context, unsigned level,
                                       uint64_t *out_physical_address)
 {
@@ -552,11 +602,19 @@ static int agxw_kernel_uat_alloc_page(void *context, unsigned level,
     status = mapper->ops.allocate_page(mapper->ops.context, level, &page);
     if (status != 0) {
         mapper->platform_status = status;
+        if (mapper->geometry_id == 1u &&
+            (page.physical_address || page.cpu_cookie || page.platform_cookie))
+            agxw_kernel_uat_quarantine_page(mapper, table, &page, level);
         return -1;
     }
     if (!agxw_kernel_uat_page_valid(&page) ||
+        !agxw_kernel_uat_physical_valid(mapper, page.physical_address,
+                                        NTASI_AGX_UAT_PAGE_SIZE) ||
         agxw_kernel_uat_find_table(mapper, page.physical_address) != NULL) {
-        mapper->ops.free_page(mapper->ops.context, &page);
+        if (mapper->geometry_id == 1u)
+            agxw_kernel_uat_quarantine_page(mapper, table, &page, level);
+        else
+            mapper->ops.free_page(mapper->ops.context, &page);
         return -1;
     }
     table->page = page;
@@ -659,6 +717,10 @@ static int agxw_kernel_uat_transaction_rollback(
     uint32_t index;
     int restore_failed = 0;
 
+    if (mapper->geometry_id == 1u && mapper->recovery_required) {
+        mapper->transaction_active = 0;
+        return AGXW_KERNEL_UAT_ERR_ROLLBACK;
+    }
     while (journal_used != 0u) {
         journal_used--;
         if (ntasi_agx_uat_restore_path(
@@ -699,6 +761,7 @@ static int agxw_kernel_uat_range_valid(
         (uint64_t)page_count * NTASI_AGX_UAT_PAGE_SIZE;
 
     return page_count != 0u &&
+           agxw_kernel_uat_canonical(mapper, device_address, length) &&
            (device_address & (NTASI_AGX_UAT_PAGE_SIZE - 1u)) == 0u &&
            device_address >= mapper->allowed_start &&
            device_address < mapper->allowed_limit &&
@@ -772,13 +835,16 @@ static int agxw_kernel_uat_mutate(
     uint32_t index;
     int core_status = NTASI_AGX_UAT_OK;
     int mapping_conflict = 0;
+    struct ntasi_agx_uat_params geometry = {
+        mapper && mapper->geometry_id <= 1u ? (mapper->geometry_id ? 42u : 39u) : 0u,
+        mapper && mapper->geometry_id == 1u ? 42u : 0u};
 
     if (mapper == NULL || journal == NULL ||
         journal_count < (size_t)page_count ||
         (map != 0 && (physical_pages == NULL || protection == NULL))) {
         return AGXW_KERNEL_UAT_ERR_ARGUMENT;
     }
-    if (mapper->configured == 0u) {
+    if (mapper->configured == 0u || !agxw_kernel_uat_geometry_valid(&geometry)) {
         return AGXW_KERNEL_UAT_ERR_NOT_CONFIGURED;
     }
     if (!agxw_kernel_uat_range_valid(
@@ -793,9 +859,9 @@ static int agxw_kernel_uat_mutate(
     }
     if (map != 0) {
         for (index = 0; index < page_count; index++) {
-            if ((physical_pages[index] &
-                 (NTASI_AGX_UAT_PAGE_SIZE - 1u)) != 0u ||
-                (physical_pages[index] >> 48) != 0u) {
+            if ((physical_pages[index] & (NTASI_AGX_UAT_PAGE_SIZE - 1u)) != 0u ||
+                !agxw_kernel_uat_physical_valid(mapper, physical_pages[index],
+                                                NTASI_AGX_UAT_PAGE_SIZE)) {
                 return AGXW_KERNEL_UAT_ERR_ARGUMENT;
             }
         }
@@ -819,24 +885,21 @@ static int agxw_kernel_uat_mutate(
         uint64_t virtual_address = device_address +
             (uint64_t)index * NTASI_AGX_UAT_PAGE_SIZE;
 
-        core_status = ntasi_agx_uat_snapshot_path(
-            &ntasi_agx_uat_params_g13g14, &agxw_kernel_uat_pt_ops,
-            mapper, mapper->ttbr, virtual_address,
-            &journal[journal_used]);
+        core_status = ntasi_agx_uat_snapshot_path(&geometry, &agxw_kernel_uat_pt_ops,
+                                                  mapper, mapper->ttbr, virtual_address,
+                                                  &journal[journal_used]);
         journal_used++;
         if (core_status != NTASI_AGX_UAT_OK) {
             break;
         }
         if (map != 0) {
-            core_status = ntasi_agx_uat_map_page(
-                &ntasi_agx_uat_params_g13g14,
-                &agxw_kernel_uat_pt_ops, mapper, mapper->ttbr,
-                virtual_address, physical_pages[index], protection);
+            core_status = ntasi_agx_uat_map_page(&geometry, &agxw_kernel_uat_pt_ops,
+                                                 mapper, mapper->ttbr, virtual_address,
+                                                 physical_pages[index], protection);
         } else {
-            core_status = ntasi_agx_uat_unmap_page(
-                &ntasi_agx_uat_params_g13g14,
-                &agxw_kernel_uat_pt_ops, mapper, mapper->ttbr,
-                virtual_address);
+            core_status =
+                ntasi_agx_uat_unmap_page(&geometry, &agxw_kernel_uat_pt_ops, mapper,
+                                         mapper->ttbr, virtual_address);
         }
         if (core_status != NTASI_AGX_UAT_OK) {
             break;
@@ -890,13 +953,15 @@ int agxw_kernel_uat_reconcile_pages(
     uint32_t index;
     int core_status = NTASI_AGX_UAT_OK;
     int result;
+    struct ntasi_agx_uat_params geometry = {
+        mapper && mapper->geometry_id <= 1u ? (mapper->geometry_id ? 42u : 39u) : 0u,
+        mapper && mapper->geometry_id == 1u ? 42u : 0u};
 
-    if (mapper == NULL || physical_pages == NULL || protection == NULL ||
-        journal == NULL || journal_count < (size_t)page_count ||
-        mapper->configured == 0u ||
+    if (!agxw_kernel_uat_geometry_valid(&geometry) || mapper == NULL ||
+        physical_pages == NULL || protection == NULL || journal == NULL ||
+        journal_count < (size_t)page_count || mapper->configured == 0u ||
         !agxw_kernel_uat_range_valid(mapper, device_address, page_count) ||
-        mapper->transaction_active != 0u ||
-        mapper->recovery_required != 0u) {
+        mapper->transaction_active != 0u || mapper->recovery_required != 0u) {
         return mapper != NULL && mapper->recovery_required != 0u
                    ? AGXW_KERNEL_UAT_ERR_RECOVERY_REQUIRED
                    : AGXW_KERNEL_UAT_ERR_ARGUMENT;
@@ -907,9 +972,9 @@ int agxw_kernel_uat_reconcile_pages(
         return AGXW_KERNEL_UAT_ERR_NOT_FOUND;
     for (index = 0u; index < page_count; index++) {
         if (physical_pages[index] == 0u ||
-            (physical_pages[index] &
-             (NTASI_AGX_UAT_PAGE_SIZE - 1u)) != 0u ||
-            (physical_pages[index] >> 48) != 0u)
+            (physical_pages[index] & (NTASI_AGX_UAT_PAGE_SIZE - 1u)) != 0u ||
+            !agxw_kernel_uat_physical_valid(mapper, physical_pages[index],
+                                            NTASI_AGX_UAT_PAGE_SIZE))
             return AGXW_KERNEL_UAT_ERR_ARGUMENT;
     }
 
@@ -926,17 +991,15 @@ int agxw_kernel_uat_reconcile_pages(
         uint64_t virtual_address = device_address +
             (uint64_t)index * NTASI_AGX_UAT_PAGE_SIZE;
 
-        core_status = ntasi_agx_uat_snapshot_path(
-            &ntasi_agx_uat_params_g13g14, &agxw_kernel_uat_pt_ops,
-            mapper, mapper->ttbr, virtual_address,
-            &journal[journal_used]);
+        core_status = ntasi_agx_uat_snapshot_path(&geometry, &agxw_kernel_uat_pt_ops,
+                                                  mapper, mapper->ttbr, virtual_address,
+                                                  &journal[journal_used]);
         journal_used++;
         if (core_status != NTASI_AGX_UAT_OK)
             break;
-        core_status = ntasi_agx_uat_map_page(
-            &ntasi_agx_uat_params_g13g14, &agxw_kernel_uat_pt_ops,
-            mapper, mapper->ttbr, virtual_address,
-            physical_pages[index], protection);
+        core_status = ntasi_agx_uat_map_page(&geometry, &agxw_kernel_uat_pt_ops, mapper,
+                                             mapper->ttbr, virtual_address,
+                                             physical_pages[index], protection);
         if (core_status != NTASI_AGX_UAT_OK)
             break;
     }
@@ -964,4 +1027,42 @@ int agxw_kernel_uat_unmap_pages(
     return agxw_kernel_uat_mutate(
         mapper, device_address, NULL, page_count, NULL, journal,
         journal_count, 0);
+}
+
+int agxw_kernel_uat_configure(struct agxw_kernel_uat_mapper *mapper,
+                              const struct agxw_kernel_uat_page *root0,
+                              const struct agxw_kernel_uat_page *root1, uint64_t start,
+                              uint64_t limit) {
+    return agxw_kernel_uat_configure_geometry(mapper, root0, root1, start, limit,
+                                              &ntasi_agx_uat_params_g13g14);
+}
+int agxw_kernel_uat_translate(struct agxw_kernel_uat_mapper *mapper, uint64_t va,
+                              uint64_t *physical, uint64_t *pte) {
+    struct ntasi_agx_uat_params p = {
+        mapper && mapper->geometry_id <= 1u ? (mapper->geometry_id ? 42u : 39u) : 0u,
+        mapper && mapper->geometry_id == 1u ? 42u : 0u};
+    uint64_t root;
+    uint16_t asid;
+    if (physical)
+        *physical = 0;
+    if (pte)
+        *pte = 0;
+    if (!mapper || !physical || !pte || !mapper->configured ||
+        !agxw_kernel_uat_geometry_valid(&p) ||
+        !agxw_kernel_uat_canonical(mapper, va, 1) || mapper->transaction_active ||
+        mapper->recovery_required)
+        return AGXW_KERNEL_UAT_ERR_ARGUMENT;
+    if (ntasi_agx_uat_ttbr_decode(mapper->ttbr[ntasi_agx_uat_ttbr_sel(&p, va)], &root,
+                                  &asid) ||
+        !agxw_kernel_uat_physical_valid(mapper, root, NTASI_AGX_UAT_PAGE_SIZE))
+        return AGXW_KERNEL_UAT_ERR_ARGUMENT;
+    int result = ntasi_agx_uat_walk_root(&p, agxw_kernel_uat_read64, mapper, root, va,
+                                         physical, pte);
+    if (result != NTASI_AGX_UAT_OK ||
+        !agxw_kernel_uat_physical_valid(mapper, *physical, 1)) {
+        *physical = 0;
+        *pte = 0;
+        return result != NTASI_AGX_UAT_OK ? result : AGXW_KERNEL_UAT_ERR_ARGUMENT;
+    }
+    return AGXW_KERNEL_UAT_OK;
 }

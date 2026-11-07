@@ -110,7 +110,11 @@ struct agxw_kernel_uat_mapper {
     uint32_t mapping_count;
     uint8_t configured;
     uint8_t transaction_active;
+    /* G17 also latches allocator ambiguity; retained table descriptors are
+     * recorded with owned=0 and must not be freed without external recovery. */
     uint8_t recovery_required;
+    /* Consumes existing tail padding; embedded adapter offsets stay stable. */
+    uint8_t geometry_id; /* 0 = legacy G14, 1 = J813 42/42 */
 };
 
 void agxw_kernel_uat_init(struct agxw_kernel_uat_mapper *mapper,
@@ -122,6 +126,14 @@ int agxw_kernel_uat_configure(
     const struct agxw_kernel_uat_page *ttbr1_root,
     uint64_t allowed_start, uint64_t allowed_limit);
 int agxw_kernel_uat_unconfigure(struct agxw_kernel_uat_mapper *mapper);
+int agxw_kernel_uat_configure_geometry(struct agxw_kernel_uat_mapper *mapper,
+                                       const struct agxw_kernel_uat_page *ttbr0_root,
+                                       const struct agxw_kernel_uat_page *ttbr1_root,
+                                       uint64_t allowed_start, uint64_t allowed_limit,
+                                       const struct ntasi_agx_uat_params *geometry);
+int agxw_kernel_uat_translate(struct agxw_kernel_uat_mapper *mapper,
+                              uint64_t device_address, uint64_t *physical,
+                              uint64_t *pte);
 
 /* Resolve one already-tracked table span to its platform CPU cookie. This is
  * read-only and never imports or allocates a table; callers use it while the

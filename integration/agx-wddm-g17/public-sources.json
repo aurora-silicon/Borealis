@@ -1,0 +1,31 @@
+{
+  "repository": "https://github.com/aurora-silicon/linux",
+  "revision": "e50ba38b24140fc0751b811ea093c8f843bcec76",
+  "license_choice": "MIT for dual-licensed initialization encoders and resource layout; no firmware machine code included",
+  "sources": [
+    {
+      "path": "drivers/gpu/drm/asahi/m5/initdata.rs",
+      "url": "https://raw.githubusercontent.com/aurora-silicon/linux/e50ba38b24140fc0751b811ea093c8f843bcec76/drivers/gpu/drm/asahi/m5/initdata.rs",
+      "sha256": "cfb19a3618070d71dbddfc911e62e1431324ab45f126403592685185bd3b8b31",
+      "license_line": "// SPDX-License-Identifier: GPL-2.0-only OR MIT"
+    },
+    {
+      "path": "drivers/gpu/drm/asahi/m5/resources.rs",
+      "url": "https://raw.githubusercontent.com/aurora-silicon/linux/e50ba38b24140fc0751b811ea093c8f843bcec76/drivers/gpu/drm/asahi/m5/resources.rs",
+      "sha256": "134c996d4913b45a39ea55fe47e0e4bee5932f42111620e101e1c8f96c14ae26",
+      "license_line": "// SPDX-License-Identifier: GPL-2.0-only OR MIT"
+    },
+    {
+      "path": "drivers/gpu/drm/asahi/pgtable.rs",
+      "url": "https://raw.githubusercontent.com/aurora-silicon/linux/e50ba38b24140fc0751b811ea093c8f843bcec76/drivers/gpu/drm/asahi/pgtable.rs",
+      "sha256": "ca3557b9a1c8c421b131fb7cb8a252ad510f8d1648208164ec6e9ea730e4c7ab",
+      "license_line": "// SPDX-License-Identifier: GPL-2.0-only OR MIT"
+    },
+    {
+      "path": "drivers/gpu/drm/asahi/m5/live_boot.rs",
+      "url": "https://raw.githubusercontent.com/aurora-silicon/linux/e50ba38b24140fc0751b811ea093c8f843bcec76/drivers/gpu/drm/asahi/m5/live_boot.rs",
+      "sha256": "6685175785c11a2d6cd839130d33425dc11d17d883f8249513ce549dee495873",
+      "license_line": "// SPDX-License-Identifier: GPL-2.0-only OR MIT"
+    }
+  ]
+}
