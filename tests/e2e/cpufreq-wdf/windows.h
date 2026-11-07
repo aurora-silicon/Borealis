@@ -28,3 +28,5 @@ BOOL DeviceIoControl(HANDLE, DWORD, void *, DWORD, void *, DWORD, DWORD *, void 
 BOOL CloseHandle(HANDLE);
 void *LocalFree(void *);
 _Noreturn void ExitProcess(UINT);
+
+UINT GetSystemFirmwareTable(DWORD, DWORD, void *, DWORD);

@@ -22,6 +22,82 @@ static unsigned reads, writes, stalls, maps, unmaps, fail_map, busy_reads, descr
 static bool drop_write, busy_after_write, locked;
 static const char *scenario;
 
+/* Independently specified additive wire contract; production code is exercised
+ * through WDF and native DeviceIoControl, not a copied snapshot algorithm. */
+#define TOPOLOGY_CODE CTL_CODE(FILE_DEVICE_UNKNOWN, 0x802, METHOD_BUFFERED, FILE_READ_DATA)
+typedef struct { uint32_t Group, Number, Index, Reserved; uint64_t Mpidr; } HOST_CPU_ID;
+typedef struct { uint32_t Version, Size, Count, Reserved; HOST_CPU_ID Cpu[10]; } HOST_TOPOLOGY;
+static PROCESSOR_NUMBER active_cpu[10];
+static uint64_t active_mpidr[10];
+static unsigned active_count, current_cpu, affinity_sets, affinity_restores, arch_reads, count_queries;
+static int pin_failure;
+static bool membership_change;
+static unsigned char firmware_madt[4096], saved_madt[4096];
+static unsigned firmware_length, saved_madt_length, firmware_fault, reply_fault;
+static void reset_topology(void)
+{
+    active_count = 10;
+    current_cpu = 9;
+    affinity_sets = affinity_restores = arch_reads = count_queries = 0;
+    pin_failure = -1;
+    membership_change = false;
+    firmware_fault = reply_fault = 0;
+    for (unsigned i = 0; i < 10; ++i)
+    {
+        active_cpu[i] = (PROCESSOR_NUMBER){(uint16_t)(i / 5), (uint8_t)(i % 5), 0};
+        /* The first four logical processors are P, deliberately unlike UID order. */
+        active_mpidr[i] = 0x80000000ull | (i < 4 ? 0x10100ull + i : i - 4);
+    }
+    firmware_length = saved_madt_length;
+    memcpy(firmware_madt, saved_madt, saved_madt_length);
+}
+ULONG KeQueryActiveProcessorCountEx(uint16_t group)
+{
+    assert(group == ALL_PROCESSOR_GROUPS);
+    ++count_queries;
+    return membership_change && count_queries > 1 ? 9 : active_count;
+}
+NTSTATUS KeGetProcessorNumberFromIndex(ULONG index, PROCESSOR_NUMBER *number)
+{
+    if (index >= active_count || index >= 10) return STATUS_INVALID_PARAMETER;
+    *number = active_cpu[index];
+    return STATUS_SUCCESS;
+}
+ULONG KeGetCurrentProcessorNumberEx(PROCESSOR_NUMBER *number)
+{
+    *number = active_cpu[current_cpu];
+    return current_cpu;
+}
+VOID KeSetSystemGroupAffinityThread(GROUP_AFFINITY *wanted, GROUP_AFFINITY *previous)
+{
+    ++affinity_sets;
+    memset(previous, 0, sizeof(*previous));
+    previous->Group = active_cpu[current_cpu].Group;
+    previous->Mask = (KAFFINITY)1 << active_cpu[current_cpu].Number;
+    for (unsigned i = 0; i < active_count && i < 10; ++i)
+        if (wanted->Group == active_cpu[i].Group && wanted->Mask == ((KAFFINITY)1 << active_cpu[i].Number))
+        {
+            if ((int)i != pin_failure) current_cpu = i;
+            return;
+        }
+    assert(!"snapshot requested an invalid affinity");
+}
+VOID KeRevertToUserGroupAffinityThread(GROUP_AFFINITY *previous)
+{
+    ++affinity_restores;
+    for (unsigned i = 0; i < 10; ++i)
+        if (previous->Group == active_cpu[i].Group && previous->Mask == ((KAFFINITY)1 << active_cpu[i].Number))
+        { current_cpu = i; return; }
+    assert(!"snapshot corrupted previous affinity");
+}
+int64_t _ReadStatusReg(int reg)
+{
+    assert(reg == ARM64_MPIDR_EL1 && affinity_sets > affinity_restores);
+    ++arch_reads;
+    return (int64_t)active_mpidr[current_cpu];
+}
+
+
 static void event(const char *what, unsigned cluster, uint64_t value)
 {
     printf("{\"case\":\"%s\",\"event\":\"%s\",\"cluster\":%u,\"value\":%llu}\n", scenario, what, cluster,
@@ -337,7 +413,7 @@ HANDLE CreateFileW(const wchar_t *p, DWORD a, DWORD s, void *sec, DWORD d, DWORD
     (void)sec;
     (void)f;
     (void)t;
-    assert(p[0] == 'x' && a == (GENERIC_READ | GENERIC_WRITE) && s == (FILE_SHARE_READ | FILE_SHARE_WRITE) &&
+    assert(p[0] == 'x' && a == (client_argc == 2 ? GENERIC_READ : (GENERIC_READ | GENERIC_WRITE)) && s == (FILE_SHARE_READ | FILE_SHARE_WRITE) &&
            d == OPEN_EXISTING);
     return &dev;
 }
@@ -357,6 +433,17 @@ BOOL DeviceIoControl(HANDLE h, DWORD c, void *in, DWORD ni, void *out, DWORD no,
             APPLE_CPUFREQ_QUERY_RESULT *q = out;
             q->Clusters[0].OppCount = 8;
             q->Clusters[1].OppCount = 19;
+        }
+        if (c == TOPOLOGY_CODE && reply_fault)
+        {
+            HOST_TOPOLOGY *topology = out;
+            if (reply_fault == 1) --*done;
+            if (reply_fault == 2) ++topology->Version;
+            if (reply_fault == 3) --topology->Count;
+            if (reply_fault == 4) topology->Cpu[0].Reserved = 1;
+            if (reply_fault == 5) topology->Cpu[1].Mpidr = topology->Cpu[0].Mpidr;
+            if (reply_fault == 6) topology->Cpu[1].Index = topology->Cpu[0].Index;
+            if (reply_fault == 7) { topology->Cpu[1].Group = topology->Cpu[0].Group; topology->Cpu[1].Number = topology->Cpu[0].Number; }
         }
         return TRUE;
     }
@@ -379,17 +466,19 @@ _Noreturn void ExitProcess(UINT code)
     exit_code = code;
     longjmp(client_exit, 1);
 }
-static void run_client(unsigned limit, unsigned chunk)
+static void run_client_mode(unsigned limit, unsigned chunk, int argc)
 {
     closes = output_count = ioctl_sets = 0;
     output_limit = limit;
     output_chunk = chunk;
-    client_argc = 4;
+    client_argc = argc;
+    client_argv[1] = argc == 2 ? L"topology" : L"set";
     client_output[0] = 0;
     if (setjmp(client_exit) == 0)
         mainCRTStartup();
     assert(closes == 2);
 }
+static void run_client(unsigned limit, unsigned chunk) { run_client_mode(limit, chunk, 4); }
 static void client_scenarios(void)
 {
     reset("client-to-driver-normal");
@@ -646,14 +735,127 @@ static void qualified_ladder_scenarios(const char *path)
     finish();
 }
 
+
+UINT GetSystemFirmwareTable(DWORD provider, DWORD table, void *buffer, DWORD size)
+{
+    assert(provider == 0x41435049u && table == 0x43495041u);
+    if (!buffer) return firmware_fault == 1 ? 4097 : firmware_length;
+    assert(size >= firmware_length);
+    memcpy(buffer, firmware_madt, firmware_length);
+    return firmware_fault == 2 ? firmware_length - 1 : firmware_length;
+}
+static void load_madt(const char *path)
+{
+    FILE *stream = fopen(path, "rb");
+    assert(stream);
+    saved_madt_length = (unsigned)fread(saved_madt, 1, sizeof(saved_madt), stream);
+    assert(!ferror(stream) && fgetc(stream) == EOF && fclose(stream) == 0);
+    assert(saved_madt_length == 884);
+}
+static void fix_madt_checksum(void)
+{
+    firmware_madt[9] = 0;
+    unsigned sum = 0;
+    for (unsigned i = 0; i < firmware_length; ++i) sum += firmware_madt[i];
+    firmware_madt[9] = (unsigned char)(0 - sum);
+}
+static unsigned gicc_at(unsigned n)
+{
+    for (unsigned offset = 44; offset + 2 <= firmware_length; offset += firmware_madt[offset + 1])
+    {
+        assert(firmware_madt[offset + 1] >= 2);
+        if (firmware_madt[offset] == 11 && n-- == 0) return offset;
+    }
+    assert(!"fixture GICC missing");
+    return 0;
+}
+static void topology_scenarios(const char *path)
+{
+    load_madt(path);
+    reset("topology-driver-read-only"); start(); reset_topology();
+    unsigned mmio_before = reads;
+    NTSTATUS status = call(TOPOLOGY_CODE, NULL, 0, sizeof(HOST_TOPOLOGY));
+    event("topology-status", 0, (uint32_t)status); fflush(stdout);
+    assert(status == STATUS_SUCCESS && request.information == sizeof(HOST_TOPOLOGY));
+    HOST_TOPOLOGY *snapshot = (void *)request.data;
+    assert(snapshot->Version == 1 && snapshot->Size == sizeof(*snapshot) && snapshot->Count == 10);
+    assert(snapshot->Cpu[0].Mpidr == 0x80010100ull && snapshot->Cpu[0].Index == 0);
+    assert(affinity_sets == 10 && affinity_restores == 10 && arch_reads == 10 && current_cpu == 9);
+    assert(reads == mmio_before && writes == 0);
+    assert(call(TOPOLOGY_CODE, NULL, 0, sizeof(HOST_TOPOLOGY) - 1) == STATUS_BUFFER_TOO_SMALL);
+    unsigned byte = 0;
+    assert(call(TOPOLOGY_CODE, &byte, sizeof(byte), sizeof(HOST_TOPOLOGY)) == STATUS_INVALID_PARAMETER);
+    assert(arch_reads == 10); finish();
+
+    const char *failures[] = {"topology-migration-failure", "topology-membership-changed",
+        "topology-duplicate-mpidr", "topology-duplicate-processor", "topology-too-many", "topology-too-few"};
+    for (unsigned i = 0; i < 6; ++i)
+    {
+        reset(failures[i]); start(); reset_topology(); mmio_before = reads;
+        if (i == 0) pin_failure = 3;
+        if (i == 1) membership_change = true;
+        if (i == 2) active_mpidr[1] = active_mpidr[0];
+        if (i == 3) active_cpu[1] = active_cpu[0];
+        if (i == 4) active_count = 11;
+        if (i == 5) active_count = 9;
+        assert(call(TOPOLOGY_CODE, NULL, 0, sizeof(HOST_TOPOLOGY)) != STATUS_SUCCESS);
+        assert(request.information == 0 && affinity_sets == affinity_restores && current_cpu == 9);
+        assert(reads == mmio_before && writes == 0); finish();
+    }
+    reset("topology-native-client-live-madt-join"); start(); reset_topology(); mmio_before = reads;
+    run_client_mode(15000, 15000, 2);
+    assert(exit_code == 0 && ioctl_sets == 0 && writes == 0 && reads == mmio_before);
+    assert(strstr(client_output, "\"phase\":\"topology\"") && strstr(client_output, "\"uid\":6"));
+    fputs(client_output, stdout); finish();
+
+    reset("topology-ignores-efficiency-classes"); start(); reset_topology();
+    for (unsigned i = 0; i < 10; ++i) firmware_madt[gicc_at(i) + 76] = 255;
+    fix_madt_checksum(); run_client_mode(15000, 1, 2);
+    assert(exit_code == 0 && writes == 0 && ioctl_sets == 0); finish();
+    for (unsigned kind = 1; kind <= 7; ++kind)
+    {
+        reset("topology-client-rejects-invalid-snapshot"); start(); reset_topology(); reply_fault = kind;
+        run_client_mode(15000, 15000, 2);
+        assert(exit_code != 0 && !strstr(client_output, "\"processors\"") && writes == 0); finish();
+    }
+    for (unsigned kind = 0; kind < 12; ++kind)
+    {
+        reset("topology-client-rejects-invalid-madt"); start(); reset_topology();
+        unsigned first = gicc_at(0), second = gicc_at(1);
+        switch (kind)
+        {
+        case 0: firmware_madt[0] = 'X'; break;
+        case 1: firmware_madt[4]--; break;
+        case 2: firmware_madt[first + 1] = 0; break;
+        case 3: firmware_madt[first + 1] = 75; break;
+        case 4: memcpy(firmware_madt + second + 8, firmware_madt + first + 8, 4); break;
+        case 5: memcpy(firmware_madt + second + 68, firmware_madt + first + 68, 8); break;
+        case 6: firmware_madt[first + 12] &= ~1; break;
+        case 7: firmware_madt[first] = 99; break;
+        case 8: firmware_madt[first + 8] = 42; break;
+        case 9: firmware_madt[first + 69] ^= 0x20; break;
+        case 10: firmware_fault = 1; break;
+        case 11: firmware_fault = 2; break;
+        }
+        fix_madt_checksum(); run_client_mode(15000, 15000, 2);
+        assert(exit_code != 0 && !strstr(client_output, "\"processors\"") && writes == 0); finish();
+    }
+    reset("topology-client-rejects-bad-checksum"); start(); reset_topology();
+    firmware_madt[9] ^= 1; run_client_mode(15000, 15000, 2);
+    assert(exit_code != 0 && writes == 0); finish();
+    reset("topology-client-output-failure"); start(); reset_topology();
+    run_client_mode(25, 15000, 2); assert(exit_code != 0 && writes == 0); finish();
+}
+
 int main(int argc, char **argv)
 {
     WDF_DRIVER_CONFIG ignored;
     (void)ignored;
-    assert(argc == 3);
+    assert(argc == 4);
     assert(DriverEntry(NULL, NULL) == 0);
     captured_resource_scenarios(argv[1]);
     qualified_ladder_scenarios(argv[2]);
+    topology_scenarios(argv[3]);
     reset("lifecycle-real-command");
     start();
     uint64_t before = registers[0][4];

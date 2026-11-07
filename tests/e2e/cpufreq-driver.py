@@ -50,12 +50,19 @@ def main():
     ladder_binary = out / "qualified-levels.bin"
     ladder_binary.write_bytes(b"".join(struct.pack("<I", len(table)) + b"".join(
         struct.pack("<II", level, khz) for khz, level in table) for table in tables))
+    madt_fixture = ROOT / "tests/e2e/cpufreq-wdf/j813-madt.json"
+    madt = json.loads(madt_fixture.read_text())
+    madt_raw = bytes.fromhex(madt["madt_hex"])
+    if len(madt_raw) != madt["length"] or hashlib.sha256(madt_raw).hexdigest() != madt["sha256"]:
+        raise SystemExit("captured MADT does not match its evidence hash")
+    madt_binary = out / "captured-madt.bin"
+    madt_binary.write_bytes(madt_raw)
     compiler = shutil.which("clang")
     if not compiler:
         raise SystemExit("clang is required")
     sources = [ROOT / "tests/e2e/cpufreq-driver-host.c",
                ROOT / "drivers/AppleCpuFreq/AppleCpuFreqCore.c"]
-    inputs = sources + [fixture, level_fixture, level_source, ROOT / "tools/cpufreq-control.c", pathlib.Path(__file__).resolve()] + list((ROOT / "tests/e2e/cpufreq-wdf").glob("*.h")) + [
+    inputs = sources + [fixture, madt_fixture, level_fixture, level_source, ROOT / "tools/cpufreq-control.c", pathlib.Path(__file__).resolve()] + list((ROOT / "tests/e2e/cpufreq-wdf").glob("*.h")) + [
         ROOT / "drivers/AppleCpuFreq" / name for name in
         ("AppleCpuFreq.c", "AppleCpuFreq.h", "AppleCpuFreqCore.h", "AppleCpuFreqIoctl.h")]
     command = [compiler, "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-unknown-pragmas",
@@ -69,7 +76,7 @@ def main():
         (out / "compile.log").write_text(result.stdout + result.stderr)
         receipt["compile_returncode"] = result.returncode
         if result.returncode == 0:
-            result = subprocess.run([str(out / "replay"), str(captured_binary), str(ladder_binary)], capture_output=True, text=True, timeout=15)
+            result = subprocess.run([str(out / "replay"), str(captured_binary), str(ladder_binary), str(madt_binary)], capture_output=True, text=True, timeout=15)
             (out / "trace.jsonl").write_text(result.stdout)
             (out / "stderr.log").write_text(result.stderr)
             receipt["run_returncode"] = result.returncode

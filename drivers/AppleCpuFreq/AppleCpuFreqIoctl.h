@@ -40,3 +40,18 @@ typedef struct
     uint32_t Version, Size, Flags, ClusterCount;
     APPLE_CPUFREQ_CLUSTER_INFO Clusters[APPLE_CPUFREQ_CLUSTER_COUNT];
 } APPLE_CPUFREQ_QUERY_RESULT;
+
+/* Read-only Windows processor identity; indices are not ACPI UIDs or clusters. */
+#define APPLE_CPUFREQ_TOPOLOGY_COUNT 10u
+#define APPLE_CPUFREQ_MPIDR_AFFINITY_MASK 0x000000ff00ffffffull
+#define IOCTL_APPLE_CPUFREQ_TOPOLOGY CTL_CODE(FILE_DEVICE_UNKNOWN, 0x802, METHOD_BUFFERED, FILE_READ_DATA)
+typedef struct
+{
+    uint32_t Group, Number, Index, Reserved;
+    uint64_t Mpidr;
+} APPLE_CPUFREQ_PROCESSOR_ID;
+typedef struct
+{
+    uint32_t Version, Size, Count, Reserved;
+    APPLE_CPUFREQ_PROCESSOR_ID Cpu[APPLE_CPUFREQ_TOPOLOGY_COUNT];
+} APPLE_CPUFREQ_TOPOLOGY_RESULT;

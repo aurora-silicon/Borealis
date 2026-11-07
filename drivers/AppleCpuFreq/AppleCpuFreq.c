@@ -15,6 +15,11 @@ C_ASSERT(sizeof(APPLE_CPUFREQ_SET_REQUEST) == 24);
 C_ASSERT(sizeof(APPLE_CPUFREQ_SET_RESULT) == 40);
 C_ASSERT(sizeof(APPLE_CPUFREQ_CLUSTER_INFO) == 112);
 C_ASSERT(sizeof(APPLE_CPUFREQ_QUERY_RESULT) == 240);
+C_ASSERT(sizeof(APPLE_CPUFREQ_PROCESSOR_ID) == 24);
+C_ASSERT(sizeof(APPLE_CPUFREQ_TOPOLOGY_RESULT) == 256);
+/* Windows SDK 10.0.26100.0 shared/ksarm64.h ARM64_MPIDR_EL1 encoding.
+ * Keep a scoped name: ksarm64.h is an assembly-offset header, not a C API. */
+#define APPLE_CPUFREQ_MPIDR_EL1 0x4005
 
 /* All hardware access is under the passive-level device lock. The fixed
  * iteration budget bounds polling even with a frozen firmware counter.
@@ -289,6 +294,77 @@ static NTSTATUS Set(PAPPLE_CPUFREQ_CONTEXT Context, const APPLE_CPUFREQ_SET_REQU
     }
     return status;
 }
+
+static BOOLEAN SameProcessor(const PROCESSOR_NUMBER *A, const PROCESSOR_NUMBER *B)
+{
+    return A->Group == B->Group && A->Number == B->Number && A->Reserved == 0 && B->Reserved == 0;
+}
+static NTSTATUS SnapshotTopology(APPLE_CPUFREQ_TOPOLOGY_RESULT *Result)
+{
+    PROCESSOR_NUMBER expected[APPLE_CPUFREQ_TOPOLOGY_COUNT];
+    ULONG i, j;
+    RtlZeroMemory(Result, sizeof(*Result));
+    RtlZeroMemory(expected, sizeof(expected));
+    if (KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS) != APPLE_CPUFREQ_TOPOLOGY_COUNT)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    for (i = 0; i < APPLE_CPUFREQ_TOPOLOGY_COUNT; ++i)
+    {
+        if (!NT_SUCCESS(KeGetProcessorNumberFromIndex(i, &expected[i])) || expected[i].Reserved != 0 ||
+            expected[i].Group == ALL_PROCESSOR_GROUPS || expected[i].Number >= sizeof(KAFFINITY) * 8)
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        for (j = 0; j < i; ++j)
+            if (SameProcessor(&expected[i], &expected[j]))
+                return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    for (i = 0; i < APPLE_CPUFREQ_TOPOLOGY_COUNT; ++i)
+    {
+        GROUP_AFFINITY wanted, previous;
+        PROCESSOR_NUMBER current, after;
+        ULONG index, afterIndex;
+        ULONGLONG mpidr = 0;
+        NTSTATUS status = STATUS_DEVICE_CONFIGURATION_ERROR;
+        RtlZeroMemory(&wanted, sizeof(wanted));
+        RtlZeroMemory(&previous, sizeof(previous));
+        RtlZeroMemory(&current, sizeof(current));
+        RtlZeroMemory(&after, sizeof(after));
+        wanted.Group = expected[i].Group;
+        wanted.Mask = (KAFFINITY)1 << expected[i].Number;
+        /* The queue runs at PASSIVE_LEVEL. Never retain a caller's affinity. */
+        KeSetSystemGroupAffinityThread(&wanted, &previous);
+        index = KeGetCurrentProcessorNumberEx(&current);
+        if (index == i && SameProcessor(&current, &expected[i]))
+        {
+            mpidr = (ULONGLONG)_ReadStatusReg(APPLE_CPUFREQ_MPIDR_EL1);
+            afterIndex = KeGetCurrentProcessorNumberEx(&after);
+            if (afterIndex == i && SameProcessor(&after, &expected[i]))
+                status = STATUS_SUCCESS;
+        }
+        KeRevertToUserGroupAffinityThread(&previous);
+        if (!NT_SUCCESS(status))
+            return status;
+        for (j = 0; j < i; ++j)
+            if ((mpidr & APPLE_CPUFREQ_MPIDR_AFFINITY_MASK) ==
+                (Result->Cpu[j].Mpidr & APPLE_CPUFREQ_MPIDR_AFFINITY_MASK))
+                return STATUS_DEVICE_CONFIGURATION_ERROR;
+        Result->Cpu[i].Group = current.Group;
+        Result->Cpu[i].Number = current.Number;
+        Result->Cpu[i].Index = index;
+        Result->Cpu[i].Mpidr = mpidr;
+    }
+    if (KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS) != APPLE_CPUFREQ_TOPOLOGY_COUNT)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    for (i = 0; i < APPLE_CPUFREQ_TOPOLOGY_COUNT; ++i)
+    {
+        PROCESSOR_NUMBER current = {0};
+        if (!NT_SUCCESS(KeGetProcessorNumberFromIndex(i, &current)) || !SameProcessor(&current, &expected[i]))
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    Result->Version = APPLE_CPUFREQ_ABI_VERSION;
+    Result->Size = sizeof(*Result);
+    Result->Count = APPLE_CPUFREQ_TOPOLOGY_COUNT;
+    return STATUS_SUCCESS;
+}
+
 VOID AppleCpuFreqEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request, SIZE_T OutputBufferLength,
                                     SIZE_T InputBufferLength, ULONG IoControlCode)
 {
@@ -310,14 +386,15 @@ VOID AppleCpuFreqEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request, SIZE_T O
         input = *(APPLE_CPUFREQ_SET_REQUEST *)buffer; /* Buffered input/output alias. */
         size = sizeof(APPLE_CPUFREQ_SET_RESULT);
     }
-    else if (IoControlCode == IOCTL_APPLE_CPUFREQ_QUERY)
+    else if (IoControlCode == IOCTL_APPLE_CPUFREQ_QUERY || IoControlCode == IOCTL_APPLE_CPUFREQ_TOPOLOGY)
     {
         if (InputBufferLength != 0)
         {
             status = STATUS_INVALID_PARAMETER;
             goto Complete;
         }
-        size = sizeof(APPLE_CPUFREQ_QUERY_RESULT);
+        size = IoControlCode == IOCTL_APPLE_CPUFREQ_QUERY ? sizeof(APPLE_CPUFREQ_QUERY_RESULT)
+                                                         : sizeof(APPLE_CPUFREQ_TOPOLOGY_RESULT);
     }
     else
     {
@@ -337,6 +414,8 @@ VOID AppleCpuFreqEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request, SIZE_T O
         status = STATUS_DEVICE_NOT_READY;
     else if (IoControlCode == IOCTL_APPLE_CPUFREQ_QUERY)
         status = Query(context, buffer);
+    else if (IoControlCode == IOCTL_APPLE_CPUFREQ_TOPOLOGY)
+        status = SnapshotTopology(buffer);
     else
         status = Set(context, &input, buffer);
     if (NT_SUCCESS(status))

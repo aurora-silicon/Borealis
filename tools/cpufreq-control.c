@@ -141,6 +141,106 @@ static void show_query(const char *phase, const APPLE_CPUFREQ_QUERY_RESULT *q)
     }
     text("]}\n");
 }
+
+static uint64_t topology_le(const unsigned char *p, unsigned size)
+{
+    uint64_t result = 0;
+    unsigned i;
+    for (i = 0; i < size; ++i)
+        result |= (uint64_t)p[i] << (8 * i);
+    return result;
+}
+static int topology_uid(uint64_t mpidr, unsigned *uid)
+{
+    if (mpidr <= 5) { *uid = (unsigned)mpidr; return 1; }
+    if (mpidr >= 0x10100 && mpidr <= 0x10103) { *uid = 6 + (unsigned)(mpidr - 0x10100); return 1; }
+    return 0;
+}
+static int show_topology(HANDLE device)
+{
+    APPLE_CPUFREQ_TOPOLOGY_RESULT snapshot;
+    static unsigned char madt[4096];
+    uint64_t tableMpidr[APPLE_CPUFREQ_TOPOLOGY_COUNT];
+    unsigned tableUid[APPLE_CPUFREQ_TOPOLOGY_COUNT], joinedUid[APPLE_CPUFREQ_TOPOLOGY_COUNT];
+    DWORD bytes = 0, length;
+    unsigned i, j, offset, count = 0, checksum = 0;
+    if (!DeviceIoControl(device, IOCTL_APPLE_CPUFREQ_TOPOLOGY, NULL, 0, &snapshot, sizeof(snapshot), &bytes, NULL))
+    { error("topology snapshot", GetLastError()); return 0; }
+    if (bytes != sizeof(snapshot) || snapshot.Version != APPLE_CPUFREQ_ABI_VERSION ||
+        snapshot.Size != sizeof(snapshot) || snapshot.Count != APPLE_CPUFREQ_TOPOLOGY_COUNT || snapshot.Reserved != 0)
+        goto InvalidSnapshot;
+    for (i = 0; i < snapshot.Count; ++i)
+    {
+        const APPLE_CPUFREQ_PROCESSOR_ID *p = &snapshot.Cpu[i];
+        if (p->Reserved != 0 || p->Group >= 0xffff || p->Number >= 64 || p->Index >= snapshot.Count)
+            goto InvalidSnapshot;
+        for (j = 0; j < i; ++j)
+            if (p->Index == snapshot.Cpu[j].Index ||
+                (p->Group == snapshot.Cpu[j].Group && p->Number == snapshot.Cpu[j].Number) ||
+                (p->Mpidr & APPLE_CPUFREQ_MPIDR_AFFINITY_MASK) ==
+                    (snapshot.Cpu[j].Mpidr & APPLE_CPUFREQ_MPIDR_AFFINITY_MASK))
+                goto InvalidSnapshot;
+    }
+    /* Provider 'ACPI'; table ID is little-endian bytes 'APIC'. */
+    length = GetSystemFirmwareTable(0x41435049u, 0x43495041u, NULL, 0);
+    if (length < 44 || length > sizeof(madt) ||
+        GetSystemFirmwareTable(0x41435049u, 0x43495041u, madt, length) != length)
+        goto InvalidMadt;
+    if (madt[0] != 'A' || madt[1] != 'P' || madt[2] != 'I' || madt[3] != 'C' || topology_le(madt + 4, 4) != length)
+        goto InvalidMadt;
+    for (i = 0; i < length; ++i) checksum += madt[i];
+    if ((checksum & 255) != 0) goto InvalidMadt;
+    for (offset = 44; offset < length; offset += madt[offset + 1])
+    {
+        unsigned entryLength;
+        if (length - offset < 2) goto InvalidMadt;
+        entryLength = madt[offset + 1];
+        if (entryLength < 2 || entryLength > length - offset) goto InvalidMadt;
+        if (madt[offset] != 11) continue;
+        if (entryLength < 80 || count >= APPLE_CPUFREQ_TOPOLOGY_COUNT || !(topology_le(madt + offset + 12, 4) & 1))
+            goto InvalidMadt;
+        tableMpidr[count] = topology_le(madt + offset + 68, 8) & APPLE_CPUFREQ_MPIDR_AFFINITY_MASK;
+        tableUid[count] = (unsigned)topology_le(madt + offset + 8, 4);
+        if (!topology_uid(tableMpidr[count], &i) || tableUid[count] != i) goto InvalidMadt;
+        for (j = 0; j < count; ++j)
+            if (tableMpidr[j] == tableMpidr[count] || tableUid[j] == tableUid[count]) goto InvalidMadt;
+        ++count;
+    }
+    if (count != APPLE_CPUFREQ_TOPOLOGY_COUNT) goto InvalidMadt;
+    for (i = 0; i < snapshot.Count; ++i)
+    {
+        uint64_t mpidr = snapshot.Cpu[i].Mpidr & APPLE_CPUFREQ_MPIDR_AFFINITY_MASK;
+        for (j = 0; j < count; ++j) if (tableMpidr[j] == mpidr) break;
+        if (j == count) goto InvalidMadt;
+        joinedUid[i] = tableUid[j];
+    }
+    /* Publish only after the entire snapshot and live-table join is validated. */
+    text("{\"phase\":\"topology\",\"read_only\":true,\"madt_length\":"); number(length);
+    text(",\"madt_hex\":\"");
+    for (i = 0; i < length; ++i)
+    {
+        static const char digits[] = "0123456789abcdef";
+        char hex[3] = {digits[madt[i] >> 4], digits[madt[i] & 15], 0};
+        text(hex);
+    }
+    text("\",\"processors\":[");
+    for (i = 0; i < snapshot.Count; ++i)
+    {
+        const APPLE_CPUFREQ_PROCESSOR_ID *p = &snapshot.Cpu[i];
+        if (i) text(",");
+        text("{\"group\":"); number(p->Group); text(",\"number\":"); number(p->Number);
+        text(",\"index\":"); number(p->Index); text(",\"mpidr_raw\":"); number(p->Mpidr);
+        text(",\"mpidr\":"); number(p->Mpidr & APPLE_CPUFREQ_MPIDR_AFFINITY_MASK);
+        text(",\"uid\":"); number(joinedUid[i]); text("}");
+    }
+    text("]}\n");
+    return !output_failed;
+InvalidSnapshot:
+    error("topology ABI or processor identity", ERROR_INVALID_DATA); return 0;
+InvalidMadt:
+    error("live MADT validation or MPIDR join", ERROR_INVALID_DATA); return 0;
+}
+
 void mainCRTStartup(void)
 {
     output_failed = FALSE;
@@ -157,16 +257,17 @@ void mainCRTStartup(void)
     PSP_DEVICE_INTERFACE_DETAIL_DATA_W path = (void *)detail.bytes;
     APPLE_CPUFREQ_QUERY_RESULT before, after;
     DWORD required = 0, bytes = 0;
-    BOOL result;
+    BOOL result, topology = FALSE;
     if (!argv)
     {
         error("arguments", GetLastError());
         goto Done;
     }
-    if (argc != 1 && !(argc == 4 && equal(argv[1], L"set") && parse(argv[2], &cluster) &&
+    topology = argc == 2 && equal(argv[1], L"topology");
+    if (argc != 1 && !topology && !(argc == 4 && equal(argv[1], L"set") && parse(argv[2], &cluster) &&
                        parse(argv[3], &level) && cluster < 2 && level > 0 && level <= 19))
     {
-        error("usage: cpufreq-control.exe [set <0=E|1=P> <level>]", ERROR_INVALID_PARAMETER);
+        error("usage: cpufreq-control.exe [topology | set <0=E|1=P> <level>]", ERROR_INVALID_PARAMETER);
         goto Done;
     }
     list = SetupDiGetClassDevsW(&GUID_DEVINTERFACE_APPLE_CPUFREQ, NULL, NULL,
@@ -205,11 +306,16 @@ void mainCRTStartup(void)
         error("interface path", GetLastError());
         goto Done;
     }
-    device = CreateFileW(path->DevicePath, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+    device = CreateFileW(path->DevicePath, topology ? GENERIC_READ : (GENERIC_READ | GENERIC_WRITE), FILE_SHARE_READ | FILE_SHARE_WRITE,
                          NULL, OPEN_EXISTING, 0, NULL);
     if (device == INVALID_HANDLE_VALUE)
     {
         error("open (administrator required)", GetLastError());
+        goto Done;
+    }
+    if (topology)
+    {
+        code = show_topology(device) ? 0 : 1;
         goto Done;
     }
     if (!DeviceIoControl(device, IOCTL_APPLE_CPUFREQ_QUERY, NULL, 0, &before, sizeof(before), &bytes, NULL))

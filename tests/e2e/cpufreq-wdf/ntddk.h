@@ -82,3 +82,16 @@ static inline void RtlInitUnicodeString(PUNICODE_STRING s, const wchar_t *p)
 {
     s->Buffer = p;
 }
+
+/* Scheduler/architectural services used only by the topology snapshot replay. */
+typedef struct { uint16_t Group; uint8_t Number, Reserved; } PROCESSOR_NUMBER;
+typedef uint64_t KAFFINITY;
+typedef struct { KAFFINITY Mask; uint16_t Group, Reserved[3]; } GROUP_AFFINITY;
+#define ALL_PROCESSOR_GROUPS 0xffff
+#define ARM64_MPIDR_EL1 0x4005
+ULONG KeQueryActiveProcessorCountEx(uint16_t);
+NTSTATUS KeGetProcessorNumberFromIndex(ULONG, PROCESSOR_NUMBER *);
+ULONG KeGetCurrentProcessorNumberEx(PROCESSOR_NUMBER *);
+VOID KeSetSystemGroupAffinityThread(GROUP_AFFINITY *, GROUP_AFFINITY *);
+VOID KeRevertToUserGroupAffinityThread(GROUP_AFFINITY *);
+int64_t _ReadStatusReg(int);
