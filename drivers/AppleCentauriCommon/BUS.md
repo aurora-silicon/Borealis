@@ -57,6 +57,14 @@ BAR window `0xb80000000/0x600000`. It publishes `AURORA\N1ALPHA` and
 lease interface and a cached read-only PCI identity header. Both the parent
 and child are referenced while a configuration interface is held.
 
+Raw and translated lists may include opaque device-private metadata, with a
+maximum of 24 total descriptors. The six memory grants must still be unique,
+exclusive, read/write, and identical on both sides. Unknown descriptor types and
+missing/duplicate ranges fail before firmware or MMIO access. The production
+`BusPrepare` admission boundary is replayed by
+`tests/e2e/centauri-bus-resources.py`; see the
+[failure model and evidence](../../docs/j813-n1-resource-admission.md).
+
 The fixed firmware path is `\SystemRoot\System32\drivers\AppleN1-25G76.ftab`.
 The device key must provide `FirmwareSha256` as a 32-byte REG_BINARY matching
 the authorized image. No firmware, hash default or identity is bundled.
@@ -72,8 +80,9 @@ and JSONL writes for 13 scenarios. A failure after PERST release verifies that
 a subsequent global drain reasserts reset without reading a down endpoint.
 Negative cases include an invalid 64-bit BAR mask and ignored bridge, BAR or
 MSI programming. The Control/DART model separately covers 26 scenarios.
-`tests/e2e/centauri-build.py` performs 12 real-WDK compilation, link, receipt
-and deterministic-artifact checks for all three `.sys` images and the library.
+`tests/e2e/centauri-build.py` performs real-WDK compilation, link, receipt
+and deterministic-artifact checks for all three `.sys` images, the library,
+the Wi-Fi control utility, and their mandatory PE validation receipts.
 
 The WDF bus and PnP lifecycle remain unexecuted. Mu must publish the exclusive
 ownership handoff before this driver can bind. General suspend/resume, reusable

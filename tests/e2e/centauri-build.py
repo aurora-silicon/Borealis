@@ -20,7 +20,8 @@ def main():
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=False)
     fixture = out / "source"
-    files = [REPO / "tools/driver", REPO / "tests/e2e/centauri-build.py"]
+    files = [REPO / "tools/driver", REPO / "tests/e2e/centauri-build.py",
+             REPO / "tools/internal/driver/verify-windows-arm64-pe.py"]
     files += list((REPO / "tools/internal/driver").glob("*-apple-centauri.py"))
     for component in ("AppleCentauriCommon", "AppleCentauriWifi", "AppleCentauriBluetooth", "AppleCentauriBus"):
         files += [p for p in (REPO / "drivers" / component).iterdir() if p.is_file()]
@@ -54,6 +55,28 @@ def main():
     if receipt["artifacts"] != second["artifacts"]:
         raise RuntimeError("independent builds produced different driver, INF or platform-library bytes")
     outcomes.append({"case": "reproducible-drivers-infs-and-platform-library", "artifacts": receipt["artifacts"]})
+    pe_name = "AppleCentauriBus/pe-validation.json"
+    pe_file = first / pe_name
+    pe_original = pe_file.read_text()
+    try:
+        for field, value in (("passed", False), ("windows_execution", True),
+                             ("sha256", "0" * 64), ("gate_sha256", "0" * 64)):
+            changed = json.loads(pe_original)
+            changed[field] = value
+            pe_file.write_text(json.dumps(changed))
+            receipt["artifacts"][pe_name] = hashlib.sha256(pe_file.read_bytes()).hexdigest()
+            receipt_file.write_text(json.dumps(receipt))
+            command("pe-receipt-" + field + "-refused",
+                    ["verify", "centauri-wireless", "--out", str(first)],
+                    success=False, message="PE validation receipt mismatch")
+        del receipt["artifacts"][pe_name]
+        receipt_file.write_text(json.dumps(receipt))
+        command("missing-pe-receipt-refused", ["verify", "centauri-wireless", "--out", str(first)],
+                success=False, message="receipt must contain")
+    finally:
+        pe_file.write_text(pe_original)
+        receipt_file.write_text(receipt_text)
+        receipt = json.loads(receipt_text)
     command("existing-output-refused", ["build", "centauri-wireless", "--out", str(first)],
             success=False, message="File exists")
     artifact = first / "AppleCentauriWifi/AppleCentauriWifi.sys"

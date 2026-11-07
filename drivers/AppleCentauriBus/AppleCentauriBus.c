@@ -238,20 +238,27 @@ static VOID Unmap(BUS_CONTEXT *b) {
     if(b->Firmware){ExFreePoolWithTag(b->Firmware,CEN_TAG);b->Firmware=NULL;}b->ResourcesHeld=FALSE;
 }
 NTSTATUS BusPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translated) {
-    BUS_CONTEXT *b=BusContext(Device);ULONG i,j,seen=0;NTSTATUS status;
+    BUS_CONTEXT *b=BusContext(Device);ULONG i,j,count,seen=0;NTSTATUS status;
     struct cen_pcie_io io={b,ReadPcie,WritePcie,DelayUs};
     struct cen_host host={b,Allocate,Free,ReadCore,WriteCore,Barrier,DelayMs,Quiet,PrepareRadio,Cycle,Authenticate};
     const struct cen_config config={0x8142,0x24,CEN_CORE_PROFILE,{0x100,0x101,0x102},0,0x20000000};
     if(b->ResourcesHeld || b->Closing)return STATUS_INVALID_DEVICE_STATE;
-    if(WdfCmResourceListGetCount(Raw)!=6 || WdfCmResourceListGetCount(Translated)!=6)return STATUS_DEVICE_CONFIGURATION_ERROR;
-    for(i=0;i<6;i++) {
+    count=WdfCmResourceListGetCount(Translated);
+    if(count<6 || count>24 || WdfCmResourceListGetCount(Raw)!=count)return STATUS_DEVICE_CONFIGURATION_ERROR;
+    for(i=0;i<count;i++) {
         PCM_PARTIAL_RESOURCE_DESCRIPTOR raw=WdfCmResourceListGetDescriptor(Raw,i),r=WdfCmResourceListGetDescriptor(Translated,i);
-        if(!raw || !r || r->Type!=CmResourceTypeMemory || raw->Type!=CmResourceTypeMemory ||
+        if(!raw || !r || raw->Type!=r->Type)return STATUS_DEVICE_CONFIGURATION_ERROR;
+        /* ACPI private metadata is opaque, not another owned address range. */
+        if(r->Type==CmResourceTypeDevicePrivate)continue;
+        if(r->Type!=CmResourceTypeMemory ||
            raw->u.Memory.Start.QuadPart!=r->u.Memory.Start.QuadPart || raw->u.Memory.Length!=r->u.Memory.Length ||
+           raw->Flags!=CM_RESOURCE_MEMORY_READ_WRITE || r->Flags!=CM_RESOURCE_MEMORY_READ_WRITE ||
+           raw->ShareDisposition!=CmResourceShareDeviceExclusive ||
            r->ShareDisposition!=CmResourceShareDeviceExclusive)return STATUS_DEVICE_CONFIGURATION_ERROR;
         for(j=0;j<6;j++)if((UINT64)r->u.Memory.Start.QuadPart==Bases[j] && r->u.Memory.Length==Sizes[j])break;
         if(j==6 || (seen&(1u<<j)))return STATUS_DEVICE_CONFIGURATION_ERROR;seen|=1u<<j;
     }
+    if(seen!=0x3f)return STATUS_DEVICE_CONFIGURATION_ERROR;
     status=LoadFirmware(b);if(!NT_SUCCESS(status)){Unmap(b);return status;}
     for(i=0;i<5;i++) {PHYSICAL_ADDRESS pa;pa.QuadPart=Bases[i];b->Mapped[i]=MmMapIoSpaceEx(pa,Sizes[i],PAGE_READWRITE|PAGE_NOCACHE);
         if(!b->Mapped[i]){Unmap(b);return STATUS_INSUFFICIENT_RESOURCES;}}

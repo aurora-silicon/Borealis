@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import subprocess
 import sys
 
@@ -35,8 +36,11 @@ def verify(out):
     expected = {f"{name}/{name}.{ext}" for name in DEVICES for ext in ("sys", "inf")}
     expected.add("AppleCentauriPlatform/AppleCentauriPlatform.lib")
     expected.add("AppleCentauriWifi/CentauriWifiControl.exe")
+    pe_receipts = {f"{name}/pe-validation.json": (f"{name}/{name}.sys", "native") for name in DEVICES}
+    pe_receipts["AppleCentauriWifi/control-pe-validation.json"] = ("AppleCentauriWifi/CentauriWifiControl.exe", "console")
+    expected.update(pe_receipts)
     if set(receipt["artifacts"]) != expected:
-        raise ValueError("receipt must contain all three drivers, INFs, platform library and Wi-Fi control executable")
+        raise ValueError("receipt must contain all three drivers, INFs, platform library, Wi-Fi control executable and PE validation receipts")
     for category, base in (("artifacts", out), ("sources", REPO), ("tools", None),
                            ("libraries", None), ("headers", None)):
         entries = receipt[category]
@@ -48,6 +52,15 @@ def verify(out):
                 raise ValueError(f"path escapes {category}: {name}")
             if digest(path) != expected_hash:
                 raise ValueError(f"hash mismatch in {category}: {name}")
+    # Recompute, without overwriting the retained evidence, so a changed outer
+    # artifact hash cannot bless a stale or falsely successful PE receipt.
+    gate = REPO / "tools/internal/driver/verify-windows-arm64-pe.py"
+    inspect_pe = runpy.run_path(str(gate))["inspect"]
+    for name, (artifact, kind) in pe_receipts.items():
+        expected_pe = {"schema": 1, "passed": True, "windows_execution": False,
+                       "gate_sha256": digest(gate), **inspect_pe(out / artifact, kind)}
+        if json.loads((out / name).read_text()) != expected_pe:
+            raise ValueError(f"PE validation receipt mismatch: {name}")
     readobj = os.environ.get("LLVM_READOBJ", "/opt/homebrew/opt/llvm/bin/llvm-readobj")
     if str(Path(readobj).resolve()) not in receipt["tools"]:
         raise ValueError("PE inspector is not a fingerprinted build tool")
