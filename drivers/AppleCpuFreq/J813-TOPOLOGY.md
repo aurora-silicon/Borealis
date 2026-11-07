@@ -105,3 +105,9 @@ Primary references:
 - [PPM domain information](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/pepfx/ns-pepfx-_pep_ppm_query_domain_info)
 - [PPM power-control work](https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/ppm-power-control-codes)
 - [Public Linux Apple cpufreq source, pinned](https://github.com/torvalds/linux/blob/391b4b1d5476a39058bdd24d9c69430386f79659/drivers/cpufreq/apple-soc-cpufreq.c)
+
+## Physical Windows result
+
+Driver 0.2.0.3 installed without reboot as `oem4.inf`, starts with Code 0, and matches the verified signed SYS hash. The live command returned all ten unique Windows identities and joined them to the actual 884-byte MADT. Group 0 processors 1–6 map to E MPIDRs 0–5; processors 0, 7, 8, 9 map to P MPIDRs 0x10100–0x10103. This agrees with the independent fixed-work response to each cluster change in the parent CPU qualification.
+
+Queries immediately before and after topology are identical: E2/P10 with raw commands 4194562/4194570, no faults and no SET. Current MADT efficiency labels remain reversed and were ignored; the separate firmware correction needs its own boot validation. See [the physical receipt](../../docs/validation/j813-cpu-topology-windows-20261106.json) for complete identities, raw MADT, hashes and reproduction instructions. Automatic PEP policy is not enabled.
