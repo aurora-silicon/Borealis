@@ -96,6 +96,8 @@ headers=$("$readobj" --file-headers --coff-imports "$out/AppleCpuFreq.sys")
     print -u2 'AppleCpuFreq.sys is terminal-server aware'; exit 3
 }
 
+python3 "$script_dir/verify-windows-arm64-pe.py" --kind native \
+    --receipt "$out/driver-pe-validation.json" "$out/AppleCpuFreq.sys"
 shasum -a 256 "$out/AppleCpuFreq.sys" "$out/AppleCpuFreq.pdb" \
     "$out/AppleCpuFreq.inf" > "$out/SHA256SUMS.txt"
 print "AppleCpuFreq ARM64 package built at $out"
@@ -116,9 +118,11 @@ PYIMPORTS
     /clang:-Wno-unknown-pragmas /clang:-Wno-ignored-pragma-intrinsic /clang:-Wno-microsoft-anon-tag \
     /I "$wdk_include/km/crt" /I "$sdk_include/um" /I "$sdk_include/shared" /I "$sdk_include/ucrt" \
     "/Fo$out/cpufreq-control.obj" -- "$project_dir/tools/cpufreq-control.c"
-"$linker" /machine:arm64 /subsystem:console,10.0 /entry:mainCRTStartup /nodefaultlib \
+"$linker" /machine:arm64 /subsystem:console,6.2 /osversion:10.0 /entry:mainCRTStartup /nodefaultlib \
     /timestamp:0 "/out:$out/cpufreq-control.exe" "$out/cpufreq-control.obj" \
     "$imports/kernel32.Lib" "$imports/SetupAPI.Lib" "$imports/shell32.lib"
 "$readobj" --file-headers --coff-imports "$out/cpufreq-control.exe" > "$out/client-pe.txt"
+python3 "$script_dir/verify-windows-arm64-pe.py" --kind console \
+    --receipt "$out/client-pe-validation.json" "$out/cpufreq-control.exe"
 shasum -a 256 "$out/cpufreq-control.exe" >> "$out/SHA256SUMS.txt"
 print "Windows query/set client built at $out/cpufreq-control.exe"

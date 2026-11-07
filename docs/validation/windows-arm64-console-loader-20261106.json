@@ -1,0 +1,97 @@
+{
+  "schema": 1,
+  "target": "J813 ARM64 Windows",
+  "scope": "Console loader compatibility only",
+  "evidence": {
+    "cpu-native-catalog-e2e-01": {
+      "response_sha256": "765688d95cb0803d4089be5ff4bbae7da9716c402070a746367e2f90668673e2",
+      "transport_receipt_sha256": "20976558f9ca5cea36e862e492f012a2abbe21b9e60db1dbe309348961c180bf"
+    },
+    "cpu-native-catalog-e2e-02": {
+      "response_sha256": "e2e2d9b132105363d87511370901c4a0f32dbbea2a08113bf9e17aed48f850e2",
+      "transport_receipt_sha256": "1940998286e78c9f6d6d3928941d22ea36a85722a6086ee4e442b36959fd1829"
+    },
+    "cpu-client-preflight-01": {
+      "response_sha256": "4ab44f7b7477492bb7f47d8d49e48a70da558b43ac8357b73d14c905953394b6",
+      "transport_receipt_sha256": "71f6341b61477f78857f3fe2babc696f3b4c96a62982bc341108917bdd74df43"
+    },
+    "cpu-client-preflight-02": {
+      "response_sha256": "8a1720541ae9260748b4ad607bff1cd1674b26f4dfc7c022bf680c585b0da6b6",
+      "transport_receipt_sha256": "7a95f9a6a7cecce4272ed83c696cd1ccc9a343ed4b88536c497aa406c7f7c892"
+    },
+    "guest-pe-headers-01": {
+      "response_sha256": "727803dd7e4df3cde3d7bd512d7b23c6fd7faa229d1efe2473eceeff8d1337f2",
+      "transport_receipt_sha256": "405c623aeaaddf1b320ecd4a7ae1cee8c558079424d1eda132bb23078a8a2190"
+    }
+  },
+  "old_subsystem": [
+    10,
+    0
+  ],
+  "new_subsystem": [
+    6,
+    2
+  ],
+  "os_version": [
+    10,
+    0
+  ],
+  "patches": [
+    {
+      "offset": 192,
+      "old": 10,
+      "new": 6
+    },
+    {
+      "offset": 194,
+      "old": 0,
+      "new": 2
+    }
+  ],
+  "cpu_client": {
+    "original_sha256": "afb547b6df7a57c4323faa14ee5832cf04e71bf8c9c586f5d3a50dd0efcdfcb9",
+    "corrected_sha256": "046f47189fbd108753b6710be037bf62a2d5a67f29092a026d97f1896c09f6f9",
+    "old_exit_hex": "0xc000007b",
+    "new_exit": 1,
+    "new_error": "no admitted AURA8142 device",
+    "win32": 259,
+    "device_present": false
+  },
+  "catalog_verifier": {
+    "original_sha256": "2de9573e92bf86b0e518ca995c7a2b270db45c021e343f9b968f17589287a141",
+    "corrected_sha256": "71194075f7badb6d93403514169954e33c24b2ae243cec59d4df1b1a3216c9de",
+    "passed_cases": [
+      "catalog-valid",
+      "embedded-valid",
+      "catalog-unsigned",
+      "catalog-tampered-inf",
+      "embedded-tampered-sys"
+    ]
+  },
+  "limitations": [
+    "CPU frequency control not exercised by this loader test",
+    "Wi-Fi CLI not executed by this evidence",
+    "No driver functional changes; native subsystem 10.0 retained",
+    "Catalog verification is GENERIC_VERIFY_V2 cache-only without revocation checking"
+  ],
+  "build_validation": {
+    "cpu": {
+      "source_receipt_sha256": "c518cc6f9598c996c744e0e95b5dde7f8f95811338df499474a2e8892b9c7a5c",
+      "client_gate_receipt_sha256": "567161e8ba050832945f0e0a965a6fe62559909e000e616fef6916dea3ea801c",
+      "driver_gate_receipt_sha256": "e1e3a135b257d5821d231411c9d8036006b771dde87a20a8f83551d421a54e5d",
+      "matches_physically_executed_client": true
+    },
+    "wifi": {
+      "build_receipt_sha256": "422e4ab75f9404412906828d8905a155e485059fe89eafbeff86ecaa013aa176",
+      "client_sha256": "c26617a6e5eebe7b38e8b553ae7a9605ee80538518bce45dfb5785643a1ea730",
+      "client_length": 14336,
+      "client_gate_receipt_sha256": "c4068b892fe4eafec01855095186e3070e09985334316859e990451b4808e274",
+      "windows_execution": false
+    },
+    "old_actual_artifacts_rejected": {
+      "cpu_receipt_sha256": "46fc04202d74a4ebc9ca8309c12dfadf68b01d70c6450c450dd66db91902bd4e",
+      "verifier_receipt_sha256": "25eecc8014486272442bac0de0a68fd867e122ed7c3a205438340130971c6108"
+    },
+    "gate_sha256": "758d2da866999b33c83becec342d88e43a3685842a8669c92433f7cb120257f4"
+  }
+}
