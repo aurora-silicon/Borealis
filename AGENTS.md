@@ -9,3 +9,13 @@ Aurora Debug CLI i.e. `abg` is used to manage all the workflows, from building m
 `abg` CLI is the entire toolchain for developing Windows drivers for Apple Silicon Macs through iteration & live hardware testing. 
 
 Read `docs/REFERENCE.md` in `auroradbg` for CLI reference for full boot/debugging workflow.
+
+
+## Testing and collaboration
+
+- Use the Context Mode plugin when it reduces low-signal output.
+- Fan independent reviews and implementation work out to isolated agents.
+- Never write unit tests after you write code.
+- Highly prefer E2E tests as the sole testing mechanism. Use them to verify complex features and produce a verifiable, repeatable artifact.
+- If a system must be tested in isolation, first write down all the ways it could fail, then write the code.
+- Remove unit tests that add no real failure coverage beyond the E2E tests. Preserve distinct failure coverage, including unsupported hardware generations.

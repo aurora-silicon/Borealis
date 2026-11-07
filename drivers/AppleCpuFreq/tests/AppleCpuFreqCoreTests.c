@@ -35,11 +35,7 @@ static void test_register_constants(void)
     /* cpufreq.c:28 */
     check(NTASI_CPUFREQ_SWITCH_TIMEOUT == 400u, "CLUSTER_SWITCH_TIMEOUT");
 
-    /* These must be actual literals, not accidental references to each
-     * other's names: pin every one against a bare hex constant, not just
-     * against the macro expansion (guards against a future edit that leaves
-     * the macros mutually consistent but wrong vs. cpufreq.c). */
-    check(0x0000f000ull != 0x0000001full, "DESIRED2 and DESIRED1 are different fields");
+
 }
 
 static void test_genmask_arithmetic(void)

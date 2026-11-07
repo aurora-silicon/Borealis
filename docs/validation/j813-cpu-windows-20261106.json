@@ -1,0 +1,1158 @@
+{
+  "schema": 1,
+  "result": "physical-manual-transition-roundtrips-passed",
+  "target": "J813 / Mac17,3 / T8142",
+  "windows_build": "10.0.26200 ARM64",
+  "boot_path": "Aura -> Mu -> NVMe Windows; current USB-C port",
+  "aura_commit": "8758b16598b4413d511512bfc150b7eb0fd2128a",
+  "mu_commit": "81fc2821d99aabd02e05f8f40b440135848fd220",
+  "driver_source_commit": "e0d8e8275699f4b001d771d1f3132ceed4607cf4",
+  "driver_version": "0.2.0.2",
+  "driver_store_name": "oem3.inf",
+  "package_hashes": {
+    "AppleCpuFreq.sys": "9cf04ffea442560d81940012af6d864da5db138567b875b7ffb4a417f2da8de3",
+    "AppleCpuFreq.inf": "d637398084f070bcac1fb6e2d4f72fc863b9811d1850a9f2bf8295b3985ec56c",
+    "AppleCpuFreq.cat": "d412bb890080417e11ed5621ca664fcfc3167537946551d377997c7e52b77e1f"
+  },
+  "unsigned_sys_sha256": "66fbd41aaee19e42cc9839cd7200dc82b2c763fa5bc6214dc00b07e1bfa63508",
+  "client_sha256": "32a101aab2b6a918c1f7ffb210e254fb7af09354b9747047beb554807a080cbe",
+  "native_signature_validation": "catalog INF/SYS membership and embedded SYS trust each returned zero",
+  "device_problem_code": 0,
+  "driver_running": true,
+  "reboot_required": false,
+  "installed_driver_sha256": "9cf04ffea442560d81940012af6d864da5db138567b875b7ffb4a417f2da8de3",
+  "transitions": {
+    "p-down": [
+      {
+        "phase": "before",
+        "commanded_only": true,
+        "clusters": [
+          {
+            "id": 0,
+            "boot_level": 2,
+            "level": 2,
+            "commanded_khz": 972000,
+            "ceiling_khz": 972000,
+            "command": 4194562,
+            "flags": 1,
+            "opp_khz": [
+              300000,
+              972000
+            ]
+          },
+          {
+            "id": 1,
+            "boot_level": 10,
+            "level": 10,
+            "commanded_khz": 3516000,
+            "ceiling_khz": 3516000,
+            "command": 4194570,
+            "flags": 1,
+            "opp_khz": [
+              300000,
+              1308000,
+              1608000,
+              1932000,
+              2220000,
+              2508000,
+              2820000,
+              3072000,
+              3300000,
+              3516000
+            ]
+          }
+        ]
+      },
+      {
+        "phase": "set",
+        "cluster": 1,
+        "level": 1,
+        "before": 4194570,
+        "after": 4194561,
+        "poll_reads": 3,
+        "flags": 5
+      },
+      {
+        "phase": "after",
+        "commanded_only": true,
+        "clusters": [
+          {
+            "id": 0,
+            "boot_level": 2,
+            "level": 2,
+            "commanded_khz": 972000,
+            "ceiling_khz": 972000,
+            "command": 4194562,
+            "flags": 1,
+            "opp_khz": [
+              300000,
+              972000
+            ]
+          },
+          {
+            "id": 1,
+            "boot_level": 10,
+            "level": 1,
+            "commanded_khz": 300000,
+            "ceiling_khz": 3516000,
+            "command": 4194561,
+            "flags": 1,
+            "opp_khz": [
+              300000,
+              1308000,
+              1608000,
+              1932000,
+              2220000,
+              2508000,
+              2820000,
+              3072000,
+              3300000,
+              3516000
+            ]
+          }
+        ]
+      }
+    ],
+    "p-restore": [
+      {
+        "phase": "before",
+        "commanded_only": true,
+        "clusters": [
+          {
+            "id": 0,
+            "boot_level": 2,
+            "level": 2,
+            "commanded_khz": 972000,
+            "ceiling_khz": 972000,
+            "command": 4194562,
+            "flags": 1,
+            "opp_khz": [
+              300000,
+              972000
+            ]
+          },
+          {
+            "id": 1,
+            "boot_level": 10,
+            "level": 1,
+            "commanded_khz": 300000,
+            "ceiling_khz": 3516000,
+            "command": 4194561,
+            "flags": 1,
+            "opp_khz": [
+              300000,
+              1308000,
+              1608000,
+              1932000,
+              2220000,
+              2508000,
+              2820000,
+              3072000,
+              3300000,
+              3516000
+            ]
+          }
+        ]
+      },
+      {
+        "phase": "set",
+        "cluster": 1,
+        "level": 10,
+        "before": 4194561,
+        "after": 4194570,
+        "poll_reads": 5,
+        "flags": 5
+      },
+      {
+        "phase": "after",
+        "commanded_only": true,
+        "clusters": [
+          {
+            "id": 0,
+            "boot_level": 2,
+            "level": 2,
+            "commanded_khz": 972000,
+            "ceiling_khz": 972000,
+            "command": 4194562,
+            "flags": 1,
+            "opp_khz": [
+              300000,
+              972000
+            ]
+          },
+          {
+            "id": 1,
+            "boot_level": 10,
+            "level": 10,
+            "commanded_khz": 3516000,
+            "ceiling_khz": 3516000,
+            "command": 4194570,
+            "flags": 1,
+            "opp_khz": [
+              300000,
+              1308000,
+              1608000,
+              1932000,
+              2220000,
+              2508000,
+              2820000,
+              3072000,
+              3300000,
+              3516000
+            ]
+          }
+        ]
+      }
+    ],
+    "e-down": [
+      {
+        "phase": "before",
+        "commanded_only": true,
+        "clusters": [
+          {
+            "id": 0,
+            "boot_level": 2,
+            "level": 2,
+            "commanded_khz": 972000,
+            "ceiling_khz": 972000,
+            "command": 4194562,
+            "flags": 1,
+            "opp_khz": [
+              300000,
+              972000
+            ]
+          },
+          {
+            "id": 1,
+            "boot_level": 10,
+            "level": 10,
+            "commanded_khz": 3516000,
+            "ceiling_khz": 3516000,
+            "command": 4194570,
+            "flags": 1,
+            "opp_khz": [
+              300000,
+              1308000,
+              1608000,
+              1932000,
+              2220000,
+              2508000,
+              2820000,
+              3072000,
+              3300000,
+              3516000
+            ]
+          }
+        ]
+      },
+      {
+        "phase": "set",
+        "cluster": 0,
+        "level": 1,
+        "before": 4194562,
+        "after": 4194561,
+        "poll_reads": 9,
+        "flags": 5
+      },
+      {
+        "phase": "after",
+        "commanded_only": true,
+        "clusters": [
+          {
+            "id": 0,
+            "boot_level": 2,
+            "level": 1,
+            "commanded_khz": 300000,
+            "ceiling_khz": 972000,
+            "command": 4194561,
+            "flags": 1,
+            "opp_khz": [
+              300000,
+              972000
+            ]
+          },
+          {
+            "id": 1,
+            "boot_level": 10,
+            "level": 10,
+            "commanded_khz": 3516000,
+            "ceiling_khz": 3516000,
+            "command": 4194570,
+            "flags": 1,
+            "opp_khz": [
+              300000,
+              1308000,
+              1608000,
+              1932000,
+              2220000,
+              2508000,
+              2820000,
+              3072000,
+              3300000,
+              3516000
+            ]
+          }
+        ]
+      }
+    ],
+    "e-restore": [
+      {
+        "phase": "before",
+        "commanded_only": true,
+        "clusters": [
+          {
+            "id": 0,
+            "boot_level": 2,
+            "level": 1,
+            "commanded_khz": 300000,
+            "ceiling_khz": 972000,
+            "command": 4194561,
+            "flags": 1,
+            "opp_khz": [
+              300000,
+              972000
+            ]
+          },
+          {
+            "id": 1,
+            "boot_level": 10,
+            "level": 10,
+            "commanded_khz": 3516000,
+            "ceiling_khz": 3516000,
+            "command": 4194570,
+            "flags": 1,
+            "opp_khz": [
+              300000,
+              1308000,
+              1608000,
+              1932000,
+              2220000,
+              2508000,
+              2820000,
+              3072000,
+              3300000,
+              3516000
+            ]
+          }
+        ]
+      },
+      {
+        "phase": "set",
+        "cluster": 0,
+        "level": 2,
+        "before": 4194561,
+        "after": 4194562,
+        "poll_reads": 9,
+        "flags": 5
+      },
+      {
+        "phase": "after",
+        "commanded_only": true,
+        "clusters": [
+          {
+            "id": 0,
+            "boot_level": 2,
+            "level": 2,
+            "commanded_khz": 972000,
+            "ceiling_khz": 972000,
+            "command": 4194562,
+            "flags": 1,
+            "opp_khz": [
+              300000,
+              972000
+            ]
+          },
+          {
+            "id": 1,
+            "boot_level": 10,
+            "level": 10,
+            "commanded_khz": 3516000,
+            "ceiling_khz": 3516000,
+            "command": 4194570,
+            "flags": 1,
+            "opp_khz": [
+              300000,
+              1308000,
+              1608000,
+              1932000,
+              2220000,
+              2508000,
+              2820000,
+              3072000,
+              3300000,
+              3516000
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "restored_levels": [
+    2,
+    10
+  ],
+  "restored_commands": [
+    4194562,
+    4194570
+  ],
+  "frequency_SET_count_this_package": 4,
+  "automatic_policy": false,
+  "workload": {
+    "script": "tests/e2e/cpufreq-windows-workload.ps1",
+    "script_sha256": "3a98d1e3284a3a3fe45799907f8b13b5b436c855031aa8ac86b955f6ccdee97d",
+    "samples": {
+      "rate-before": [
+        {
+          "cpu": 0,
+          "iterations": 20000000,
+          "frequency": 1000000000,
+          "ticks": [
+            24700971,
+            22978111,
+            25265430
+          ],
+          "result": "6d3374e58adcb511"
+        },
+        {
+          "cpu": 1,
+          "iterations": 20000000,
+          "frequency": 1000000000,
+          "ticks": [
+            93716358,
+            102300129,
+            93570103
+          ],
+          "result": "6d3374e58adcb511"
+        },
+        {
+          "cpu": 2,
+          "iterations": 20000000,
+          "frequency": 1000000000,
+          "ticks": [
+            84777833,
+            93248159,
+            84570418
+          ],
+          "result": "6d3374e58adcb511"
+        },
+        {
+          "cpu": 3,
+          "iterations": 20000000,
+          "frequency": 1000000000,
+          "ticks": [
+            93628762,
+            112714892,
+            84524799
+          ],
+          "result": "6d3374e58adcb511"
+        },
+        {
+          "cpu": 4,
+          "iterations": 20000000,
+          "frequency": 1000000000,
+          "ticks": [
+            84722648,
+            93508776,
+            102203161
+          ],
+          "result": "6d3374e58adcb511"
+        },
+        {
+          "cpu": 5,
+          "iterations": 20000000,
+          "frequency": 1000000000,
+          "ticks": [
+            102928690,
+            93164874,
+            110925421
+          ],
+          "result": "6d3374e58adcb511"
+        },
+        {
+          "cpu": 6,
+          "iterations": 20000000,
+          "frequency": 1000000000,
+          "ticks": [
+            93705565,
+            93671031,
+            93461675
+          ],
+          "result": "6d3374e58adcb511"
+        },
+        {
+          "cpu": 7,
+          "iterations": 20000000,
+          "frequency": 1000000000,
+          "ticks": [
+            25244621,
+            32527988,
+            33168316
+          ],
+          "result": "6d3374e58adcb511"
+        },
+        {
+          "cpu": 8,
+          "iterations": 20000000,
+          "frequency": 1000000000,
+          "ticks": [
+            31306910,
+            26748333,
+            40467725
+          ],
+          "result": "6d3374e58adcb511"
+        },
+        {
+          "cpu": 9,
+          "iterations": 20000000,
+          "frequency": 1000000000,
+          "ticks": [
+            41022000,
+            30184343,
+            28103231
+          ],
+          "result": "6d3374e58adcb511"
+        }
+      ],
+      "rate-p-low": [
+        {
+          "cpu": 0,
+          "iterations": 20000000,
+          "frequency": 1000000000,
+          "ticks": [
+            366525048,
+            382236082,
+            398577070
+          ],
+          "result": "6d3374e58adcb511"
+        },
+        {
+          "cpu": 1,
+          "iterations": 20000000,
+          "frequency": 1000000000,
+          "ticks": [
+            120149789,
+            118380311,
+            102808929
+          ],
+          "result": "6d3374e58adcb511"
+        },
+        {
+          "cpu": 2,
+          "iterations": 20000000,
+          "frequency": 1000000000,
+          "ticks": [
+            120228216,
+            102966101,
+            85524504
+          ],
+          "result": "6d3374e58adcb511"
+        },
+        {
+          "cpu": 3,
+          "iterations": 20000000,
+          "frequency": 1000000000,
+          "ticks": [
+            119844446,
+            118459114,
+            85393808
+          ],
+          "result": "6d3374e58adcb511"
+        },
+        {
+          "cpu": 4,
+          "iterations": 20000000,
+          "frequency": 1000000000,
+          "ticks": [
+            102739810,
+            85407184,
+            112333621
+          ],
+          "result": "6d3374e58adcb511"
+        },
+        {
+          "cpu": 5,
+          "iterations": 20000000,
+          "frequency": 1000000000,
+          "ticks": [
+            85367124,
+            102946666,
+            118578851
+          ],
+          "result": "6d3374e58adcb511"
+        },
+        {
+          "cpu": 6,
+          "iterations": 20000000,
+          "frequency": 1000000000,
+          "ticks": [
+            120239966,
+            120057611,
+            120320793
+          ],
+          "result": "6d3374e58adcb511"
+        },
+        {
+          "cpu": 7,
+          "iterations": 20000000,
+          "frequency": 1000000000,
+          "ticks": [
+            452710379,
+            459080595,
+            522669960
+          ],
+          "result": "6d3374e58adcb511"
+        },
+        {
+          "cpu": 8,
+          "iterations": 20000000,
+          "frequency": 1000000000,
+          "ticks": [
+            486064800,
+            473180424,
+            393893714
+          ],
+          "result": "6d3374e58adcb511"
+        },
+        {
+          "cpu": 9,
+          "iterations": 20000000,
+          "frequency": 1000000000,
+          "ticks": [
+            513526430,
+            422835979,
+            436374766
+          ],
+          "result": "6d3374e58adcb511"
+        }
+      ],
+      "rate-p-restored": [
+        {
+          "cpu": 0,
+          "iterations": 20000000,
+          "frequency": 1000000000,
+          "ticks": [
+            24459056,
+            25558129,
+            26856635
+          ],
+          "result": "6d3374e58adcb511"
+        },
+        {
+          "cpu": 1,
+          "iterations": 20000000,
+          "frequency": 1000000000,
+          "ticks": [
+            93311754,
+            113099436,
+            111482296
+          ],
+          "result": "6d3374e58adcb511"
+        },
+        {
+          "cpu": 2,
+          "iterations": 20000000,
+          "frequency": 1000000000,
+          "ticks": [
+            102547520,
+            93543062,
+            93215101
+          ],
+          "result": "6d3374e58adcb511"
+        },
+        {
+          "cpu": 3,
+          "iterations": 20000000,
+          "frequency": 1000000000,
+          "ticks": [
+            102473278,
+            93610537,
+            84659237
+          ],
+          "result": "6d3374e58adcb511"
+        },
+        {
+          "cpu": 4,
+          "iterations": 20000000,
+          "frequency": 1000000000,
+          "ticks": [
+            84675030,
+            93489883,
+            84631286
+          ],
+          "result": "6d3374e58adcb511"
+        },
+        {
+          "cpu": 5,
+          "iterations": 20000000,
+          "frequency": 1000000000,
+          "ticks": [
+            104098918,
+            93648846,
+            93687798
+          ],
+          "result": "6d3374e58adcb511"
+        },
+        {
+          "cpu": 6,
+          "iterations": 20000000,
+          "frequency": 1000000000,
+          "ticks": [
+            93633804,
+            102077864,
+            104120310
+          ],
+          "result": "6d3374e58adcb511"
+        },
+        {
+          "cpu": 7,
+          "iterations": 20000000,
+          "frequency": 1000000000,
+          "ticks": [
+            37573764,
+            41870200,
+            28484900
+          ],
+          "result": "6d3374e58adcb511"
+        },
+        {
+          "cpu": 8,
+          "iterations": 20000000,
+          "frequency": 1000000000,
+          "ticks": [
+            38076647,
+            30244045,
+            37864213
+          ],
+          "result": "6d3374e58adcb511"
+        },
+        {
+          "cpu": 9,
+          "iterations": 20000000,
+          "frequency": 1000000000,
+          "ticks": [
+            32484262,
+            29683753,
+            36448256
+          ],
+          "result": "6d3374e58adcb511"
+        }
+      ],
+      "rate-e-low": [
+        {
+          "cpu": 0,
+          "iterations": 20000000,
+          "frequency": 1000000000,
+          "ticks": [
+            23012379,
+            23858621,
+            23910014
+          ],
+          "result": "6d3374e58adcb511"
+        },
+        {
+          "cpu": 1,
+          "iterations": 20000000,
+          "frequency": 1000000000,
+          "ticks": [
+            324076014,
+            342323882,
+            319574953
+          ],
+          "result": "6d3374e58adcb511"
+        },
+        {
+          "cpu": 2,
+          "iterations": 20000000,
+          "frequency": 1000000000,
+          "ticks": [
+            314550071,
+            349896634,
+            332555298
+          ],
+          "result": "6d3374e58adcb511"
+        },
+        {
+          "cpu": 3,
+          "iterations": 20000000,
+          "frequency": 1000000000,
+          "ticks": [
+            341191356,
+            315152112,
+            314772194
+          ],
+          "result": "6d3374e58adcb511"
+        },
+        {
+          "cpu": 4,
+          "iterations": 20000000,
+          "frequency": 1000000000,
+          "ticks": [
+            332985337,
+            332020542,
+            337030715
+          ],
+          "result": "6d3374e58adcb511"
+        },
+        {
+          "cpu": 5,
+          "iterations": 20000000,
+          "frequency": 1000000000,
+          "ticks": [
+            337562766,
+            341984022,
+            315113052
+          ],
+          "result": "6d3374e58adcb511"
+        },
+        {
+          "cpu": 6,
+          "iterations": 20000000,
+          "frequency": 1000000000,
+          "ticks": [
+            319642531,
+            315040876,
+            320371785
+          ],
+          "result": "6d3374e58adcb511"
+        },
+        {
+          "cpu": 7,
+          "iterations": 20000000,
+          "frequency": 1000000000,
+          "ticks": [
+            33215083,
+            42988851,
+            33884803
+          ],
+          "result": "6d3374e58adcb511"
+        },
+        {
+          "cpu": 8,
+          "iterations": 20000000,
+          "frequency": 1000000000,
+          "ticks": [
+            39076666,
+            43769249,
+            38868560
+          ],
+          "result": "6d3374e58adcb511"
+        },
+        {
+          "cpu": 9,
+          "iterations": 20000000,
+          "frequency": 1000000000,
+          "ticks": [
+            23015795,
+            22995088,
+            28694607
+          ],
+          "result": "6d3374e58adcb511"
+        }
+      ],
+      "rate-e-restored": [
+        {
+          "cpu": 0,
+          "iterations": 20000000,
+          "frequency": 1000000000,
+          "ticks": [
+            32402209,
+            33082138,
+            22943635
+          ],
+          "result": "6d3374e58adcb511"
+        },
+        {
+          "cpu": 1,
+          "iterations": 20000000,
+          "frequency": 1000000000,
+          "ticks": [
+            102791286,
+            84530966,
+            102573681
+          ],
+          "result": "6d3374e58adcb511"
+        },
+        {
+          "cpu": 2,
+          "iterations": 20000000,
+          "frequency": 1000000000,
+          "ticks": [
+            93408224,
+            93814202,
+            84835950
+          ],
+          "result": "6d3374e58adcb511"
+        },
+        {
+          "cpu": 3,
+          "iterations": 20000000,
+          "frequency": 1000000000,
+          "ticks": [
+            110966081,
+            93453491,
+            93407306
+          ],
+          "result": "6d3374e58adcb511"
+        },
+        {
+          "cpu": 4,
+          "iterations": 20000000,
+          "frequency": 1000000000,
+          "ticks": [
+            84684095,
+            95020013,
+            93199559
+          ],
+          "result": "6d3374e58adcb511"
+        },
+        {
+          "cpu": 5,
+          "iterations": 20000000,
+          "frequency": 1000000000,
+          "ticks": [
+            84764748,
+            84650554,
+            84687404
+          ],
+          "result": "6d3374e58adcb511"
+        },
+        {
+          "cpu": 6,
+          "iterations": 20000000,
+          "frequency": 1000000000,
+          "ticks": [
+            111191621,
+            84754582,
+            102550521
+          ],
+          "result": "6d3374e58adcb511"
+        },
+        {
+          "cpu": 7,
+          "iterations": 20000000,
+          "frequency": 1000000000,
+          "ticks": [
+            26059552,
+            33016061,
+            23332322
+          ],
+          "result": "6d3374e58adcb511"
+        },
+        {
+          "cpu": 8,
+          "iterations": 20000000,
+          "frequency": 1000000000,
+          "ticks": [
+            32183693,
+            33299386,
+            24170589
+          ],
+          "result": "6d3374e58adcb511"
+        },
+        {
+          "cpu": 9,
+          "iterations": 20000000,
+          "frequency": 1000000000,
+          "ticks": [
+            24098971,
+            31813107,
+            26523442
+          ],
+          "result": "6d3374e58adcb511"
+        }
+      ]
+    },
+    "median_seconds": {
+      "rate-before": [
+        0.024700971,
+        0.093716358,
+        0.084777833,
+        0.093628762,
+        0.093508776,
+        0.10292869,
+        0.093671031,
+        0.032527988,
+        0.03130691,
+        0.030184343
+      ],
+      "rate-p-low": [
+        0.382236082,
+        0.118380311,
+        0.102966101,
+        0.118459114,
+        0.10273981,
+        0.102946666,
+        0.120239966,
+        0.459080595,
+        0.473180424,
+        0.436374766
+      ],
+      "rate-p-restored": [
+        0.025558129,
+        0.111482296,
+        0.093543062,
+        0.093610537,
+        0.08467503,
+        0.093687798,
+        0.102077864,
+        0.037573764,
+        0.037864213,
+        0.032484262
+      ],
+      "rate-e-low": [
+        0.023858621,
+        0.324076014,
+        0.332555298,
+        0.315152112,
+        0.332985337,
+        0.337562766,
+        0.319642531,
+        0.033884803,
+        0.039076666,
+        0.023015795
+      ],
+      "rate-e-restored": [
+        0.032402209,
+        0.102573681,
+        0.093408224,
+        0.093453491,
+        0.093199559,
+        0.084687404,
+        0.102550521,
+        0.026059552,
+        0.032183693,
+        0.026523442
+      ]
+    },
+    "ratios_to_initial_baseline": {
+      "rate-p-low": [
+        15.474537,
+        1.263177,
+        1.21454,
+        1.2652,
+        1.098718,
+        1.000175,
+        1.283641,
+        14.113403,
+        15.114249,
+        14.456991
+      ],
+      "rate-p-restored": [
+        1.034701,
+        1.189571,
+        1.103391,
+        0.999805,
+        0.90553,
+        0.91022,
+        1.089748,
+        1.155121,
+        1.209452,
+        1.076196
+      ],
+      "rate-e-low": [
+        0.965898,
+        3.458052,
+        3.922668,
+        3.365975,
+        3.561006,
+        3.279579,
+        3.412395,
+        1.041712,
+        1.24818,
+        0.762508
+      ],
+      "rate-e-restored": [
+        1.311779,
+        1.094512,
+        1.1018,
+        0.998128,
+        0.996693,
+        0.822777,
+        1.094794,
+        0.801142,
+        1.028006,
+        0.878715
+      ]
+    }
+  },
+  "observed_responsive_logical_processors": {
+    "E": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6
+    ],
+    "P": [
+      0,
+      7,
+      8,
+      9
+    ]
+  },
+  "evidence_bindings": {
+    "query-before": {
+      "response_sha256": "4801b376fe3d6f81a0f0b17673c99abf6f7798aec9fc84400a0291237df8f8d4",
+      "receipt_sha256": "2e7fbf4347cf4f140fcea82d27300b61358d510921609cb17f554235690f0d6e",
+      "payload_sha256": "a9f5b0a8b9179aa39b55a35c1114f81e641411320b548ff4f425fe996154d936"
+    },
+    "query-final": {
+      "response_sha256": "a23ba75a61d1058176fd2c4d15f91c4120709b5fc37a0c9dfe15b520168f43f0",
+      "receipt_sha256": "428304d787bfa82baaf726f3f9da76953e2c50bea244b114df31bdbf8cc8a407",
+      "payload_sha256": "13dadce7004ec10c8c1bd0c53f226b23157e49db048aba9673f9369078b82178"
+    },
+    "p-down": {
+      "response_sha256": "85c24b1a17cce9fbd16c0274fa0886ca17dec5b814a5044f2491df12be812166",
+      "receipt_sha256": "36c22d0dffd5a6cec7492547567d8f689a4b97f1b5ee35e8045148cc3e27714a",
+      "payload_sha256": "f0ac5d4a0ac8f827d74e5c91861aeb0e93842c968ee82e2fa99bfb9cf4de8158"
+    },
+    "p-restore": {
+      "response_sha256": "a86a03991ffe87c8c4a0d947058cb7cb26ace72a6e66bf12b623f2f53d94fed8",
+      "receipt_sha256": "44b805edebb2386a81a4ae50ced54f2ab2c4967c18e44f1e47e9d0f3c55e6bb6",
+      "payload_sha256": "2f3b67ce3e11672c75c4947fd12d52968d3dc9339375569b1a805785eaa5b04c"
+    },
+    "e-down": {
+      "response_sha256": "47c25e1c4bf40af55ac43f5a0920efee60c7e40d6105da43950c4986876bef7b",
+      "receipt_sha256": "5773d24835c59d58aec4c6a65d654d435ec8592d38354244b3c5b3a40038d761",
+      "payload_sha256": "4f6d997bcf92439adf5fa3643379da282a31be9766202bca3f3abf9c12e3c6c5"
+    },
+    "e-restore": {
+      "response_sha256": "74d2d7c13a72df04d210ddd1a105893cf33690df7d29b8b067bc6252f0c53d3f",
+      "receipt_sha256": "a6f18e10105ca02819922441224a222995191303344da9320bf794b13f61a26b",
+      "payload_sha256": "b5a44a576fb8398401e11e8b71fc11146dd1a98e3e25511d886a4867b081774b"
+    },
+    "rate-before": {
+      "response_sha256": "9d22793267e8dfa756c8aaa4e24dbdc004dd5339878ac7008c561b4f2fc1c4b1",
+      "receipt_sha256": "4ce9d9412e6be80fd26d75a95c972f916c29e2a1586c14491490513ff30226b0",
+      "payload_sha256": "3a98d1e3284a3a3fe45799907f8b13b5b436c855031aa8ac86b955f6ccdee97d"
+    },
+    "rate-p-low": {
+      "response_sha256": "0075e3b1dafcd11e0a00a02e5e6bdfe1d4bd7648843ebc2f8a77efeac0843870",
+      "receipt_sha256": "c1149898f2decd321b471bcff0d1592894f37c6a3e20d9892dc4fac03102e7fc",
+      "payload_sha256": "3a98d1e3284a3a3fe45799907f8b13b5b436c855031aa8ac86b955f6ccdee97d"
+    },
+    "rate-p-restored": {
+      "response_sha256": "0c0566d845c9cd38a2b4fd31cddc62bb799b145a178670674af391ecf8d1910c",
+      "receipt_sha256": "008030a0ba301f7d0483473d92f9f0b8b12c9960180ca4d0b015ca624d794d42",
+      "payload_sha256": "3a98d1e3284a3a3fe45799907f8b13b5b436c855031aa8ac86b955f6ccdee97d"
+    },
+    "rate-e-low": {
+      "response_sha256": "c1cfc94c7c2d60fc256ac4fda2f9787ad82e4f1ff758c5d4f79dee315ae14f6e",
+      "receipt_sha256": "f1f2a45b59e66ca82d30032efc060e7d484b520771e02ca0059872d7633678d9",
+      "payload_sha256": "3a98d1e3284a3a3fe45799907f8b13b5b436c855031aa8ac86b955f6ccdee97d"
+    },
+    "rate-e-restored": {
+      "response_sha256": "e8b420af525269a9e0f2286a6ef4fbf4b0573b6f269486a2758943d72af957d8",
+      "receipt_sha256": "efb172f2e002b159ee3938f4bbce13c38f526ee5c9afce48f5dd58036a339a10",
+      "payload_sha256": "3a98d1e3284a3a3fe45799907f8b13b5b436c855031aa8ac86b955f6ccdee97d"
+    }
+  },
+  "limits": [
+    "Workload timings show state-dependent execution rate, not independently measured MHz.",
+    "Logical response groups are observed here; architectural MPIDR identity is qualified separately.",
+    "SMC thermals, power consumption, suspend/resume and automatic PEP policy remain unqualified.",
+    "Raw CDC required pre-execution CRC rejection retries; this is not a lossless transport claim.",
+    "Earlier version 0.2.0.1 labels omitted the 300 MHz floor; old raw responses remain unmodified."
+  ]
+}

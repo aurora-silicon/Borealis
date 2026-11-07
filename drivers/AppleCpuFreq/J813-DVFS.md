@@ -27,9 +27,9 @@ The native control tool must require an explicit `set <cluster> <level>` command
 
 The [public Linux CPU controller driver](https://github.com/aurora-silicon/linux/blob/33bec4016c466985bfbb5ff4c2089fcab8242dcf/drivers/cpufreq/apple-soc-cpufreq.c) establishes T8142's single PS1 field, SET/BUSY bits and command-state readback. Its GPL implementation is not copied. The existing MIT m1n1-derived bit helpers are reused. The new WDF lifecycle and client code are independent MIT implementations.
 
-The frequency data comes from the device's retained PMGR ADT, with its source hash and extracted entries in [the OPP observation](../../docs/validation/j813-cpu-opp-20261106.json). These are firmware table values, not measured execution rates. The public Linux J813 DTS at that revision has different OPP entries/indexing and must not replace the exact firmware table admitted by Aura. An earlier documentation link pointed into the private `linux-aurora` repository; it was not public provenance and has been replaced by the independently verified public register reference and hardware observation.
+The frequency data comes from the device's retained PMGR ADT, with its source hash and extracted entries in [the OPP observation](../../docs/validation/j813-cpu-opp-20261106.json). These are firmware table values, not measured execution rates. The older public DTS at the register-reference revision is not the command-numbering authority. The separately pinned measured J813 qualification establishes the 300 MHz floor and the admitted SRAM-to-command mapping. An earlier documentation link pointed into the private `linux-aurora` repository; it was not public provenance and has been replaced by the independently verified public register reference and hardware observation.
 
-The live ADT table shape is `/arm-io/pmgr` properties `voltage-states1-sram` (64 bytes, eight entries) and `voltage-states5-sram` (152 bytes, nineteen entries). Each entry is `{little-endian u32 kHz, little-endian u32 mV}` and entry zero maps to firmware level one. The firmware owner must validate frequencies before publishing this version of the device; the driver never modifies voltage values.
+The live ADT table shape is `/arm-io/pmgr` properties `voltage-states1-sram` (64 bytes, eight entries) and `voltage-states5-sram` (152 bytes, nineteen entries). Each entry is `{little-endian u32 kHz, little-endian u32 mV}`. SRAM entry zero maps to hardware state two; hardware state one is the separately measured 300 MHz floor. The firmware owner must validate frequencies before publishing this version of the device; the driver never modifies voltage values.
 
 Aura's T8142 CPU initialization and startup fixup are writers. `P_CPUFREQ_INIT` also reaches that initializer from the proxy and must be blocked after ownership transfer, including guest debug pauses. The currently separate generic set proxy rejects T8142, but must also remain blocked as its implementation evolves. No periodic HV CPU-frequency writer was found. The handoff owner must retain its exclusion until the guest is completely drained; simply preventing concurrent host allocation does not establish register ownership.
 
@@ -49,7 +49,7 @@ Independent review identified a control-client evidence failure: Win32 `WriteFil
 
 The production driver/client lifecycle replay passes 24 scenarios under ASan/UBSan, with all MMIO transactions and hashes retained in its receipt. The client partial-output regression failed against the prior production implementation before the output-latch fix. Both the ARM64 KMDF driver and native Windows client compile and link with warnings treated as errors. The driver disassembly uses a 64-bit load/store at the narrowed controller page's offset 0x20 and the WDK register-access barriers.
 
-These are source and build results. This revision has not been installed or run on J813; no physical frequency transition, power/thermal result, Windows PnP lifecycle or automatic scaling qualification is claimed. The separate Aura/Mu handoff must be reviewed and tested with the exact driver package before merging.
+The initial 24-case replay was extended to 71 lifecycle scenarios for captured Windows resource metadata and the corrected bounded OPP ladder. Physical Windows admission and manual-transition evidence is recorded below. Automatic policy, thermal behavior, suspend/resume and long-running power management remain unqualified.
 
 
 ## Captured Windows resource-admission failure (2026-11-06)
@@ -86,3 +86,35 @@ Replay requirements and failure cases:
   OS/MMIO substitutes; actual Windows driver restart remains root-owned E2E.
 - Rebuild ARM64 against the actual WDK, keep native subsystem 10.0, and bump INF
   DriverVer to 0.2.0.1 so the signed replacement can be selected deterministically.
+
+## Physical Windows qualification (2026-11-06)
+
+Version 0.2.0.2 was signed with the existing WDK test certificate, verified by
+Windows catalog membership and embedded-signature APIs, and installed as
+`oem3.inf` without a reboot. AURA8142 started with Code 0; AppleCpuFreq remained
+Running. The installed SYS hash was checked against the exact staged package.
+
+On the same Aura -> Mu -> NVMe Windows boot, four explicit requests completed:
+P10 -> P1 -> P10 and E2 -> E1 -> E2. Each returned before/set/after records with
+no fault flag. Both original raw command registers were restored exactly.
+The fixed-work, processor-affinitized workload slowed in the corresponding
+logical processor group and returned near baseline after restoration. This
+shows state-dependent execution rate; it does not independently measure MHz,
+identify physical cores or qualify thermal behavior.
+
+The [sanitized physical receipt](../../docs/validation/j813-cpu-windows-20261106.json)
+contains package/source hashes, raw transition records, all workload samples,
+response hashes and limitations. The exact workload is retained as
+`tests/e2e/cpufreq-windows-workload.ps1`. Reproduce only on the admitted J813
+firmware handoff: query and retain the original levels; record the workload;
+explicitly lower one cluster; verify a successful complete transition; record
+the workload again; explicitly restore its original admitted level; record
+query and workload again. Repeat separately for the other cluster. Run each
+workload in a fresh PowerShell process and retain its JSON. Check `Ok`, native
+client exit codes and every before/set/after record. Stop on uncertain command
+completion rather than repeating a SET.
+
+Automatic PEP policy, thermal limits, suspend/resume and long-term reliability
+remain separate qualification work. The earlier 0.2.0.1 raw responses retained
+in local evidence used incorrect MHz labels; their state numbers and the
+300 MHz floor correction are documented separately.

@@ -42,3 +42,5 @@ cpufreq-control.exe set 1 10 > p-level10.jsonl
 Each set must fit the reported ceiling. No arguments only queries. The tool refuses multiple interfaces, validates the reply ABI and emits before/set/after records; a failed request exits nonzero without retry. Incomplete output is retried only for the unwritten suffix; an output error before SET prevents mutation, and an error after SET forces nonzero exit. It does not install anything or automatically restore a state. Keep the executable/package hashes with these logs. Test a fixed workload pinned to a separately established processor-to-cluster mapping at two admitted levels, record elapsed time and temperatures, then explicitly return to an admitted prior level. Task Manager's frequency display and command echo alone are insufficient evidence.
 
 See [J813-DVFS.md](J813-DVFS.md) for the failure model, public source references and the remaining PEP integration requirements.
+
+Physical Windows evidence for driver 0.2.0.2, including both cluster roundtrips and the repeatable workload artifact, is linked in [J813-DVFS.md](J813-DVFS.md#physical-windows-qualification-2026-11-06). Automatic scaling is not enabled.
