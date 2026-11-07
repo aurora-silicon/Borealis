@@ -1,5 +1,7 @@
 # J813 APCIE — measurement report
 
+This report preserves the earlier firmware/m1n1 baseline. Current Aura findings are recorded in [the 2026-11-06 held-reset DART diagnostic](validation/j813-n1-held-reset-dart-20261106.json): all seven selected gates and the public PHY/root prefix completed, with ANS/OCLA/PERST words unchanged, but the first read at the correct DART address `0x488000000` still stalled with SError. Thus the remaining N1 blocker persists beyond those initialization steps. No Windows N1 device, firmware boot or radio operation is qualified by that diagnostic.
+
 Why no PCIe device can be enumerated on J813, what the existing evidence
 actually establishes, and what must be true before any Centauri wireless work
 can be tested. Companion to
