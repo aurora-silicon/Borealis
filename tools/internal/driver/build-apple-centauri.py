@@ -90,6 +90,8 @@ def build(out: Path) -> None:
         source_paths.add(REPO / "drivers" / component / (component + ".inx"))
     for component in [*COMPONENTS, "AppleCentauriCommon"]:
         source_paths.update((REPO / "drivers" / component).glob("*.h"))
+    pe_gate = Path(__file__).with_name("verify-windows-arm64-pe.py").resolve()
+    source_paths.add(pe_gate)
     initial_sources = {path: digest(path) for path in source_paths}
     log = out / "build.log"
     shim = out / "wdk-clang-include"
@@ -158,6 +160,9 @@ def build(out: Path) -> None:
              "/section:.data,RWP", "/section:.pdata,RP", f"/out:{binary}",
              *objects, *map(str, linked)], log)
         headers = inspect(binary, readobj, log)
+        pe_receipt = target / "pe-validation.json"
+        run([sys.executable, str(pe_gate), "--kind", "native", "--receipt", str(pe_receipt), str(binary)], log)
+        artifacts[str(pe_receipt.relative_to(out))] = digest(pe_receipt)
         if component.endswith("Wifi") and (
             "Symbol: WdfVersionBindClass" not in headers or
             "NetAdapterCx".encode("utf-16le") not in binary.read_bytes()
@@ -186,7 +191,7 @@ def build(out: Path) -> None:
     obj = compile_source(control_source, target, control_flags)
     runtime_obj = compile_source(control_runtime, target, control_flags)
     binary = target / "CentauriWifiControl.exe"
-    run([linker, "/machine:arm64", "/subsystem:console,10.0", "/osversion:10.0", "/guard:cf",
+    run([linker, "/machine:arm64", "/subsystem:console,6.2", "/osversion:10.0", "/guard:cf",
          "/nodefaultlib", "/entry:CentauriWifiControlEntry", "/timestamp:0", "/Brepro",
          "/dynamicbase", "/nxcompat", f"/out:{binary}", obj, runtime_obj, *map(str, control_libraries)], log)
     headers = run([readobj, "--file-headers", "--coff-imports", str(binary)], log)
@@ -195,6 +200,9 @@ def build(out: Path) -> None:
         if required not in headers:
             raise RuntimeError(f"control utility: missing {required}")
     (target / "control-pe.txt").write_text(headers)
+    pe_receipt = target / "control-pe-validation.json"
+    run([sys.executable, str(pe_gate), "--kind", "console", "--receipt", str(pe_receipt), str(binary)], log)
+    artifacts[str(pe_receipt.relative_to(out))] = digest(pe_receipt)
     artifacts[str(binary.relative_to(out))] = digest(binary)
     dependency_headers = {}
     for path in sorted(headers_used):
