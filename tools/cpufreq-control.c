@@ -99,7 +99,7 @@ static int valid_query(const APPLE_CPUFREQ_QUERY_RESULT *q, DWORD bytes)
     for (c = 0; c < 2; ++c)
     {
         const APPLE_CPUFREQ_CLUSTER_INFO *p = &q->Clusters[c];
-        if (p->OppCount != (c ? 19u : 8u) || p->CurrentLevel == 0 || p->CurrentLevel > p->OppCount ||
+        if (p->OppCount != (c ? 10u : 2u) || p->CurrentLevel == 0 || p->CurrentLevel > p->OppCount ||
             p->Reserved != 0 || p->CurrentKHz != p->OppKHz[p->CurrentLevel - 1])
             return 0;
     }

@@ -5,6 +5,8 @@ import argparse
 import hashlib
 import json
 import pathlib
+import re
+import struct
 import shutil
 import subprocess
 
@@ -28,12 +30,32 @@ def main():
         raise SystemExit("captured resource bytes do not match their evidence hash")
     captured_binary = out / "captured-cm-resource-list.bin"
     captured_binary.write_bytes(raw)
+    level_fixture = ROOT / "tests/e2e/cpufreq-wdf/j813-cpu-levels.json"
+    levels = json.loads(level_fixture.read_text())
+    level_source = level_fixture.parent / levels["source_file"]
+    if digest(level_source) != levels["source_sha256"]:
+        raise SystemExit("public bounded DTS does not match pinned source hash")
+    tables = []
+    for cluster, label in levels["clusters"].items():
+        table = re.search(r"\b" + re.escape(label) + r":\s*opp-table-\d+\s*\{(.*?)\n\t\};",
+                          level_source.read_text(), re.S)
+        if not table:
+            raise SystemExit("missing qualified OPP table: " + cluster)
+        pairs = [(int(hz) // 1000, int(level)) for hz, level in re.findall(
+            r"opp-hz\s*=\s*/bits/\s*64\s*<(\d+)>;\s*opp-level\s*=\s*<(\d+)>;", table[1])]
+        if len(pairs) != levels["counts"][len(tables)] or any(
+                level != i + 1 for i, (_, level) in enumerate(pairs)):
+            raise SystemExit("unexpected bounded public ladder")
+        tables.append(pairs)
+    ladder_binary = out / "qualified-levels.bin"
+    ladder_binary.write_bytes(b"".join(struct.pack("<I", len(table)) + b"".join(
+        struct.pack("<II", level, khz) for khz, level in table) for table in tables))
     compiler = shutil.which("clang")
     if not compiler:
         raise SystemExit("clang is required")
     sources = [ROOT / "tests/e2e/cpufreq-driver-host.c",
                ROOT / "drivers/AppleCpuFreq/AppleCpuFreqCore.c"]
-    inputs = sources + [fixture, ROOT / "tools/cpufreq-control.c", pathlib.Path(__file__).resolve()] + list((ROOT / "tests/e2e/cpufreq-wdf").glob("*.h")) + [
+    inputs = sources + [fixture, level_fixture, level_source, ROOT / "tools/cpufreq-control.c", pathlib.Path(__file__).resolve()] + list((ROOT / "tests/e2e/cpufreq-wdf").glob("*.h")) + [
         ROOT / "drivers/AppleCpuFreq" / name for name in
         ("AppleCpuFreq.c", "AppleCpuFreq.h", "AppleCpuFreqCore.h", "AppleCpuFreqIoctl.h")]
     command = [compiler, "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-unknown-pragmas",
@@ -41,13 +63,13 @@ def main():
                "-I", str(ROOT / "tests/e2e/cpufreq-wdf"), *map(str, sources),
                "-o", str(out / "replay")]
     receipt = {"schema": 1, "command": command, "scope": "production KMDF lifecycle; simulated OS/MMIO",
-               "hardware_qualified": False, "captured_resource_sha256": capture["sha256"], "input_sha256": {str(p.relative_to(ROOT)): digest(p) for p in inputs}}
+               "hardware_qualified": False, "captured_resource_sha256": capture["sha256"], "public_opp_source_sha256": levels["source_sha256"], "input_sha256": {str(p.relative_to(ROOT)): digest(p) for p in inputs}}
     try:
         result = subprocess.run(command, capture_output=True, text=True, timeout=60)
         (out / "compile.log").write_text(result.stdout + result.stderr)
         receipt["compile_returncode"] = result.returncode
         if result.returncode == 0:
-            result = subprocess.run([str(out / "replay"), str(captured_binary)], capture_output=True, text=True, timeout=15)
+            result = subprocess.run([str(out / "replay"), str(captured_binary), str(ladder_binary)], capture_output=True, text=True, timeout=15)
             (out / "trace.jsonl").write_text(result.stdout)
             (out / "stderr.log").write_text(result.stderr)
             receipt["run_returncode"] = result.returncode

@@ -247,7 +247,7 @@ static void finish(void)
 static jmp_buf client_exit;
 static unsigned exit_code, closes, output_limit, output_chunk, output_count, ioctl_sets;
 static DWORD last_error;
-static bool output_zero_progress;
+static bool output_zero_progress, old_query_counts;
 static char client_output[16384];
 static wchar_t *client_argv[] = {L"cpufreq-control.exe", L"set", L"0", L"1"};
 static int client_argc;
@@ -352,6 +352,12 @@ BOOL DeviceIoControl(HANDLE h, DWORD c, void *in, DWORD ni, void *out, DWORD no,
     if (NT_SUCCESS(status))
     {
         memcpy(out, request.data, *done);
+        if (old_query_counts && c == IOCTL_APPLE_CPUFREQ_QUERY)
+        {
+            APPLE_CPUFREQ_QUERY_RESULT *q = out;
+            q->Clusters[0].OppCount = 8;
+            q->Clusters[1].OppCount = 19;
+        }
         return TRUE;
     }
     last_error = ERROR_INVALID_DATA;
@@ -531,13 +537,123 @@ static void captured_resource_scenarios(const char *path)
     }
 }
 
+/* Expectations are decoded from the hash-pinned, independently qualified public
+ * J813 DTS by the runner, not copied from the production driver's tables. */
+static void qualified_ladder_scenarios(const char *path)
+{
+    unsigned char raw[2 * (4 + 19 * 8)];
+    unsigned count[2], khz[2][19] = {{0}};
+    FILE *stream = fopen(path, "rb");
+    assert(stream);
+    size_t size = fread(raw, 1, sizeof(raw), stream), pos = 0;
+    assert(!ferror(stream) && fgetc(stream) == EOF && fclose(stream) == 0);
+    for (unsigned c = 0; c < 2; c++)
+    {
+        assert(pos + 4 <= size);
+        count[c] = (unsigned)little_endian(raw + pos, 4);
+        pos += 4;
+        assert(count[c] == (c ? 10u : 2u));
+        for (unsigned i = 0; i < count[c]; i++)
+        {
+            assert(pos + 8 <= size && little_endian(raw + pos, 4) == i + 1);
+            khz[c][i] = (unsigned)little_endian(raw + pos + 4, 4);
+            pos += 8;
+        }
+    }
+    assert(pos == size);
+    reset("public-qualified-query-ladder");
+    start();
+    assert(call(IOCTL_APPLE_CPUFREQ_QUERY, NULL, 0, sizeof(APPLE_CPUFREQ_QUERY_RESULT)) == 0);
+    APPLE_CPUFREQ_QUERY_RESULT *q = (void *)request.data;
+    for (unsigned c = 0; c < 2; c++)
+    {
+        event("query-count", c, q->Clusters[c].OppCount);
+        event("query-commanded-khz", c, q->Clusters[c].CurrentKHz);
+        fflush(stdout); /* preserve the actual stale mapping in the red receipt */
+        assert(q->Clusters[c].OppCount == count[c]);
+        assert(q->Clusters[c].CurrentKHz == khz[c][count[c] - 1]);
+        assert(q->Clusters[c].CeilingKHz == khz[c][count[c] - 1]);
+        for (unsigned i = 0; i < APPLE_CPUFREQ_MAX_OPPS; i++)
+            assert(q->Clusters[c].OppKHz[i] == khz[c][i]);
+    }
+    assert(!writes);
+    finish();
+    for (unsigned c = 0; c < 2; c++)
+        for (unsigned level = 1; level <= count[c]; level++)
+        {
+            reset("public-ladder-native-client-transition");
+            start();
+            wchar_t level_arg[3] = {(wchar_t)(L'0' + level), 0, 0};
+            if (level == 10)
+            {
+                level_arg[0] = L'1';
+                level_arg[1] = L'0';
+            }
+            client_argv[2] = c ? L"1" : L"0";
+            client_argv[3] = level_arg;
+            uint64_t before = registers[c][4], other = registers[1 - c][4];
+            run_client(15000, 15000);
+            assert(exit_code == 0 && ioctl_sets == 1);
+            assert(writes == (level == count[c] ? 0u : 1u));
+            assert((registers[c][4] & 31) == level);
+            assert((registers[c][4] & ~(31ull | (1ull << 25))) ==
+                   (before & ~(31ull | (1ull << 25))));
+            assert(registers[1 - c][4] == other);
+            char expected[80];
+            snprintf(expected, sizeof(expected), "\"id\":%u ,\"boot_level\":%u,\"level\":%u,\"commanded_khz\":%u",
+                     c, count[c], level, khz[c][level - 1]);
+            assert(strstr(client_output, expected));
+            fputs(client_output, stdout);
+            assert(set(c, count[c]) == 0 && (registers[c][4] & 31) == count[c]);
+            finish();
+        }
+    client_argv[2] = L"0";
+    client_argv[3] = L"1";
+    for (unsigned c = 0; c < 2; c++)
+        for (unsigned level = 1; level <= count[c]; level++)
+        {
+            reset("qualified-lower-boot-cap");
+            registers[c][4] = level;
+            start();
+            assert(call(IOCTL_APPLE_CPUFREQ_QUERY, NULL, 0, sizeof(APPLE_CPUFREQ_QUERY_RESULT)) == 0);
+            q = (void *)request.data;
+            assert(q->Clusters[c].CeilingKHz == khz[c][level - 1]);
+            for (unsigned above = level + 1; above <= count[c]; above++)
+                assert(set(c, above) == STATUS_ACCESS_DENIED && !writes);
+            assert(set(c, level) == 0 && !writes);
+            finish();
+        }
+    for (unsigned c = 0; c < 2; c++)
+    {
+        reset("unqualified-requests-before-mmio");
+        start();
+        unsigned old_reads = reads;
+        for (unsigned level = count[c] + 1; level <= 31; level++)
+            assert(set(c, level) == STATUS_INVALID_PARAMETER && reads == old_reads && !writes);
+        finish();
+        reset("unqualified-boot-no-write");
+        registers[c][4] = count[c] + 1;
+        assert(prepare() == 0);
+        assert(pnp.EvtDeviceD0Entry(&dev, 0) == STATUS_DEVICE_DATA_ERROR && !writes);
+        finish();
+    }
+    reset("old-driver-table-client-rejected");
+    start();
+    old_query_counts = true;
+    run_client(15000, 15000);
+    old_query_counts = false;
+    assert(exit_code != 0 && !ioctl_sets && !writes && strstr(client_output, "query ABI"));
+    finish();
+}
+
 int main(int argc, char **argv)
 {
     WDF_DRIVER_CONFIG ignored;
     (void)ignored;
-    assert(argc == 2);
+    assert(argc == 3);
     assert(DriverEntry(NULL, NULL) == 0);
     captured_resource_scenarios(argv[1]);
+    qualified_ladder_scenarios(argv[2]);
     reset("lifecycle-real-command");
     start();
     uint64_t before = registers[0][4];
@@ -549,8 +665,8 @@ int main(int argc, char **argv)
     assert(call(IOCTL_APPLE_CPUFREQ_QUERY, NULL, 0, sizeof(APPLE_CPUFREQ_QUERY_RESULT)) == 0);
     APPLE_CPUFREQ_QUERY_RESULT *q = (void *)request.data;
     assert(q->Flags & APPLE_CPUFREQ_FLAG_COMMANDED_ONLY);
-    assert(q->Clusters[0].CurrentLevel == 2 && q->Clusters[0].CeilingKHz == 1152000);
-    assert(q->Clusters[1].OppKHz[16] == 4428000 && q->Clusters[1].OppKHz[17] == 4416000);
+    assert(q->Clusters[0].CurrentLevel == 2 && q->Clusters[0].CeilingKHz == 972000);
+    assert(q->Clusters[1].CurrentKHz == 3516000 && q->Clusters[1].OppCount == 10);
     finish();
     reset("swapped-resources");
     CM_PARTIAL_RESOURCE_DESCRIPTOR tmp = resources.d[0];
@@ -615,8 +731,8 @@ int main(int argc, char **argv)
     assert(set(0, 0) == STATUS_INVALID_PARAMETER);
     assert(set(1, 20) == STATUS_INVALID_PARAMETER);
     assert(set(2, 1) == STATUS_INVALID_PARAMETER);
-    assert(set(0, 3) == STATUS_ACCESS_DENIED);
-    assert(set(1, 11) == STATUS_ACCESS_DENIED);
+    assert(set(0, 3) == STATUS_INVALID_PARAMETER);
+    assert(set(1, 11) == STATUS_INVALID_PARAMETER);
     APPLE_CPUFREQ_SET_REQUEST s = {1, sizeof(s), 0, 1, {0, 0}};
     assert(call(IOCTL_APPLE_CPUFREQ_SET, &s, sizeof(s), sizeof(APPLE_CPUFREQ_SET_RESULT) - 1) ==
            STATUS_BUFFER_TOO_SMALL);

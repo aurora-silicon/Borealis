@@ -1,13 +1,13 @@
 {
-  "schema": 1,
-  "source": "J813 hardware PMGR ADT, retained from this bring-up",
+  "schema": 2,
+  "source": "Retained J813 PMGR ADT arrays plus independently qualified public Linux hardware-state mapping",
   "source_adt_sha256": "e3f8b820b8d7c6021d44e0babb18751bb265f8753d2b00bcbde2cd8501c3facb",
   "measurement": false,
-  "level_mapping": "Firmware index plus one; command-state readback is not measured MHz",
+  "level_mapping": "State 1 is a 300 MHz floor; SRAM array index zero is hardware state 2. Expose only qualified E1..2 and P1..10; command-state readback is not measured MHz.",
   "clusters": {
     "E": {
       "property": "voltage-states1-sram",
-      "khz_by_level_1_based": [
+      "khz_by_sram_array_index_0_based": [
         972000,
         1152000,
         1584000,
@@ -16,11 +16,17 @@
         2700000,
         2964000,
         3048000
-      ]
+      ],
+      "qualified_khz_by_level_1_based": [
+        300000,
+        972000
+      ],
+      "ceiling_level": 2,
+      "ceiling_khz": 972000
     },
     "P": {
       "property": "voltage-states5-sram",
-      "khz_by_level_1_based": [
+      "khz_by_sram_array_index_0_based": [
         1308000,
         1608000,
         1932000,
@@ -40,7 +46,40 @@
         4428000,
         4416000,
         4464000
-      ]
+      ],
+      "qualified_khz_by_level_1_based": [
+        300000,
+        1308000,
+        1608000,
+        1932000,
+        2220000,
+        2508000,
+        2820000,
+        3072000,
+        3300000,
+        3516000
+      ],
+      "ceiling_level": 10,
+      "ceiling_khz": 3516000
     }
-  }
+  },
+  "erratum": {
+    "supersedes_schema": 1,
+    "incorrect_claim": "Firmware index plus one; E2=1152MHz and P10=3720MHz",
+    "correction": "The ADT frequency-only arrays do not establish command numbering. The omitted 300MHz state shifts the mapping. E2=972MHz and P10=3516MHz.",
+    "original_array_values_preserved": true,
+    "public_qualification_commit": "0abc47f7ebe2fcedaaf9c2eb06aaf283fdb4362c"
+  },
+  "public_sources": [
+    {
+      "url": "https://raw.githubusercontent.com/aurora-silicon/linux/0abc47f7ebe2fcedaaf9c2eb06aaf283fdb4362c/arch/arm64/boot/dts/apple/t8142-j813.dts",
+      "sha256": "3ca69879adcca8a27e58b1c49e33d37d7655ff4a743ad1dcf124c2f72de78fde"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/aurora-silicon/linux/0abc47f7ebe2fcedaaf9c2eb06aaf283fdb4362c/Documentation/arch/arm64/apple-j813.rst",
+      "sha256": "c2073ed6ba9f6ae214e17051b1f59d8468b5cfa996f25fa3231caa1fb9dcb892",
+      "lines": "51-56,78-82",
+      "qualification": "Dependent decrement loop against CNTPCT_EL0 on J813; bounded pinned workloads; no sustained thermal, automatic policy or higher-state qualification."
+    }
+  ]
 }

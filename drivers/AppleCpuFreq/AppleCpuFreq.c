@@ -1,15 +1,15 @@
 /* SPDX-License-Identifier: MIT */
 #include "AppleCpuFreq.h"
 
-/* Frequencies from the retained J813 PMGR ADT, independently checked against
- * the firmware handoff. See docs/validation/j813-cpu-opp-20261106.json.
- * Index+1 is the firmware level; P17/P18 must not be frequency-sorted. */
+/* Bounded J813 levels independently timed by the public Linux qualification.
+ * Level 1 is the 300 MHz floor; the firmware SRAM array starts at level 2.
+ * Expose only the qualified E1..2/P1..10 ladder. Query remains commanded-only.
+ * See docs/validation/j813-cpu-opp-20261106.json for pinned provenance. */
 static const ULONG OppKHz[2][APPLE_CPUFREQ_MAX_OPPS] = {
-    {972000, 1152000, 1584000, 1992000, 2352000, 2700000, 2964000, 3048000},
-    {1308000, 1608000, 1932000, 2220000, 2508000, 2820000, 3072000, 3300000, 3516000, 3720000, 3876000,
-     4020000, 4176000, 4248000, 4272000, 4332000, 4428000, 4416000, 4464000}};
-static const ULONG OppCount[2] = {8, 19};
-static const ULONG HandoffCeilingKHz[2] = {1152000, 3720000};
+    {300000, 972000},
+    {300000, 1308000, 1608000, 1932000, 2220000, 2508000, 2820000, 3072000, 3300000, 3516000}};
+static const ULONG OppCount[2] = {2, 10};
+static const ULONG HandoffCeilingKHz[2] = {972000, 3516000};
 static const ULONGLONG ControllerBase[2] = {0x210e20000ull, 0x211e20000ull};
 C_ASSERT(sizeof(APPLE_CPUFREQ_SET_REQUEST) == 24);
 C_ASSERT(sizeof(APPLE_CPUFREQ_SET_RESULT) == 40);

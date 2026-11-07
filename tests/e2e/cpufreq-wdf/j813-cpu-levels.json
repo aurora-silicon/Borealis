@@ -1,0 +1,17 @@
+{
+  "schema": 1,
+  "source_url": "https://raw.githubusercontent.com/aurora-silicon/linux/0abc47f7ebe2fcedaaf9c2eb06aaf283fdb4362c/arch/arm64/boot/dts/apple/t8142-j813.dts",
+  "source_file": "j813-cpu-bounded.dts",
+  "source_sha256": "3ca69879adcca8a27e58b1c49e33d37d7655ff4a743ad1dcf124c2f72de78fde",
+  "qualification_url": "https://raw.githubusercontent.com/aurora-silicon/linux/0abc47f7ebe2fcedaaf9c2eb06aaf283fdb4362c/Documentation/arch/arm64/apple-j813.rst",
+  "qualification_sha256": "c2073ed6ba9f6ae214e17051b1f59d8468b5cfa996f25fa3231caa1fb9dcb892",
+  "qualification": "Dependent decrement loop timed against CNTPCT_EL0 on J813; driver readbacks remain commanded-only.",
+  "clusters": {
+    "E": "ecluster_opp",
+    "P": "pcluster_opp"
+  },
+  "counts": [
+    2,
+    10
+  ]
+}
