@@ -37,12 +37,59 @@ static int idle(struct cen_core *c) {
     }
     return CEN_TIMEOUT;
 }
-static int flush(struct cen_core *c) {
+static int command(struct cen_core *c,uint32_t value) {
     int result=fence(c);
     if(!result)result=idle(c);
-    if(!result)result=write32(c,CEN_DART,0,0x80,c->tlb_command);
+    if(!result)result=write32(c,CEN_DART,0,0x80,value);
     if(!result)result=idle(c);
     return result;
+}
+static int flush(struct cen_core *c) {return command(c,c->tlb_command);}
+static int admit_stream_state(struct cen_core *c) {
+    unsigned sid;uint32_t tcr,ttbr;
+    for(sid=0;sid<c->dart_streams;sid++) {
+        if(read32(c,CEN_DART,0,0x1000+4*sid,&tcr) ||
+           read32(c,CEN_DART,0,0x1400+4*sid,&ttbr))return CEN_IO;
+        if(tcr || ttbr) {
+            c->inherited_sid=sid;c->inherited_tcr=tcr;c->inherited_ttbr=ttbr;
+            return CEN_QUARANTINED;
+        }
+    }
+    return CEN_OK;
+}
+static int admit_fault_state(struct cen_core *c) {
+    unsigned i,words;uint32_t lo,hi,pending;int result;
+    if(c->dart_version<0x202)return CEN_OK;
+    words=(c->dart_streams+31)/32;
+    for(i=0;i<words;i++)
+        if(read32(c,CEN_DART,0,0x4000+4*i,&c->exception_bitmap[i]))return CEN_IO;
+    /* Whole-controller Linux reset can drain every stream. This provider owns
+     * SID0 only; foreign or out-of-range exception bits cannot be acknowledged. */
+    for(i=0;i<words;i++)
+        if(c->exception_bitmap[i]&(i?UINT32_MAX:~1u))return CEN_QUARANTINED;
+    if(c->exception_bitmap[0]&1) {
+        if(read32(c,CEN_DART,0,0x8000,&c->exception_status) ||
+           read32(c,CEN_DART,0,0x8008,&lo) || read32(c,CEN_DART,0,0x800c,&hi))return CEN_IO;
+        c->exception_address=(uint64_t)lo|((uint64_t)hi<<32);
+        if(write32(c,CEN_DART,0,0x4000,1))return CEN_IO;
+        result=fence(c);if(result)return result;
+        for(i=0;i<words;i++) {
+            if(read32(c,CEN_DART,0,0x4000+4*i,&pending))return CEN_IO;
+            if(pending)return CEN_QUARANTINED;
+        }
+    }
+    if(c->dart_version>=0x203) {
+        if(read32(c,CEN_DART,0,0x704,&c->block_error))return CEN_IO;
+        if(c->block_error&0x777)return CEN_QUARANTINED;
+    }
+    if(read32(c,CEN_DART,0,0x210,&c->diagnostic_lock))return CEN_IO;
+    /* Unlock affects the controller. Recheck every stream immediately before
+     * issuing it; an empty foreign exception bitmap does not prove inactivity.
+     * FLUSH_UNLOCK is opcode 4; only FLUSH_SID takes the v2 bit. Keep ERROR_MASK
+     * unchanged: this polled provider has no DART IRQ handler. */
+    if(!(c->diagnostic_lock&2))return CEN_OK;
+    result=admit_stream_state(c);if(result)return result;
+    return command(c,0x400);
 }
 static int waitreg(struct cen_core *c,unsigned f,uint32_t reg,uint32_t want,unsigned ms,int stage) {
     unsigned i;uint32_t v;
@@ -125,16 +172,23 @@ int cen_core_init(struct cen_core *c,const struct cen_host *h,const struct cen_c
        cfg->rid[0]!=0x100 || cfg->rid[1]!=0x101 || cfg->rid[2]!=0x102 ||
        cfg->iova_base<0x2000000 || cfg->iova_base>UINT64_C(0x100000000)-CEN_CORE_APERTURE ||
        (cfg->iova_base&0x1ffffff))return CEN_IDENTITY;
-    c->host=*h;c->config=*cfg;
+    c->host=*h;c->config=*cfg;c->inherited_sid=UINT32_MAX;
     if(read32(c,CEN_DART,0,0,&p1) || read32(c,CEN_DART,0,8,&p3) || read32(c,CEN_DART,0,12,&p4) ||
        read32(c,CEN_DART,0,0x200,&protect) || read32(c,CEN_DART,0,0x1000,&tcr) ||
-       read32(c,CEN_DART,0,0x1400,&ttbr))return fail(c,CEN_IO);
+        read32(c,CEN_DART,0,0x1400,&ttbr))return fail(c,CEN_IO);
+    if(tcr || ttbr) {
+        c->inherited_sid=0;c->inherited_tcr=tcr;c->inherited_ttbr=ttbr;
+        return fail(c,CEN_IDENTITY);
+    }
     if(((p1>>24)&15)!=14 || ((p3>>24)&63)!=42 || ((p3>>16)&63)<36 || ((p3>>16)&63)>42 ||
        (p3&0xffff)<0x100 || (p3&0xffff)>=0x300 || !(p4&511) || (p4&511)>256 ||
-       (protect&1) || tcr || ttbr)return fail(c,CEN_IDENTITY);
+        (protect&1))return fail(c,CEN_IDENTITY);
     c->tlb_command=0x100 | ((p3&0xffff)>=0x202?0x8000:0);
+    c->dart_version=p3&0xffff;c->dart_streams=p4&511;
     result=idle(c);if(result)return fail(c,result);
+    result=admit_stream_state(c);if(result)return fail(c,result);
     if(h->quiet(h->context,-1))return fail(c,CEN_QUARANTINED);
+    result=admit_fault_state(c);if(result)return fail(c,result);
     if(h->allocate(h->context,CEN_CORE_TABLE_BYTES,&tables))return fail(c,CEN_MEMORY);
     if(!validmem(&tables,CEN_CORE_TABLE_BYTES)) {c->rejected=tables;return fail(c,CEN_QUARANTINED);}
     c->tables=tables;memset(tables.va,0,tables.size);root=tables.va;

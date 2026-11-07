@@ -8,6 +8,15 @@ It is not installed or hardware-qualified. Missing callbacks are errors;
 there is no physical-address DMA fallback.
 The existing radio drivers must keep their provider requirement.
 
+The v2.2+ startup path now checks bounded exception bitmap words, acknowledges
+only stale SID0 faults with ordered readback, and conditionally issues diagnostic
+unlock (`0x400`, distinct from v2 SID0 flush `0x8100`). Foreign or persistent
+faults stop admission without table publication. Every reported stream must have
+zero TCR/TTBR before startup writes and again before controller-global unlock;
+the driver never clears inherited translations. Interrupt masking remains
+unchanged. See the
+[failure model and production replay](../../docs/j813-n1-dart-v2.md).
+
 ## Reference and scope
 
 Reference: Linux `78828af3d92757f15a2fae3eeac3ed1e31d17970`, read from

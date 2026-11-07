@@ -66,6 +66,12 @@ struct cen_core {
     enum cen_phase phase;
     int error, installed;
     uint32_t tlb_command;
+    /* Initial v2 fault state, retained even when admission fails. Bitmap words
+     * cover the hardware stream count; only SID0 is owned by this provider. */
+    uint32_t dart_version, dart_streams, exception_bitmap[8];
+    uint32_t exception_status, block_error, diagnostic_lock;
+    uint32_t inherited_sid, inherited_tcr, inherited_ttbr;
+    uint64_t exception_address;
     uint64_t serial;
     unsigned acquired, used, quiet;
     struct cen_memory tables;

@@ -15,7 +15,11 @@ struct model {
     uint32_t bar[3][0xa000 / 4], pci[3][0x1000 / 4], dart[0x20000 / 4];
     const char *fault;
     unsigned command_written;
+    unsigned bitmap_reads, bitmap_readbacks, status_reads, acknowledgements;
+    unsigned ack_barriers, block_reads, diagnostic_reads, unlocks, unlock_complete, delays, stream_scans;
 };
+static int dart_case(struct model *m) { return !strncmp(m->fault,"dart-",5); }
+static int fault(struct model *m,const char *name) { return !strcmp(m->fault,name); }
 static uint16_t u16(const void *p) { const unsigned char *b=p; return (uint16_t)(b[0]|b[1]<<8); }
 static uint32_t u32(const void *p) { const unsigned char *b=p; return b[0]|(uint32_t)b[1]<<8|(uint32_t)b[2]<<16|(uint32_t)b[3]<<24; }
 static uint64_t u64(const void *p) { return u32(p)|(uint64_t)u32((const char *)p+4)<<32; }
@@ -46,6 +50,16 @@ static void *dma(struct model *m, uint64_t addr, size_t size) {
 }
 static int alloc_mem(void *p,size_t size,struct cen_memory *out) {
     struct model *m=p;struct block *b;
+    if(dart_case(m)) {
+        unsigned version=m->dart[8/4]&0xffff,words=((m->dart[12/4]&511)+31)/32;
+        CHECK(m->stream_scans>=1);
+        if(version>=0x202) {
+            CHECK(m->bitmap_reads==words && m->diagnostic_reads==1);
+            CHECK(m->block_reads==(version>=0x203?1u:0u));
+            if(m->acknowledgements)CHECK(m->status_reads==7 && m->bitmap_readbacks==words);
+            if(m->dart[0x210/4]&2)CHECK(m->unlocks==1 && m->unlock_complete);
+        } else CHECK(!m->bitmap_reads && !m->diagnostic_reads && !m->unlocks && !m->block_reads);
+    }
     if(m->allocations==128 || !strcmp(m->fault,"allocation"))return -1;
     b=&m->blocks[m->allocations++];
     b->allocation=aligned_alloc(CEN_CORE_PAGE,size+CEN_CORE_PAGE);CHECK(b->allocation);
@@ -67,9 +81,47 @@ static int read_reg(void *p,enum cen_space space,unsigned fn,uint32_t reg,uint32
     if(fn>2 || reg%4)return -1;
     if(space==CEN_DART) {
         if(reg>=0x20000)return -1;
+        if(reg==0x1000+4*17 && (fault(m,"dart-stream-read-fail") ||
+           (fault(m,"dart-pre-unlock-stream-read-fail") && m->diagnostic_reads)))return -1;
+        if(reg>=0x1400 && reg<0x1800 && (reg-0x1400)/4+1==(m->dart[12/4]&511))m->stream_scans++;
+        if(reg>=0x4000 && reg<0x4020) {
+            unsigned word=(reg-0x4000)/4,words=((m->dart[12/4]&511)+31)/32;
+            CHECK((m->dart[8/4]&0xffff)>=0x202 && word<words);
+            if(m->acknowledgements) {
+                CHECK(m->barriers>m->ack_barriers);m->bitmap_readbacks++;
+                if(fault(m,"dart-ack-read-fail"))return -1;
+                if(fault(m,"dart-new-foreign"))m->dart[0x4000/4]|=2;
+            } else {
+                m->bitmap_reads++;
+                if(fault(m,"dart-bitmap-read-fail"))return -1;
+            }
+        }
+        if(reg==0x8000 || reg==0x8008 || reg==0x800c) {
+            CHECK(m->quiet_all==1 && !m->allocations && !m->acknowledgements);
+            m->status_reads|=reg==0x8000?1:reg==0x8008?2:4;
+            if((reg==0x8000 && fault(m,"dart-status-read-fail")) ||
+               (reg==0x8008 && fault(m,"dart-address-low-fail")) ||
+               (reg==0x800c && fault(m,"dart-address-high-fail")))return -1;
+        }
+        if(reg==0x704) {
+            CHECK((m->dart[8/4]&0xffff)>=0x203);m->block_reads++;
+            if(fault(m,"dart-block-read-fail"))return -1;
+        }
+        if(reg==0x210) {
+            CHECK((m->dart[8/4]&0xffff)>=0x202);m->diagnostic_reads++;
+            if(fault(m,"dart-changed-foreign"))m->dart[(0x1000+4*17)/4]=1;
+            if(fault(m,"dart-changed-sid0"))m->dart[0x1000/4]=1;
+            if(fault(m,"dart-diagnostic-read-fail"))return -1;
+        }
+        if(reg==0x80 && ((fault(m,"dart-unlock-pre-busy") && m->diagnostic_reads) ||
+                        (fault(m,"dart-unlock-post-busy") && m->unlocks))) {
+            *v=0x80000000;return 0;
+        }
         if(reg==0x80 && (!strcmp(m->fault,"busy-pre") ||
             (!strcmp(m->fault,"busy-after") && m->command_written))) {*v=0x80000000;return 0;}
+        if(reg==0x80 && m->unlocks)m->unlock_complete=1;
         *v=m->dart[reg/4];
+        if(dart_case(m))printf("{\"event\":\"read32\",\"offset\":%u,\"value\":%u}\n",reg,*v);
     } else if(space==CEN_PCI) {if(reg>=0x1000)return -1;*v=m->pci[fn][reg/4];}
     else {if(reg>=0xa000)return -1;*v=m->bar[fn][reg/4];}
     return 0;
@@ -82,7 +134,24 @@ static int write_reg(void *p,enum cen_space space,unsigned fn,uint32_t reg,uint3
     printf("{\"event\":\"write32\",\"space\":%u,\"function\":%u,\"offset\":%u,\"value\":%u}\n",(unsigned)space,fn,reg,v);
     if(space==CEN_DART) {
         if(reg>=0x20000)return -1;
-        if(reg==0x80) {CHECK(v==0x8100);m->command_written++;m->dart[reg/4]=0;}
+        if(reg>=0x4000 && reg<0x4020) {
+            CHECK(reg==0x4000 && v==1 && m->dart[reg/4]==1 && m->status_reads==7);
+            CHECK(m->quiet_all==1 && !m->allocations && !m->acknowledgements);
+            if(fault(m,"dart-ack-write-fail"))return -1;
+            m->acknowledgements++;m->ack_barriers=m->barriers;
+            if(!fault(m,"dart-sticky"))m->dart[reg/4]&=~v;
+        } else if(reg==0x80) {
+            if(v==0x400) {
+                CHECK(m->dart[0x210/4]&2);CHECK(m->diagnostic_reads==1 && !m->allocations);
+                CHECK(m->stream_scans>=2);
+                for(unsigned sid=0;sid<(m->dart[12/4]&511);sid++)
+                    CHECK(!m->dart[(0x1000+4*sid)/4] && !m->dart[(0x1400+4*sid)/4]);
+                m->unlocks++;
+                if(fault(m,"dart-unlock-write-fail"))return -1;
+            } else CHECK(v==((m->dart[8/4]&0xffff)>=0x202?0x8100u:0x100u));
+            m->command_written++;m->dart[reg/4]=0;
+        }
+        else if(reg==0x104 || reg==0x704 || reg==0x210)CHECK(0); /* No unowned acknowledgement/unmask. */
         else m->dart[reg/4]=v;
         return 0;
     }
@@ -138,8 +207,12 @@ static int write_reg(void *p,enum cen_space space,unsigned fn,uint32_t reg,uint3
     }
     return 0;
 }
-static int barrier(void *p) {((struct model *)p)->barriers++;return 0;}
-static void delay(void *p,unsigned ms) {(void)p;(void)ms;}
+static int barrier(void *p) {
+    struct model *m=p;m->barriers++;
+    if(dart_case(m))printf("{\"event\":\"barrier\",\"count\":%u}\n",m->barriers);
+    return fault(m,"dart-ack-barrier-fail") && m->acknowledgements && !m->bitmap_readbacks?-1:0;
+}
+static void delay(void *p,unsigned ms) {((struct model *)p)->delays+=ms;}
 static int quiet(void *p,int fn) {struct model *m=p;if(fn<0){m->quiet_all++;return !strcmp(m->fault,"quiet-all") && m->quiet_all>1?-1:0;}m->quiet_one++;return !strcmp(m->fault,"quiet-one")?-1:0;}
 static int prepare(void *p,unsigned fn,uint64_t iova) {struct model *m=p;CHECK(fn<3 && dma(m,iova,4));m->prepares++;return 0;}
 static int cycle(void *p) {struct model *m=p;m->cycles++;CHECK(m->bar[0][0x8000/4]==4);if(!strcmp(m->fault,"cycle"))return -1;m->bar[0][0x8000/4]=1;return 0;}
@@ -161,7 +234,53 @@ int main(int argc,char **argv) {
     if(!strcmp(m->fault,"locked"))m->dart[0x200/4]=1;
     if(!strcmp(m->fault,"inherited"))m->dart[0x1400/4]=1;
     if(!strcmp(m->fault,"page-size"))m->dart[0]=12u<<24;
+    if(dart_case(m)) {
+        m->dart[8/4]=0x2a2a0204;m->dart[12/4]=0x11013;
+        m->dart[0x8000/4]=0x3100;m->dart[0x8008/4]=0xdead0000;m->dart[0x800c/4]=1;
+        if(!fault(m,"dart-v24-clean") && !fault(m,"dart-v21-legacy") &&
+           !fault(m,"dart-max-streams") && !fault(m,"dart-no-pending-unlock"))m->dart[0x4000/4]=1;
+        if(!fault(m,"dart-v24-clean") && !fault(m,"dart-v21-legacy") &&
+           !fault(m,"dart-max-streams") && !fault(m,"dart-no-lock"))m->dart[0x210/4]=2;
+        if(fault(m,"dart-v21-legacy"))m->dart[8/4]=0x2a2a0201;
+        if(fault(m,"dart-v22-unlock"))m->dart[8/4]=0x2a2a0202;
+        if(fault(m,"dart-max-streams") || fault(m,"dart-foreign-last-word"))m->dart[12/4]=256;
+        if(fault(m,"dart-foreign-last-word")){m->dart[0x4000/4]=0;m->dart[0x401c/4]=0x80000000;}
+        if(fault(m,"dart-foreign"))m->dart[0x4000/4]=1u<<18;
+        if(fault(m,"dart-invalid-bitmap"))m->dart[0x4000/4]=1u<<19;
+        if(fault(m,"dart-block-error"))m->dart[0x704/4]=0x101;
+        if(fault(m,"dart-zero-streams"))m->dart[12/4]=0;
+        if(fault(m,"dart-too-many-streams"))m->dart[12/4]=257;
+        if(fault(m,"dart-old-version"))m->dart[8/4]=0x2a2a00ff;
+        if(fault(m,"dart-new-version"))m->dart[8/4]=0x2a2a0300;
+        if(fault(m,"dart-inherited"))m->dart[0x1000/4]=1;
+        if(fault(m,"dart-protected"))m->dart[0x200/4]=1;
+        if(fault(m,"dart-foreign-tcr"))m->dart[(0x1000+4*17)/4]=1;
+        if(fault(m,"dart-foreign-ttbr"))m->dart[(0x1400+4*18)/4]=0x1400c000;
+        if(fault(m,"dart-foreign-last-tcr")){m->dart[12/4]=256;m->dart[(0x1000+4*255)/4]=1;}
+    }
     result=cen_core_init(c,&host,&cfg);
+    if(dart_case(m)) {
+        int success=fault(m,"dart-v24-clean") || fault(m,"dart-v24-unlock") ||
+            fault(m,"dart-v22-unlock") || fault(m,"dart-v21-legacy") || fault(m,"dart-max-streams") ||
+            fault(m,"dart-no-pending-unlock") || fault(m,"dart-no-lock");
+        if(!success) {
+            CHECK(result!=0 && c->phase==CEN_FAILED && !m->allocations && !m->prepares && !m->frees);
+            CHECK(!m->dart[0x1400/4]);
+            if(fault(m,"dart-inherited") || fault(m,"dart-protected") || fault(m,"dart-zero-streams") ||
+               fault(m,"dart-too-many-streams") || fault(m,"dart-old-version") || fault(m,"dart-new-version"))
+                CHECK(!m->bitmap_reads && !m->writes && !m->quiet_all);
+            if(fault(m,"dart-foreign") || fault(m,"dart-invalid-bitmap") || fault(m,"dart-foreign-last-word"))
+                CHECK(!m->writes && !m->acknowledgements && !m->unlocks);
+            if(fault(m,"dart-foreign-tcr") || fault(m,"dart-foreign-ttbr") ||
+               fault(m,"dart-foreign-last-tcr") || fault(m,"dart-stream-read-fail"))
+                CHECK(!m->writes && !m->quiet_all);
+            if(fault(m,"dart-changed-foreign") || fault(m,"dart-changed-sid0") ||
+               fault(m,"dart-pre-unlock-stream-read-fail"))CHECK(!m->unlocks);
+            if(fault(m,"dart-unlock-pre-busy") || fault(m,"dart-unlock-post-busy"))CHECK(m->delays==100);
+            goto done;
+        }
+        CHECK(result==0);
+    }
     if(!strcmp(m->fault,"identity") || !strcmp(m->fault,"locked") || !strcmp(m->fault,"busy-pre") ||
        !strcmp(m->fault,"allocation") || !strcmp(m->fault,"alignment") || !strcmp(m->fault,"va-alignment") || !strcmp(m->fault,"pa-width") ||
        !strcmp(m->fault,"inherited") || !strcmp(m->fault,"page-size")) {
@@ -173,7 +292,7 @@ int main(int argc,char **argv) {
     if(!strcmp(m->fault,"sparse-overlap"))p32(fw+0x80+0x44,0x1000);
     before=m->prepares;
     result=cen_core_boot(c,fw,sizeof(fw));
-    if(strcmp(m->fault,"success") && strcmp(m->fault,"quiet-one") && strcmp(m->fault,"quiet-all") && strcmp(m->fault,"unmap-busy")) {
+    if(!dart_case(m) && strcmp(m->fault,"success") && strcmp(m->fault,"quiet-one") && strcmp(m->fault,"quiet-all") && strcmp(m->fault,"unmap-busy")) {
         CHECK(result!=0 && cen_core_acquire(c,1)!=0);
         if(!strcmp(m->fault,"authentication") || !strcmp(m->fault,"duplicate") || !strcmp(m->fault,"sparse-overlap"))CHECK(m->prepares==before);
         goto done;

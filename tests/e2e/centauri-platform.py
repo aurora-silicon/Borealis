@@ -13,7 +13,16 @@ REPO = Path(__file__).resolve().parents[2]
 CASES = ("success", "identity", "locked", "busy-pre", "busy-after", "allocation",
          "authentication", "duplicate", "sparse-overlap", "overlap", "rom", "cycle",
          "os-stage", "cchi", "radio", "quiet-one", "quiet-all", "unmap-busy",
-         "alignment", "va-alignment", "pa-width", "inherited", "page-size", "rom-timeout", "ipc-timeout", "cchi-timeout")
+         "alignment", "va-alignment", "pa-width", "inherited", "page-size", "rom-timeout", "ipc-timeout", "cchi-timeout",
+         "dart-v24-clean", "dart-v24-unlock", "dart-v22-unlock", "dart-v21-legacy", "dart-max-streams",
+         "dart-no-pending-unlock", "dart-no-lock", "dart-foreign", "dart-invalid-bitmap", "dart-foreign-last-word",
+         "dart-block-error", "dart-bitmap-read-fail", "dart-status-read-fail", "dart-address-low-fail",
+         "dart-address-high-fail", "dart-ack-write-fail", "dart-ack-barrier-fail", "dart-ack-read-fail",
+         "dart-sticky", "dart-new-foreign", "dart-block-read-fail", "dart-diagnostic-read-fail",
+         "dart-unlock-write-fail", "dart-unlock-pre-busy", "dart-unlock-post-busy", "dart-zero-streams",
+         "dart-too-many-streams", "dart-old-version", "dart-new-version", "dart-inherited", "dart-protected",
+         "dart-foreign-tcr", "dart-foreign-ttbr", "dart-foreign-last-tcr", "dart-stream-read-fail",
+         "dart-changed-foreign", "dart-changed-sid0", "dart-pre-unlock-stream-read-fail")
 
 
 def sha(path):
@@ -29,7 +38,8 @@ def main():
     fixture = out / "source"
     relative_files = ("drivers/AppleCentauriCommon/CentauriPlatformCore.c",
                       "drivers/AppleCentauriCommon/CentauriPlatformCore.h",
-                      "tests/e2e/centauri-platform.c", "tests/e2e/centauri-platform.py")
+                      "tests/e2e/centauri-platform.c", "tests/e2e/centauri-platform.py",
+                      "docs/j813-n1-dart-v2.md")
     for name in relative_files:
         target = fixture / name
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -50,22 +60,25 @@ def main():
         log = out / (case + ".jsonl")
         log.write_text(process.stdout)
         (out / (case + ".stderr")).write_text(process.stderr)
-        process.check_returncode()
-        if process.stderr:
-            raise RuntimeError(f"diagnostic output in {case}: {process.stderr}")
-        result = json.loads(process.stdout.splitlines()[-1])
-        if result.get("result") != "passed" or result.get("case") != case:
-            raise RuntimeError(f"invalid result for {case}")
+        try:
+            result = json.loads(process.stdout.splitlines()[-1])
+        except (IndexError, json.JSONDecodeError):
+            result = {}
+        if process.returncode or process.stderr or result.get("result") != "passed" or result.get("case") != case:
+            result = {"case": case, "result": "failed", "returncode": process.returncode}
         result["transcript_sha256"] = sha(log)
+        result["stderr_sha256"] = sha(out / (case + ".stderr"))
         results.append(result)
-    report = {"result": "passed", "hardware_accessed": False, "hardware_qualified": False,
+    passed = all(result["result"] == "passed" for result in results)
+    report = {"result": "passed" if passed else "failed", "hardware_accessed": False, "hardware_qualified": False,
               "scope": "Control/DART core and independent DMA endpoint model, ASan/UBSan",
               "source": str(fixture),
               "sources": {name: sha(fixture / name) for name in relative_files},
               "binary_sha256": sha(binary), "cases": results}
     (out / "platform-result.json").write_text(json.dumps(report, indent=2) + "\n")
-    print(f"PASS: {len(results)} Control/DART scenarios; {out / 'platform-result.json'}")
+    print(f"{'PASS' if passed else 'FAIL'}: {len(results)} Control/DART scenarios; {out / 'platform-result.json'}")
+    return 0 if passed else 1
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
