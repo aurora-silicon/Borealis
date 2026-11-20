@@ -68,9 +68,9 @@ Every shader declaring a `register(...)` binding or `groupshared` fails. That is
 an unambiguous signal rather than scattered breakage, and it points at one
 cause: `spirv2agx_cli.c` runs a **reduced** set of NIR lowering passes. Its own
 README already says so honestly — `lower_flat_descriptor_index()` is documented
-as a placeholder standing in for Honeykrisp's real `hk_nir_lower_descriptors.c`,
+as a placeholder standing in for Borealis's real `hk_nir_lower_descriptors.c`,
 which was explicitly out of scope when the tool was built. The assertions above
-are precisely what calling `agx_compile_shader_nir()` without honeykrisp's
+are precisely what calling `agx_compile_shader_nir()` without Borealis's
 lowering pipeline looks like.
 
 **This is the corpus doing its job.** "Works end to end" was true and remains
@@ -93,7 +93,7 @@ export PATH=$TOOLCHAINS/mesa-venv/bin:/opt/homebrew/opt/llvm/bin:$PATH
 gpu/dxil-corpus/run.sh
 ```
 
-The fix was almost entirely a matter of establishing and porting Honeykrisp's
+The fix was almost entirely a matter of establishing and porting Borealis's
 *real* ordered NIR lowering pipeline (`hk_lower_nir()` /
 `src/asahi/vulkan/hk_shader.c` in the Mesa tree) into `spirv2agx_cli.c`, plus
 one upstream-DXIL-frontend config change:
@@ -130,7 +130,7 @@ one upstream-DXIL-frontend config change:
   corpus's documented baseline target — not "no G13 target".
 - **Groupshared + barrier** (02): added `nir_lower_vars_to_explicit_types` /
   `nir_lower_explicit_io` for `nir_var_mem_shared`, plus a *second*
-  `agx_preprocess_nir()` call late in the pipeline (Honeykrisp calls it
+  `agx_preprocess_nir()` call late in the pipeline (Borealis calls it
   twice; the second call is what runs `agx_nir_lower_shared_bitsize()`,
   which AGX's local-memory instructions hard-require — a 16-bit offset — and
   which is a no-op the first time since shared memory hasn't been lowered to
@@ -142,13 +142,13 @@ one upstream-DXIL-frontend config change:
   `load_input` silently aliased index 0 — a real bug caught by manually
   reading the disassembly, not just checking "did it compile").
 - **Vertex output / hardware UVS** (05): `agx_nir_lower_uvs()`, matching
-  Honeykrisp's `hk_lower_hw_vs()`.
+  Borealis's `hk_lower_hw_vs()`.
 - **Texture sampling** (07): a synthetic bindless descriptor-heap model —
   one placeholder heap-base uniform, written via an explicit shader preamble
   (`nir_store_preamble()`), with each `(binding)` given a distinct byte
   offset into it — feeding the real `nir_bindless_image_agx()` /
   `nir_bindless_sampler_agx()` intrinsics and `agx_nir_lower_texture()`
-  exactly as Honeykrisp's real descriptor-heap lowering would. Unlike the
+  exactly as Borealis's real descriptor-heap lowering would. Unlike the
   buffer/VBO placeholders, real texture *descriptor bytes* (image dimensions/
   pixel format/tiling) are genuinely PSO/VkImageView state this tool cannot
   recover from the shader alone and does not attempt to fabricate — but

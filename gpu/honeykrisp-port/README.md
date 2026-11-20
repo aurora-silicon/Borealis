@@ -1,4 +1,4 @@
-# honeykrisp Windows port — non-Mesa artifacts
+# Borealis Windows port — non-Mesa artifacts
 
 Companion directory to the read-only Mesa reference worktree
 (`$ASAHI/worktrees/mesa-agx-failclosed-g15-g17`) and its

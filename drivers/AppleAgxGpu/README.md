@@ -107,9 +107,9 @@ rollback/reclaim, and current Asahi handoff layouts.
 | `../AppleRtkit` | Shared bounded ASC mailbox, management codec, lifecycle, endpoint startup, quiesce/sleep, and crash/system-buffer protocol. | Yes |
 | `apple-pmgr-core` | PMGR power-state register math: `power.c`. | Yes |
 | `agx-genxml-pack-core` | AGX genxml descriptor/command bit-packing (`agx_pack`). Not currently `#include`d by `agxkmd.h` — its present consumer is the sibling `gpu/d3d12-agx` driver in the source project — vendored here per this port's task brief as part of the GPU driver-core seam family. | No |
-| `kmd-extmem-core` | Win32 external memory / external semaphore (shared-handle) contract. Not currently `#include`d by `agxkmd.h` — a forward-looking seam for `KHR_external_memory_win32`/`_semaphore_win32` once the honeykrisp Vulkan UMD needs it. | No |
+| `kmd-extmem-core` | Win32 external memory / external semaphore (shared-handle) contract. Not currently `#include`d by `agxkmd.h` — a forward-looking seam for `KHR_external_memory_win32`/`_semaphore_win32` once the Borealis Vulkan UMD needs it. | No |
 | `kmd-uapi-conformance-core` | ABI conformance check between `kmd_uapi.h` and the real upstream `asahi_drm.h`/`drm.h`. Runs conditionally when the pinned Mesa worktree is present. | No |
-| `ntagx-shim` | A user-mode, in-process, GPU-free fake KMD implementing the same `kmd-uapi-core` ioctl surface — lets a UMD (the honeykrisp Vulkan ICD) be exercised without a real GPU or a real KMD. Not linked into `AppleAgxGpu.sys` itself; a standalone host-tested harness. | No |
+| `ntagx-shim` | A user-mode, in-process, GPU-free fake KMD implementing the same `kmd-uapi-core` ioctl surface — lets a UMD (the Borealis Vulkan ICD) be exercised without a real GPU or a real KMD. Not linked into `AppleAgxGpu.sys` itself; a standalone host-tested harness. | No |
 
 ## Host tests (the acceptance gate)
 
@@ -187,7 +187,7 @@ Display, never blocks Windows from booting.
 ## The user-mode stack on top (not in this directory)
 
 `AppleAgxGpu.sys` is the kernel half of a two-part port. The user-mode half
-— the honeykrisp Vulkan ICD (`vulkan_asahi.dll`) and DXVK/
+— the Borealis Vulkan ICD (`vulkan_asahi.dll`) and DXVK/
 vkd3d-proton translation layers — talks to this driver's `\\.\AGXKMD` device
 via `DeviceIoControl`, mirroring the same `kmd-uapi-core` ioctl surface this
 driver implements. That stack is **not a KMDF driver** and is handled

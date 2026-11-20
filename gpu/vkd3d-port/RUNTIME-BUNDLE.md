@@ -5,7 +5,7 @@ Asahi-derived graphics stack:
 
 - `driver/AppleAgxGpu.sys` and its test-signed catalog, INF, and PDB;
 - Khronos `vulkan-1.dll`;
-- Mesa Honeykrisp `vulkan_asahi.dll` and its ICD manifest;
+- Mesa Borealis `vulkan_asahi.dll` and its ICD manifest;
 - DXVK's `dxgi.dll` provider;
 - vkd3d-proton's `d3d12.dll` and `d3d12core.dll`; and
 - minimal ARM64 Vulkan/ICD/D3D12 probes;
