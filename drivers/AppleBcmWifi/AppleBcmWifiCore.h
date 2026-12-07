@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 #define APPLE_BCM_WIFI_VENDOR_ID              0x14e4u
+#define APPLE_BCM4378_WIFI_DEVICE_ID           0x4425u
 #define APPLE_BCM4387_WIFI_DEVICE_ID           0x4433u
 #define APPLE_BCM4388_WIFI_DEVICE_ID           0x4434u
 

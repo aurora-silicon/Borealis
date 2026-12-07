@@ -160,6 +160,22 @@
 #define APPLE_BCM_WIFI_D11_IOCTL_PHYRESET 0x0008u
 
 /*
+ * [4378] ARM CR4 (0x83e) integrated TCM sizing registers, matching Linux
+ * brcmfmac/chip.c (brcmf_chip_tcm_ramsize).
+ */
+#define APPLE_BCM_WIFI_ARMCR4_CAP 0x04u
+#define APPLE_BCM_WIFI_ARMCR4_BANKIDX 0x40u
+#define APPLE_BCM_WIFI_ARMCR4_BANKINFO 0x44u
+#define APPLE_BCM_WIFI_ARMCR4_TCBANB_MASK 0x0fu
+#define APPLE_BCM_WIFI_ARMCR4_TCBANB_SHIFT 0u
+#define APPLE_BCM_WIFI_ARMCR4_TCBBNB_MASK 0xf0u
+#define APPLE_BCM_WIFI_ARMCR4_TCBBNB_SHIFT 4u
+#define APPLE_BCM_WIFI_ARMCR4_BSZ_MASK 0x7fu
+#define APPLE_BCM_WIFI_ARMCR4_BLK_1K_MASK 0x200u
+#define APPLE_BCM_WIFI_ARMCR4_BSZ_MULT 8192u
+#define APPLE_BCM_WIFI_ARMCR4_BSZ_MULT_1K 1024u
+
+/*
  * [ARCH] Config-space register 0x80 windows a 4 KiB backplane page across
  * BAR0's first 4 KiB: BRCMF_PCIE_BAR0_WINDOW == 0x80 (pcie.c:122), applied by
  * brcmf_pcie_buscore_prep_addr() as `window = addr & ~0xfff; offset = addr &
@@ -237,6 +253,7 @@
  * firmware if the window does not fit -- the constant is a starting point,
  * the checks are what make it safe.
  */
+#define APPLE_BCM_WIFI_4378_RAM_BASE 0x352000u
 #define APPLE_BCM_WIFI_4388_RAM_BASE 0x200000u
 #define APPLE_BCM_WIFI_4388_RAM_SIZE 0x2e0000u
 
@@ -1125,9 +1142,9 @@ _Static_assert(sizeof(APPLE_BCM_WIFI_D2H_MAILBOX_DATA_MSG) == 24u,
  * Bluetooth function would be far worse.
  */
 #define APPLE_BCM_WIFI_RX_BUFFER_SIZE 2048u
-#define APPLE_BCM_WIFI_RX_BUFFER_COUNT 256u
+#define APPLE_BCM_WIFI_RX_BUFFER_COUNT 512u
 #define APPLE_BCM_WIFI_TX_BUFFER_SIZE 2048u
-#define APPLE_BCM_WIFI_TX_BUFFER_COUNT 256u
+#define APPLE_BCM_WIFI_TX_BUFFER_COUNT 512u
 #define APPLE_BCM_WIFI_IOCTL_BUFFER_SIZE 4096u
 #define APPLE_BCM_WIFI_EVENT_BUFFER_SIZE 2048u
 #define APPLE_BCM_WIFI_EVENT_BUFFER_COUNT 8u
@@ -1393,6 +1410,7 @@ typedef struct _APPLE_BCM_WIFI_HARDWARE {
     APPLE_BCM_WIFI_RING CommonRings[APPLE_BCM_WIFI_COMMON_RING_COUNT];
     APPLE_BCM_WIFI_RING TxFlowRing;
     BOOLEAN TxFlowRingLive;
+    BOOLEAN TxFlowRingDeleteDone;
     uint16_t TxFlowRingId;
 
     /* Arena sub-allocations. */
@@ -1785,6 +1803,9 @@ NTSTATUS AppleBcmWifiHwIoctl(struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context,
 NTSTATUS AppleBcmWifiHwDownloadClm(
     struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context, const UCHAR *Data,
     uint32_t Length, uint32_t *BytesPushed);
+NTSTATUS AppleBcmWifiHwDownloadTxcap(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context, const UCHAR *Data,
+    uint32_t Length, uint32_t *BytesPushed);
 
 /* Activate firmware events (read-modify-write "event_msgs" at the firmware's own
  * mask length). Without it the chip emits no ESCAN_RESULT/LINK events. */
@@ -1833,10 +1854,12 @@ PUCHAR AppleBcmWifiHwGetTxBuffer(
 BOOLEAN AppleBcmWifiHwSubmitPreparedTransmit(
     struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context, ULONG FrameLength);
 
-/* Create the single TX flow ring for the primary interface. */
+/* Create or delete the single TX flow ring for the primary interface. */
 NTSTATUS AppleBcmWifiHwCreateTxFlowRing(
     struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context,
     const UCHAR SourceAddress[6], const UCHAR DestinationAddress[6]);
+NTSTATUS AppleBcmWifiHwDeleteTxFlowRing(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
 
 /* Quiesce: mask interrupts, mark the rings dead. Safe at any stage. */
 VOID AppleBcmWifiHwStop(struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);

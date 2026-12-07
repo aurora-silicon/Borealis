@@ -111,6 +111,10 @@ typedef struct _APPLE_BCM_DART_ARENA {
     SIZE_T Offset;   /* sub-allocation bump pointer */
     BOOLEAN Mapped;
     MEMORY_CACHING_TYPE CacheType;
+    /* Direct T8103 dart,t8020 mapping state (used when BypassMode is active). */
+    PVOID DirectDartMmio;
+    PVOID DirectDartPtBase;
+    BOOLEAN DirectDartActive;
 } APPLE_BCM_DART_ARENA, *PAPPLE_BCM_DART_ARENA;
 
 typedef struct _APPLE_BCM_DART_CLIENT {
@@ -121,6 +125,7 @@ typedef struct _APPLE_BCM_DART_CLIENT {
 
     BOOLEAN TargetOpen;
     BOOLEAN Acquired;
+    BOOLEAN BypassMode;
     /*
      * Set by ClientClose iff the provider CONFIRMED the RELEASE (a reply was
      * received and its core_status was OK). ArenaDestroy's free decision

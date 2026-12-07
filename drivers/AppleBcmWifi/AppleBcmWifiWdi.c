@@ -593,6 +593,18 @@ WdiScanSubmit(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
      * 0.73 builder): "scan_ver" answered 2 on modern Apple firmware, and a
      * v1 body sent to a v2 firmware is a scan that never starts.
      */
+    /* Disable Minimum Power Consumption (mpc=0) right before escan so the
+     * firmware powers up the radio for unassociated scanning. */
+    {
+        UCHAR mpcReq[8]; /* "mpc\0" + le32(0) */
+        RtlZeroMemory(mpcReq, sizeof(mpcReq));
+        mpcReq[0] = 'm';
+        mpcReq[1] = 'p';
+        mpcReq[2] = 'c';
+        (VOID)AppleBcmWifiHwIoctl(Context, APPLE_BCM_WIFI_C_SET_VAR, mpcReq,
+                                  (uint16_t)sizeof(mpcReq), NULL, 0, NULL);
+    }
+
     RtlCopyMemory(payload, escanIovarName, sizeof(escanIovarName));
     length = AppleBcmWifiBuildEscanRequestVersioned(
         Request, scanVersion, payload + sizeof(escanIovarName),
@@ -609,12 +621,38 @@ WdiScanSubmit(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
 
     status = AppleBcmWifiHwIoctl(Context, APPLE_BCM_WIFI_C_SET_VAR, payload,
                                  (uint16_t)length, NULL, 0, NULL);
+    if (!NT_SUCCESS(status) && scanVersion == APPLE_BCM_WIFI_ESCAN_VERSION) {
+        size_t v2Length;
+        RtlCopyMemory(payload, escanIovarName, sizeof(escanIovarName));
+        v2Length = AppleBcmWifiBuildEscanRequestVersioned(
+            Request, APPLE_BCM_WIFI_ESCAN_VERSION_V2,
+            payload + sizeof(escanIovarName),
+            APPLE_BCM_WIFI_WDI_ESCAN_BUFFER - sizeof(escanIovarName));
+        if (v2Length != 0) {
+            NTSTATUS v2Status = AppleBcmWifiHwIoctl(
+                Context, APPLE_BCM_WIFI_C_SET_VAR, payload,
+                (uint16_t)(sizeof(escanIovarName) + v2Length), NULL, 0, NULL);
+            if (NT_SUCCESS(v2Status)) {
+                status = v2Status;
+                scanVersion = APPLE_BCM_WIFI_ESCAN_VERSION_V2;
+                Context->Hardware.ScanVersion = APPLE_BCM_WIFI_ESCAN_VERSION_V2;
+                Context->StartTelemetry.proto_scan_version =
+                    APPLE_BCM_WIFI_ESCAN_VERSION_V2;
+            }
+        }
+    }
+    Context->StartTelemetry.last_iovar_command =
+        (scanVersion & 0xffffu) |
+        (((uint32_t)Context->Hardware.IoctlStatus & 0xffffu) << 16);
+    Context->StartTelemetry.last_iovar_status = (int32_t)status;
+    (VOID)InterlockedExchange(&Context->WdiTraceDirty, 1);
+
     ExFreePool(payload);
     if (!NT_SUCCESS(status)) {
         WDI_LOG(DPFLTR_ERROR_LEVEL,
-                "escan iovar failed 0x%08lx; firmware never started the scan, "
-                "so the scan-complete indication will report failure\n",
-                status);
+                "escan iovar failed 0x%08lx (fw=0x%08lx, scanVer=%lu); "
+                "firmware never started the scan\n",
+                status, (ULONG)Context->Hardware.IoctlStatus, scanVersion);
     }
     return status;
 }
@@ -3644,6 +3682,7 @@ WdiHandleSetRadioState(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     WDI_SET_RADIO_STATE_PARAMETERS parsed;
     TLV_CONTEXT tlv;
     NDIS_STATUS ndisStatus;
+    BOOLEAN softwareRadioOn;
 
     RtlZeroMemory(&parsed, sizeof(parsed));
     WdiMakeTlvContext(Context, &tlv);
@@ -3658,8 +3697,9 @@ WdiHandleSetRadioState(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
         return;
     }
 
+    softwareRadioOn = parsed.SoftwareRadioState ? TRUE : FALSE;
     WDI_LOG(DPFLTR_INFO_LEVEL, "software radio state set to %u\n",
-            (UINT)parsed.SoftwareRadioState);
+            (UINT)softwareRadioOn);
     CleanupParsedWdiTaskSetRadioState(&parsed);
 
     WdiCompleteHeaderOnly(Context, Request, Buffer, OutputLength, PortId,
@@ -3668,10 +3708,32 @@ WdiHandleSetRadioState(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
      * Header-only, carrying the M1 transaction id (see the note above). */
     (VOID)WdiIndicateHeaderOnly(Context, WDI_INDICATION_SET_RADIO_STATE_COMPLETE,
                                 PortId, TransactionId, NDIS_STATUS_SUCCESS);
-    /* The unsolicited radio-status update reflects the new software state. */
-    (VOID)WdiIndicateHeaderOnly(Context, WDI_INDICATION_RADIO_STATUS, PortId,
-                                WDI_TRANSACTION_ID_UNSOLICIT,
-                                NDIS_STATUS_SUCCESS);
+    /* The unsolicited radio-status update must carry WDI_TLV_RADIO_STATE with
+     * HardwareState=TRUE and the new SoftwareState; a header-only indication
+     * fails TLV parsing and causes Windows to grey out the Wi-Fi toggle. */
+    {
+        WDI_INDICATION_RADIO_STATUS_PARAMETERS radioStatus;
+        UINT8 *generated = NULL;
+        ULONG generatedLength = 0;
+
+        RtlZeroMemory(&radioStatus, sizeof(radioStatus));
+        radioStatus.RadioState.HardwareState = TRUE;
+        radioStatus.RadioState.SoftwareState = softwareRadioOn;
+        ndisStatus = GenerateWdiIndicationRadioStatusFromIhv(
+            &radioStatus, (ULONG)sizeof(WDI_MESSAGE_HEADER), &tlv,
+            &generatedLength, &generated);
+        if (ndisStatus == NDIS_STATUS_SUCCESS) {
+            (VOID)WdiIndicateGenerated(Context, WDI_INDICATION_RADIO_STATUS,
+                                       WDI_PORT_ID_ADAPTER,
+                                       WDI_TRANSACTION_ID_UNSOLICIT,
+                                       NDIS_STATUS_SUCCESS, generated,
+                                       generatedLength);
+            FreeGenerated(generated);
+        } else {
+            WdiRecordRefusal(Context, WDI_INDICATION_RADIO_STATUS,
+                             APPLE_BCM_WIFI_WDI_TLV_GENERATE_FAILED);
+        }
+    }
 }
 
 /* ==========================================================================

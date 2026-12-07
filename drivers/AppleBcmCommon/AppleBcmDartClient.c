@@ -27,7 +27,234 @@
 static const GUID AppleBcmDartClientInterfaceGuid =
     NTASI_DART_CLIENT_INTERFACE_GUID_INITIALIZER;
 
-#define APPLE_BCM_DART_REG_DMA_CACHED L"DmaCached"
+#define APPLE_BCM_DART_REG_DMA_CACHED  L"DmaCached"
+#define APPLE_BCM_DART_REG_DART_BYPASS L"DartBypass"
+
+/*
+ * Direct T8103 dart-apcie0 (dart,t8020) support for DartBypass=1 mode.
+ *
+ * On T8103 (M1), dart-apcie0 at 0x681008000 has DART_PARAMS2_BYPASS_SUPPORT=0
+ * and apcie rejects >32-bit inbound DMA addresses (PORT_INT_REQADDR_GT32).
+ * Aura's hv_map_hw maps 0x681008000 into Windows Stage-2 and programs
+ * PORT_RID2SID so PCI 01:00.0 (Wi-Fi) uses SID 0. When DartBypass=1 is set,
+ * program a minimal 2-page (L1 + L2) 16-KiB page table on SID 0 that maps
+ * 32-bit IOVA 0x00100000 -> the contiguous DMA arena.
+ */
+#define APPLE_T8103_DART_APCIE0_PA          0x681008000ULL
+#define APPLE_T8103_DART_APCIE0_SIZE        0x4000u
+#define APPLE_T8103_DART_WIFI_SID           0u
+#define APPLE_T8103_DART_IOVA_BASE          0x00100000ULL
+#define APPLE_T8103_DART_L2_START_INDEX     (APPLE_T8103_DART_IOVA_BASE >> 14)
+#define APPLE_T8103_DART_L2_ENTRIES         2048u
+#define APPLE_T8103_DART_PA_LIMIT           (1ULL << 36)
+
+#define DART_T8020_STREAM_COMMAND            0x20u
+#define DART_T8020_STREAM_COMMAND_BUSY       (1u << 2)
+#define DART_T8020_STREAM_COMMAND_INVALIDATE (1u << 20)
+#define DART_T8020_STREAM_SELECT             0x34u
+#define DART_T8020_ERROR                     0x40u
+#define DART_T8020_CONFIG                    0x60u
+#define DART_T8020_CONFIG_LOCK               (1u << 15)
+#define DART_T8020_ENABLED_STREAMS           0xfcu
+#define DART_T8020_TCR_OFF                   0x100u
+#define DART_T8020_TCR_TRANSLATE_ENABLE      (1u << 7)
+#define DART_T8020_TTBR_OFF                  0x200u
+#define DART_T8020_TTBR_VALID                (1u << 31)
+#define DART_T8020_TTBR_ADDR_MASK            0x7fffffffu
+#define DART_T8020_TTBR_SHIFT                12u
+#define DART_T8020_PTE_OFFSET_MASK           0x000000ffffffc000ULL
+#define DART_T8020_PTE_L1_FLAGS              0x1ULL
+#define DART_T8020_PTE_L2_FLAGS              ((0xfffULL << 40) | 0x2ULL | 0x1ULL)
+
+static BOOLEAN
+AppleBcmDartT8020InvalidateTlb(PUCHAR DartMmio, ULONG Sid, PCSTR LogPrefix)
+{
+    ULONG iter;
+
+    WRITE_REGISTER_ULONG((PULONG)(DartMmio + DART_T8020_STREAM_SELECT),
+                         1u << Sid);
+    KeMemoryBarrier();
+    WRITE_REGISTER_ULONG((PULONG)(DartMmio + DART_T8020_STREAM_COMMAND),
+                         DART_T8020_STREAM_COMMAND_INVALIDATE);
+    for (iter = 0; iter < 1000u; iter++) {
+        if ((READ_REGISTER_ULONG((PULONG)(DartMmio + DART_T8020_STREAM_COMMAND)) &
+             DART_T8020_STREAM_COMMAND_BUSY) == 0)
+            return TRUE;
+        KeStallExecutionProcessor(1);
+    }
+    DARTC_LOG(LogPrefix, DPFLTR_ERROR_LEVEL,
+              "direct dart,t8020 TLB invalidate timed out on sid=%lu\n", Sid);
+    return FALSE;
+}
+
+static NTSTATUS
+AppleBcmDartT8020MapArena(PAPPLE_BCM_DART_ARENA Arena, uint64_t AlignedPhysical,
+                          uint64_t MappedLength, PCSTR LogPrefix)
+{
+    const uint64_t granule = NTASI_DART_CLIENT_PAGE_SIZE;
+    const ULONG sid = APPLE_T8103_DART_WIFI_SID;
+    uint64_t pageCount = MappedLength / granule;
+    PHYSICAL_ADDRESS dartPa;
+    PHYSICAL_ADDRESS lowest;
+    PHYSICAL_ADDRESS highest;
+    PHYSICAL_ADDRESS boundary;
+    PUCHAR dartMmio = NULL;
+    PVOID ptBase = NULL;
+    uint64_t rawPtPa;
+    uint64_t l1Pa;
+    uint64_t l2Pa;
+    volatile uint64_t *l1Va;
+    volatile uint64_t *l2Va;
+    SIZE_T ptDelta;
+    ULONG config;
+    ULONG err;
+    ULONG enabled;
+    ULONG ttbr0;
+    uint64_t i;
+
+    if (pageCount == 0 ||
+        pageCount > (APPLE_T8103_DART_L2_ENTRIES - APPLE_T8103_DART_L2_START_INDEX)) {
+        DARTC_LOG(LogPrefix, DPFLTR_ERROR_LEVEL,
+                  "direct dart,t8020 arena too large (%llu pages)\n",
+                  (unsigned long long)pageCount);
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (AlignedPhysical >= APPLE_T8103_DART_PA_LIMIT ||
+        MappedLength > APPLE_T8103_DART_PA_LIMIT - AlignedPhysical) {
+        DARTC_LOG(LogPrefix, DPFLTR_ERROR_LEVEL,
+                  "direct dart,t8020 arena PA [0x%llx,+0x%llx) exceeds 36-bit limit\n",
+                  (unsigned long long)AlignedPhysical,
+                  (unsigned long long)MappedLength);
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+
+    dartPa.QuadPart = (LONGLONG)APPLE_T8103_DART_APCIE0_PA;
+    dartMmio = (PUCHAR)MmMapIoSpaceEx(dartPa, APPLE_T8103_DART_APCIE0_SIZE,
+                                      PAGE_READWRITE | PAGE_NOCACHE);
+    if (dartMmio == NULL) {
+        DARTC_LOG(LogPrefix, DPFLTR_ERROR_LEVEL,
+                  "MmMapIoSpaceEx(dart-apcie0 0x%llx) failed\n",
+                  (unsigned long long)APPLE_T8103_DART_APCIE0_PA);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    config = READ_REGISTER_ULONG((PULONG)(dartMmio + DART_T8020_CONFIG));
+    if ((config & DART_T8020_CONFIG_LOCK) != 0) {
+        DARTC_LOG(LogPrefix, DPFLTR_ERROR_LEVEL,
+                  "direct dart-apcie0 is locked (config=0x%08lx)\n", config);
+        MmUnmapIoSpace(dartMmio, APPLE_T8103_DART_APCIE0_SIZE);
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+
+    lowest.QuadPart = 0;
+    highest.QuadPart = (LONGLONG)(APPLE_T8103_DART_PA_LIMIT - 1u);
+    boundary.QuadPart = 0;
+    ptBase = MmAllocateContiguousMemorySpecifyCacheNode(
+        (SIZE_T)(3u * granule), lowest, highest, boundary, MmNonCached,
+        MM_ANY_NODE_OK);
+    if (ptBase == NULL) {
+        DARTC_LOG(LogPrefix, DPFLTR_ERROR_LEVEL, "%s",
+                  "failed to allocate direct dart,t8020 L1/L2 page tables\n");
+        MmUnmapIoSpace(dartMmio, APPLE_T8103_DART_APCIE0_SIZE);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    RtlZeroMemory(ptBase, (SIZE_T)(3u * granule));
+
+    rawPtPa = (uint64_t)MmGetPhysicalAddress(ptBase).QuadPart;
+    l1Pa = (rawPtPa + granule - 1u) & ~(granule - 1u);
+    ptDelta = (SIZE_T)(l1Pa - rawPtPa);
+    l2Pa = l1Pa + granule;
+    l1Va = (volatile uint64_t *)((PUCHAR)ptBase + ptDelta);
+    l2Va = (volatile uint64_t *)((PUCHAR)ptBase + ptDelta + (SIZE_T)granule);
+
+    if ((uint64_t)MmGetPhysicalAddress((PVOID)l1Va).QuadPart != l1Pa ||
+        (uint64_t)MmGetPhysicalAddress((PVOID)l2Va).QuadPart != l2Pa) {
+        DARTC_LOG(LogPrefix, DPFLTR_ERROR_LEVEL, "%s",
+                  "direct dart,t8020 L1/L2 allocation not co-linear\n");
+        MmFreeContiguousMemory(ptBase);
+        MmUnmapIoSpace(dartMmio, APPLE_T8103_DART_APCIE0_SIZE);
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+
+    l1Va[0] = (l2Pa & DART_T8020_PTE_OFFSET_MASK) | DART_T8020_PTE_L1_FLAGS;
+    for (i = 0; i < pageCount; i++) {
+        uint64_t pa = AlignedPhysical + i * granule;
+        l2Va[APPLE_T8103_DART_L2_START_INDEX + i] =
+            (pa & DART_T8020_PTE_OFFSET_MASK) | DART_T8020_PTE_L2_FLAGS;
+    }
+    KeMemoryBarrier();
+
+    err = READ_REGISTER_ULONG((PULONG)(dartMmio + DART_T8020_ERROR));
+    if (err != 0)
+        WRITE_REGISTER_ULONG((PULONG)(dartMmio + DART_T8020_ERROR), err);
+
+    WRITE_REGISTER_ULONG((PULONG)(dartMmio + DART_T8020_TCR_OFF + 4u * sid), 0);
+    ttbr0 = DART_T8020_TTBR_VALID |
+            ((ULONG)(l1Pa >> DART_T8020_TTBR_SHIFT) & DART_T8020_TTBR_ADDR_MASK);
+    WRITE_REGISTER_ULONG((PULONG)(dartMmio + DART_T8020_TTBR_OFF + 16u * sid + 0u),
+                         ttbr0);
+    WRITE_REGISTER_ULONG((PULONG)(dartMmio + DART_T8020_TTBR_OFF + 16u * sid + 4u),
+                         0);
+    WRITE_REGISTER_ULONG((PULONG)(dartMmio + DART_T8020_TTBR_OFF + 16u * sid + 8u),
+                         0);
+    WRITE_REGISTER_ULONG((PULONG)(dartMmio + DART_T8020_TTBR_OFF + 16u * sid + 12u),
+                         0);
+
+    enabled = READ_REGISTER_ULONG((PULONG)(dartMmio + DART_T8020_ENABLED_STREAMS));
+    WRITE_REGISTER_ULONG((PULONG)(dartMmio + DART_T8020_ENABLED_STREAMS),
+                         enabled | (1u << sid));
+    WRITE_REGISTER_ULONG((PULONG)(dartMmio + DART_T8020_TCR_OFF + 4u * sid),
+                         DART_T8020_TCR_TRANSLATE_ENABLE);
+
+    if (!AppleBcmDartT8020InvalidateTlb(dartMmio, sid, LogPrefix)) {
+        MmUnmapIoSpace(dartMmio, APPLE_T8103_DART_APCIE0_SIZE);
+        return STATUS_IO_TIMEOUT;
+    }
+
+    Arena->DirectDartMmio = dartMmio;
+    Arena->DirectDartPtBase = ptBase;
+    Arena->DirectDartActive = TRUE;
+    Arena->Iova = APPLE_T8103_DART_IOVA_BASE;
+
+    DARTC_LOG(LogPrefix, DPFLTR_INFO_LEVEL,
+              "direct dart-apcie0 sid=%lu mapped iova=0x%llx -> pa=0x%llx "
+              "len=0x%llx (l1=0x%llx l2=0x%llx ttbr0=0x%08lx)\n",
+              sid, (unsigned long long)Arena->Iova,
+              (unsigned long long)AlignedPhysical,
+              (unsigned long long)MappedLength,
+              (unsigned long long)l1Pa, (unsigned long long)l2Pa, ttbr0);
+    return STATUS_SUCCESS;
+}
+
+static BOOLEAN
+AppleBcmDartT8020UnmapArena(PAPPLE_BCM_DART_ARENA Arena, PCSTR LogPrefix)
+{
+    const ULONG sid = APPLE_T8103_DART_WIFI_SID;
+    PUCHAR dartMmio = (PUCHAR)Arena->DirectDartMmio;
+    BOOLEAN flushed = TRUE;
+
+    if (dartMmio != NULL) {
+        WRITE_REGISTER_ULONG((PULONG)(dartMmio + DART_T8020_TCR_OFF + 4u * sid),
+                             0);
+        WRITE_REGISTER_ULONG(
+            (PULONG)(dartMmio + DART_T8020_TTBR_OFF + 16u * sid + 0u), 0);
+        WRITE_REGISTER_ULONG(
+            (PULONG)(dartMmio + DART_T8020_TTBR_OFF + 16u * sid + 4u), 0);
+        WRITE_REGISTER_ULONG(
+            (PULONG)(dartMmio + DART_T8020_TTBR_OFF + 16u * sid + 8u), 0);
+        WRITE_REGISTER_ULONG(
+            (PULONG)(dartMmio + DART_T8020_TTBR_OFF + 16u * sid + 12u), 0);
+        flushed = AppleBcmDartT8020InvalidateTlb(dartMmio, sid, LogPrefix);
+        MmUnmapIoSpace(dartMmio, APPLE_T8103_DART_APCIE0_SIZE);
+        Arena->DirectDartMmio = NULL;
+    }
+    if (flushed && Arena->DirectDartPtBase != NULL) {
+        MmFreeContiguousMemory(Arena->DirectDartPtBase);
+        Arena->DirectDartPtBase = NULL;
+    }
+    Arena->DirectDartActive = FALSE;
+    return flushed;
+}
 
 /* ==========================================================================
  * Transport
@@ -177,6 +404,24 @@ AppleBcmDartTryOpen(PAPPLE_BCM_DART_CLIENT Client, PCSTR LogPrefix)
     return STATUS_SUCCESS;
 }
 
+static BOOLEAN
+AppleBcmDartReadBypassOverride(WDFDEVICE Device)
+{
+    DECLARE_CONST_UNICODE_STRING(valueName, APPLE_BCM_DART_REG_DART_BYPASS);
+    WDFKEY key;
+    ULONG value = 0;
+    NTSTATUS status;
+
+    status = WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE, KEY_READ,
+                                      WDF_NO_OBJECT_ATTRIBUTES, &key);
+    if (NT_SUCCESS(status)) {
+        if (!NT_SUCCESS(WdfRegistryQueryULong(key, &valueName, &value)))
+            value = 0;
+        WdfRegistryClose(key);
+    }
+    return value != 0;
+}
+
 NTSTATUS
 AppleBcmDartClientOpen(WDFDEVICE Device, PAPPLE_BCM_DART_CLIENT Client,
                        PCSTR LogPrefix)
@@ -194,6 +439,14 @@ AppleBcmDartClientOpen(WDFDEVICE Device, PAPPLE_BCM_DART_CLIENT Client,
     Client->IoControlCode = (uint32_t)IOCTL_NTASI_DART_CLIENT_REQUEST;
     Client->LastStep = (uint8_t)NTASI_DART_CLIENT_STEP_NOT_ATTEMPTED;
     KeInitializeEvent(&Client->ProviderArrived, NotificationEvent, FALSE);
+
+    if (AppleBcmDartReadBypassOverride(Device)) {
+        Client->BypassMode = TRUE;
+        Client->TargetOpen = TRUE;
+        DARTC_LOG(LogPrefix, DPFLTR_INFO_LEVEL, "%s",
+                  "DartBypass=1 configured; using direct coherent physical DMA\n");
+        return STATUS_SUCCESS;
+    }
 
     WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
     attributes.ParentObject = Device;
@@ -325,6 +578,26 @@ AppleBcmDartClientAcquire(PAPPLE_BCM_DART_CLIENT Client, uint32_t Rid,
 
     Client->RequestedRid = Rid;
     Client->RequestedSid = Sid;
+
+    if (Client->BypassMode) {
+        Client->Token = 1;
+        Client->Acquired = TRUE;
+        Client->ReleaseConfirmed = TRUE;
+        Client->Rid = Rid;
+        Client->LastStep = (uint8_t)NTASI_DART_CLIENT_STEP_ACQUIRED;
+        Client->PartitionBase = 0;
+        Client->PartitionLength = NTASI_DART_CLIENT_PA_LIMIT;
+        Client->MsiDoorbellIova = NTASI_APPLE_BCM_MSI_DOORBELL_IOVA;
+        Client->PageShift = NTASI_DART_CLIENT_PAGE_SHIFT;
+        Client->PaWidth = NTASI_DART_CLIENT_PA_WIDTH;
+        Client->ProviderSid = Sid;
+        Client->CacheType = AppleBcmDartReadCacheOverride(Client->Device,
+                                                           LogPrefix);
+        DARTC_LOG(LogPrefix, DPFLTR_INFO_LEVEL,
+                  "DART bypass active: rid=0x%x sid=%u direct PA DMA\n",
+                  Rid, Sid);
+        return STATUS_SUCCESS;
+    }
 
     ntasi_dart_client_request_init(&request, NTASI_DART_CLIENT_OP_ACQUIRE);
     request.rid = Rid;
@@ -578,6 +851,25 @@ AppleBcmDartArenaCreate(PAPPLE_BCM_DART_CLIENT Client,
         goto FailFree;
     }
 
+    if (Client->BypassMode) {
+        status = AppleBcmDartT8020MapArena(Arena, alignedPhysical, mappedLength,
+                                           LogPrefix);
+        if (!NT_SUCCESS(status)) {
+            if (status == STATUS_IO_TIMEOUT)
+                goto FailLeak;
+            goto FailFree;
+        }
+        Arena->Length = mappedLength;
+        Arena->Offset = 0;
+        Arena->Mapped = TRUE;
+        DARTC_LOG(LogPrefix, DPFLTR_INFO_LEVEL,
+                  "bypass arena ready: va=%p pa=0x%llx iova=0x%llx len=0x%llx\n",
+                  Arena->AlignedVirtual, (unsigned long long)alignedPhysical,
+                  (unsigned long long)Arena->Iova,
+                  (unsigned long long)Arena->Length);
+        return STATUS_SUCCESS;
+    }
+
     ntasi_dart_client_request_init(&request, NTASI_DART_CLIENT_OP_MAP);
     request.token = Client->Token;
     request.physical_address = alignedPhysical;
@@ -691,6 +983,15 @@ VOID
 AppleBcmDartArenaDestroy(PAPPLE_BCM_DART_CLIENT Client,
                          PAPPLE_BCM_DART_ARENA Arena, PCSTR LogPrefix)
 {
+    if (Client->BypassMode) {
+        BOOLEAN flushed = TRUE;
+        if (Arena->DirectDartActive || Arena->DirectDartMmio != NULL)
+            flushed = AppleBcmDartT8020UnmapArena(Arena, LogPrefix);
+        if (flushed && Arena->BaseVirtual != NULL)
+            MmFreeContiguousMemory(Arena->BaseVirtual);
+        RtlZeroMemory(Arena, sizeof(*Arena));
+        return;
+    }
     if (Arena->Mapped && Client->Acquired) {
         struct ntasi_dart_client_request request;
         struct ntasi_dart_client_reply reply;
@@ -784,6 +1085,13 @@ AppleBcmDartArenaReset(PAPPLE_BCM_DART_ARENA Arena)
 VOID
 AppleBcmDartClientClose(PAPPLE_BCM_DART_CLIENT Client, PCSTR LogPrefix)
 {
+    if (Client->BypassMode) {
+        Client->Acquired = FALSE;
+        Client->Token = 0;
+        Client->TargetOpen = FALSE;
+        Client->BypassMode = FALSE;
+        return;
+    }
     if (Client->Acquired) {
         struct ntasi_dart_client_request request;
         struct ntasi_dart_client_reply reply;

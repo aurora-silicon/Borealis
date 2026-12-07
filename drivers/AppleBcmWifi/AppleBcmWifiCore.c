@@ -1950,7 +1950,7 @@ AppleBcmWifiWifiRevisionLetter(uint32_t ChipCommonId, char *RevisionLetter)
     uint32_t chip = ChipCommonId & 0xffffu;
     uint32_t revision = (ChipCommonId >> 16) & 0xfu;
 
-    if (chip != 0x4388u || RevisionLetter == NULL)
+    if ((chip != 0x4388u && chip != 0x4378u) || RevisionLetter == NULL)
         return 0;
     *RevisionLetter = (revision <= 3u) ? 'B' : 'C';
     return 1;
@@ -2688,9 +2688,11 @@ ValidateWifiNvramSourceName(const char *SourceName,
 {
     const char *p = SourceName;
     const char *expected_prefix =
-        strcmp(Manifest->machine_board_type, "apple,jura") == 0
-            ? "P-jura"
-            : "P-tokara";
+        strcmp(Manifest->machine_board_type, "apple,shikoku") == 0
+            ? "P-shikoku"
+            : (strcmp(Manifest->machine_board_type, "apple,jura") == 0
+                   ? "P-jura"
+                   : "P-tokara");
     size_t expected_prefix_len = strlen(expected_prefix);
     const char *module_start;
     const char *vendor_start;
@@ -2811,16 +2813,18 @@ ValidateBluetoothSourceName(const char *SourceName, const char *Suffix,
     char expected_vendor_name[8];
 
     /* The Python regex (BLUETOOTH_SOURCE) is case-insensitive throughout. */
-    if (length < 10 || !CaseInsensitiveEqualN(SourceName, "BCM4388", 7)) {
+    if (length < 10 ||
+        (!CaseInsensitiveEqualN(SourceName, "BCM4388", 7) &&
+         !CaseInsensitiveEqualN(SourceName, "BCM4378", 7))) {
         ManifestSetError(Error, ErrorSize,
                          "bluetooth source_name is not a board-matched "
-                         "Tokara name");
+                         "name");
         return 0;
     }
     if (SourceName[9] != '_') {
         ManifestSetError(Error, ErrorSize,
                          "bluetooth source_name is not a board-matched "
-                         "Tokara name");
+                         "name");
         return 0;
     }
     stepping_upper[0] = SourceName[7];
@@ -2829,7 +2833,7 @@ ValidateBluetoothSourceName(const char *SourceName, const char *Suffix,
     if (!IsRevisionPattern(stepping_upper)) {
         ManifestSetError(Error, ErrorSize,
                          "bluetooth source_name is not a board-matched "
-                         "Tokara name");
+                         "name");
         return 0;
     }
     if (!CaseInsensitiveEqualN(stepping_upper, Manifest->otp_bluetooth_stepping,
@@ -2841,9 +2845,11 @@ ValidateBluetoothSourceName(const char *SourceName, const char *Suffix,
     }
     {
         const char *board_token =
-            strcmp(Manifest->machine_board_type, "apple,jura") == 0
-                ? "_JURA_"
-                : "_TOKARA_";
+            strcmp(Manifest->machine_board_type, "apple,shikoku") == 0
+                ? "_SHIKOKU_"
+                : (strcmp(Manifest->machine_board_type, "apple,jura") == 0
+                       ? "_JURA_"
+                       : "_TOKARA_");
         if (!UpperSubstringContains(SourceName, board_token)) {
             ManifestSetError(Error, ErrorSize,
                              "bluetooth source_name is not a board-matched "
@@ -3061,13 +3067,20 @@ AppleBcmWifiManifestParse(const char *Json, size_t JsonLength,
            strcmp(Out->machine_board_type, "apple,tokara") == 0) ||
           (strcmp(Out->machine_target, "J516c") == 0 &&
            strcmp(Out->machine_compatible, "apple,j516c") == 0 &&
-           strcmp(Out->machine_board_type, "apple,jura") == 0))) {
+           strcmp(Out->machine_board_type, "apple,jura") == 0) ||
+          (strcmp(Out->machine_target, "J313") == 0 &&
+           strcmp(Out->machine_compatible, "apple,j313") == 0 &&
+           strcmp(Out->machine_board_type, "apple,shikoku") == 0))) {
         ManifestSetError(Error, ErrorSize, "machine identity mismatch");
         return 0;
     }
-    if (!have_pci || strcmp(Out->pci_wifi, "14e4:4434") != 0 ||
-        strcmp(Out->pci_bluetooth, "14e4:5f72") != 0 ||
-        strcmp(Out->pci_chip, "BCM4388") != 0) {
+    if (!have_pci ||
+        !((strcmp(Out->pci_wifi, "14e4:4434") == 0 &&
+           strcmp(Out->pci_bluetooth, "14e4:5f72") == 0 &&
+           strcmp(Out->pci_chip, "BCM4388") == 0) ||
+          (strcmp(Out->pci_wifi, "14e4:4425") == 0 &&
+           strcmp(Out->pci_bluetooth, "14e4:5f69") == 0 &&
+           strcmp(Out->pci_chip, "BCM4378") == 0))) {
         ManifestSetError(Error, ErrorSize, "pci identity mismatch");
         return 0;
     }
@@ -3094,7 +3107,8 @@ AppleBcmWifiManifestParse(const char *Json, size_t JsonLength,
                 sizeof(revision_upper));
     {
         int written = 0;
-        const char *prefix = "C-4388__s-";
+        const char *prefix =
+            strcmp(Out->pci_chip, "BCM4378") == 0 ? "C-4378__s-" : "C-4388__s-";
         size_t prefix_len = strlen(prefix);
         size_t revision_len = strlen(revision_upper);
         if (prefix_len + revision_len < sizeof(expected_family)) {
@@ -3116,8 +3130,13 @@ AppleBcmWifiManifestParse(const char *Json, size_t JsonLength,
         return 0;
     }
     for (role = 0; role < APPLE_BCM_WIFI_MANIFEST_ROLE_COUNT; role++) {
-        if (!APPLE_BCM_WIFI_ROLE_IS_OPTIONAL((enum apple_bcm_wifi_manifest_role)role) &&
-            !Out->files[role].present) {
+        int is_bcm4378 = strcmp(Out->pci_chip, "BCM4378") == 0;
+        int optional =
+            APPLE_BCM_WIFI_ROLE_IS_OPTIONAL((enum apple_bcm_wifi_manifest_role)role) ||
+            (is_bcm4378 &&
+             (role == APPLE_BCM_WIFI_ROLE_BLUETOOTH_TAURUS_BF_CALIBRATION ||
+              role == APPLE_BCM_WIFI_ROLE_BLUETOOTH_TAURUS_CALIBRATION));
+        if (!optional && !Out->files[role].present) {
             ManifestSetError(Error, ErrorSize, "missing a required role");
             return 0;
         }
@@ -3126,18 +3145,19 @@ AppleBcmWifiManifestParse(const char *Json, size_t JsonLength,
     /* Fixed source_name roles. */
     {
         int is_jura = strcmp(Out->machine_board_type, "apple,jura") == 0;
+        int is_shikoku = strcmp(Out->machine_board_type, "apple,shikoku") == 0;
         const struct {
             enum apple_bcm_wifi_manifest_role role;
             const char *expected;
         } kFixed[] = {
             {APPLE_BCM_WIFI_ROLE_WIFI_FIRMWARE,
-             is_jura ? "jura.trx" : "tokara.trx"},
+             is_shikoku ? "shikoku-X3.trx" : (is_jura ? "jura.trx" : "tokara.trx")},
             {APPLE_BCM_WIFI_ROLE_WIFI_CLM,
-             is_jura ? "jura.clmb" : "tokara.clmb"},
+             is_shikoku ? "shikoku-X3.clmb" : (is_jura ? "jura.clmb" : "tokara.clmb")},
             {APPLE_BCM_WIFI_ROLE_WIFI_TXCAP,
-             is_jura ? "jura.txcb" : "tokara.txcb"},
+             is_shikoku ? "shikoku-X3.txcb" : (is_jura ? "jura.txcb" : "tokara.txcb")},
             {APPLE_BCM_WIFI_ROLE_WIFI_SIGNATURE,
-             is_jura ? "jura.sig" : "tokara.sig"},
+             is_shikoku ? "shikoku-X3.sig" : (is_jura ? "jura.sig" : "tokara.sig")},
             {APPLE_BCM_WIFI_ROLE_WIFI_CALIBRATION_MSF,
              "wifi-calibration-msf.bin"},
             {APPLE_BCM_WIFI_ROLE_BLUETOOTH_TAURUS_BF_CALIBRATION,
