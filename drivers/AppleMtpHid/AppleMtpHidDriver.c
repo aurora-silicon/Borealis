@@ -78,6 +78,18 @@ AppleMtpLoadSettings(
         (USHORT)(APPLE_MTP_HID_TAP_MAX_TIME_MS_DEFAULT * 10U);
     Context->TapMaxDistanceRaw =
         (USHORT)APPLE_MTP_HID_TAP_MAX_DISTANCE_DEFAULT;
+    Context->PalmRejectionEnabled =
+        APPLE_MTP_HID_PALM_REJECTION_ENABLED_DEFAULT != 0U;
+    Context->PalmClassToolMajor =
+        (USHORT)APPLE_TRACKPAD_PALM_CLASS_TOOL_MAJOR_DEFAULT;
+    Context->PalmLargeToolMajor =
+        (USHORT)APPLE_TRACKPAD_PALM_LARGE_TOOL_MAJOR_DEFAULT;
+    Context->PalmTouchMajor =
+        (USHORT)APPLE_TRACKPAD_PALM_TOUCH_MAJOR_DEFAULT;
+    Context->PalmTypingDelayMs =
+        (USHORT)APPLE_TRACKPAD_PALM_TYPING_DELAY_MS_DEFAULT;
+    Context->PalmEdgeZonePercent =
+        (UCHAR)APPLE_TRACKPAD_PALM_EDGE_ZONE_PERCENT_DEFAULT;
     Context->OperationTimeoutMs =
         APPLE_MTP_HID_OPERATION_TIMEOUT_MS_DEFAULT;
     Context->FnMode = APPLE_KBD_FN_MODE_MEDIA_FIRST;
@@ -115,6 +127,42 @@ AppleMtpLoadSettings(
             key, L"FnMode", APPLE_KBD_FN_MODE_MEDIA_FIRST);
         if (fnMode <= APPLE_KBD_FN_MODE_FKEYS_FIRST)
             Context->FnMode = fnMode;
+    }
+    {
+        ULONG palmClassToolMajor;
+        ULONG palmLargeToolMajor;
+        ULONG palmTouchMajor;
+        ULONG palmTypingDelayMs;
+        ULONG palmEdgeZonePercent;
+
+        Context->PalmRejectionEnabled = AppleMtpReadParameterUlong(
+            key, L"PalmRejectionEnabled",
+            APPLE_MTP_HID_PALM_REJECTION_ENABLED_DEFAULT) != 0U;
+        palmClassToolMajor = AppleMtpReadParameterUlong(
+            key, L"PalmClassToolMajor",
+            APPLE_TRACKPAD_PALM_CLASS_TOOL_MAJOR_DEFAULT);
+        palmLargeToolMajor = AppleMtpReadParameterUlong(
+            key, L"PalmLargeToolMajor",
+            APPLE_TRACKPAD_PALM_LARGE_TOOL_MAJOR_DEFAULT);
+        palmTouchMajor = AppleMtpReadParameterUlong(
+            key, L"PalmTouchMajor",
+            APPLE_TRACKPAD_PALM_TOUCH_MAJOR_DEFAULT);
+        palmTypingDelayMs = AppleMtpReadParameterUlong(
+            key, L"PalmTypingDelayMs",
+            APPLE_TRACKPAD_PALM_TYPING_DELAY_MS_DEFAULT);
+        palmEdgeZonePercent = AppleMtpReadParameterUlong(
+            key, L"PalmEdgeZonePercent",
+            APPLE_TRACKPAD_PALM_EDGE_ZONE_PERCENT_DEFAULT);
+        if (palmClassToolMajor <= APPLE_MTP_HID_PALM_AREA_MAX)
+            Context->PalmClassToolMajor = (USHORT)palmClassToolMajor;
+        if (palmLargeToolMajor <= APPLE_MTP_HID_PALM_AREA_MAX)
+            Context->PalmLargeToolMajor = (USHORT)palmLargeToolMajor;
+        if (palmTouchMajor <= APPLE_MTP_HID_PALM_AREA_MAX)
+            Context->PalmTouchMajor = (USHORT)palmTouchMajor;
+        if (palmTypingDelayMs <= APPLE_MTP_HID_PALM_TYPING_DELAY_MS_MAX)
+            Context->PalmTypingDelayMs = (USHORT)palmTypingDelayMs;
+        if (palmEdgeZonePercent <= APPLE_MTP_HID_PALM_EDGE_ZONE_PERCENT_MAX)
+            Context->PalmEdgeZonePercent = (UCHAR)palmEdgeZonePercent;
     }
 
     /* Firmware is supplied by the installer/user and is board-specific.  A
@@ -282,6 +330,22 @@ AppleMtpFindEndpointByInterface(
     return NULL;
 }
 
+static PAPPLE_MTP_ENDPOINT
+AppleMtpFindEndpointByKind(
+    PAPPLE_MTP_DEVICE_CONTEXT Context,
+    APPLE_MTP_HID_ENDPOINT_KIND Kind
+    )
+{
+    ULONG index;
+
+    for (index = 0; index < APPLE_MTP_HID_ENDPOINT_COUNT; index++) {
+        if (Context->Endpoints[index].Present &&
+            Context->Endpoints[index].Kind == Kind)
+            return &Context->Endpoints[index];
+    }
+    return NULL;
+}
+
 static PAPPLE_MTP_GPIO_INTERFACE
 AppleMtpFindOrCreateGpioInterface(
     PAPPLE_MTP_DEVICE_CONTEXT Context,
@@ -340,16 +404,24 @@ AppleMtpFindOrCreateEndpoint(
         endpoint->Kind = kind;
         endpoint->Interface = Init->Interface;
         AppleMtpInitializeVhfInstanceId(endpoint);
-        if (kind == AppleMtpHidKeyboard)
+        if (kind == AppleMtpHidKeyboard) {
             AppleKeyboardFnReset(&endpoint->KeyboardFn,
                                  (uint8_t)Context->FnMode);
-        if (kind == AppleMtpHidMultiTouch)
+            RtlZeroMemory(endpoint->LastPressedKeys,
+                          sizeof(endpoint->LastPressedKeys));
+        }
+        if (kind == AppleMtpHidMultiTouch) {
             AppleTrackpadPrecisionReset(&endpoint->Precision);
-        if (kind == AppleMtpHidMultiTouch)
             AppleTrackpadPrecisionConfigureTap(
                 &endpoint->Precision, Context->TapToClickFallback,
                 Context->TapMaxTime100us, Context->TapMaxDistanceRaw,
                 Context->ButtonDisabled);
+            AppleTrackpadPrecisionConfigurePalm(
+                &endpoint->Precision, Context->PalmRejectionEnabled,
+                Context->PalmClassToolMajor, Context->PalmLargeToolMajor,
+                Context->PalmTouchMajor, Context->PalmTypingDelayMs,
+                Context->PalmEdgeZonePercent);
+        }
         if (AppleMtpBootstrapInitialize(
                 &endpoint->Bootstrap, Init->InterfaceKind,
                 Init->Interface) != AppleMtpBootstrapSuccess) {
@@ -982,11 +1054,15 @@ AppleMtpHandleInputReport(
         return;
     }
     if (endpoint->Kind == AppleMtpHidMultiTouch) {
+        ULONGLONG now100ns = KeQueryInterruptTime();
+
         KeAcquireSpinLock(&Context->TransportLock, &oldIrql);
-        status = AppleTrackpadPrecisionTranslateMtp(
+        status = AppleTrackpadPrecisionTranslateMtpAtTime(
             &endpoint->Precision, report.WireReport,
             report.WireReportLength,
-            (USHORT)(KeQueryInterruptTime() / 1000U), precisionReport) ==
+            (USHORT)(now100ns / 1000ULL),
+            now100ns / 10000ULL,
+            precisionReport) ==
             AppleTrackpadPrecisionSuccess ?
             STATUS_SUCCESS : STATUS_DEVICE_PROTOCOL_ERROR;
         if (NT_SUCCESS(status))
@@ -1024,6 +1100,20 @@ AppleMtpHandleInputReport(
                 Context->KblRepeatDir = (LONG)fnOut.KblRepeatDir;
                 Context->KblRepeatStart100ns = fnOut.KblRepeatDir != 0 ?
                     KeQueryInterruptTime() : 0ULL;
+            }
+        }
+        if (AppleKeyboardDetectNewKeyPress(
+                endpoint->LastPressedKeys,
+                translated ? fnOut.KeyboardReport : report.WireReport,
+                translated ? fnOut.KeyboardReportLength :
+                             report.WireReportLength) != 0) {
+            PAPPLE_MTP_ENDPOINT mtEndpoint =
+                AppleMtpFindEndpointByKind(Context, AppleMtpHidMultiTouch);
+
+            if (mtEndpoint != NULL) {
+                AppleTrackpadPrecisionNotifyKeyActivity(
+                    &mtEndpoint->Precision, KeQueryInterruptTime() / 10000ULL);
+                Context->KeyboardDwtTriggers++;
             }
         }
         KeReleaseSpinLock(&Context->TransportLock, oldIrql);
@@ -1431,6 +1521,30 @@ AppleMtpEvtOperationTimeout(
         (now - context->KblRepeatStart100ns) >=
             APPLE_MTP_KBL_REPEAT_DELAY_100NS) {
         kblRepeatStep = context->KblRepeatDir;
+    }
+    {
+        PAPPLE_MTP_ENDPOINT mtEndpoint =
+            AppleMtpFindEndpointByKind(context, AppleMtpHidMultiTouch);
+
+        if (mtEndpoint != NULL && mtEndpoint->Vhf != NULL) {
+            ULONG telemetrySeq =
+                mtEndpoint->PrecisionReportsTranslated +
+                context->KeyboardDwtTriggers +
+                mtEndpoint->Precision.PalmClassRejections +
+                mtEndpoint->Precision.PalmAreaRejections +
+                mtEndpoint->Precision.PalmTypingRejections +
+                mtEndpoint->Precision.PalmClicksSuppressed +
+                (ULONG)mtEndpoint->Precision.MtpTouchStatesDetected;
+
+            if ((context->TelemetryForcePublish ||
+                 telemetrySeq != context->LastTelemetrySeq) &&
+                (context->LastTelemetryPublish100ns == 0ULL ||
+                 now < context->LastTelemetryPublish100ns ||
+                 (now - context->LastTelemetryPublish100ns) >=
+                     APPLE_MTP_HID_TELEMETRY_INTERVAL_100NS)) {
+                queueWork = TRUE;
+            }
+        }
     }
     for (index = 0; index < APPLE_MTP_HID_ENDPOINT_COUNT; index++) {
         PAPPLE_MTP_ENDPOINT endpoint = &context->Endpoints[index];
@@ -1969,6 +2083,134 @@ AppleMtpSeedVhfChildDevnode(
     return seeded;
 }
 
+static void
+AppleMtpWriteStatusUlong(
+    WDFKEY Key,
+    PCWSTR Name,
+    ULONG Value
+    )
+{
+    UNICODE_STRING valueName;
+
+    RtlInitUnicodeString(&valueName, Name);
+    (void)WdfRegistryAssignULong(Key, &valueName, Value);
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static void
+AppleMtpPublishTelemetry(
+    PAPPLE_MTP_DEVICE_CONTEXT Context
+    )
+{
+    PAPPLE_MTP_ENDPOINT mtEndpoint;
+    WDFKEY paramsKey = NULL;
+    WDFKEY statusKey = NULL;
+    UNICODE_STRING subkeyName;
+    KIRQL oldIrql;
+    ULONGLONG now = KeQueryInterruptTime();
+    ULONG seq = 0U;
+    ULONG widthMm = 0U;
+    ULONG heightMm = 0U;
+    ULONG rawMinX = 0U;
+    ULONG rawMaxX = 0U;
+    ULONG rawMinY = 0U;
+    ULONG rawMaxY = 0U;
+    ULONG reportsTranslated = 0U;
+    ULONG dwtTriggers = 0U;
+    ULONG classRejections = 0U;
+    ULONG areaRejections = 0U;
+    ULONG typingRejections = 0U;
+    ULONG clicksSuppressed = 0U;
+    ULONG touchStatesDetected = 0U;
+    BOOLEAN publish = FALSE;
+
+    KeAcquireSpinLock(&Context->TransportLock, &oldIrql);
+    mtEndpoint = AppleMtpFindEndpointByKind(Context, AppleMtpHidMultiTouch);
+    if (mtEndpoint != NULL && mtEndpoint->Vhf != NULL) {
+        seq = mtEndpoint->PrecisionReportsTranslated +
+              Context->KeyboardDwtTriggers +
+              mtEndpoint->Precision.PalmClassRejections +
+              mtEndpoint->Precision.PalmAreaRejections +
+              mtEndpoint->Precision.PalmTypingRejections +
+              mtEndpoint->Precision.PalmClicksSuppressed +
+              (ULONG)mtEndpoint->Precision.MtpTouchStatesDetected;
+        if (Context->TelemetryForcePublish || seq != Context->LastTelemetrySeq) {
+            publish = TRUE;
+            Context->TelemetryForcePublish = FALSE;
+            Context->LastTelemetrySeq = seq;
+            Context->LastTelemetryPublish100ns = now;
+            widthMm = mtEndpoint->Precision.WidthHundredthsMm;
+            heightMm = mtEndpoint->Precision.HeightHundredthsMm;
+            rawMinX = (ULONG)(LONG)mtEndpoint->Precision.RawMinX;
+            rawMaxX = (ULONG)(LONG)mtEndpoint->Precision.RawMaxX;
+            rawMinY = (ULONG)(LONG)mtEndpoint->Precision.RawMinY;
+            rawMaxY = (ULONG)(LONG)mtEndpoint->Precision.RawMaxY;
+            reportsTranslated = mtEndpoint->PrecisionReportsTranslated;
+            dwtTriggers = Context->KeyboardDwtTriggers;
+            classRejections = mtEndpoint->Precision.PalmClassRejections;
+            areaRejections = mtEndpoint->Precision.PalmAreaRejections;
+            typingRejections = mtEndpoint->Precision.PalmTypingRejections;
+            clicksSuppressed = mtEndpoint->Precision.PalmClicksSuppressed;
+            touchStatesDetected =
+                (ULONG)mtEndpoint->Precision.MtpTouchStatesDetected;
+        }
+    }
+    KeReleaseSpinLock(&Context->TransportLock, oldIrql);
+
+    if (!publish)
+        return;
+
+    if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(
+            WdfDeviceGetDriver(Context->Device), KEY_READ | KEY_WRITE,
+            WDF_NO_OBJECT_ATTRIBUTES, &paramsKey)))
+        return;
+
+    RtlInitUnicodeString(&subkeyName, L"Status");
+    if (NT_SUCCESS(WdfRegistryCreateKey(
+            paramsKey, &subkeyName, KEY_WRITE, REG_OPTION_VOLATILE, NULL,
+            WDF_NO_OBJECT_ATTRIBUTES, &statusKey))) {
+        AppleMtpWriteStatusUlong(
+            statusKey, L"DriverVersion", APPLE_MTP_HID_TELEMETRY_VERSION);
+        AppleMtpWriteStatusUlong(
+            statusKey, L"PalmRejectionEnabled",
+            Context->PalmRejectionEnabled ? 1U : 0U);
+        AppleMtpWriteStatusUlong(
+            statusKey, L"PalmClassToolMajor", Context->PalmClassToolMajor);
+        AppleMtpWriteStatusUlong(
+            statusKey, L"PalmLargeToolMajor", Context->PalmLargeToolMajor);
+        AppleMtpWriteStatusUlong(
+            statusKey, L"PalmTouchMajor", Context->PalmTouchMajor);
+        AppleMtpWriteStatusUlong(
+            statusKey, L"PalmTypingDelayMs", Context->PalmTypingDelayMs);
+        AppleMtpWriteStatusUlong(
+            statusKey, L"PalmEdgeZonePercent", Context->PalmEdgeZonePercent);
+        AppleMtpWriteStatusUlong(
+            statusKey, L"SensorWidthHundredthsMm", widthMm);
+        AppleMtpWriteStatusUlong(
+            statusKey, L"SensorHeightHundredthsMm", heightMm);
+        AppleMtpWriteStatusUlong(statusKey, L"RawMinX", rawMinX);
+        AppleMtpWriteStatusUlong(statusKey, L"RawMaxX", rawMaxX);
+        AppleMtpWriteStatusUlong(statusKey, L"RawMinY", rawMinY);
+        AppleMtpWriteStatusUlong(statusKey, L"RawMaxY", rawMaxY);
+        AppleMtpWriteStatusUlong(
+            statusKey, L"MtpTouchStatesDetected", touchStatesDetected);
+        AppleMtpWriteStatusUlong(
+            statusKey, L"PrecisionReportsTranslated", reportsTranslated);
+        AppleMtpWriteStatusUlong(
+            statusKey, L"KeyboardDwtTriggers", dwtTriggers);
+        AppleMtpWriteStatusUlong(
+            statusKey, L"PalmClassRejections", classRejections);
+        AppleMtpWriteStatusUlong(
+            statusKey, L"PalmAreaRejections", areaRejections);
+        AppleMtpWriteStatusUlong(
+            statusKey, L"PalmTypingRejections", typingRejections);
+        AppleMtpWriteStatusUlong(
+            statusKey, L"PalmClicksSuppressed", clicksSuppressed);
+        WdfRegistryClose(statusKey);
+    }
+    WdfRegistryClose(paramsKey);
+}
+
 VOID
 AppleMtpEvtEndpointWorkItem(
     WDFWORKITEM WorkItem
@@ -2150,7 +2392,15 @@ AppleMtpEvtEndpointWorkItem(
                 "interface=%u kind=%u descriptor=%u vhf=%08lx\n",
                 endpoint->Interface, endpoint->Kind,
                 endpoint->DescriptorLength, status);
+        if (NT_SUCCESS(status) && endpoint->Kind == AppleMtpHidMultiTouch) {
+            KIRQL oldIrql;
+
+            KeAcquireSpinLock(&context->TransportLock, &oldIrql);
+            context->TelemetryForcePublish = TRUE;
+            KeReleaseSpinLock(&context->TransportLock, oldIrql);
+        }
     }
+    AppleMtpPublishTelemetry(context);
 }
 
 NTSTATUS
@@ -2555,6 +2805,11 @@ AppleMtpEvtD0Exit(
             AppleKeyboardFnReset(
                 &context->Endpoints[index].KeyboardFn,
                 (uint8_t)context->FnMode);
+            RtlZeroMemory(context->Endpoints[index].LastPressedKeys,
+                          sizeof(context->Endpoints[index].LastPressedKeys));
+        } else if (context->Endpoints[index].Kind == AppleMtpHidMultiTouch) {
+            AppleTrackpadPrecisionResetPalmState(
+                &context->Endpoints[index].Precision);
         }
         if (context->Endpoints[index].BootstrapPendingCommand !=
             AppleMtpBootstrapCommandNone) {

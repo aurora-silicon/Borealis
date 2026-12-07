@@ -29,6 +29,12 @@
 #define APPLE_MTP_HID_WATCHDOG_PERIOD_MS    100U
 #define APPLE_MTP_HID_TAP_MAX_TIME_MS_DEFAULT 220U
 #define APPLE_MTP_HID_TAP_MAX_DISTANCE_DEFAULT 250U
+#define APPLE_MTP_HID_PALM_REJECTION_ENABLED_DEFAULT 1U
+#define APPLE_MTP_HID_PALM_TYPING_DELAY_MS_MAX 2000U
+#define APPLE_MTP_HID_PALM_EDGE_ZONE_PERCENT_MAX 35U
+#define APPLE_MTP_HID_PALM_AREA_MAX 32767U
+#define APPLE_MTP_HID_TELEMETRY_INTERVAL_100NS (500ULL * 10000ULL)
+#define APPLE_MTP_HID_TELEMETRY_VERSION 0x00020800UL
 #define APPLE_MTP_HID_VHF_INSTANCE_ID_CHARS 8U
 #define APPLE_MTP_HID_VHF_INSTANCE_ID_BUFFER_CHARS \
     (APPLE_MTP_HID_VHF_INSTANCE_ID_CHARS + 1U)
@@ -92,6 +98,7 @@ typedef struct _APPLE_MTP_ENDPOINT {
     ULONGLONG BootstrapDeadline100ns;
     ULONG FirmwareLength;
     APPLE_KBD_FN_STATE KeyboardFn;
+    UCHAR LastPressedKeys[6];
     APPLE_TRACKPAD_PRECISION_STATE Precision;
     ULONG PrecisionReportsTranslated;
     BOOLEAN PrecisionDimensionsPending;
@@ -139,10 +146,20 @@ typedef struct _APPLE_MTP_DEVICE_CONTEXT {
     ULONG ReportsSubmitted;
     ULONG ReportsDropped;
     ULONG VhfChildrenSeeded;
+    ULONG KeyboardDwtTriggers;
+    ULONG LastTelemetrySeq;
+    ULONGLONG LastTelemetryPublish100ns;
+    BOOLEAN TelemetryForcePublish;
     BOOLEAN TapToClickFallback;
     BOOLEAN ButtonDisabled;
     USHORT TapMaxTime100us;
     USHORT TapMaxDistanceRaw;
+    BOOLEAN PalmRejectionEnabled;
+    USHORT PalmClassToolMajor;
+    USHORT PalmLargeToolMajor;
+    USHORT PalmTouchMajor;
+    USHORT PalmTypingDelayMs;
+    UCHAR PalmEdgeZonePercent;
     ULONG OperationTimeoutMs;
     ULONG FnMode;
     WCHAR FirmwarePath[APPLE_MTP_HID_FIRMWARE_PATH_CHARS];

@@ -1228,6 +1228,45 @@ TestKeyboardFnTranslation(void)
     assert(memcmp(out.KeyboardReport, r, sizeof(r)) == 0);
 }
 
+static void
+TestKeyboardNewKeyPressDetection(void)
+{
+    uint8_t lastKeys[6] = { 0 };
+    uint8_t r[APPLE_KBD_FN_KEYBOARD_REPORT_LEN];
+
+    /* Pure modifier changes (Ctrl/Shift/Alt/Cmd/Fn) do not trigger DWT. */
+    memset(r, 0, sizeof(r));
+    r[0] = APPLE_KBD_FN_REPORT_ID_KEYBOARD;
+    r[1] = 0x03U; /* LCtrl + LShift */
+    r[9] = APPLE_KBD_FN_BYTE_MASK;
+    assert(AppleKeyboardDetectNewKeyPress(lastKeys, r, sizeof(r)) == 0);
+
+    /* Non-modifier key press triggers DWT once; repeat while held does not. */
+    r[3] = 0x04U; /* 'a' */
+    assert(AppleKeyboardDetectNewKeyPress(lastKeys, r, sizeof(r)) == 1);
+    assert(AppleKeyboardDetectNewKeyPress(lastKeys, r, sizeof(r)) == 0);
+
+    /* Rollover second key while first is held triggers DWT. */
+    r[4] = 0x16U; /* 's' */
+    assert(AppleKeyboardDetectNewKeyPress(lastKeys, r, sizeof(r)) == 1);
+
+    /* Releasing keys never triggers DWT. */
+    r[3] = 0x16U;
+    r[4] = 0x00U;
+    assert(AppleKeyboardDetectNewKeyPress(lastKeys, r, sizeof(r)) == 0);
+    r[3] = 0x00U;
+    assert(AppleKeyboardDetectNewKeyPress(lastKeys, r, sizeof(r)) == 0);
+
+    /* Rollover error (6x 0x01) is ignored and preserves prior key state. */
+    r[3] = 0x04U;
+    assert(AppleKeyboardDetectNewKeyPress(lastKeys, r, sizeof(r)) == 1);
+    memset(&r[3], 0x01U, 6U);
+    assert(AppleKeyboardDetectNewKeyPress(lastKeys, r, sizeof(r)) == 0);
+    memset(&r[3], 0x00U, 6U);
+    r[3] = 0x04U;
+    assert(AppleKeyboardDetectNewKeyPress(lastKeys, r, sizeof(r)) == 0);
+}
+
 int
 main(void)
 {
@@ -1245,6 +1284,7 @@ main(void)
     TestCapturedEnableInterfaceAck();
     TestPrebootHandoffValidation();
     TestKeyboardFnTranslation();
+    TestKeyboardNewKeyPressDetection();
     puts("AppleMtpHid host tests passed");
     return 0;
 }
