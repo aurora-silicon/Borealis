@@ -11,7 +11,9 @@
 #include "AppleMtpHid.h"
 #include "AppleMtpPrebootHandoff.h"
 #include "AppleMtpStream.h"
+#include "AppleTrackpadHaptics.h"
 #include "../AppleSpiHid/AppleTrackpadPrecision.h"
+#include "../../include/AppleMtpHidIoctl.h"
 
 #define APPLE_MTP_HID_POOL_TAG              'ptMA'
 #define APPLE_MTP_HID_DOCKCHANNEL_INDEX     1U
@@ -34,7 +36,16 @@
 #define APPLE_MTP_HID_PALM_EDGE_ZONE_PERCENT_MAX 35U
 #define APPLE_MTP_HID_PALM_AREA_MAX 32767U
 #define APPLE_MTP_HID_TELEMETRY_INTERVAL_100NS (500ULL * 10000ULL)
-#define APPLE_MTP_HID_TELEMETRY_VERSION 0x00020800UL
+#define APPLE_MTP_HID_TELEMETRY_VERSION 0x00020900UL
+#define APPLE_MTP_HID_ACTUATOR_INIT_TIMEOUT_100NS (1500ULL * 10000ULL)
+
+typedef enum _APPLE_MTP_ACTUATOR_INIT_STAGE {
+    AppleMtpActuatorInitIdle = 0,
+    AppleMtpActuatorInitGetPress,
+    AppleMtpActuatorInitGetRelease,
+    AppleMtpActuatorInitSetHostMode,
+    AppleMtpActuatorInitDone
+} APPLE_MTP_ACTUATOR_INIT_STAGE;
 #define APPLE_MTP_HID_VHF_INSTANCE_ID_CHARS 8U
 #define APPLE_MTP_HID_VHF_INSTANCE_ID_BUFFER_CHARS \
     (APPLE_MTP_HID_VHF_INSTANCE_ID_CHARS + 1U)
@@ -150,6 +161,19 @@ typedef struct _APPLE_MTP_DEVICE_CONTEXT {
     ULONG LastTelemetrySeq;
     ULONGLONG LastTelemetryPublish100ns;
     BOOLEAN TelemetryForcePublish;
+    BOOLEAN SettingsPersistPending;
+    APPLE_HAPTIC_STATE Haptics;
+    APPLE_MTP_ACTUATOR_INIT_STAGE ActuatorInitStage;
+    BOOLEAN ActuatorInitPending;
+    UCHAR ActuatorInitSequence;
+    UCHAR ActuatorInitReportId;
+    APPLE_MTP_REQUEST_TYPE ActuatorInitRequestType;
+    ULONGLONG ActuatorInitDeadline100ns;
+    BOOLEAN HapticFeedbackEnabled;
+    UCHAR HapticIntensity;
+    UCHAR ClickLevel;
+    BOOLEAN SilentClick;
+    BOOLEAN ForceClickEnabled;
     BOOLEAN TapToClickFallback;
     BOOLEAN ButtonDisabled;
     USHORT TapMaxTime100us;
@@ -186,6 +210,7 @@ EVT_WDF_INTERRUPT_ISR AppleMtpEvtInterruptIsr;
 EVT_WDF_INTERRUPT_DPC AppleMtpEvtInterruptDpc;
 EVT_WDF_WORKITEM AppleMtpEvtEndpointWorkItem;
 EVT_WDF_WORKITEM AppleMtpEvtKblWorkItem;
+EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL AppleMtpEvtIoDeviceControl;
 EVT_VHF_ASYNC_OPERATION AppleMtpEvtVhfGetFeature;
 EVT_VHF_ASYNC_OPERATION AppleMtpEvtVhfSetFeature;
 EVT_VHF_ASYNC_OPERATION AppleMtpEvtVhfWriteReport;

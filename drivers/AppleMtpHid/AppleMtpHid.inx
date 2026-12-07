@@ -5,7 +5,7 @@ Signature = "$WINDOWS NT$"
 Class = System
 ClassGuid = {4D36E97D-E325-11CE-BFC1-08002BE10318}
 Provider = %ProviderName%
-DriverVer = 12/07/2026,0.2.8.0
+DriverVer = 12/07/2026,0.2.9.0
 CatalogFile = AppleMtpHid.cat
 PnpLockdown = 1
 
@@ -58,6 +58,11 @@ HKR,"Parameters","PalmLargeToolMajor",0x00010001,2200
 HKR,"Parameters","PalmTouchMajor",0x00010001,1000
 HKR,"Parameters","PalmTypingDelayMs",0x00010001,300
 HKR,"Parameters","PalmEdgeZonePercent",0x00010001,10
+HKR,"Parameters","HapticFeedbackEnabled",0x00010001,1
+HKR,"Parameters","HapticIntensity",0x00010001,50
+HKR,"Parameters","ClickLevel",0x00010001,2
+HKR,"Parameters","SilentClick",0x00010001,0
+HKR,"Parameters","ForceClickEnabled",0x00010001,1
 HKR,"Parameters","OperationTimeoutMs",0x00010001,10000
 HKR,"Parameters","FnMode",0x00010001,1
 ; Machine-specific Multitouch CBOR container, supplied out-of-tree.

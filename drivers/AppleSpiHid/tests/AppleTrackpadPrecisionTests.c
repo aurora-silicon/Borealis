@@ -755,6 +755,116 @@ TestMtpPalmClickSuppressionAndSlotPriority(void)
     assert(confidentFound == 2);
 }
 
+static void
+TestHapticDescriptorAndFeatures(void)
+{
+    APPLE_TRACKPAD_PRECISION_STATE state;
+    APPLE_HID_INPUT_LAYOUT layout;
+    uint8_t descriptor[APPLE_TRACKPAD_PRECISION_DESCRIPTOR_MAX_LENGTH];
+    uint8_t report[257];
+    uint8_t apple[1U + 38U + 2U * 30U];
+    uint8_t ptp[APPLE_TRACKPAD_PRECISION_REPORT_LENGTH];
+    MTP_TEST_FINGER fingers[2];
+    size_t length = 0U;
+
+    /* Default Reset keeps haptics disabled (Pad Type 0, legacy descriptor). */
+    AppleTrackpadPrecisionReset(&state);
+    assert(AppleTrackpadPrecisionGetFeature(
+               &state, APPLE_TRACKPAD_PRECISION_CAPS_REPORT_ID,
+               report, sizeof(report), &length) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(length == 3U && report[1] == 5U && report[2] == 0U);
+    assert(AppleTrackpadPrecisionGetFeature(
+               &state, APPLE_TRACKPAD_HAPTIC_INTENSITY_REPORT_ID,
+               report, sizeof(report), &length) ==
+           AppleTrackpadPrecisionUnsupportedReport);
+
+    /* Enable Windows 11 Haptic Touchpad mode (Pad Type 1 + 0x06/0x41/0x42/0x43). */
+    AppleTrackpadPrecisionConfigureHaptics(&state, 1, 50U, 2U);
+    assert(AppleTrackpadPrecisionBuildDescriptor(
+               &state, descriptor, sizeof(descriptor), &length) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(length > AppleTrackpadPrecisionDescriptorLength &&
+           length <= APPLE_TRACKPAD_PRECISION_DESCRIPTOR_MAX_LENGTH);
+    assert(AppleHidBuildInputLayout(descriptor, length, &layout) ==
+           AppleHidReportSuccess);
+    assert(layout.UsesReportIds == 1);
+    assert(layout.ReportSeen[APPLE_TRACKPAD_PRECISION_REPORT_ID] == 1U);
+    assert(layout.ReportBits[APPLE_TRACKPAD_PRECISION_REPORT_ID] == 392U);
+    assert(layout.ReportSeen[APPLE_TRACKPAD_PRECISION_THRESHOLD_REPORT_ID] == 0U);
+
+    assert(AppleTrackpadPrecisionGetFeature(
+               &state, APPLE_TRACKPAD_PRECISION_CAPS_REPORT_ID,
+               report, sizeof(report), &length) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(length == 3U && report[1] == 5U && report[2] == 1U);
+
+    /* Button Press Threshold (0x06): valid 1..3, reject 0 and 4. */
+    assert(AppleTrackpadPrecisionGetFeature(
+               &state, APPLE_TRACKPAD_PRECISION_THRESHOLD_REPORT_ID,
+               report, sizeof(report), &length) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(length == 2U && report[0] == 6U && report[1] == 2U);
+    report[0] = APPLE_TRACKPAD_PRECISION_THRESHOLD_REPORT_ID;
+    report[1] = 3U;
+    assert(AppleTrackpadPrecisionSetFeature(&state, report[0], report, 2U) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(state.HapticClickLevel == 3U &&
+           AppleTrackpadPrecisionTakeHapticsDirty(&state) == 1 &&
+           AppleTrackpadPrecisionTakeHapticsDirty(&state) == 0);
+    report[1] = 0U;
+    assert(AppleTrackpadPrecisionSetFeature(&state, report[0], report, 2U) ==
+           AppleTrackpadPrecisionInvalidReport);
+    report[1] = 4U;
+    assert(AppleTrackpadPrecisionSetFeature(&state, report[0], report, 2U) ==
+           AppleTrackpadPrecisionInvalidReport);
+
+    /* Haptic Intensity (0x41): valid 0..100, reject 101. */
+    assert(AppleTrackpadPrecisionGetFeature(
+               &state, APPLE_TRACKPAD_HAPTIC_INTENSITY_REPORT_ID,
+               report, sizeof(report), &length) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(length == 2U && report[0] == 0x41U && report[1] == 50U);
+    report[0] = APPLE_TRACKPAD_HAPTIC_INTENSITY_REPORT_ID;
+    report[1] = 80U;
+    assert(AppleTrackpadPrecisionSetFeature(&state, report[0], report, 2U) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(state.HapticIntensity == 80U &&
+           AppleTrackpadPrecisionTakeHapticsDirty(&state) == 1);
+    report[1] = 101U;
+    assert(AppleTrackpadPrecisionSetFeature(&state, report[0], report, 2U) ==
+           AppleTrackpadPrecisionInvalidReport);
+
+    /* Waveform + Duration list (0x42): 16 bytes (1 ID + 5*u16 + 5*u8). */
+    assert(AppleTrackpadPrecisionGetFeature(
+               &state, APPLE_TRACKPAD_HAPTIC_WAVEFORMS_REPORT_ID,
+               report, sizeof(report), &length) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(length == 16U && report[0] == 0x42U &&
+           Read16(report + 1U) == 0x1003U &&
+           Read16(report + 7U) == 0x1006U &&
+           Read16(report + 9U) == 0x1007U &&
+           report[11] == 20U && report[15] == 20U);
+
+    /* Confident pressure snapshot excludes resting palms & clamps negatives. */
+    fingers[0] = (MTP_TEST_FINGER){ 1, 4, 2, 0, 3000, 700, 600, 450, 400 };
+    fingers[1] = (MTP_TEST_FINGER){ 2, 4, 2, -4500, 2000, 2600, 1500, 1200, 900 };
+    length = MakeRichMtpReport(apple, fingers, 2, 0);
+    Write16(apple, 1U + 38U + 26U, 145);
+    Write16(apple, 1U + 38U + 30U + 26U, 400);
+    assert(AppleTrackpadPrecisionTranslateMtpAtTime(
+               &state, apple, length, 100, 1000, ptp) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(state.LastConfidentCount == 1U &&
+           state.LastConfidentPressure[0] == 145U);
+    Write16(apple, 1U + 38U + 26U, -30);
+    assert(AppleTrackpadPrecisionTranslateMtpAtTime(
+               &state, apple, length, 180, 1008, ptp) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(state.LastConfidentCount == 1U &&
+           state.LastConfidentPressure[0] == 0U);
+}
+
 int
 main(void)
 {
@@ -771,6 +881,7 @@ main(void)
     TestMtpPalmAreaHoverAndSignedNegative();
     TestMtpPalmTypingDwtAndWraparound();
     TestMtpPalmClickSuppressionAndSlotPriority();
+    TestHapticDescriptorAndFeatures();
     assert(AppleTrackpadPrecisionDescriptorLength > 300U);
     puts("AppleTrackpadPrecision tests passed");
     return 0;

@@ -11,9 +11,13 @@
 #define APPLE_TRACKPAD_PRECISION_CERT_REPORT_ID 3U
 #define APPLE_TRACKPAD_PRECISION_MODE_REPORT_ID 4U
 #define APPLE_TRACKPAD_PRECISION_SELECT_REPORT_ID 5U
+#define APPLE_TRACKPAD_PRECISION_THRESHOLD_REPORT_ID 6U
+#define APPLE_TRACKPAD_HAPTIC_INTENSITY_REPORT_ID 0x41U
+#define APPLE_TRACKPAD_HAPTIC_WAVEFORMS_REPORT_ID 0x42U
+#define APPLE_TRACKPAD_HAPTIC_TRIGGER_REPORT_ID 0x43U
 #define APPLE_TRACKPAD_PRECISION_CONTACT_LENGTH 9U
 #define APPLE_TRACKPAD_PRECISION_REPORT_LENGTH 50U
-#define APPLE_TRACKPAD_PRECISION_DESCRIPTOR_MAX_LENGTH 640U
+#define APPLE_TRACKPAD_PRECISION_DESCRIPTOR_MAX_LENGTH 1024U
 #define APPLE_TRACKPAD_SENSOR_DIMENSIONS_REPORT_ID 0xd9U
 #define APPLE_TRACKPAD_PALM_PATH_ID_COUNT 256U
 #define APPLE_TRACKPAD_PALM_BITMAP_BYTES (APPLE_TRACKPAD_PALM_PATH_ID_COUNT / 8U)
@@ -70,6 +74,19 @@ typedef struct _APPLE_TRACKPAD_PRECISION_STATE {
     uint32_t PalmAreaRejections;
     uint32_t PalmTypingRejections;
     uint32_t PalmClicksSuppressed;
+    /* Layer A: Windows 11 Haptic Precision Touchpad feature state */
+    uint8_t HapticsEnabled;
+    uint8_t HapticIntensity;       /* 0..100 (Report 0x41) */
+    uint8_t HapticClickLevel;      /* 1..3 (Report 0x06) */
+    uint8_t HapticsSettingsDirty;  /* set when host writes 0x41 or 0x06 */
+    uint8_t HostButtonOverride;    /* 1 when Force Touch engine owns Button 1 */
+    uint8_t HostButtonDown;        /* Force Touch Stage-1 button state */
+    /* Per-frame snapshot of confident on-surface contacts for Force Touch */
+    uint8_t LastConfidentCount;
+    uint8_t LastConfidentSlots[APPLE_TRACKPAD_PRECISION_MAX_CONTACTS];
+    int16_t LastConfidentX[APPLE_TRACKPAD_PRECISION_MAX_CONTACTS];
+    int16_t LastConfidentY[APPLE_TRACKPAD_PRECISION_MAX_CONTACTS];
+    uint16_t LastConfidentPressure[APPLE_TRACKPAD_PRECISION_MAX_CONTACTS];
 } APPLE_TRACKPAD_PRECISION_STATE;
 
 typedef enum _APPLE_TRACKPAD_PRECISION_STATUS {
@@ -121,6 +138,26 @@ AppleTrackpadPrecisionConfigurePalm(
     uint16_t TouchMajor,
     uint16_t TypingDelayMs,
     uint8_t EdgeZonePercent
+    );
+
+void
+AppleTrackpadPrecisionConfigureHaptics(
+    APPLE_TRACKPAD_PRECISION_STATE *State,
+    int Enabled,
+    uint8_t Intensity,
+    uint8_t ClickLevel
+    );
+
+void
+AppleTrackpadPrecisionSetHostButton(
+    APPLE_TRACKPAD_PRECISION_STATE *State,
+    int OverrideEnabled,
+    int ButtonDown
+    );
+
+int
+AppleTrackpadPrecisionTakeHapticsDirty(
+    APPLE_TRACKPAD_PRECISION_STATE *State
     );
 
 void

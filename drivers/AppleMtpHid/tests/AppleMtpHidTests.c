@@ -7,6 +7,7 @@
 #include "../AppleMtpPrebootHandoff.h"
 #include "../AppleMtpProtocol.h"
 #include "../AppleMtpStream.h"
+#include "../AppleTrackpadHaptics.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -1267,6 +1268,133 @@ TestKeyboardNewKeyPressDetection(void)
     assert(AppleKeyboardDetectNewKeyPress(lastKeys, r, sizeof(r)) == 0);
 }
 
+static void
+TestForceTouchHapticsAndWaveforms(void)
+{
+    APPLE_HAPTIC_STATE st;
+    static const uint8_t factoryPress[18] = {
+        0x01U, 0x23U, 0xa8U,
+        0x03U, 0x04U, 0x22U, 0x48U, 0x49U,
+        0x01U, 0x06U, 0x60U, 0x17U, 0x2dU,
+        0x03U, 0x04U, 0x18U, 0x32U, 0x1eU
+    };
+    static const uint8_t factoryRelease[3] = { 0x01U, 0x14U, 0xa8U };
+    uint8_t play[APPLE_TAPTIC_PLAY_REPORT_MAX];
+    APPLE_HAPTIC_CONTACT c[3];
+    size_t len;
+
+    AppleTrackpadHapticsReset(&st);
+    assert(AppleTrackpadHapticsStoreFactoryWaveform(
+               &st, APPLE_TAPTIC_PRESS_WAVEFORM, factoryPress,
+               sizeof(factoryPress)) == 1);
+    assert(AppleTrackpadHapticsStoreFactoryWaveform(
+               &st, APPLE_TAPTIC_RELEASE_WAVEFORM, factoryRelease,
+               sizeof(factoryRelease)) == 1);
+    /* Reject invalid bodies (too short or zero strength). */
+    {
+        uint8_t bad[3] = { 0x01U, 0x00U, 0xa8U };
+        assert(AppleTrackpadHapticsStoreFactoryWaveform(
+                   &st, APPLE_TAPTIC_PRESS_WAVEFORM, bad, 2U) == 0);
+        assert(AppleTrackpadHapticsStoreFactoryWaveform(
+                   &st, APPLE_TAPTIC_PRESS_WAVEFORM, bad, 3U) == 0);
+    }
+
+    /* Default Intensity=50, Medium reproduces factory strength verbatim. */
+    len = AppleTrackpadHapticsBuildPlayReport(
+        &st, AppleHapticEventPress, 0U, 0, play);
+    assert(len == 1U + sizeof(factoryPress) &&
+           play[0] == APPLE_TAPTIC_PLAY_WAVEFORM &&
+           play[2] == 0x23U && play[3] == 0xa8U && play[5] == 0x04U);
+
+    /* Intensity=0 mutes completely (no 0x53 sent). */
+    AppleTrackpadHapticsConfigure(&st, 1, 0U, APPLE_HAPTIC_CLICK_MEDIUM, 0, 1);
+    assert(AppleTrackpadHapticsBuildPlayReport(
+               &st, AppleHapticEventPress, 0U, 0, play) == 0U);
+
+    /* Intensity=1 + Light never rounds strength to 0 and mutes press tones. */
+    AppleTrackpadHapticsConfigure(&st, 1, 1U, APPLE_HAPTIC_CLICK_LIGHT, 0, 1);
+    len = AppleTrackpadHapticsBuildPlayReport(
+        &st, AppleHapticEventPress, 0U, 0, play);
+    assert(len == 1U + sizeof(factoryPress) && play[2] >= 1U &&
+           play[2] < 0x23U && play[5] == 0U && play[10] == 0U);
+
+    /* Intensity=100 + Firm scales up without uint8 wraparound. */
+    AppleTrackpadHapticsConfigure(&st, 1, 100U, APPLE_HAPTIC_CLICK_FIRM, 0, 1);
+    len = AppleTrackpadHapticsBuildPlayReport(
+        &st, AppleHapticEventPress, 0U, 0, play);
+    assert(len == 1U + sizeof(factoryPress) && play[2] > 0x23U && play[2] <= 255U);
+
+    /* SilentClick mutes tone amplitudes and softens base strength. */
+    AppleTrackpadHapticsConfigure(&st, 1, 50U, APPLE_HAPTIC_CLICK_MEDIUM, 1, 1);
+    len = AppleTrackpadHapticsBuildPlayReport(
+        &st, AppleHapticEventPress, 0U, 0, play);
+    assert(len == 1U + sizeof(factoryPress) && play[2] < 0x23U &&
+           play[2] >= 1U && play[5] == 0U && play[10] == 0U);
+
+    /* DeepClick uses 1.375x press strength baseline. */
+    AppleTrackpadHapticsConfigure(&st, 1, 50U, APPLE_HAPTIC_CLICK_MEDIUM, 0, 1);
+    len = AppleTrackpadHapticsBuildPlayReport(
+        &st, AppleHapticEventDeepPress, 0U, 0, play);
+    assert(len >= 4U && play[0] == APPLE_TAPTIC_PLAY_WAVEFORM &&
+           play[2] > 0x23U);
+
+    /* Manual Trigger Report 0x43: NONE/STOP -> 0; CLICK/PRESS/RELEASE -> valid 0x53. */
+    {
+        uint8_t trig[8] = { 0x43U, APPLE_HAPTIC_ORDINAL_NONE, 50U, 0U, 0U, 0U, 0xe8U, 0x03U };
+        assert(AppleTrackpadHapticsBuildManualTriggerReport(&st, trig, sizeof(trig), play) == 0U);
+        trig[1] = APPLE_HAPTIC_ORDINAL_STOP;
+        assert(AppleTrackpadHapticsBuildManualTriggerReport(&st, trig, sizeof(trig), play) == 0U);
+        trig[1] = APPLE_HAPTIC_ORDINAL_CLICK;
+        assert(AppleTrackpadHapticsBuildManualTriggerReport(&st, trig, sizeof(trig), play) > 0U);
+        trig[1] = APPLE_HAPTIC_ORDINAL_RELEASE;
+        assert(AppleTrackpadHapticsBuildManualTriggerReport(&st, trig, sizeof(trig), play) == 4U);
+        trig[2] = 0U; /* muted manual trigger */
+        assert(AppleTrackpadHapticsBuildManualTriggerReport(&st, trig, sizeof(trig), play) == 0U);
+    }
+
+    /* Force Touch EMA suppresses single-frame tap spike (140 -> 105 < 120). */
+    AppleTrackpadHapticsResetForce(&st);
+    c[0] = (APPLE_HAPTIC_CONTACT){ 0U, 0, 3000, 140U };
+    assert(AppleTrackpadHapticsStepForce(&st, c, 1U, 99U, 98U, 1000ULL) ==
+           AppleHapticEventNone);
+    assert(st.ButtonDown == 0U);
+    /* Second consecutive frame at 140 triggers Stage-1 Press. */
+    assert(AppleTrackpadHapticsStepForce(&st, c, 1U, 99U, 98U, 1008ULL) ==
+           AppleHapticEventPress);
+    assert(st.ButtonDown == 1U);
+    /* Deeper press past 500 triggers Stage-2 DeepPress, then DeepRelease. */
+    c[0].Pressure = 560U;
+    (void)AppleTrackpadHapticsStepForce(&st, c, 1U, 99U, 98U, 1016ULL);
+    assert(AppleTrackpadHapticsStepForce(&st, c, 1U, 99U, 98U, 1024ULL) ==
+           AppleHapticEventDeepPress || st.DeepDown == 1U);
+    assert(st.DeepDown == 1U);
+    c[0].Pressure = 280U;
+    (void)AppleTrackpadHapticsStepForce(&st, c, 1U, 99U, 98U, 1032ULL);
+    (void)AppleTrackpadHapticsStepForce(&st, c, 1U, 99U, 98U, 1040ULL);
+    assert(st.DeepDown == 0U && st.ButtonDown == 1U);
+    /* Release below 75 triggers Stage-1 Release. */
+    c[0].Pressure = 30U;
+    (void)AppleTrackpadHapticsStepForce(&st, c, 1U, 99U, 98U, 1048ULL);
+    assert(AppleTrackpadHapticsStepForce(&st, c, 1U, 99U, 98U, 1056ULL) ==
+           AppleHapticEventRelease || st.ButtonDown == 0U);
+    assert(st.ButtonDown == 0U);
+
+    /* Fast 2-finger scroll elevates threshold so pressure=200 does not false-click. */
+    AppleTrackpadHapticsResetForce(&st);
+    c[0] = (APPLE_HAPTIC_CONTACT){ 0U, 0, 3000, 60U };
+    c[1] = (APPLE_HAPTIC_CONTACT){ 1U, 1000, 3000, 60U };
+    assert(AppleTrackpadHapticsStepForce(&st, c, 2U, 99U, 98U, 2000ULL) ==
+           AppleHapticEventNone);
+    c[0].Y = 3400; c[1].Y = 3400; /* 4 mm in 10 ms = 400 mm/s scroll */
+    c[0].Pressure = 200U; c[1].Pressure = 180U;
+    assert(AppleTrackpadHapticsStepForce(&st, c, 2U, 99U, 98U, 2010ULL) ==
+           AppleHapticEventNone);
+    c[0].Y = 3800; c[1].Y = 3800;
+    assert(AppleTrackpadHapticsStepForce(&st, c, 2U, 99U, 98U, 2020ULL) ==
+           AppleHapticEventNone);
+    assert(st.ButtonDown == 0U);
+}
+
 int
 main(void)
 {
@@ -1285,6 +1413,7 @@ main(void)
     TestPrebootHandoffValidation();
     TestKeyboardFnTranslation();
     TestKeyboardNewKeyPressDetection();
+    TestForceTouchHapticsAndWaveforms();
     puts("AppleMtpHid host tests passed");
     return 0;
 }
