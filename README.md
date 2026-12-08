@@ -1,5 +1,7 @@
 # Glass
 
+# FOR MACOS 27.2
+
 **Open-source Windows 11 ARM64 drivers, HAL extension (`AicHal`), Borealis GPU drivers, media stack, and bring-up tooling for Apple Silicon Macs** — part of the [Aurora Silicon](https://github.com/aurora-silicon) project.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
