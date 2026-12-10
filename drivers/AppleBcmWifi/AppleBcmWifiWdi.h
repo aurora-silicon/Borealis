@@ -285,6 +285,9 @@ typedef struct _APPLE_BCM_WIFI_WDI_STATE {
      * nonce is folded into the reported speed so every LINK_STATE_CHANGE
      * carries a distinct value and the speed-change gate always fires. */
     uint32_t LinkStateSpeedNonce;
+    uint8_t LastLinkQuality;
+    uint8_t HasLastLinkQuality;
+    uint8_t HostDisconnectSent;
 
     /*
      * The WiFiCx-assigned port id for this adapter (0.118.0.0), cached from
@@ -378,6 +381,8 @@ VOID AppleBcmWifiWdiCompleteScan(
 VOID AppleBcmWifiWdiCompleteConnect(
     struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context, BOOLEAN Success);
 VOID AppleBcmWifiWdiCompleteDisconnect(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
+VOID AppleBcmWifiWdiIndicateUnsolicitedDisconnect(
     struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
 VOID AppleBcmWifiWdiCompleteDot11Reset(
     struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context, BOOLEAN Success);

@@ -64,7 +64,7 @@
  * silently ignored -- a drop counter that never moves is evidence, and one
  * that does move is a tuning signal.
  */
-#define APPLE_BCM_WIFI_RX_STAGE_DEPTH 512u
+#define APPLE_BCM_WIFI_RX_STAGE_DEPTH 1024u
 #define APPLE_BCM_WIFI_RX_STAGE_FRAME_SIZE 2048u
 #define APPLE_BCM_WIFI_PENDING_EAPOL_DEPTH 8u
 
@@ -241,10 +241,13 @@ typedef struct _APPLE_BCM_WIFI_DEVICE_CONTEXT {
      * 512 to 32 in the BT record).
      */
     WDFTIMER PollTimer;
+    PEX_TIMER HighResPollTimer;
+    WDFWORKITEM PollWorkItem;
     ULONG PollIntervalMs;
     ULONG PollIdleIntervalMs;
     BOOLEAN PollTimerBackedOff;
     BOOLEAN PollStopping;
+    volatile LONG PollIdleStreak;
     volatile LONG PollTicks;
 
     /*
@@ -339,6 +342,7 @@ typedef struct _APPLE_BCM_WIFI_DEVICE_CONTEXT {
     volatile LONG RxIndicated;
     volatile LONG TxSubmitted;
     volatile LONG TxDropped;
+    volatile LONG TxFlowRecreatePending;
     volatile LONG RxDot11Sequence;
     KSPIN_LOCK RxStageLock;
 
@@ -452,6 +456,7 @@ EVT_WDF_DRIVER_DEVICE_ADD AppleBcmWifiEvtDeviceAdd;
 EVT_WDF_DEVICE_PREPARE_HARDWARE AppleBcmWifiEvtPrepareHardware;
 EVT_WDF_DEVICE_RELEASE_HARDWARE AppleBcmWifiEvtReleaseHardware;
 EVT_WDF_DEVICE_D0_ENTRY AppleBcmWifiEvtD0Entry;
+EVT_WDF_DEVICE_D0_EXIT AppleBcmWifiEvtD0Exit;
 EVT_WDF_DEVICE_D0_ENTRY_POST_INTERRUPTS_ENABLED
     AppleBcmWifiEvtD0EntryPostInterruptsEnabled;
 EVT_WIFI_DEVICE_SEND_COMMAND AppleBcmWifiEvtSendCommand;
