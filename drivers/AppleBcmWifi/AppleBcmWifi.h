@@ -33,9 +33,9 @@
  * Floor and cap bound what the registry can ask for; an EXPLICIT 0 is
  * refused at the read site, not here -- see AppleBcmWifiCreatePollTimer.
  */
-#define APPLE_BCM_WIFI_POLL_INTERVAL_DEFAULT_MS 32u
+#define APPLE_BCM_WIFI_POLL_INTERVAL_DEFAULT_MS 8u
 #define APPLE_BCM_WIFI_POLL_IDLE_DEFAULT_MS 512u
-#define APPLE_BCM_WIFI_POLL_INTERVAL_FLOOR_MS 8u
+#define APPLE_BCM_WIFI_POLL_INTERVAL_FLOOR_MS 4u
 #define APPLE_BCM_WIFI_POLL_INTERVAL_CAP_MS 1000u
 
 /*
@@ -249,6 +249,7 @@ typedef struct _APPLE_BCM_WIFI_DEVICE_CONTEXT {
     BOOLEAN PollStopping;
     volatile LONG PollIdleStreak;
     volatile LONG PollTicks;
+    LONG PollLastInterruptsClaimed;
 
     /*
      * Three distinct MAC identities (0.139.0.0) -- do NOT collapse them:

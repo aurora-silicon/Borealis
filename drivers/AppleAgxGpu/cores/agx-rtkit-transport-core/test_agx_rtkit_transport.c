@@ -109,13 +109,14 @@ static void barrier(void *opaque)
 }
 
 static const struct ntasi_asc_ops asc_ops = {
-    .cpu_read32 = cpu_read32,
-    .cpu_write32 = cpu_write32,
-    .mailbox_read32 = mailbox_read32,
-    .mailbox_read64 = mailbox_read64,
-    .mailbox_write64 = mailbox_write64,
-    .dma_read_barrier = barrier,
-    .dma_write_barrier = barrier,
+    cpu_read32,
+    cpu_write32,
+    mailbox_read32,
+    mailbox_read64,
+    mailbox_write64,
+    barrier,
+    barrier,
+    NULL,
 };
 
 static int allocate_pages(

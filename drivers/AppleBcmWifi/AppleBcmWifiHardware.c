@@ -3077,8 +3077,10 @@ AppleBcmWifiHwIdentify(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
     Context->StartTelemetry.tcm_backplane_base = (uint32_t)hw->TcmBackplaneBase;
     Context->StartTelemetry.tcm_backend = (uint32_t)hw->TcmBackend;
     KeInitializeEvent(&hw->IoctlComplete, NotificationEvent, FALSE);
+    KeInitializeEvent(&hw->EapolTxIdle, NotificationEvent, TRUE);
     KeInitializeSpinLock(&hw->SubmitLock);
     KeInitializeMutex(&hw->SubmitMutex, 0);
+    KeInitializeMutex(&hw->IoctlMutex, 0);
     AppleBcmWifiSetBackplaneDetail(Context, APPLE_BCM_WIFI_BACKPLANE_OK);
     Context->StartTelemetry.erom_core_count = 0;
     Context->StartTelemetry.erom_pointer = 0;
@@ -8747,22 +8749,17 @@ AppleBcmWifiRingSubmit(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
         return FALSE;
 
     if (TcmSelectedBackend(Context) ==
-        (ULONG)APPLE_BCM_WIFI_TCM_BACKEND_BACKPLANE) {
+            (ULONG)APPLE_BCM_WIFI_TCM_BACKEND_BACKPLANE &&
+        !(Context->Hardware.DmaIndexMode &&
+          Context->Hardware.FixedPcie2Verified)) {
         /*
-         * THE BACKPLANE BACKEND'S LOCK SHAPE. Publishing the write index is
-         * a config-space window move, PASSIVE_LEVEL only -- and
-         * KeAcquireSpinLock RAISES to DISPATCH_LEVEL, so the spinlock path
-         * would carry every submit into the exact IRQL its own index publish
-         * refuses at. A KMUTEX serialises the same critical section while
-         * leaving the thread at PASSIVE_LEVEL.
-         *
-         * A submit attempted above PASSIVE_LEVEL is refused as backpressure
-         * BEFORE any state changes. On this backend that is not a lost
-         * message class: the ISR is fail-closed (no latch, so no DPC
-         * reposts), and the polled service path that produces reposts runs
-         * at PASSIVE_LEVEL by construction. Only a DISPATCH-level TX
-         * advance can land here, and FALSE is the documented ring-full
-         * answer its caller already handles.
+         * THE BACKPLANE BACKEND'S LOCK SHAPE (non-DMA-index / unverified-fixed
+         * fallback). Publishing the write index via config-space window moves
+         * is PASSIVE_LEVEL only, so guard with SubmitMutex and reject DISPATCH
+         * submits. When BOTH DmaIndexMode and FixedPcie2Verified are active,
+         * indices live in coherent host DMA memory and doorbells hit the fixed
+         * BAR0+0x2000 PCIe2 aperture, so the DISPATCH-safe spinlock path below
+         * is used for DPC event/RX buffer reposts and TX frames.
          */
         if (KeGetCurrentIrql() > PASSIVE_LEVEL)
             return FALSE;
@@ -8989,17 +8986,18 @@ AppleBcmWifiHandleTxStatus(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     if (requestId < APPLE_BCM_WIFI_TX_BUFFER_COUNT)
         Context->Hardware.TxBufferInFlight[requestId] = 0;
     if (requestId < APPLE_BCM_WIFI_TX_BUFFER_COUNT &&
-        Context->Hardware.TxBufferIsEapol[requestId] != 0) {
-        Context->Hardware.TxBufferIsEapol[requestId] = 0;
-        InterlockedDecrement(&Context->Hardware.PendingEapolTx);
-    }
-    if (requestId < APPLE_BCM_WIFI_TX_BUFFER_COUNT &&
         Context->Hardware.TxBufferIsDhcp[requestId] != 0) {
         Context->Hardware.TxBufferIsDhcp[requestId] = 0;
         telemetry->dhcp_tx_completed++;
         telemetry->dhcp_tx_last_request_id = requestId;
         telemetry->dhcp_tx_last_completion = status->Completion.Status;
         telemetry->dhcp_tx_last_status = status->TxStatus;
+    }
+    if (requestId < APPLE_BCM_WIFI_TX_BUFFER_COUNT &&
+        InterlockedExchange(&Context->Hardware.TxBufferIsEapol[requestId], 0) !=
+            0) {
+        if (InterlockedDecrement(&Context->Hardware.PendingEapolTx) <= 0)
+            KeSetEvent(&Context->Hardware.EapolTxIdle, IO_NO_INCREMENT, FALSE);
     }
     if (status->Completion.Status != 0) {
         HW_LOG(DPFLTR_INFO_LEVEL,
@@ -9757,16 +9755,24 @@ AppleBcmWifiHwIoctl(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, uint32_t Command,
     ULONG waited;
     NTSTATUS status = STATUS_SUCCESS;
 
-    if (!hw->HostReady || !hw->FirmwareRunning)
+    if (KeGetCurrentIrql() > PASSIVE_LEVEL)
         return STATUS_INVALID_DEVICE_STATE;
     if (InputLength > APPLE_BCM_WIFI_IOCTL_BUFFER_SIZE ||
         OutputLength > APPLE_BCM_WIFI_IOCTL_BUFFER_SIZE)
         return STATUS_INVALID_PARAMETER;
+
+    KeWaitForSingleObject(&hw->IoctlMutex, Executive, KernelMode, FALSE, NULL);
+
+    if (!hw->HostReady || !hw->FirmwareRunning) {
+        status = STATUS_INVALID_DEVICE_STATE;
+        goto Exit;
+    }
     if (InterlockedCompareExchange(&hw->IoctlPending, 1, 0) != 0) {
         /* One outstanding IOCTL at a time: the firmware's msgbuf IOCTL channel
          * is single-threaded and matching completions to requests relies on a
          * unique in-flight transaction id. */
-        return STATUS_DEVICE_BUSY;
+        status = STATUS_DEVICE_BUSY;
+        goto Exit;
     }
 
     hw->NextRequestId++;
@@ -9824,7 +9830,8 @@ AppleBcmWifiHwIoctl(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, uint32_t Command,
         HW_LOG(DPFLTR_ERROR_LEVEL,
                "control submit ring is full; cannot issue command %u\n",
                Command);
-        return STATUS_DEVICE_BUSY;
+        status = STATUS_DEVICE_BUSY;
+        goto Exit;
     }
 
     /*
@@ -9877,10 +9884,10 @@ AppleBcmWifiHwIoctl(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, uint32_t Command,
                                     FALSE, &timeout);
         if (InterlockedCompareExchange(&hw->IoctlPending, 0, 0) == 0)
             break;
-        if (!hw->InterruptSeen) {
-            /* Polled service. Safe here because AppleBcmWifiHwIoctl is only
-             * called at PASSIVE_LEVEL, where the config-space window may be
-             * touched. */
+        if (!hw->InterruptSeen || waited >= 50u) {
+            /* Polled service when MSI has not been seen, or as a bounded
+             * safety sweep if a single MSI was missed. Safe here because
+             * AppleBcmWifiHwServiceRings shares the DrainBusy token. */
             AppleBcmWifiHwServiceRings(Context);
         }
     }
@@ -9981,7 +9988,8 @@ AppleBcmWifiHwIoctl(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, uint32_t Command,
                APPLE_BCM_WIFI_IOCTL_TIMEOUT_MS, hw->InterruptsClaimed,
                hw->InterruptsSpurious, hw->DpcRuns, hw->InterruptSeen);
         AppleBcmWifiDumpFirmwareConsole(Context);
-        return STATUS_IO_TIMEOUT;
+        status = STATUS_IO_TIMEOUT;
+        goto Exit;
     }
 
     if (ResponseLength != NULL)
@@ -10040,6 +10048,8 @@ AppleBcmWifiHwIoctl(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, uint32_t Command,
                 (volatile LONG *)&Context->StartTelemetry.ioctlresp_reposted);
         }
     }
+Exit:
+    KeReleaseMutex(&hw->IoctlMutex, FALSE);
     return status;
 }
 
@@ -11055,9 +11065,8 @@ AppleBcmWifiHwCreateTxFlowRing(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
                                        0);
 
     RtlZeroMemory((PVOID)hw->TxBufferInFlight, sizeof(hw->TxBufferInFlight));
-    RtlZeroMemory(hw->TxBufferIsEapol, sizeof(hw->TxBufferIsEapol));
     RtlZeroMemory(hw->TxBufferIsDhcp, sizeof(hw->TxBufferIsDhcp));
-    (VOID)InterlockedExchange(&hw->PendingEapolTx, 0);
+    AppleBcmWifiHwResetPendingEapolTx(Context);
     hw->TxStallFirstSeenTime = 0;
 
     RtlZeroMemory(&create, sizeof(create));
@@ -11169,9 +11178,9 @@ AppleBcmWifiHwSubmitPreparedTransmit(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     }
 
     hw->TxBufferIsDhcp[bufferIndex] = 0;
-    if (hw->TxBufferIsEapol[bufferIndex] != 0) {
-        hw->TxBufferIsEapol[bufferIndex] = 0;
-        InterlockedDecrement(&hw->PendingEapolTx);
+    if (InterlockedExchange(&hw->TxBufferIsEapol[bufferIndex], 0) != 0) {
+        if (InterlockedDecrement(&hw->PendingEapolTx) <= 0)
+            KeSetEvent(&hw->EapolTxIdle, IO_NO_INCREMENT, FALSE);
     }
     bounceIova = hw->TxPoolIova +
                  (uint64_t)bufferIndex * APPLE_BCM_WIFI_TX_BUFFER_SIZE;
@@ -11210,18 +11219,24 @@ AppleBcmWifiHwSubmitPreparedTransmit(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     post.DataLength =
         (uint16_t)(FrameLength - APPLE_BCM_WIFI_ETHERNET_HEADER_SIZE);
 
+    if (isEapol) {
+        InterlockedExchange(&hw->TxBufferIsEapol[bufferIndex], 1);
+        InterlockedIncrement(&hw->PendingEapolTx);
+        KeClearEvent(&hw->EapolTxIdle);
+    }
+
     hw->TxBufferSubmitTime[bufferIndex] = KeQueryInterruptTime();
     hw->TxBufferInFlight[bufferIndex] = 1;
     AppleBcmDartArenaWriteBarrier();
     if (!AppleBcmWifiRingSubmit(Context, &hw->TxFlowRing, &post,
                                 sizeof(post))) {
         hw->TxBufferInFlight[bufferIndex] = 0;
+        if (isEapol &&
+            InterlockedExchange(&hw->TxBufferIsEapol[bufferIndex], 0) != 0) {
+            if (InterlockedDecrement(&hw->PendingEapolTx) <= 0)
+                KeSetEvent(&hw->EapolTxIdle, IO_NO_INCREMENT, FALSE);
+        }
         return FALSE;
-    }
-
-    if (isEapol) {
-        hw->TxBufferIsEapol[bufferIndex] = 1;
-        InterlockedIncrement(&hw->PendingEapolTx);
     }
     if (isDhcp) {
         hw->TxBufferIsDhcp[bufferIndex] = 1;
@@ -11232,20 +11247,54 @@ AppleBcmWifiHwSubmitPreparedTransmit(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     return TRUE;
 }
 
-BOOLEAN
+VOID
+AppleBcmWifiHwResetPendingEapolTx(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
+{
+    PAPPLE_BCM_WIFI_HARDWARE hw = &Context->Hardware;
+    ULONG i;
+
+    for (i = 0; i < APPLE_BCM_WIFI_TX_BUFFER_COUNT; i++)
+        InterlockedExchange(&hw->TxBufferIsEapol[i], 0);
+    InterlockedExchange(&hw->PendingEapolTx, 0);
+    KeSetEvent(&hw->EapolTxIdle, IO_NO_INCREMENT, FALSE);
+}
+
+VOID
 AppleBcmWifiHwWaitPendingEapolTx(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
                                  ULONG TimeoutMs)
 {
-    ULONG waited = 0;
+    PAPPLE_BCM_WIFI_HARDWARE hw = &Context->Hardware;
+    ULONG waited;
+    const ULONG stepMs = 5u;
 
-    while (InterlockedCompareExchange(&Context->Hardware.PendingEapolTx, 0, 0) >
-           0) {
-        if (waited >= TimeoutMs)
-            return FALSE;
-        AppleBcmWifiStallMs(5);
-        waited += 5;
+    if (KeGetCurrentIrql() > PASSIVE_LEVEL || !hw->FirmwareRunning)
+        return;
+
+    for (waited = 0; waited < TimeoutMs; waited += stepMs) {
+        LARGE_INTEGER timeout;
+
+        if (InterlockedCompareExchange(&hw->PendingEapolTx, 0, 0) <= 0)
+            return;
+        KeClearEvent(&hw->EapolTxIdle);
+        if (InterlockedCompareExchange(&hw->PendingEapolTx, 0, 0) <= 0) {
+            KeSetEvent(&hw->EapolTxIdle, IO_NO_INCREMENT, FALSE);
+            return;
+        }
+        timeout.QuadPart = -((LONGLONG)stepMs * 10 * 1000);
+        (VOID)KeWaitForSingleObject(&hw->EapolTxIdle, Executive, KernelMode,
+                                    FALSE, &timeout);
+        if (InterlockedCompareExchange(&hw->PendingEapolTx, 0, 0) <= 0)
+            return;
+        if (!hw->InterruptSeen || waited >= 25u)
+            AppleBcmWifiHwServiceRings(Context);
     }
-    return TRUE;
+
+    if (InterlockedCompareExchange(&hw->PendingEapolTx, 0, 0) > 0) {
+        HW_LOG(DPFLTR_WARNING_LEVEL,
+               "pending EAPOL TX count=%ld did not drain within %lu ms before "
+               "cipher-key install; continuing\n",
+               hw->PendingEapolTx, TimeoutMs);
+    }
 }
 
 PUCHAR
@@ -11283,7 +11332,7 @@ AppleBcmWifiHwStop(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
     PAPPLE_BCM_WIFI_HARDWARE hw = &Context->Hardware;
     ULONG index;
 
-    if (hw->ChipIdentified && Context->Bar0 != NULL) {
+    if (hw->ChipIdentified && hw->FirmwareRunning && Context->Bar0 != NULL) {
         /* Mask, then acknowledge whatever is latched, exactly as
          * brcmf_pcie_release_irq() does on the way out (pcie.c:993-1017). */
         ULONG latched = 0;
@@ -11309,6 +11358,7 @@ AppleBcmWifiHwStop(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
     hw->RingsLive = FALSE;
     hw->HostReady = FALSE;
     hw->FirmwareRunning = FALSE;
+    AppleBcmWifiHwResetPendingEapolTx(Context);
     /* The DMA index buffer is an arena sub-allocation; it dies with the
      * arena the caller is about to hand back. Drop the mode and the pointer
      * NOW so no late accessor call can dereference freed memory -- the

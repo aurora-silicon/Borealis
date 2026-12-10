@@ -78,9 +78,9 @@ static const uint32_t kT6031PcpuMhz[22] = {
     3624u, 3708u, 3780u, 3864u, 3960u, 4056u
 };
 static const char kT6031DieKeys[10][4] = {
-    { 'T', 'f', '0', '6' }, { 'T', 'f', '1', '6' },
-    { 'T', 'f', '2', '6' }, { 'T', 'f', '3', '6' },
-    { 'T', 'f', '4', '6' }, { 'T', 'g', '0', '4' },
+    { 'T', 'V', 'D', '0' }, { 'T', 'p', '0', 'b' },
+    { 'T', 'p', '2', 'A' }, { 'T', 'f', '0', '4' },
+    { 'T', 'f', '4', '4' }, { 'T', 'g', '0', '4' },
     { 'T', 'g', '0', 'C' }, { 'T', 'g', '1', '6' },
     { 'T', 'g', '2', '1' }, { 'T', 'g', '3', '3' },
 };
@@ -305,10 +305,81 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT8103 = {
     },
 };
 
+static const uint32_t kT6000EcpuMhz[6] = {
+    0u, 600u, 972u, 1332u, 1704u, 2064u
+};
+static const uint32_t kT6000PcpuMhz[16] = {
+    0u, 600u, 828u, 1056u, 1296u, 1524u, 1752u, 1980u,
+    2208u, 2448u, 2676u, 2904u, 3036u, 3132u, 3168u, 3228u
+};
+
+static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6000 = {
+    .ChipId = 0x6000u,
+    .Name = "Apple M1 Pro (T6000)",
+    .DomainCount = 3u,
+    .MaxCpus = 10u,
+    .HasStatusCurPs = false,
+    .HasDesired2 = true,
+    .AcpiPathKind = AppleCpuFreqAcpiPathDieCl0C0,
+    .Domains = {
+        {
+            .Name = "ECPU0",
+            .BasePa = UINT64_C(0x210E20000),
+            .FirstCpuUid = 0u,
+            .Members = 2u,
+            .MinState = 1u,
+            .LowestNonlinearState = 1u,
+            .MaxState = 5u,
+            .SkipStateMask = 0u,
+            .StateTableLen = 6u,
+            .StateMhz = kT6000EcpuMhz,
+            .ThermalMaxState = { 5u, 4u, 3u, 2u },
+        },
+        {
+            .Name = "PCPU0",
+            .BasePa = UINT64_C(0x211E20000),
+            .FirstCpuUid = 2u,
+            .Members = 4u,
+            .MinState = 1u,
+            .LowestNonlinearState = 2u,
+            .MaxState = 15u,
+            .SkipStateMask = 0u,
+            .StateTableLen = 16u,
+            .StateMhz = kT6000PcpuMhz,
+            .ThermalMaxState = { 15u, 12u, 9u, 6u },
+        },
+        {
+            .Name = "PCPU1",
+            .BasePa = UINT64_C(0x212E20000),
+            .FirstCpuUid = 6u,
+            .Members = 4u,
+            .MinState = 1u,
+            .LowestNonlinearState = 2u,
+            .MaxState = 15u,
+            .SkipStateMask = 0u,
+            .StateTableLen = 16u,
+            .StateMhz = kT6000PcpuMhz,
+            .ThermalMaxState = { 15u, 12u, 9u, 6u },
+        },
+    },
+    .Thermal = {
+        .DieWarmUpDc = 920,  .DieWarmDnDc = 880,
+        .DieHotUpDc  = 980,  .DieHotDnDc  = 940,
+        .DieCritUpDc = 1040, .DieCritDnDc = 1000,
+        .UseSkinTemp = false,
+        .DieSmcKeyCount = 0u,
+        .DieSmcKeys = NULL,
+        .SkinSmcKeyCount = 0u,
+        .SkinSmcKeys = NULL,
+    },
+};
+
 const APPLE_CPUFREQ_SOC_PROFILE *
 AppleCpuFreqProfileForChipId(uint32_t ChipId)
 {
     switch (ChipId) {
+    case 0x6000u:
+        return &kProfileT6000;
     case 0x8103u:
         return &kProfileT8103;
     case 0x8152u:

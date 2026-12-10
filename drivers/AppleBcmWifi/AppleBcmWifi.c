@@ -1644,28 +1644,54 @@ static VOID
 AppleBcmWifiRunPollTick(PAPPLE_BCM_WIFI_DEVICE_CONTEXT context,
                         BOOLEAN UseHighRes)
 {
-    ULONG drained;
     ULONG interval;
+    ULONG processed;
+    LONG claimed;
 
     if (context->PollStopping)
         return;
     (VOID)InterlockedIncrement(&context->PollTicks);
-    drained = AppleBcmWifiHwPollService(context);
+    processed = AppleBcmWifiHwPollService(context);
+
+    /*
+     * Apply any peer add/remove the link-state edge recorded. Done here because
+     * this callback runs at PASSIVE_LEVEL (WdfExecutionLevelPassive) -- the only
+     * level WifiAdapterAddPeer/RemovePeer permit -- and because a LINK event
+     * drained by AppleBcmWifiHwPollService above lands the op in the same tick.
+     */
     AppleBcmWifiServicePendingPeer(context);
 
     if (InterlockedExchange(&context->WdiTraceDirty, 0) != 0)
         AppleBcmWifiPublishTelemetry(context, TRUE,
                                      APPLE_BCM_WIFI_PUBLISH_SITE_WDI_DISPATCH);
 
-    if (!context->PollTimerBackedOff && context->PollIdleIntervalMs != 0 &&
-        InterlockedCompareExchange(&context->Hardware.InterruptsClaimed, 0,
-                                   0) > 0) {
-        context->PollTimerBackedOff = TRUE;
+    /*
+     * BACK OFF THE MOMENT MSI PROVES ITSELF -- Bluetooth's demotion,
+     * verbatim. The timer is not stopped outright: an interrupt path that
+     * works for command replies and drops one unsolicited message would
+     * strand exactly the completion this timer exists to deliver, so it
+     * demotes to a bounded safety net instead. An explicit
+     * PollIdleIntervalMs=0 means "never demote" and is honoured.
+     */
+    claimed = InterlockedCompareExchange(&context->Hardware.InterruptsClaimed,
+                                         0, 0);
+    if (context->PollIdleIntervalMs != 0 &&
+        claimed > context->PollLastInterruptsClaimed) {
+        context->PollLastInterruptsClaimed = claimed;
+        if (!context->PollTimerBackedOff) {
+            context->PollTimerBackedOff = TRUE;
+            WIFI_LOG(DPFLTR_INFO_LEVEL,
+                    "MSI delivery confirmed (%ld claimed); the completion-ring "
+                    "poll backs off from %lu ms to %lu ms\n",
+                    claimed, context->PollIntervalMs,
+                    context->PollIdleIntervalMs);
+        }
+    } else if (processed != 0 && context->PollTimerBackedOff) {
+        context->PollTimerBackedOff = FALSE;
         WIFI_LOG(DPFLTR_INFO_LEVEL,
-                "MSI delivery confirmed (%ld claimed); the completion-ring "
-                "poll backs off from %lu ms to %lu ms\n",
-                context->Hardware.InterruptsClaimed, context->PollIntervalMs,
-                context->PollIdleIntervalMs);
+                "poll drained %lu messages with no new MSI (%ld claimed); "
+                "restoring active poll interval %lu ms\n",
+                processed, claimed, context->PollIntervalMs);
     }
     interval = context->PollTimerBackedOff ? context->PollIdleIntervalMs
                                            : context->PollIntervalMs;
@@ -1674,7 +1700,7 @@ AppleBcmWifiRunPollTick(PAPPLE_BCM_WIFI_DEVICE_CONTEXT context,
 
     if (UseHighRes && context->HighResPollTimer != NULL) {
         LONGLONG dueTime;
-        if (drained > 0) {
+        if (processed > 0) {
             (VOID)InterlockedExchange(&context->PollIdleStreak, 0);
             dueTime = -5000LL; /* 500 us while packets are flowing */
         } else {
@@ -2439,7 +2465,7 @@ AppleBcmWifiEvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
 {
     PAPPLE_BCM_WIFI_DEVICE_CONTEXT context = AppleBcmWifiGetContext(Device);
 
-    if (context->SyntheticDevice)
+    if (context->SyntheticDevice || TargetState == WdfPowerDeviceD0)
         return STATUS_SUCCESS;
 
     WIFI_LOG(DPFLTR_INFO_LEVEL,
@@ -2740,8 +2766,23 @@ AppleBcmWifiStartInterruptDependentPhase(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
                 status);
         return status;
     }
-    AppleBcmWifiHwConfigureDongle(Context);
     WIFI_LOG(DPFLTR_INFO_LEVEL, "%s", "radio is up\n");
+
+    if ((Context->ChipCommonId & 0xffffu) == APPLE_BCM_WIFI_CHIP_ID_4387) {
+        AppleBcmWifiHwConfigureDongle(Context);
+    } else {
+        /* Disable 802.11 power save (BRCMF_C_SET_PM = PM_OFF) so DHCP/TCP traffic
+         * does not stall waiting on DTIM/ListenInterval beacons. Do NOT send
+         * "roam_off" here -- Apple BCM4388 tokara firmware wedges on DOT11_RESET
+         * when roam_off=1 is set; firmware roams are handled cleanly in the event
+         * path via unsolicited WDI_INDICATION_DISASSOCIATION + stray DISASSOC. */
+        uint32_t pmOff = 0u;
+        NTSTATUS pmStatus = AppleBcmWifiHwIoctl(
+            Context, APPLE_BCM_WIFI_C_SET_PM, &pmOff, sizeof(pmOff), NULL, 0,
+            NULL);
+        WIFI_LOG(DPFLTR_INFO_LEVEL, "BRCMF_C_SET_PM(PM_OFF) status=0x%08lx\n",
+                 (ULONG)pmStatus);
+    }
 
     /*
      * PUBLISH THE MEASURED BAND/PHY CAPABILITIES BEFORE DECLARING THE
@@ -3745,8 +3786,11 @@ AppleBcmWifiIndicateEvent(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
          * same passive poll tick (the ring drain that delivered this event and
          * ServicePendingPeer run back-to-back in AppleBcmWifiEvtPollTimer).
          */
-        if (!up)
+        if (!up) {
             AppleBcmWifiWdiCompleteDisconnect(Context);
+            (VOID)AppleBcmWifiWdiIndicateUnsolicitedDisconnect(
+                Context, APPLE_BCM_WIFI_UNSOLICITED_LINK_LOST, NULL);
+        }
         break;
     case APPLE_BCM_WIFI_EVENT_DISASSOC_IND:
     case APPLE_BCM_WIFI_EVENT_DEAUTH_IND:
@@ -3768,41 +3812,62 @@ AppleBcmWifiIndicateEvent(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
                            ? "DEAUTH_IND"
                            : "DEAUTH"),
                 Event->reason);
-        /* If a connect was in flight this is how it failed; otherwise this is
-         * the tail of a disconnect the host asked for. */
+        /* If a connect was in flight this is how it failed; otherwise complete
+         * a host-requested disconnect or emit an unsolicited disassociation so
+         * WlanSvc cleans up and reconnects cleanly instead of staying stuck in
+         * "Connected, No Internet". */
         AppleBcmWifiWdiCompleteConnect(Context, FALSE);
         AppleBcmWifiWdiCompleteDisconnect(Context);
+        (VOID)AppleBcmWifiWdiIndicateUnsolicitedDisconnect(
+            Context,
+            Event->event_code == APPLE_BCM_WIFI_EVENT_DISASSOC_IND
+                ? APPLE_BCM_WIFI_UNSOLICITED_DISASSOC
+                : APPLE_BCM_WIFI_UNSOLICITED_DEAUTH,
+            NULL);
         break;
     case APPLE_BCM_WIFI_EVENT_ROAM:
         /*
-         * ROAM(19), newly enabled by the 0.73 mask. brcmfmac's handler
-         * (brcmf_notify_roaming_status) treats a SUCCESS-status roam on a
-         * connected interface as "the BSSID moved underneath you" and
-         * refreshes its notion of the BSS. The full WiFiCx roam flow (a
-         * fresh ASSOCIATION_RESULT with ReAssociation=TRUE and the new
-         * BSS's detail) is NOT implemented yet -- fabricating one without
-         * querying the new BSS would hand the stack an association result
-         * with invented cipher state. What IS correct and cheap: track the
-         * new BSSID (the event's addr) so later disconnects/associations
-         * name the right peer, keep the link up, and say what happened.
-         * FLAGGED as a partial handler by construction.
+         * ROAM(19). When BCM firmware autonomously switches to a different
+         * BSSID on a multi-AP mesh network behind WiFiCx's back, do NOT
+         * silently overwrite ConnectBssid: the new AP starts an EAPOL 4-way
+         * handshake that WlanSvc ignores while believing it is still
+         * authenticated to the old BSSID. Indicate an unsolicited
+         * disassociation for the old BSSID and queue a generation-guarded
+         * firmware DISASSOC for the stray BSSID so WlanSvc immediately
+         * reconnects cleanly to the strongest AP with fresh keys.
          */
-        WIFI_LOG(DPFLTR_INFO_LEVEL,
-                "firmware ROAM event: status=%lu new bssid "
-                "%02x:%02x:%02x:%02x:%02x:%02x; link state unchanged, WDI "
-                "roam indication not yet implemented\n",
-                Event->status, Event->address[0], Event->address[1],
-                Event->address[2], Event->address[3], Event->address[4],
-                Event->address[5]);
         if (Event->status == APPLE_BCM_WIFI_E_STATUS_SUCCESS &&
             Context->LinkUp) {
             KIRQL irql;
+            BOOLEAN bssidChanged;
 
             KeAcquireSpinLock(&Context->WdiLock, &irql);
-            RtlCopyMemory(Context->Wdi.ConnectBssid, Event->address,
-                          sizeof(Context->Wdi.ConnectBssid));
+            bssidChanged = (BOOLEAN)!RtlEqualMemory(
+                Context->Wdi.ConnectBssid, Event->address,
+                sizeof(Context->Wdi.ConnectBssid));
             KeReleaseSpinLock(&Context->WdiLock, irql);
+
+            if (bssidChanged) {
+                WIFI_LOG(DPFLTR_WARNING_LEVEL,
+                        "firmware ROAM event moved to new bssid "
+                        "%02x:%02x:%02x:%02x:%02x:%02x underneath WiFiCx; "
+                        "indicating disassociation for clean reconnect\n",
+                        Event->address[0], Event->address[1],
+                        Event->address[2], Event->address[3],
+                        Event->address[4], Event->address[5]);
+                up = FALSE;
+                (VOID)AppleBcmWifiWdiIndicateUnsolicitedDisconnect(
+                    Context, APPLE_BCM_WIFI_UNSOLICITED_ROAM, Event->address);
+                break;
+            }
         }
+        WIFI_LOG(DPFLTR_INFO_LEVEL,
+                "firmware ROAM event: status=%lu bssid "
+                "%02x:%02x:%02x:%02x:%02x:%02x (same peer or link down; "
+                "ignored)\n",
+                Event->status, Event->address[0], Event->address[1],
+                Event->address[2], Event->address[3], Event->address[4],
+                Event->address[5]);
         return;
     case APPLE_BCM_WIFI_EVENT_MIC_ERROR:
         /*
@@ -3881,26 +3946,53 @@ AppleBcmWifiIndicateEvent(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
 
     if (up == Context->LinkUp || Context->Adapter == NULL)
         return;
-    Context->LinkUp = up;
     if (up) {
         /*
-         * Register the associated AP as a WiFiCx peer so the station data path
-         * starts. Without this the port's TX/RX queues stay stopped and the
-         * pre-authorization EAPOL M1 already staged in the RX FIFO is never
-         * delivered to the OS, so the WPA2 4-way handshake cannot begin. The
-         * add is deferred to the passive poll timer because this event path can
-         * run at DISPATCH_LEVEL and WifiAdapterAddPeer is PASSIVE_LEVEL-only.
-         *
-         * No NetAdapterSetLinkState (0.131.0.0): WiFiCx owns the media state
-         * and drives it from the connect indications -- the reference WiFiCx
-         * driver never calls NetAdapterSetLinkState.
+         * Only adopt a firmware LINK-up edge when Windows actually has a
+         * WDI_TASK_CONNECT in flight. Firmware-autonomous re-associations
+         * after a deauth/roam have no matching WDI connect task and used to
+         * spin single_queue_connects/peer_remove_skipped endlessly while the
+         * NetAdapter stayed disconnected.
          */
+        if (!AppleBcmWifiWdiHasPendingConnect(Context)) {
+            WIFI_LOG(DPFLTR_WARNING_LEVEL,
+                    "ignoring unsolicited firmware LINK up from "
+                    "%02x:%02x:%02x:%02x:%02x:%02x with no WDI_TASK_CONNECT "
+                    "in flight; queuing stray DISASSOC\n",
+                    Event->address[0], Event->address[1], Event->address[2],
+                    Event->address[3], Event->address[4], Event->address[5]);
+            AppleBcmWifiWdiQueueStrayDisassoc(Context, Event->address);
+            return;
+        }
+        /* For wildcard-BSSID joins (PreferredBSSEntryList absent), record the
+         * actual AP BSSID from the LINK-up event so ASSOCIATION_RESULT and
+         * subsequent disassociation indications name the real peer. */
+        {
+            KIRQL irql;
+            BOOLEAN bssidZero = TRUE;
+            BOOLEAN eventNonZero = FALSE;
+            ULONG i;
+
+            KeAcquireSpinLock(&Context->WdiLock, &irql);
+            for (i = 0; i < sizeof(Context->Wdi.ConnectBssid); ++i) {
+                if (Context->Wdi.ConnectBssid[i] != 0u)
+                    bssidZero = FALSE;
+                if (Event->address[i] != 0u)
+                    eventNonZero = TRUE;
+            }
+            if (bssidZero && eventNonZero) {
+                RtlCopyMemory(Context->Wdi.ConnectBssid, Event->address,
+                              sizeof(Context->Wdi.ConnectBssid));
+            }
+            KeReleaseSpinLock(&Context->WdiLock, irql);
+        }
+        Context->LinkUp = TRUE;
         Context->StartTelemetry.connect_step_mask |=
             APPLE_BCM_WIFI_CSTEP_LINKUP; /* v67 */
         AppleBcmWifiRequestPeerOp(Context, APPLE_BCM_WIFI_PEER_OP_ADD,
                                   Context->Wdi.ConnectBssid);
     } else {
-        AppleBcmWifiWdiIndicateUnsolicitedDisconnect(Context);
+        Context->LinkUp = FALSE;
         AppleBcmWifiSetOperationalMedia(
             Context, MediaConnectStateDisconnected,
             AppleBcmWifiMediaSetStageDisconnect, FALSE);

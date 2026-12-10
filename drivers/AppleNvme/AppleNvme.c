@@ -3868,11 +3868,11 @@ MapResources(
      *     "firmware handed us a base that lands on the DRAM controllers"
      *     failure ntasi_ans_pmgr_validate_layout() guards against is
      *     structurally impossible here.
-     *  2. The pmgr_east base is T602x-SPECIFIC, and a derived address has no
-     *     firmware value to validate against, so the ANS coprocessor aperture
-     *     firmware DID publish is used as the SoC fingerprint.  On anything
-     *     that is not this SoC the derivation is refused; see
-     *     NTASI_ANS_T602X_ASC_BASE.
+     *  2. The PMGR base is SoC-SPECIFIC, and a derived address has no firmware
+     *     value to validate against, so the ANS coprocessor aperture firmware
+     *     DID publish is used as the SoC fingerprint.  On anything that matches
+     *     no measured layout the derivation is refused; see
+     *     ntasi_ans_pmgr_soc_for_asc_base().
      *  3. ntasi_ans_pmgr_reset_assert() refuses unless the word reads
      *     ACTUAL == ACTIVE with no stale RESET/DEV_DISABLE -- m1n1's own
      *     precondition (src/pmgr.c:279-284, "will not reset disabled device").
@@ -3887,8 +3887,8 @@ MapResources(
      * its inputs is one more boot.
      */
     Adapter->Ans2DerivedPhysical = Adapter->PmgrSoc != NULL ?
-        Adapter->PmgrSoc->block_base +
-            Adapter->PmgrSoc->offset[NTASI_ANS_PMGR_DOMAIN_ANS2] : 0;
+        ntasi_ans_pmgr_domain_address(Adapter->PmgrSoc,
+                                      NTASI_ANS_PMGR_DOMAIN_ANS2) : 0;
     if (Adapter->Profile != AppleNvmeProfileModernSart3) {
         Adapter->Ans2DeriveStatus = AppleNvmeAns2DeriveWrongProfile;
     } else if (Adapter->PmgrResourcesPresent) {
@@ -3972,6 +3972,52 @@ MapResources(
             Adapter->PmgrAns2MappedByMm =
                 (BOOLEAN)!Adapter->Ans2MapFallbackNull;
         }
+        for (ULONG index = 0; Adapter->PmgrPageBase != NULL &&
+                              index < APPLE_NVME_PMGR_DOMAIN_COUNT; ++index) {
+            ULONGLONG block = ntasi_ans_pmgr_domain_block(
+                Adapter->PmgrSoc, (enum ntasi_ans_pmgr_domain_id)index);
+            STOR_PHYSICAL_ADDRESS auxPhysical;
+
+            if (Adapter->PmgrSoc->policy[index] ==
+                    NTASI_ANS_PMGR_POLICY_ABSENT ||
+                block == Adapter->PmgrPagePhysical ||
+                (Adapter->PmgrAuxPageBase != NULL &&
+                 block == Adapter->PmgrAuxPagePhysical))
+                continue;
+            if (Adapter->PmgrAuxPageBase == NULL) {
+                Adapter->PmgrAuxPagePhysical = block;
+                auxPhysical.QuadPart = (LONGLONG)block;
+                Adapter->PmgrAuxPageBase =
+                    StorPortGetDeviceBase(Adapter,
+                                          ConfigInfo->AdapterInterfaceType,
+                                          ConfigInfo->SystemIoBusNumber,
+                                          auxPhysical,
+                                          APPLE_NVME_PMGR_PAGE_SIZE, FALSE);
+                if (Adapter->PmgrAuxPageBase == NULL) {
+                    PHYSICAL_ADDRESS auxFallback;
+
+                    auxFallback.QuadPart = (LONGLONG)block;
+                    Adapter->PmgrAuxPageBase =
+                        MmMapIoSpace(auxFallback, APPLE_NVME_PMGR_PAGE_SIZE,
+                                     MmNonCached);
+                    Adapter->PmgrAuxMappedByMm =
+                        (BOOLEAN)(Adapter->PmgrAuxPageBase != NULL);
+                }
+                if (Adapter->PmgrAuxPageBase != NULL)
+                    continue;
+            }
+            ANS_LOG("PMGR %s block %08llx%08llx for domain %lu could not be "
+                    "mapped; ANS power words unavailable\n",
+                    Adapter->PmgrSoc->name, (ULONGLONG)(block >> 32),
+                    (ULONGLONG)(block & 0xffffffffu), index);
+            if (Adapter->PmgrAns2MappedByMm)
+                MmUnmapIoSpace(Adapter->PmgrPageBase,
+                               APPLE_NVME_PMGR_PAGE_SIZE);
+            else
+                StorPortFreeDeviceBase(Adapter, Adapter->PmgrPageBase);
+            Adapter->PmgrPageBase = NULL;
+            Adapter->PmgrAns2MappedByMm = FALSE;
+        }
         if (Adapter->PmgrPageBase != NULL) {
             Adapter->PmgrDeriveFlags = APPLE_NVME_PMGR_DERIVE_PAGE_MAPPED |
                                        APPLE_NVME_PMGR_DERIVE_ALL_DOMAINS;
@@ -3992,13 +4038,16 @@ MapResources(
                     NTASI_ANS_PMGR_POLICY_ABSENT)
                     continue;
                 Adapter->PmgrPowerBase[step->domain] =
-                    Adapter->PmgrPageBase +
+                    (ntasi_ans_pmgr_domain_block(Adapter->PmgrSoc,
+                                                 step->domain) ==
+                         Adapter->PmgrPagePhysical ?
+                         Adapter->PmgrPageBase : Adapter->PmgrAuxPageBase) +
                     Adapter->PmgrSoc->offset[step->domain];
                 Adapter->PmgrPowerLength[step->domain] =
                     APPLE_NVME_PMGR_RESET_REQUIRED;
                 Adapter->PmgrPowerPhysical[step->domain] =
-                    Adapter->PmgrPagePhysical +
-                    Adapter->PmgrSoc->offset[step->domain];
+                    ntasi_ans_pmgr_domain_address(Adapter->PmgrSoc,
+                                                  step->domain);
             }
             /*
              * THE OFFSET, PROVEN RATHER THAN ASSUMED.  If the low 12 bits of
@@ -4021,9 +4070,10 @@ MapResources(
              * gate may open.
              */
             Adapter->PmgrLayoutValidated = TRUE;
-            ANS_LOG("PMGR pmgr_east page DERIVED at %08llx%08llx via %s "
+            ANS_LOG("PMGR %s page DERIVED at %08llx%08llx via %s "
                     "(status=%lu): ps_ans2 at VA offset %03lx (expected %03lx, "
                     "%s); all %lu ANS domain words readable, ANS2 writable\n",
+                    Adapter->PmgrSoc->name,
                     (ULONGLONG)(Adapter->PmgrPagePhysical >> 32),
                     (ULONGLONG)(Adapter->PmgrPagePhysical & 0xffffffffu),
                     Adapter->PmgrAns2MappedByMm ?
@@ -4206,6 +4256,15 @@ UnmapResources(
         for (ULONG index = 0; index < APPLE_NVME_PMGR_DOMAIN_COUNT; ++index)
             Adapter->PmgrPowerBase[index] = NULL;
     }
+    if (Adapter->PmgrAuxPageBase != NULL) {
+        if (Adapter->PmgrAuxMappedByMm)
+            MmUnmapIoSpace(Adapter->PmgrAuxPageBase, APPLE_NVME_PMGR_PAGE_SIZE);
+        else
+            StorPortFreeDeviceBase(Adapter, Adapter->PmgrAuxPageBase);
+        Adapter->PmgrAuxPageBase = NULL;
+    }
+    Adapter->PmgrAuxMappedByMm = FALSE;
+    Adapter->PmgrAuxPagePhysical = 0;
     for (ULONG index = 0; index < APPLE_NVME_PMGR_DOMAIN_COUNT; ++index) {
         /* Only reached on the _CRS path, where each word is its own mapping. */
         if (Adapter->PmgrPowerBase[index] != NULL)

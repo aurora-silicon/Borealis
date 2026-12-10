@@ -968,11 +968,14 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     }
 
     /* Best-effort passive SMC thermal monitor thread. */
-    InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
-    if (NT_SUCCESS(PsCreateSystemThread(
-            &threadHandle, THREAD_ALL_ACCESS, &oa, NULL, NULL,
-            ThermalMonitorThread, NULL))) {
-        ZwClose(threadHandle);
+    if (gProfile->Thermal.DieSmcKeyCount > 0u ||
+        gProfile->Thermal.SkinSmcKeyCount > 0u) {
+        InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
+        if (NT_SUCCESS(PsCreateSystemThread(
+                &threadHandle, THREAD_ALL_ACCESS, &oa, NULL, NULL,
+                ThermalMonitorThread, NULL))) {
+            ZwClose(threadHandle);
+        }
     }
 
     DriverObject->DriverUnload = NULL;
