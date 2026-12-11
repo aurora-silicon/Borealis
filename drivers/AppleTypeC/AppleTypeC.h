@@ -69,6 +69,8 @@ typedef struct _APPLE_TYPEC_SOC_PROFILE {
     BOOLEAN     ParkPipeUnlocked;
     BOOLEAN     WakeAndRcalAllModes;
     BOOLEAN     HasLioaAperture;     /* TRUE: 7 mem/port, FALSE: 6 mem/port */
+    uint32_t    Usb2HostVbusForce;   /* USB2PHY_SIG bits 0-3 to force in host mode */
+    BOOLEAN     PowerOffUsb2WhenIdle; /* TRUE: isolate/reset USB2PHY on OFF and cycle on attach */
     /* Per-port Ace3 HPM SPMI bus and USID mapping */
     uint8_t     HpmBus[APPLE_TYPEC_MAX_PORTS];
     uint8_t     HpmUsid[APPLE_TYPEC_MAX_PORTS];

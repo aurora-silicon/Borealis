@@ -142,6 +142,12 @@ typedef enum _APPLE_BCM_WIFI_ASSOC_RESULT_STATE {
 /* Best-effort PASSIVE-level firmware DISASSOC after an unsolicited firmware
  * roam moves the radio onto a different BSSID behind WiFiCx's back. */
 #define APPLE_BCM_WIFI_WORK_FW_DISASSOC 0xFE02u
+/* Deferred PASSIVE-level post-association link setup (PM_OFF + unicast TX flow
+ * ring) for open networks whose LINK-up event completes at DISPATCH_LEVEL. */
+#define APPLE_BCM_WIFI_WORK_CONFIGURE_LINK 0xFE03u
+/* Deferred PASSIVE-level 802.11d regulatory country update queued after a scan
+ * completes while disconnected and unpinned. */
+#define APPLE_BCM_WIFI_WORK_APPLY_COUNTRY 0xFE04u
 
 enum apple_bcm_wifi_unsolicited_disconnect_reason {
     APPLE_BCM_WIFI_UNSOLICITED_LINK_LOST = 0,
@@ -382,6 +388,9 @@ NTSTATUS AppleBcmWifiWdiInitialize(
  */
 VOID AppleBcmWifiWdiPublishRadioCapabilities(
     struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
+VOID AppleBcmWifiWdiPublishRadioCapabilitiesWithBaseline(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context,
+    const struct apple_bcm_wifi_radio_caps *BaselineCaps);
 
 /* The whole of EvtWifiDeviceSendCommand. */
 VOID AppleBcmWifiWdiDispatch(WDFDEVICE Device, WIFIREQUEST Request);
