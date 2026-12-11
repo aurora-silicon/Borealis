@@ -1,44 +1,43 @@
+<div align="center">
+
+<img src="docs/assets/glass-logo.png" alt="Glass — Aurora Silicon Windows Logo" width="112" />
+
 # Glass
 
-# FOR MACOS 27.2
-
-**Open-source Windows 11 ARM64 drivers, HAL extension (`AicHal`), Borealis GPU drivers, media stack, and bring-up tooling for Apple Silicon Macs** — part of the [Aurora Silicon](https://github.com/aurora-silicon) project.
+**Open-source Windows 11 ARM64 drivers, `AicHal`, Borealis GPU stack, and bring-up tooling for Apple Silicon Macs** — part of the [Aurora Silicon](https://github.com/aurora-silicon) project.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Branch: unified-windows](https://img.shields.io/badge/branch-unified--windows-2ea44f.svg)](https://github.com/aurora-silicon/Glass/tree/unified-windows)
-[![Platform: Windows 11 ARM64](https://img.shields.io/badge/Windows%2011-ARM64-0078D6.svg)](#hardware-compatibility)
-[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](#contributing--where-help-is-needed)
+[![Platform: Windows 11 ARM64](https://img.shields.io/badge/Windows%2011-ARM64-0078D6.svg)](#hardware-support)
+[![macOS Firmware: 27.2](https://img.shields.io/badge/macOS%20firmware-27.2-555555.svg)](#external-firmware)
+[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](#contributing)
 
-[Branch Map](#multi-repo-stack--branch-map) · [Highlights & Benchmarks](#highlights--benchmarks) · [Architecture](#architecture) · [Hardware Compatibility](#hardware-compatibility) · [External Firmware](#external-firmware-and-calibration) · [Quick Start](#quick-start-build-and-test) · [Repository Layout](#repository-layout) · [Contributing](#contributing--where-help-is-needed)
+[Stack](#stack) · [Highlights](#highlights--benchmarks) · [Hardware Support](#hardware-support) · [Subsystem & Driver Matrix](docs/driver-unification.md) · [Architecture](#architecture) · [External Firmware](#external-firmware) · [Build & Test](#build-and-test) · [Contributing](#contributing)
+
+</div>
 
 > [!WARNING]
-> Glass is experimental research software. It requires Windows Test Signing
-> (`bcdedit /set testsigning on`) and can crash Windows, corrupt data, or leave
-> a test machine needing recovery. Always use disposable installations, verified
-> backups, and a known-good recovery path.
+> Glass is experimental research software targeting the **macOS 27.2** firmware
+> baseline. It requires Windows Test Signing (`bcdedit /set testsigning on`) and
+> can crash Windows, corrupt data, or leave a test machine needing recovery.
+> Always use disposable installations and verified backups.
 
 ---
 
-## Multi-Repo Stack & Branch Map
+## Stack
 
-> [!IMPORTANT]
-> **For contributors & coding agents:** All active Windows-on-Apple-Silicon work
-> across the Aurora Silicon organization lives on the **`unified-windows`**
-> branch. Legacy per-board branches (`j813-windows`, `j516c-windows`,
-> `j804-windows`) have been merged into `unified-windows` and retired.
->
-> Do **not** inspect `aura`'s `main` or `mesa`'s `aurora-wip` when working on
-> Windows — those branches track the Linux stack.
+Active Windows-on-Apple-Silicon development across Aurora Silicon lives on the
+**`unified-windows`** branch. Legacy per-board branches (`j813-windows`,
+`j516c-windows`, `j804-windows`) have been merged and retired; `aura`'s `main`
+and `mesa`'s `aurora-wip` track the Linux stack.
 
-| Repository | Windows Branch | Role in the Stack |
+| Repository | Branch | Role |
 | :--- | :--- | :--- |
-| [`aurora-silicon/Glass`](https://github.com/aurora-silicon/Glass/tree/unified-windows) *(this repo)* | **`unified-windows`** *(default)* | Windows 11 ARM64 kernel drivers, `AicHal`, **Borealis Drivers** (GPU KMD/UMDs), companion apps, and host test suites |
-| [`aurora-silicon/aura`](https://github.com/aurora-silicon/aura/tree/unified-windows) | **`unified-windows`** | EL2 bootloader, Windows hypervisor (HW `FEAT_NV2` & M1 `SW-vEL2`, vGIC / GICv2m, hardware handoff, CSM EL2 HVC, USB proxy) |
-| [`aurora-silicon/mu`](https://github.com/aurora-silicon/mu/tree/unified-windows) | **`unified-windows`** | Project Mu UEFI firmware, **AuroraBios** setup/NVRAM/USB boot, **AuroraCSM** (x86/x86_64 BIOS & UEFI CSM with AArch64 TSO JIT), and per-Mac ACPI / CSRT / MADT / SMBIOS |
-| [`aurora-silicon/mesa`](https://github.com/aurora-silicon/mesa/tree/unified-windows) | **`unified-windows`** | **Borealis** user-mode GPU drivers: Vulkan 1.4 ICD (`vulkan_asahi.dll`), native ARM64X Direct3D 12 (`AuroraD3D12.dll`), `AuroraD3D11`, and OpenGL |
-| [`aurora-silicon/aurora-installer`](https://github.com/aurora-silicon/aurora-installer) | **`main`** | Extracts per-machine macOS vendor firmware (`ESP:\vendorfw\`) for Windows & Linux |
-
-Clone the complete Windows stack on the exact matching branches:
+| [`aurora-silicon/Glass`](https://github.com/aurora-silicon/Glass/tree/unified-windows) *(this repo)* | **`unified-windows`** | Windows 11 ARM64 kernel drivers, `AicHal`, Borealis GPU KMD/UMD, companion apps, and host test suites |
+| [`aurora-silicon/aura`](https://github.com/aurora-silicon/aura/tree/unified-windows) | **`unified-windows`** | EL2 bootloader and Windows hypervisor (`FEAT_NV2`, M1 `SW-vEL2`, vGIC / GICv2m, hardware handoff, USB proxy) |
+| [`aurora-silicon/mu`](https://github.com/aurora-silicon/mu/tree/unified-windows) | **`unified-windows`** | Project Mu UEFI firmware, AuroraBios setup/NVRAM/USB boot, AuroraCSM (x86/x86_64 CSM), and per-Mac ACPI tables |
+| [`aurora-silicon/mesa`](https://github.com/aurora-silicon/mesa/tree/unified-windows) | **`unified-windows`** | Borealis user-mode GPU drivers: Vulkan 1.4 (`vulkan_asahi.dll`), ARM64X D3D12 (`AuroraD3D12.dll`), D3D11, and OpenGL |
+| [`aurora-silicon/aurora-installer`](https://github.com/aurora-silicon/aurora-installer) | **`main`** | Extracts per-machine macOS vendor firmware (`ESP:\vendorfw\`) for Windows and Linux |
 
 ```sh
 git clone -b unified-windows https://github.com/aurora-silicon/Glass.git
@@ -52,19 +51,45 @@ git clone -b main            https://github.com/aurora-silicon/aurora-installer.
 
 ## Highlights & Benchmarks
 
-- **Borealis GPU Drivers (Native D3D12 / D3D11 / Vulkan 1.4 / Mesh & Ray Query):** *Borealis* is the codename for our Apple Silicon GPU driver family — pairing the unified WDDM kernel driver (`AppleAgxWddm`) with Mesa's Borealis user-mode drivers (`AuroraD3D12.dll` ARM64X for both native ARM64 and x64/ARM64EC Prism apps, `AuroraD3D11`, and Vulkan 1.4 `vulkan_asahi.dll`), delivering hardware-accelerated DWM, AppContainer UWP/WinUI3 apps (Start Menu, Store, Settings), hardware cursors (ARGB, Monochrome & MaskedColor), **120 Hz ProMotion HDR** on M3 Max, M6, and M1 Pro (`T6000`/`G13S`), and on M3 Max (`G15C`) depth-8 render / 12-deep compute pipelining, out-of-order engine retire, hardware Ray Query (`VK_KHR_ray_query`) and Mesh Shaders (`VK_EXT_mesh_shader`), and write-combined UMA heaps.
-- **Windows Hyper-V & WSL2 (`FEAT_NV2` + M1 `SW-vEL2` + Emulated GICv3 / GICv2m):** Hardware-verified nested virtualization (`HypervisorPresent=True`) on M5 (`j813`), M3 Max (`j516c`), and M6 (`j804`) via Aura EL2 `FEAT_NV2`, and on **M1 (`j313` / `T8103`)** via Aura's **Software Virtual-EL2 (`SW-vEL2`)** backend (8-core Hyper-V + WSL2 Linux 6.18), with GICv2m PCIe MSI on `T6031`/`T8152`/`T8103` so PCIe Wi-Fi, Bluetooth, and GL9755 SDXC work alongside Hyper-V, plus a persistent AuroraBios Virtualization toggle with bare-metal EL1 `AicHal` fallback.
-- **AuroraBios & AuroraCSM (Class-2 x86/x86_64 BIOS & UEFI CSM in `mu`/`aura`):** Native HiDPI UEFI setup with Theme Engine, persistent dual-slot CRC32 ESP NVRAM, native UEFI MTP keyboard & pointer, UEFI USB boot & PXE, plus **AuroraCSM** — an in-firmware x86/x86_64 BIOS & UEFI compatibility module using an AArch64 hardware-TSO JIT with SMP (verified booting MS-DOS / Windows 3.1 / 95 / XP / 7 / 10 / 11 x64 and Alpine Linux x86_64).
-- **Force Touch Haptic Trackpad, Palm Rejection & `AuroraControl`:** `AppleMtpHid` (`0.2.9.0`) on M3 / M5 and `m6input` (`0.2.0.0`) on M6 expose a native Windows 11 Haptic Precision Touchpad (`Pad Type = 1`, `feedbackSupported=1`, `clickForceSupported=1` in Windows Settings → Touchpad), host-driven Apple Taptic Engine Force Touch (Light/Medium/Firm click weight, Quiet Click, Stage 2 Force Click detent), and unified palm rejection + keyboard disable-while-typing (DWT). `AuroraControl` provides a native ARM64 control panel synced bidirectionally with Windows Settings alongside keyboard backlight, live SMC thermals/power, CPU DVFS, M3 Max / M6 fan curves, and 80% battery charge limit.
-- **Daily-Driver Platform Stack:** Async internal NVMe (`AppleNvme`), Wi-Fi & Bluetooth (`AppleCentauri*` N1 with Wi-Fi 6/7 capabilities, measured link rate & WPA2-Enterprise; `AppleBcm*` Broadcom Jura/BCM4388 at **350–400+ Mbps WAN** with mesh/roam recovery & BCM4378; unified international country/regulatory support via `AppleWifiCommon`), **40 Gbps USB4 / ThunderboltIP NDIS Networking (`AppleUsb4Net`)** + same-port USB2 proxy / guest USB4 split & Thunderbolt eGPU IOMMU + PCIe Resizable BAR (`AppleTypeC`, `AppleUsb4`), FaceTime HD Camera (`AppleIsp` + Media Foundation), Audio (`AppleAopAudio` internal mics/jack/protected speakers on M6; `AppleMcaAudio` on M2 Pro & M1 bring-up), Neural Engine (`AppleAne` MCDM/DXCore with Task Manager NPU temperature), Battery (`AppleSmcBattery`), Keyboard Backlight with Windows Dynamic Lighting (`AppleKbdBacklight`), SMC/AOP WinRT Sensors & M3 Max/M6 Fan Curves, Dynamic CPU DVFS with live ADT OPP capping & fail-stop thermal safety (`AppleCpuFreqPep` / ACPI CPPC v3), and Hardware TSO (`AppleTso` + `tso-run` automatic Prism multi-core affinity unpinning).
-- **MIT-Licensed & Testable Without a Mac or WDK:** All Glass drivers (including Borealis GPU drivers) are MIT-licensed. **43 portable C11 driver host test suites** run via `tools/driver test all` (**61** `run-host-tests.sh` suites repo-wide) with `-Wall -Wextra -Wpedantic -Werror` and ASan/UBSan directly on Linux or macOS.
+- **Borealis GPU Stack:** Unified WDDM driver (`AppleAgxWddm`) + Mesa ARM64X D3D12, D3D11, and Vulkan 1.4 — hardware DWM, AppContainer/UWP apps, **120 Hz ProMotion HDR**, and Mesh Shaders + Ray Query on M3 Max.
+- **Hyper-V & WSL2:** Nested virtualization on M3/M5/M6 (`FEAT_NV2`) and **M1 (`SW-vEL2`)** with emulated GICv3 / GICv2m PCIe MSI and a persistent AuroraBios toggle.
+- **AuroraBios & AuroraCSM:** Native HiDPI UEFI setup with ESP NVRAM, USB/PXE boot, and an x86/x86_64 BIOS & UEFI CSM powered by an AArch64 hardware-TSO JIT.
+- **Haptic Force Touch & `AuroraControl`:** Native Windows 11 Haptic Precision Touchpad, Taptic Engine Force Touch, palm rejection, and a companion control panel for trackpad, backlight, fans, thermals, DVFS, and 80% charge limit.
+- **Daily-Driver I/O:** Async NVMe, Wi-Fi 6/7 (up to **400+ Mbps**) & Bluetooth, **40 Gbps USB4/TBIP Ethernet** & Thunderbolt eGPU ReBAR, FaceTime camera, audio, Neural Engine, ADT-capped DVFS, and hardware TSO.
+- **MIT-Licensed & Host-Testable:** All Glass drivers are MIT-licensed, with **43 portable C11 host test suites** (`tools/driver test all`) runnable on Linux or macOS without a Mac or WDK.
 
-### Verified Windows 11 ARM64 Benchmarks (Geekbench 7)
+### Geekbench 7 (Windows 11 ARM64)
 
-| Mac Model | Board / SoC | Geekbench 7 CPU (SC / MC) | Geekbench 7 GPU (Vulkan) |
+| Mac Model | Board / SoC | CPU (SC / MC) | GPU (Vulkan) |
 | :--- | :--- | :--- | :--- |
-| **MacBook Pro 16" (M3 Max, 16C / G15C)** | `j516c` / `T6031` | **2,348 SC / 22,349 MC** (`90.5%` of macOS, `9.52×` scaling) — [result](https://browser.geekbench.com/v7/cpu/1038053) | **72,860** — [result](https://browser.geekbench.com/v7/gpu/475434) |
-| **MacBook Air 13" (M5, 10C / G17G)** | `j813` / `T8142` | **2,958 SC / 11,907 MC** — [result](https://browser.geekbench.com/v7/cpu/1038891) | **33,231** — [result](https://browser.geekbench.com/v7/gpu/475641) |
+| **MacBook Pro 16" (M3 Max, 16C / G15C)** | `j516c` / `T6031` | **2,348 / 22,349** (`90.5%` of macOS, `9.52×` scaling) — [result](https://browser.geekbench.com/v7/cpu/1038053) | **72,860** — [result](https://browser.geekbench.com/v7/gpu/475434) |
+| **MacBook Air 13" (M5, 10C / G17G)** | `j813` / `T8142` | **2,958 / 11,907** — [result](https://browser.geekbench.com/v7/cpu/1038891) | **33,231** — [result](https://browser.geekbench.com/v7/gpu/475641) |
+
+---
+
+## Hardware Support
+
+| Mac Model | Board | SoC / GPU | Status | Working Highlights |
+| :--- | :--- | :--- | :--- | :--- |
+| **MacBook Air 13" / 15" (M5)** | `j813` / `j815` | `T8142` / G17G | Primary | Native D3D12/D3D11/Vulkan GPU, Hyper-V/WSL2, NVMe, Force Touch, N1 Wi-Fi 6/7 & BT, USB4/eGPU, Camera, NPU, Sensors, DVFS |
+| **MacBook Pro 16" (M3 Max)** | `j516c` | `T6031` / G15C | Primary | 120 Hz ProMotion HDR GPU (Mesh/Ray Query), Hyper-V/WSL2, NVMe, Force Touch, 350–400+ Mbps Wi-Fi & BT, 40 Gbps USB4Net/eGPU, Dual Fans, DVFS & TSO |
+| **MacBook Pro 14" (M6)** | `j804` | `T8152` / G18G | Carrier desktop | 120 Hz VRR/HDR10 GPU, Hyper-V/WSL2, carrier AHCI, Force Touch, N1 Wi-Fi/BT, Camera, Audio, AOP Sensors, Touch ID, CPPC v3 DVFS ([`targets/j804/`](targets/j804/windows/README.md)) |
+| **MacBook Air 13" (M1)** | `j313` | `T8103` / G13G | Active bring-up | Windows 11 desktop, native AIC1 + `SW-vEL2` Hyper-V/WSL2, NVMe, SPI3 keyboard/trackpad, BCM4378 Wi-Fi, USB-C xHCI, SMC/Battery, DVFS & TSO |
+| **MacBook Pro 14" (M3 Pro)** | `j514s` | `T6030` / G15S | Working desktop | GOP framebuffer, `AicHal`, NVMe, MTP input, USB-C host, Broadcom Wi-Fi/BT, SMC/Battery/Sensors, DVFS & TSO ([`targets/j514s/`](targets/j514s/README.md)) |
+| **MacBook Pro 16" (M1 Pro)** | `j316s` | `T6000` / G13S | Driver bring-up | `AicHal`, `AppleNvme`, `AppleCpuFreqPep`, and 120 Hz ProMotion `AppleAgxWddm`/`AppleDisplay` merged in Glass; companion `aura`/`mu`/`mesa` PRs WIP |
+| **MacBook Pro 14" (M5 Pro)** | `j714s` | `T6050` | Bring-up profile | WinPE / bring-up profile ([`targets/j714s/`](targets/j714s/windows/README.md)) |
+| **MacBook Pro 14" (M2 Pro)** | `j414s` | `T6020` / G14S | Reference | Reference bring-up profile ([`targets/j414s/`](targets/j414s/)) |
+
+> [!NOTE]
+> Sibling Macs on the same SoC (such as M5 Pro/Max variants, M3 Max 14"
+> `j514c`/`j514m`, or M3 Pro 16" `j516s`) share silicon foundations but are
+> untested unless listed above. M4 and A18 Pro Macs are not yet supported.
+>
+> **Detailed Subsystem Status & Driver Unification Matrix:** See
+> **[`docs/driver-unification.md`](docs/driver-unification.md)** for the
+> single-source-of-truth matrix covering every subsystem, active driver binary,
+> bring-up mechanism (ACPI / PCIe / CSRT / HVC / carrier), and remaining
+> unification gaps across all supported Macs.
 
 ---
 
@@ -76,19 +101,19 @@ Glass sits at the Windows 11 ARM64 OS boundary on top of `aura`, `mu`, and `mesa
 ```mermaid
 flowchart TB
     iboot["Apple iBoot (1TR custom boot object)"]
-    aura["aura (unified-windows) — EL2 Hypervisor, NV2 / M1 SW-vEL2 / vGIC, Hardware Handoff, USB Proxy"]
-    mu["mu (unified-windows) — Project Mu UEFI, AuroraBios, AuroraCSM, Per-Mac ACPI / CSRT / MADT / SMBIOS"]
+    aura["aura — EL2 Hypervisor (FEAT_NV2 / M1 SW-vEL2, vGIC, Hardware Handoff)"]
+    mu["mu — Project Mu UEFI, AuroraBios, AuroraCSM, Per-Mac ACPI / CSRT"]
     win["Windows 11 ARM64 Kernel & User Mode"]
 
-    subgraph glass["Glass (unified-windows, MIT)"]
+    subgraph glass["Glass (MIT)"]
         hal["AicHal · AppleCpuFreqPep · AppleTso"]
-        gfx["Borealis Drivers — AppleAgxWddm (Unified WDDM Render + DCP Display)"]
+        gfx["Borealis KMD — AppleAgxWddm (Unified Render + DCP Display)"]
         io["AppleNvme · AppleMtpHid · AppleIsp · AppleAne · AppleAvd / AppleAve"]
-        net["Wireless (AppleWifiCommon / Centauri* / Bcm*) · SMC / AOP Sensors · USB-C / USB4 / USB4Net (TBIP) · SDHost"]
-        um["Borealis UMD (umd/ AuroraD3D11Triton) · apps/ (AuroraControl, AuroraFanControl)"]
+        net["Wireless (Centauri* / Bcm*) · SMC / AOP · USB-C / USB4 / USB4Net · SDHost"]
+        um["Borealis UMD (umd/) · Companion Apps (AuroraControl, AuroraFanControl)"]
     end
 
-    mesa["mesa (unified-windows) — Borealis UMDs: AuroraD3D12.dll (ARM64X), AuroraD3D11, vulkan_asahi.dll, OpenGL"]
+    mesa["mesa — Borealis UMDs (ARM64X D3D12, D3D11, Vulkan 1.4, OpenGL)"]
 
     iboot --> aura --> mu --> win
     win --- hal
@@ -101,166 +126,56 @@ flowchart TB
 
 ---
 
-## Hardware Compatibility
+## External Firmware
 
-**Status legend:**
-`✅` Working (hardware-verified on Windows 11 ARM64) ·
-`🟡` Partial / in bring-up ·
-`❌` Not yet supported ·
-`—` Not applicable
-
-**Driver unification legend:**
-`🟢 Unified` Single canonical Glass driver & bring-up contract across applicable Macs ·
-`🔀 HW Split` Distinct silicon/bus/radio IP (separate drivers where hardware genuinely differs; shared core where possible) ·
-`⚠️ Divergent` Carrier-emulated, out-of-tree, or board-specific driver/bring-up path still needing unification onto the canonical Glass driver
-
-### Supported Macs at a Glance
-
-| Mac Model | Board | SoC / GPU | Boot Stack | Current State |
-| :--- | :--- | :--- | :--- | :--- |
-| **MacBook Air 13" / 15" (M5)** | `j813` / `j815` | `T8142` / G17G | [`aura`](https://github.com/aurora-silicon/aura/tree/unified-windows) + [`mu`](https://github.com/aurora-silicon/mu/tree/unified-windows) | **Primary target** — native D3D12/D3D11/Vulkan GPU desktop (26B123 unified FW), Hyper-V/WSL2 (`FEAT_NV2`), NVMe, Force Touch haptic trackpad + palm rejection, N1 Wi-Fi 6/7 (WPA2-Enterprise + international regdomain) & BT, Thunderbolt eGPU IOMMU + Resizable BAR, Camera, NPU + Task Manager temp, Dynamic Lighting backlight, Sensors, safe ADT-capped DVFS |
-| **MacBook Pro 16" (M3 Max)** | `j516c` | `T6031` / G15C | [`aura`](https://github.com/aurora-silicon/aura/tree/unified-windows) + [`mu`](https://github.com/aurora-silicon/mu/tree/unified-windows) | **Primary target** — 120 Hz ProMotion HDR native D3D12/D3D11/Vulkan 1.4 desktop (G15C v40 depth-8 pipelining, Mesh Shaders & Ray Query), Hyper-V/WSL2 (`FEAT_NV2` + GICv2m PCIe MSI), NVMe, Force Touch haptic trackpad + palm rejection, 350–400+ Mbps Jura Wi-Fi (mesh/roam + regdomain) & BT, **40 Gbps USB4/TBIP Ethernet (`AppleUsb4Net`)** + eGPU IOMMU/ReBAR, live dual-fan curves & Sensors, Hardware TSO with multi-core Prism unpinning |
-| **MacBook Pro 14" (M6)** | `j804` | `T8152` / G18G | [`aura`](https://github.com/aurora-silicon/aura/tree/unified-windows) carrier + [`mu`](https://github.com/aurora-silicon/mu/tree/unified-windows) | **Carrier-hosted desktop** ([`targets/j804/`](targets/j804/windows/README.md)) — 120 Hz VRR/HDR10 GPU desktop, Hyper-V/WSL2 (`FEAT_NV2`), NVMe AHCI, dual USB-C (`drd1`+`drd3`), CPPC v3 DVFS + TSO, N1 Wi-Fi/BT, Camera, Audio (mics/jack/speakers), AOP Sensors (IMU/Lid/Orientation/Temp/Redbird ALS), Touch ID (SEP + WBDI), SDXC (`AppleSdHost`), AVE/ANE bring-up, Win11 Haptic Precision Touchpad + Force Touch + palm rejection/DWT, SMC/Fan/Backlight |
-| **MacBook Air 13" (M1)** | `j313` | `T8103` / G13G | [`aura`](https://github.com/aurora-silicon/aura/tree/unified-windows) + [`mu`](https://github.com/aurora-silicon/mu/tree/unified-windows) | **Active bring-up desktop** — Windows 11 ARM64 desktop, native AIC1 passthrough (`AicHal` + `apcie0` V2m MSI), **Hyper-V & WSL2 via Aura `SW-vEL2`** (8 cores + GICv2m Wi-Fi), internal ANS2 NVMe (`AppleNvme`), unified SPI3 keyboard & trackpad (`AppleSpi3Diag`), keyboard backlight, SMC/Battery/Buttons/Sensors + Lid, Broadcom BCM4378 Wi-Fi 6 (`AppleBcmWifi`), non-proxy USB-C xHCI (`XHC0`/`XHC1`), CPU DVFS (`AppleCpuFreqPep`) & Hardware TSO (`AppleTso`) |
-| **MacBook Pro 14" (M3 Pro)** | `j514s` | `T6030` / G15S | [`aura`](https://github.com/aurora-silicon/aura/tree/unified-windows) + [`mu`](https://github.com/aurora-silicon/mu/tree/unified-windows) | **Working desktop** ([`targets/j514s/`](targets/j514s/README.md)) — UEFI GOP / shadow framebuffer (`BasicDisplay`), `AicHal`, internal NVMe (`AppleNvme`), MTP keyboard + trackpad (`AppleMtpHid`), USB-C host (`AppleTypeC` + `usbxhci`), Broadcom Wi-Fi/BT (`AppleBcm*`), SMC/Battery/Buttons/Sensors/Backlight, AOP Sensors, CPU DVFS (`AppleCpuFreqPep`) & TSO; GPU acceleration, audio, USB4 & sleep WIP |
-| **MacBook Pro 16" (M1 Pro)** | `j316s` | `T6000` / G13S | [`aura`](https://github.com/aurora-silicon/aura/tree/unified-windows) + [`mu`](https://github.com/aurora-silicon/mu/tree/unified-windows) | **Active driver bring-up** — T6000/G13S `AicHal`, `AppleNvme`, `AppleCpuFreqPep`, `AppleAgxWddm` / `AppleDisplay` 120 Hz ProMotion DCP & Monochrome/MaskedColor HW cursors merged in Glass (`#73–#76`); companion `aura`/`mu`/`mesa`/`AppleBcmWifi` BCM4387 PRs in progress |
-| **MacBook Pro 14" (M5 Pro)** | `j714s` | `T6050` | Aura / SPTM + [`mu`](https://github.com/aurora-silicon/mu/tree/unified-windows) | **Bring-up profile** ([`targets/j714s/`](targets/j714s/windows/README.md)) |
-| **MacBook Pro 14" (M2 Pro)** | `j414s` | `T6020` / G14S | [`aura`](https://github.com/aurora-silicon/aura/tree/unified-windows) + [`mu`](https://github.com/aurora-silicon/mu/tree/unified-windows) | **Reference target** ([`targets/j414s/`](targets/j414s/)) |
-
-> [!NOTE]
-> Sibling Macs on the same SoC (for example M5 Pro/Max variants, M3 Max 14"
-> `j514c`/`j514m`, or M3 Pro 16" `j516s`) share silicon foundations but are
-> **untested** unless explicitly listed above. All other Apple Silicon Macs
-> (M4, A18 Pro) are not yet supported as tested Windows boot targets.
-
-### Subsystem Matrix (Active Targets)
-
-Each cell lists **Line 1: Driver binary / service** and **Line 2: Bring-up mechanism** (ACPI HID / PCIe / CSRT / HVC / carrier emulation / cross-driver broker / non-PnP live ADT) so remaining per-board divergences are visible at a glance.
-
-| Subsystem | Canonical Driver & Unification | M5 MacBook Air (`j813` / `j815`) | M3 Max MacBook Pro (`j516c`) | M6 MacBook Pro (`j804`) | M1 MacBook Air (`j313`) |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **Windows 11 Boot & Internal NVMe** | ⚠️ **Divergent**<br>Target: `AppleNvme.sys` (`ACPI\NTAS2002`/`2003` via Mu `AcpiAnsPublisher`) | ✅ `AppleNvme.sys`<br>Direct `ACPI\NTAS2003` (`AcpiAnsPublisher`, T8142 ANS2 + SART3, QD=64 async) | ✅ `AppleNvme.sys`<br>Direct `ACPI\NTAS2003` (`AcpiAnsPublisher`, T6031 ANS2 + SART3 async) | ⚠️ ✅ Inbox `storahci.sys`<br>Aura EL2 carrier AHCI (`AHC0` in `DSDT.asl`, RAM store or NVMe partition; `NTAS2004` off by default) | ✅ `AppleNvme.sys`<br>Direct `ACPI\NTAS2002` (`AcpiAnsPublisher`, T8103 ANS2 + SART2 async) |
-| **CPU / SMP & Interrupts** | ⚠️ **Divergent**<br>Target: `HalExtAppleInterruptController.dll` (`AicHal`, CSRT `ACPI\APPL0008`) bare-metal + Aura vGICv3 under HV | ✅ `AicHal` / inbox GICv3 (HV)<br>CSRT `APPL0008` + AIC3 (10 cores); Aura EL2 emulated GICv3 when Hyper-V is armed | ✅ `AicHal` / inbox GICv3 (HV)<br>CSRT `APPL0008` + AIC3 + V2m MSI (16 cores); Aura EL2 emulated GICv3 + GICv2m under Hyper-V | ⚠️ ✅ Inbox GICv3 (carrier only)<br>Aura EL2 carrier vGICv3 + GICv2m (`MADT`, 12 cores; no bare-metal `AicHal` / CSRT path) | ✅ `AicHal` / inbox GICv3 (HV)<br>CSRT `APPL0008` + native AIC1 passthrough + `apcie0` V2m MSI (8 cores); Aura GICv3 + GICv2m under `SW-vEL2` |
-| **Virtualization (Hyper-V / WSL2)** | 🔀 **HW Split**<br>Aura EL2 `FEAT_NV2` (M2–M6) or `SW-vEL2` (M1) + emulated GICv3 / GICv2m | ✅ Aura EL2 `FEAT_NV2` + inbox `hvaa64.exe`<br>HW `FEAT_NV2` + emulated GICv3 (`HypervisorPresent=True`, AuroraBios toggle) | ✅ Aura EL2 `FEAT_NV2` + inbox `hvaa64.exe`<br>HW `FEAT_NV2` + emulated GICv3 + GICv2m PCIe MSI (Wi-Fi/BT/SDXC active, AuroraBios toggle) | ✅ Aura EL2 `FEAT_NV2` + inbox `hvaa64.exe`<br>HW `FEAT_NV2` + carrier vGICv3/GICv2m + 4 KiB Shadow Stage-2 (12 cores + 120 Hz GPU) | ✅ Aura EL2 `SW-vEL2` + inbox `hvaa64.exe`<br>Software Virtual-EL2 (`T8103` lacks HW NV2) + emulated GICv3 + GICv2m (8-core Hyper-V + WSL2 Linux 6.18) |
-| **Display & Scanout** | ⚠️ **Divergent**<br>Target: `AppleAgxWddm.sys` unified DCP + render (fallback `AppleDisplay.sys` `NTAS0070` / `AURA8180`) | ✅ `AppleAgxWddm.sys`<br>Direct `ACPI\AURA8171` (`GPUF.asl`, unified DCP RTKit + HW cursor, 60 Hz; split `AURA8180` `AppleDisplay.sys` also supported) | ✅ `AppleAgxWddm.sys`<br>Direct `ACPI\AURA6031` (`GPUF.asl`, unified DCP 27.2 RTKit + IRQ + HW cursor, 120 Hz ProMotion HDR) | ⚠️ ✅ `g18wddm.sys` + Aura carrier DCP<br>Carrier DCP scanout (`SsdtGpu0Scn.asl`) + out-of-tree `g18wddm.sys` (`ACPI\AGHN0001`, 120 Hz VRR / HDR10) | ⚠️ 🟡 Inbox `BasicDisplay` (`AppleDisplay` WIP)<br>Aura EL2 30bpp shadow FB (100+ fps proxy) or Mu 32bpp BGRA DCP modeset (standalone); `AppleDisplay.sys` WIP |
-| **3D GPU (D3D12 / D3D11 / Vulkan / DWM)** | ⚠️ **Divergent**<br>Target: `AppleAgxWddm.sys` + Mesa Borealis (`AuroraD3D12.dll` ARM64X, `AuroraD3D11`, `vulkan_asahi.dll`) | ✅ `AppleAgxWddm.sys` + Mesa Borealis<br>Direct `ACPI\AURA8171` G17G (26B123 unified FW, AGX RTKit/UAT; D3D12 ARM64X, D3D11, Vulkan 1.4, UWP) | ✅ `AppleAgxWddm.sys` + Mesa Borealis<br>Direct `ACPI\AURA6031` G15C v40 (AGX RTKit/UAT; D3D12 ARM64X, D3D11, Vulkan 1.4, Mesh/Ray Query, WC UMA, 1380 MHz DVFS) | ⚠️ ✅ Out-of-tree `g18wddm.sys` + Mesa<br>Carrier-mediated `ACPI\AGHN0001` (`SsdtGpu0.asl`) G18G + Mesa (`d3d10umd`/`zink`/`hk`, D3D12, D3D11, Vulkan 1.4) | ❌ Not yet<br>G13G `AppleAgxWddm.sys` (`ACPI\NTAS0024`) bring-up planned |
-| **Keyboard, Trackpad & Force Touch Haptics** | ⚠️ **Divergent** *(MTP)* · 🔀 **HW Split** *(M1 SPI3)*<br>Target: `AppleMtpHid.sys` (`ACPI\NTAS0050`) · `AppleSpi3Diag.sys` (`ACPI\NTAS0001`) | ✅ `AppleMtpHid.sys`[^extfw]<br>Direct `ACPI\NTAS0050` (MTP DockChannel + RTKit + SMC AFE reset; Win11 Haptic PTP, Force Touch, palm/DWT, `AuroraControl`) | ✅ `AppleMtpHid.sys`[^extfw]<br>Direct `ACPI\NTAS0050` (MTP DockChannel + RTKit; Win11 Haptic PTP, Force Touch, palm/DWT, `AuroraControl`) | ⚠️ ✅ `m6input.sys` (`targets/j804/`)<br>Carrier-bridged `ACPI\NTAS2040` (`SsdtInp0.asl`, Aura EL2 owns MTP; Win11 Haptic PTP, Force Touch, palm/DWT, `AuroraControl`) | ✅ `AppleSpi3Diag.sys` (`0.22.0.0`)<br>Direct `ACPI\NTAS0001` (hardware uses SPI3, not MTP; unified T8103/T6000 SPI3 keyboard + multitouch trackpad) |
-| **Wi-Fi** | 🔀 **HW Split** *(shared `AppleWifiCommon`)*<br>N1: `AppleCentauriBus.sys` + `AppleCentauriWifi.sys`<br>Broadcom: `AppleBcmWifi.sys` (native PCIe) | ✅ `AppleCentauriBus.sys` + `AppleCentauriWifi.sys` + `AppleWifiCommon`[^fw]<br>`ACPI\AURA8130` bus owner → child PDO `PCI\106B:1902` (WiFiCx, N1 Wi-Fi 6/7, WPA2-Enterprise, regdomain) | ✅ `AppleBcmWifi.sys` + `AppleWifiCommon`[^extfw]<br>Native `PNP0A08` PCIe `PCI\14E4:4434` (Aura PCIe + V2m MSI; Jura/BCM4388 WiFiCx, 350–400+ Mbps WAN, mesh/roam, regdomain) | ✅ `AppleCentauriBus.sys` + `AppleCentauriWifi.sys` + `AppleWifiCommon`[^fw]<br>`ACPI\AURA8040` (`SsdtN1.asl`, board-specific HID) → child PDO `PCI\106B:1902` (WiFiCx, N1, regdomain) | ⚠️ ✅ `AppleBcmWifi.sys` + `AppleWifiCommon`[^extfw]<br>Native `PNP0A08` PCIe (`apcie0` + V2m MSI; BCM4378 `14E4:4425`, 802.11ax — `DEV_4425` INF binding pending re-merge on `unified-windows`) |
-| **Bluetooth** | 🔀 **HW Split**<br>N1: `AppleCentauriBus.sys` + `AppleCentauriBluetooth.sys`<br>Broadcom: `AppleBcmBluetooth.sys` (native PCIe) | ✅ `AppleCentauriBus.sys` + `AppleCentauriBluetooth.sys`[^fw]<br>`ACPI\AURA8130` bus owner → child PDO `PCI\106B:1903` (N1 HCI + LE) | ✅ `AppleBcmBluetooth.sys`[^extfw]<br>Native `PNP0A08` PCIe `PCI\14E4:5F72` (Aura PCIe + V2m MSI; Jura HCI, with & without Hyper-V) | ✅ `AppleCentauriBus.sys` + `AppleCentauriBluetooth.sys`[^fw]<br>`ACPI\AURA8040` (`SsdtN1.asl`) → child PDO `PCI\106B:1903` (N1 HCI + LE) | ❌ Not yet<br>Native `PNP0A08` PCIe (`PCI\14E4:5F69` BCM4378 BT WIP in `AppleBcmBluetooth.sys`) |
-| **Camera (FaceTime HD)** | 🟢 **Unified** *(per-SoC HIDs)*<br>`AppleIsp.sys` (Media Foundation; `AURA8190` / `AURA6037` / `NTAS0090`) | ✅ `AppleIsp.sys`[^fw]<br>Direct `ACPI\AURA8190` (`ISP.asl`, ISP17a + IMX958, in-driver H17 setfile fixup) | 🟡 `AppleIsp.sys`[^fw]<br>Direct `ACPI\AURA6037` (`ISP.asl`, ISP15 + IMX558; driver running, streaming bring-up) | ✅ `AppleIsp.sys`[^fw]<br>Aura `J8MEDCAP`-gated `ACPI\AURA8190` (`SsdtIsp0.asl`, T8152 + IMX958, Media Foundation) | ❌ Not yet<br>No `AppleIsp` T8103 profile yet |
-| **Neural Engine (NPU)** | 🟢 **Unified** *(per-SoC HIDs)*<br>`AppleAne.sys` (MCDM / DXCore; `AURA8145` / `AURA6035` / `AURA815A`) | ✅ `AppleAne.sys`<br>Direct `ACPI\AURA8145` (`ANE.asl`, H17 MCDM/DXCore + SMC Task Manager die temp) | 🟡 `AppleAne.sys`<br>Direct `ACPI\AURA6035` (`ANE.asl`, H15 MCDM driver running) | 🟡 `AppleAne.sys`<br>Aura `J8MEDCAP`-gated `ACPI\AURA815A` (`SsdtAne0.asl`, H18 quad Gen3 DART + TLBI HVC + RTKit; IPC handshake WIP) | ❌ Not yet<br>No `AppleAne` H13 profile yet |
-| **Video Decode / Encode** | ⚠️ **Divergent** *(non-PnP + backend split)*<br>`AppleAvd.sys` + `AppleAve.sys` (non-PnP WDM via live ADT; `AuroraVideoEncMft`) | 🟡 `AppleAvd.sys` + `AppleAve.sys`<br>Non-PnP WDM + live ADT (`AVD` v5-t2 CM3 FW + v2 DART; `AVE` dual v2 DART + 9003.78 FW + MFT / OBS plugin) | 🟡 `AppleAvd.sys` + `AppleAve.sys`<br>Non-PnP WDM + live ADT (`AVD` v4-t0 CM3 FW + v2 DART; dual-engine `AVE` installed) | ✅ `AppleAvd.sys`[^extfw] / 🟡 `AppleAve.sys`<br>Non-PnP WDM + Aura `J8MEDCAP` / Gen3 DART TLBI HVC (`AVD` direct host Kopsia H.264 NV12 verified under HV; `AVE` 9013.55.1 WIP) | ❌ Not yet<br>No `AppleAvd` / `AppleAve` T8103 profile yet |
-| **Sensors, Thermal, Fans & Lid** | 🟢 **Unified** *(SMC hub)* · ⚠️ **Divergent** *(AOP)*<br>SMC: `AppleSmcGpio.sys` (`NTAS0052`) → `AppleSmcSensors.sys` (`AURA8155`) + `AppleSmcButtons.sys` (`NTAS0054`)<br>AOP: `AppleAopSensors.sys` (`AURA8156`) | ✅ `AppleSmcGpio` + `AppleSmcSensors` + `AppleSmcButtons` + `AppleAopSensors`[^fw]<br>SMC hub `NTAS0052` → `AURA8155` (8 WMI thermal zones) + `NTAS0054` (lid `MSLD`); `AURA8156` direct AOP RTKit (6 WinRT VHF sensors) | ✅ `AppleSmcGpio` + `AppleSmcSensors` + `AppleSmcButtons` + `AppleAopSensors`[^fw]<br>SMC hub `NTAS0052` (dual-fan curves/`AuroraControl`) → `AURA8155` (8 thermal zones) + `NTAS0054` (lid/power); `AURA8156` direct AOP RTKit (6 WinRT sensors) | ⚠️ ✅ `AppleSmcGpio` + `AppleAopSensors`<br>SMC hub `NTAS0052` (polled ASCWrap-v8 thermals/fans via `AuroraControl`; `SMCS`/`PBTN`/`LID0` in DSDT); `AURA8156` **brokered over `AppleAopAudio.sys`** (`GUID_DEVINTERFACE_APPLE_AOP_AUDIO`, IMU/orientation/lid/temp/Redbird ALS) | ✅ `AppleSmcGpio` + `AppleSmcSensors` + `AppleSmcButtons`<br>SMC hub `NTAS0052` → `AURA8155` (8 WMI thermal zones) + `NTAS0054` (power `bHLD` & lid `MSLD`); no `AppleAopSensors` yet |
-| **Battery & Keyboard Backlight** | 🟢 **Unified**<br>`AppleSmcBattery.sys` (`NTAS0053` via SMC hub) + `AppleKbdBacklight.sys` (`NTAS0051`) | ✅ `AppleSmcBattery.sys` + `AppleKbdBacklight.sys`<br>`ACPI\NTAS0053` (`AcpiMediaBatteryPublisher` → `GUID_DEVINTERFACE_APPLE_SMC`, `B0RM`) + `ACPI\NTAS0051` (Dynamic Lighting) | ✅ `AppleSmcBattery.sys` + `AppleKbdBacklight.sys`<br>`ACPI\NTAS0053` (`AcpiMediaBatteryPublisher` → SMC hub) + `ACPI\NTAS0051` (Dynamic Lighting) | ✅ `AppleSmcBattery.sys` + `AppleKbdBacklight.sys`<br>`ACPI\NTAS0053` (`DSDT.asl` → SMC hub, 80% charge limit via `AuroraControl`) + `ACPI\NTAS0051` (Dynamic Lighting) | ✅ `AppleSmcBattery.sys` + `AppleKbdBacklight.sys`<br>`ACPI\NTAS0053` (`AcpiMediaBatteryPublisher` → SMC hub) + `ACPI\NTAS0051` (`KBBL`) |
-| **CPU Frequency (DVFS) & TSO** | ⚠️ **Divergent** *(DVFS on `j804`)* · 🟢 **Unified** *(TSO)*<br>`AppleCpuFreqPep.sys` (PEP `PoFxRegisterPlugin` + ADT) + `AppleTso.sys` (`ACTLR_EL1[EnTSO]`) | ✅ `AppleCpuFreqPep.sys` + `AppleTso.sys`<br>Boot-start PEP + live ADT OPP cap (3.05 / 4.46 GHz, SMC fail-stop) + `AppleTso` (`tso-run` Prism unpinning) | ✅ `AppleCpuFreqPep.sys` + `AppleTso.sys`<br>Boot-start PEP + live ADT OPP cap (2.57 / 4.06 GHz, C2 Deep WFI HVC, SMC thermal) + `AppleTso` (`tso-run`) | ⚠️ ✅ Inbox `acpi.sys` CPPC + `AppleCpuFreqPep.sys` + `AppleTso.sys`<br>Mu `DSDT.asl` ACPI 6.5 `_CPC` (CPPC v3 up to 4.79 GHz via Aura/Mu) + `AppleCpuFreqPep` T8152 profile + `AppleTso` (12 cores) | ✅ `AppleCpuFreqPep.sys` + `AppleTso.sys`<br>Boot-start PEP + live ADT OPP cap (`T8103` 2.06 / 2.99 GHz + `DESIRED2`) + `AppleTso` |
-| **SD Card Reader** | ⚠️ **Divergent** *(PCIe bring-up)*<br>`AppleSdHost.sys` (`PCI\VEN_17A0&DEV_9755`, GL9755 SDPORT miniport) | — (no slot) | 🟡 `AppleSdHost.sys`<br>Native `PNP0A08` PCIe `PCI\17A0:9755` + V2m/AIC MSI (controller & MSI OK with/without HV; card I/O WIP) | ⚠️ 🟡 `AppleSdHost.sys`<br>Aura EL2 synthetic bus-0 ECAM (`0xF90000000`, `SsdtPci0.asl` / `J8MEDCAP`) + Gen3 DART identity map + GSIV 136 (card I/O WIP) | — (no slot) |
-| **USB-C / USB4 & Thunderbolt eGPU** | ⚠️ **Divergent**<br>Target: `AppleTypeC.sys` (`AURA8158`/`6038`) + `AppleUsb4.sys` (`AURA8159`/`6039`) + `AppleUsb4Net.sys` (`ROOT\AURORA_USB4NET`) + inbox `usbxhci.sys` (`PNP0D15`) | ✅ `AppleTypeC` + `AppleUsb4` + `AppleUsb4Net` + `usbxhci`<br>Mu `AuraUsbAcpiPublisher` (`AURA8158`/`AURA8159` + `PNP0D15`; eGPU `dart-apciec` IOMMU + ReBAR + AuroraBios controls) | ✅ `AppleTypeC` + `AppleUsb4` + `AppleUsb4Net` + `usbxhci`<br>Mu `AuraUsbAcpiPublisher` (`AURA6038`/`AURA6039` + `PNP0D15`; T8122 ATCPHY + ACIO v1, 40 Gbps TBIP, eGPU IOMMU/ReBAR, USB2/USB4 split) | ⚠️ ✅ Inbox `usbxhci.sys` only<br>Carrier-gated `ACPI\PNP0D10` (`SsdtXhc1`/`3.asl`, `drd1`+`drd3` Stage-2 pass-through + Gen3 DART; no `AppleTypeC`/`AppleUsb4`) | ⚠️ ✅ Inbox `usbxhci.sys` only<br>Direct `ACPI\PNP0D15` (`XHC0`/`XHC1` + Aura/Mu CD3217 S0 VBUS handoff; no `AppleTypeC`/`AppleUsb4`) |
-| **Audio (Speakers / Mic / Jack)** | 🔀 **HW Split**<br>AOP audio: `AppleAopAudio.sys` (`NTAS0081`)<br>MCA/I2S: `AppleMcaAudio.sys` (`NTAS0080`) | 🟡 `AppleAopAudio.sys` (PR `#57`)<br>`ACPI\NTAS0081` protected speakers & AOP audio bring-up | ❌ Not yet<br>MCA/I2S + AOP mic (`AppleMcaAudio` / `AppleAopAudio` not yet enabled) | ✅ `AppleAopAudio.sys`<br>Aura `J8MEDCAP`-gated `ACPI\NTAS0081` (`SsdtAudio.asl`, polled AOP RTKit + `dart-sbr`; mics, CS42L84 jack, 6× SN012776 speakers; brokers `AppleAopSensors`) | 🟡 `AppleMcaAudio.sys` (PR `#85`)<br>`ACPI\NTAS0080` TAS5770L stereo speaker bring-up |
-| **Touch ID (Biometrics)** | 🟢 **Unified**<br>`AppleMesaBio.sys` + `AppleMesaBioAdapter` (`ACPI\NTAS00B0`, WBF/WBDI + SEP) | 🟡 `AppleMesaBio.sys` (PR `#52` / `#71`)<br>`ACPI\NTAS00B0` enclave enrolment, unlock & native Windows-disk xART WIP | ❌ Not yet<br>`ROOT\AppleMesaBio` WBDI stub only (`MESA_BIO_ENABLE_SEP=0`) | ✅ `AppleMesaBio.sys` + `AppleMesaBioAdapter`[^fw]<br>Aura `J8MEDCAP`-gated `ACPI\NTAS00B0` (`SsdtMesa.asl`, SEP post-office alias + SPI2 + `dart-sep` SID 0; WBDI Advanced mode) | ❌ Not yet<br>Not yet enabled |
-| **Sleep / Hibernate** | ❌ **Not yet**<br>`AppleCpuFreqPep` + `AuroraPlatformPower` + `aura`/`mu` | ❌ Not yet *(Modern Standby PR `#91` / `mu#60` WIP)* | ❌ Not yet | ❌ Not yet | ❌ Not yet |
-| **Secure Boot (Non-Test-Signed)** | ❌ **Test Signing required** | ❌ Test Signing required | ❌ Test Signing required | ❌ Test Signing required | ❌ Test Signing required |
-
-[^fw]: Requires per-machine vendor firmware extracted from your own macOS installation by [`aurora-installer`](https://github.com/aurora-silicon/aurora-installer) and staged on Windows via [`tools/stage-aurora-vendorfw.ps1`](tools/stage-aurora-vendorfw.ps1) into `C:\Windows\System32\drivers\aurora-firmware\`.
-[^extfw]: Requires user-extracted macOS firmware staged outside source control (Broadcom wireless under `C:\NTASI\wireless\manifest.json`, MTP trackpad `tpmtfw.bin` via `FirmwarePath`, or T8152 AVD tunable blob `\SystemRoot\System32\drivers\apple-avd-t8152.bin`).
-
-#### Driver Unification Gaps Highlighted Above
-
-To make every Glass subsystem genuinely unified across Apple Silicon Macs, the matrix above pinpoints the exact per-target divergences left to retire:
-
-| Area | Current Divergence | Target Unified Contract |
-| :--- | :--- | :--- |
-| **Storage & Interrupts (`j804`)** | `j804` runs inbox `storahci.sys` over Aura carrier AHCI (`AHC0`) and carrier-only vGICv3 (no `AicHal`). | Native `AppleNvme.sys` (`ACPI\NTAS2004` / SART) and bare-metal `AicHal` (`ACPI\APPL0008`) fallback with Hyper-V vGIC toggle. |
-| **Display & 3D GPU** | `j804` uses out-of-tree `g18wddm.sys` (`ACPI\AGHN0001`) + carrier DCP; `j313`/`j514s` are still on GOP / Aura shadow FB; `AppleAgxWddm` binds 3 different SoC HIDs (`AURA8171`, `AURA6031`, `NTAS0024`). | Single `AppleAgxWddm.sys` + Borealis Mesa stack across G13–G18 (and converged ACPI HID + live ADT SoC detection). |
-| **MTP Input (`j804`)** | `j804` uses board-specific `m6input.sys` (`ACPI\NTAS2040`, carrier-bridged MTP) while M3/M5 use `AppleMtpHid.sys` (`ACPI\NTAS0050`). | Retire `m6input.sys` in favor of direct `AppleMtpHid.sys` on `ACPI\NTAS0050` *(SPI3 Macs stay on `AppleSpi3Diag.sys` `NTAS0001` due to hardware bus)*. |
-| **AOP Sharing (Audio + Sensors)** | `j813`/`j516c` bind `AppleAopSensors.sys` directly to AOP RTKit, whereas `j804` brokers `AppleAopSensors.sys` over `AppleAopAudio.sys` (`GUID_DEVINTERFACE_APPLE_AOP_AUDIO`). | Converge AOP Macs onto one AOP bus/broker contract so `AppleAopAudio` and `AppleAopSensors` share the AOP mailbox cleanly everywhere. |
-| **USB-C / USB4** | `j804` (`PNP0D10`, carrier Stage-2 xHCI) and `j313` (`PNP0D15`, Aura/Mu handoff) run `usbxhci.sys` alone; `j514s` has `AppleTypeC` without `AppleUsb4`. | Standardize `AuraUsbAcpiPublisher` + `AppleTypeC.sys` + `AppleUsb4.sys` + `AppleUsb4Net.sys` + `usbxhci.sys` (`PNP0D15`). |
-| **CPU DVFS (`j804`)** | `j804` layers ACPI 6.5 `_CPC` (inbox `acpi.sys`/PPM) alongside `AppleCpuFreqPep.sys`, while all other Macs use `AppleCpuFreqPep.sys` alone. | Pick one canonical DVFS contract (`AppleCpuFreqPep.sys` or standard ACPI CPPC v3) consistently across targets. |
-| **PCIe, N1 & Media Plumbing** | `j804` mounts `AppleSdHost.sys` behind a synthetic bus-0 ECAM hook (`J8MEDCAP`) instead of native `PNP0A08`; `AppleCentauriBus` splits HIDs (`AURA8130` vs `AURA8040`); `j313` BCM4378 (`DEV_4425`) binding is not yet merged in `AppleBcmWifi.inx`; `AppleAvd`/`AppleAve` are non-PnP WDM services. | Native `PNP0A08` PCIe/ECAM where hardware supports it, single HIDs per driver family (SoC detected from ADT/`_DSD`), merged BCM4378 INF binding, and ACPI-bound PnP media nodes. |
-
-<details>
-<summary><strong>Additional Working &amp; Bring-up Targets (M3 Pro <code>j514s</code>, M1 Pro <code>j316s</code>, M5 Pro <code>j714s</code> &amp; M2 Pro <code>j414s</code>)</strong></summary>
-
-| Subsystem | M3 Pro MacBook Pro 14" (`j514s` / `T6030`) | M1 Pro MacBook Pro 16" (`j316s` / `T6000`) | M5 Pro MacBook Pro (`j714s` / `T6050`) | M2 Pro MacBook Pro (`j414s` / `T6020`) |
-| :--- | :--- | :--- | :--- | :--- |
-| **Boot & Storage** | ✅ `AppleNvme.sys`<br>Direct `ACPI\NTAS2003` (`AcpiAnsPublisher`, T6030 SART3) | ✅ `AppleNvme.sys`<br>Direct `ACPI\NTAS2003` (T6000 merged in Glass; `mu` PR WIP) | 🟡 `AppleNvme.sys`<br>WinPE / read-only default profile (`targets/j714s/`) | ✅ `AppleNvme.sys`<br>Direct `ACPI\NTAS2003` (T6020 SART3) |
-| **Interrupts & SMP** | ✅ `AicHal`<br>CSRT `APPL0008` + AIC3 (11 cores) | ✅ `AicHal`<br>CSRT `APPL0008` + AIC2 (T6000 merged in Glass) | 🟡 `AicHal`<br>Native AIC/FIQ (`targets/j714s/`, 17/18 CPUs) | ✅ `AicHal`<br>CSRT `APPL0008` + AIC2 |
-| **Display & GPU** | 🟡 Inbox `BasicDisplay`<br>UEFI GOP / Aura `bgra-shadow` FB (`AppleAgxWddm` G15S WIP) | ✅ `AppleAgxWddm.sys` + `AppleDisplay.sys`<br>`ACPI\NTAS0024`/`NTAS0070` G13S + 120 Hz ProMotion DCP + HW cursors merged in Glass (`aura`/`mu`/`mesa` PRs WIP) | 🟡 Inbox `BasicDisplay`<br>iBoot framebuffer (no DCP driver) | 🟡 `AppleDisplay.sys` + `AppleAgxWddm.sys`<br>`ACPI\NTAS0070` / `NTAS0024` G14S WDDM bring-up |
-| **Input & Audio** | ✅ `AppleMtpHid.sys` (`ACPI\NTAS0050`, direct MTP)<br>❌ Audio not yet enabled | 🟡 `AppleSpi3Diag.sys` (`ACPI\NTAS0001`, unified T6000 SPI3)<br>❌ Audio not yet enabled | ✅ `AppleMtpHid.sys` (`ACPI\NTAS0050`, M5 profile)<br>❌ Audio not yet enabled | ✅ `AppleMtpHid.sys` (`NTAS0050`) / `AppleSpiHid`<br>🟡 `AppleMcaAudio.sys` (`NTAS0080`) + `AppleAopAudio.sys` (`NTAS0081`) capture |
-| **USB / Networking** | ✅ `AppleTypeC.sys` (`AURA6038`) + `usbxhci.sys` (`PNP0D15`) + `AppleBcmWifi.sys` / `AppleBcmBluetooth.sys` (native `PNP0A08` PCIe `14E4:4434`/`5F72`) | 🟡 `AppleBcmWifi.sys` (`PCI\14E4:4433` BCM4387 in `Glass#77` WIP) | 🟡 USB installer + Realtek USB Ethernet; `AppleCentauri*` N1 drivers built | 🟡 `usbxhci.sys` (`PNP0D15`) + USB4; `AppleBcm*` Wi-Fi/BT WIP; `AppleSdHost.sys` (`17A0:9755`) |
-| **Power & SMC** | ✅ `AppleSmcGpio` (`NTAS0052`) → `AppleSmcBattery` (`NTAS0053`), `AppleSmcButtons` (`NTAS0054`), `AppleSmcSensors` (`AURA8155`), `AppleKbdBacklight` (`NTAS0051`), `AppleAopSensors` (`AURA8156`), `AppleCpuFreqPep` (T6030), `AppleTso` | ✅ `AppleCpuFreqPep.sys` (T6000 PEP merged in Glass) | 🟡 `targets/j714s/` local SMC / Battery / CpuFreq profiles built | ✅ `AppleSmcGpio` (`NTAS0052`) → `AppleSmcBattery`, `AppleSmcButtons`, `AppleKbdBacklight`, `AppleLidAngle` (`NTAS0082`) |
-
-See [`targets/j514s/README.md`](targets/j514s/README.md), [`targets/j714s/windows/README.md`](targets/j714s/windows/README.md), and [`targets/j414s/`](targets/j414s/) for profile-specific details.
-
-</details>
-
----
-
-## External Firmware and Calibration
-
-No proprietary Apple firmware, calibration blobs, Apple compiler outputs, or
-Microsoft WDK/Windows binaries are distributed in this repository.
-[`aurora-installer`](https://github.com/aurora-silicon/aurora-installer)
-extracts per-model and per-machine firmware onto `ESP:\vendorfw\firmware.tar`
-and `ESP:\vendorfw\manifest.txt` during installation. On Windows 11, run
+No proprietary Apple firmware, calibration blobs, or Microsoft WDK binaries are
+distributed in this repository. During installation,
+[`aurora-installer`](https://github.com/aurora-silicon/aurora-installer) extracts
+per-machine firmware onto `ESP:\vendorfw\`. On Windows 11, run
 [`tools/stage-aurora-vendorfw.ps1`](tools/stage-aurora-vendorfw.ps1) as
-Administrator to verify SHA-256 digests and stage the tree atomically into
+Administrator to verify SHA-256 digests and stage into
 `C:\Windows\System32\drivers\aurora-firmware\`:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File tools\stage-aurora-vendorfw.ps1
 ```
 
-### Drivers Consuming `aurora-firmware\` Automatically
-
-| Hardware | Driver | Staged Path under `C:\Windows\System32\drivers\aurora-firmware\` |
-| :--- | :--- | :--- |
-| J813 & J804 FaceTime HD Camera | `AppleIsp` | `apple\isp_2224_01XX.dat` (raw IMX958 setfile; H17 fixup runs in-driver on J813, raw load on J804) |
-| J516c FaceTime HD Camera | `AppleIsp` | `apple\isp_1921_01XX.dat` (raw macOS IMX558 setfile) |
-| J813, J516c & J804 Ambient Light Sensor | `AppleAopSensors` | `apple\aop-als-cal.bin` / `apple\j804-aop-als-cal.bin` (per-machine VD6286 `CalibrationData`) |
-| J813 & J804 N1 Wi-Fi / Bluetooth | `AppleCentauriBus` | `apple\centauri\<board>-ftab.bin` (pass `-ProvisionCentauriHash` to bind `FirmwareSha256`) |
-| J804 Touch ID (Mesa V3) | `AppleMesaBio` | `apple\mesacal-j804.bin` & `apple\msrk-j804.bin` (per-machine sensor calibration & root key) |
-| Neural Engine Harness | `ane-test.exe` | Pass `--fixture-dir <dir>` with your own compiled `.hwx` + aux sections |
-
-### Drivers Using Separate User-Staged Firmware Paths
-
-| Hardware | Driver | Expected Runtime Staging |
-| :--- | :--- | :--- |
-| Broadcom Wi-Fi / Bluetooth (`j516c`, `j514s`, `j414s`, `j313` BCM4378 Wi-Fi) | `AppleBcmWifi` / `AppleBcmBluetooth` | `C:\NTASI\wireless\manifest.json` (or `FirmwarePackagePath` registry value) |
-| MTP Keyboard & Trackpad (`j813`, `j815`, `j516c`, `j514s`, `j714s`, `j414s`) | `AppleMtpHid` | User-extracted `tpmtfw.bin` (via device `FirmwarePath`) |
+| Driver | Staged Firmware / Calibration Path |
+| :--- | :--- |
+| `AppleIsp` | `aurora-firmware\apple\isp_2224_01XX.dat` (`j813`/`j804`) · `isp_1921_01XX.dat` (`j516c`) |
+| `AppleAopSensors` | `aurora-firmware\apple\aop-als-cal.bin` · `j804-aop-als-cal.bin` |
+| `AppleCentauriBus` | `aurora-firmware\apple\centauri\<board>-ftab.bin` *(pass `-ProvisionCentauriHash`)* |
+| `AppleMesaBio` | `aurora-firmware\apple\mesacal-j804.bin` · `msrk-j804.bin` |
+| `AppleBcmWifi` / `AppleBcmBluetooth` | `C:\NTASI\wireless\manifest.json` *(or `FirmwarePackagePath` registry value)* |
+| `AppleMtpHid` | User-extracted `tpmtfw.bin` *(via device `FirmwarePath`)* |
 
 See [`LICENSES.md`](LICENSES.md) for the full firmware and provenance policy.
 
 ---
 
-## Quick Start: Build and Test
+## Build and Test
 
-### 1. Prerequisites
+### Prerequisites
 
-- **Portable host tests (Linux or macOS):** `cc` / `clang` (with ASan/UBSan), `python3` (`>= 3.10`), and `git`.
-- **ARM64 Windows driver cross-build (macOS):** Homebrew `llvm` (`clang-cl`, `llvm-readobj`, `llvm-objdump`) + `lld` (`lld-link`), `zsh`, `osslsigncode` (for test-signing), and Microsoft **WDK + Windows SDK `10.0.26100.6584`** NuGet packages extracted locally (`Include/10.0.26100.0/` and `Lib/10.0.26100.0/km/ARM64/`).
+- **Host tests (Linux or macOS):** `cc` / `clang` (with ASan/UBSan), `python3` (`>= 3.10`), and `git`.
+- **ARM64 driver cross-build (macOS):** Homebrew `llvm` (`clang-cl`, `lld-link`), `zsh`, `osslsigncode`, and Microsoft **WDK + Windows SDK `10.0.26100.6584`** extracted locally.
 - **Optional companion apps:** `.NET 10 SDK` for `apps/AuroraFanControl`.
 
-### 2. Run Portable Host Tests (No WDK or Mac Hardware Required)
+### Portable Host Tests (No Mac or WDK Required)
 
 ```sh
 # Kernel safety lint (HVCI / NX-pool & legacy-API bans)
 python3 tests/check-kernel-safety.py
 
-# Full platform host test suite (43 driver test suites with ASan/UBSan)
+# All 43 portable C11 driver host test suites (ASan/UBSan)
 tools/driver list
 tools/driver test all
 
-# Or run individual driver gates directly
+# Individual driver gates
 drivers/AppleAgxWddm/tests/run-host-tests.sh
-drivers/AppleDisplay/tests/run-host-tests.sh
-drivers/AppleIsp/tests/run-host-tests.sh
 ```
 
-### 3. Cross-Build ARM64 Windows Drivers on macOS
-
-Pass `WDK_ROOT`, `SDK_ROOT`, and `SDK_LIB_ROOT` directly (or set
-`AURORA_ASAHI_WORKSPACE` if using the `build/deps/*-26100.6584/package/c`
-workspace layout):
+### Cross-Build ARM64 Drivers on macOS
 
 ```sh
 WDK_ROOT=/path/to/wdk-arm64-26100.6584/package/c \
@@ -270,8 +185,8 @@ OUT_DIR=/path/to/out \
   drivers/AppleAgxWddm/build-macos.sh
 ```
 
-To install built drivers on a Windows 11 ARM64 test machine, enable Test Signing
-(`bcdedit /set testsigning on`), trust your local test signing certificate in
+On the target Windows 11 ARM64 installation, enable Test Signing
+(`bcdedit /set testsigning on`), trust your test certificate in
 `LocalMachine\Root` and `LocalMachine\TrustedPublisher`, and install packages
 with `pnputil /add-driver <driver>.inf /install`.
 
@@ -281,52 +196,49 @@ with `pnputil /add-driver <driver>.inf /install`.
 
 | Path | Purpose |
 | :--- | :--- |
-| [`drivers/`](drivers/) | 61 Windows ARM64 kernel drivers, `AicHal`, and portable C11 hardware cores (`core/` & `tests/`) |
-| [`common/`](common/) | Shared cross-driver portable libraries (for example `common/adt/` Apple Device Tree walker) |
-| [`include/`](include/) | Shared public IOCTL and cross-driver ABI headers (`AppleMtpHidIoctl.h`, `AppleCpuFreqPepIoctl.h`, `AppleTsoIoctl.h`) |
-| [`umd/`](umd/) | **Borealis** D3D11 UMD (`AuroraD3D11Triton` + vendored MIT Triton frontend) and UMD build scripts |
-| [`gpu/`](gpu/) | **Borealis** GPU build overlays/patches (`honeykrisp-port`, `dxvk-port`, `vkd3d-port`, `vulkan-loader-port`), probes (`vkprobe`, `vktests`, `dxil-corpus`) |
-| [`apps/`](apps/) | Windows companion utilities (`AuroraControl` [Force Touch trackpad & haptics, backlight, SMC thermals/fans/charge limit, CPU DVFS], `AuroraFanControl` [.NET 10], `AuroraFurMarkVK`) |
+| [`drivers/`](drivers/) | 61 Windows ARM64 kernel drivers, `AicHal`, and portable C11 hardware cores |
+| [`common/`](common/) | Shared cross-driver portable libraries (including `common/adt/` Device Tree walker) |
+| [`include/`](include/) | Shared IOCTL and cross-driver ABI headers |
+| [`umd/`](umd/) | Borealis D3D11 UMD (`AuroraD3D11Triton`) and UMD build scripts |
+| [`gpu/`](gpu/) | Borealis GPU build overlays (`honeykrisp`, `dxvk`, `vkd3d`, `vulkan-loader`) and test probes |
+| [`apps/`](apps/) | Companion Windows apps (`AuroraControl`, `AuroraFanControl`, `AuroraFurMarkVK`) |
 | [`auroradbg/`](auroradbg/) | `abg` build, boot, recovery, and guest-control CLI/service |
-| [`targets/`](targets/) | Per-machine manifests and target profiles (`j414s`, `j514s`, `j714s`, `j804`; `j813`/`j815`/`j516c`/`j313` boot/ACPI profiles live in `aura`/`mu` on `unified-windows`) |
+| [`targets/`](targets/) | Per-machine manifests and profiles (`j414s`, `j514s`, `j714s`, `j804`) |
 | [`integration/`](integration/) | Host/hardware integration and differential test harnesses |
-| [`tests/`](tests/) | Repository-level host contracts, platform test runner (`run-platform-host-tests.sh`), and `check-kernel-safety.py` |
-| [`tools/`](tools/) | Unified driver CLI (`tools/driver`), signing, packaging, firmware staging, and telemetry decoders |
-| [`docs/`](docs/) | Architecture notes and subsystem documentation |
+| [`tests/`](tests/) | Repo-wide host contracts, platform test runner, and `check-kernel-safety.py` |
+| [`tools/`](tools/) | Unified driver CLI (`tools/driver`), signing, packaging, and firmware staging |
+| [`docs/`](docs/) | Architecture notes, subsystem guides, and [`driver-unification.md`](docs/driver-unification.md) |
 | [`LICENSES/`](LICENSES/) | Full license texts (`MIT.txt`, `GPL-2.0-only.txt`, `Apache-2.0.txt`) |
 
 ---
 
-## Contributing & Where Help Is Needed
+## Contributing
 
-**Pull requests are welcome!** Target **`unified-windows`** on `Glass` (and
-`unified-windows` on `aura`, `mu`, and `mesa` when submitting cross-repo
-changes).
+Pull requests are welcome — target **`unified-windows`** on `Glass` (and on
+`aura`, `mu`, and `mesa` for cross-repo changes).
 
-### High-Impact Areas Looking for Contributors
-
-| Area | Entry Points | Hardware / WDK Needed? |
+| Area | Entry Points | Current Focus |
 | :--- | :--- | :--- |
-| **Audio (Speakers & Microphones)** | [`drivers/AppleMcaAudio/`](drivers/AppleMcaAudio/), [`drivers/AppleAopAudio/`](drivers/AppleAopAudio/) | Working on `j804` (`AppleAopAudio` T8152); bring-up on `j414s` (`AppleMcaAudio`), `j813` (`PR #57`), `j313` (`PR #85`), and `j516c` |
-| **USB-C / USB4 Hot-Plug & DP Alt-Mode** | [`drivers/AppleTypeC/`](drivers/AppleTypeC/), [`drivers/AppleUsb4/`](drivers/AppleUsb4/), [`drivers/AppleUsb4Net/`](drivers/AppleUsb4Net/) | Portable cores testable on host; DP Alt-Mode & hot-plug hardening on `j516c` / `j813` |
-| **Hardware Video Decode / Encode MFT** | [`drivers/AppleAvd/`](drivers/AppleAvd/), [`drivers/AppleAve/`](drivers/AppleAve/) | Media Foundation transform & DXVA wiring on `j813` / `j516c` |
-| **Sleep / Hibernate (Modern Standby)** | `AppleCpuFreqPep`, `AuroraPlatformPower`, `aura` / `mu` | Power-state transitions across EL2, ACPI, and KMDs (`j813` bring-up in `Glass#91` / `mu#60`) |
-| **New Mac Model Profiles** | [`targets/`](targets/), `mu` `unified-windows`, `aura` `unified-windows` | Sibling SoC models (`j316s`, `j514c`/`j514m`, `j714s`, M1/M2/M4 variants) |
-| **Portable Core Hardening & Host Tests** | `drivers/*/tests/run-host-tests.sh`, `tests/` | **No Mac or WDK required** — runs on any Linux/macOS host |
+| **Driver Unification** | [`docs/driver-unification.md`](docs/driver-unification.md) | Retiring carrier/board-specific paths (`j804` NVMe/AIC/GPU/MTP, AOP brokering, USB4 parity) |
+| **Audio** | [`drivers/AppleMcaAudio/`](drivers/AppleMcaAudio/), [`drivers/AppleAopAudio/`](drivers/AppleAopAudio/) | Protected speaker bring-up on `j813` (`#57`), `j313` (`#85`), `j414s`, and `j516c` |
+| **USB-C / USB4 & DP Alt-Mode** | [`drivers/AppleTypeC/`](drivers/AppleTypeC/), [`drivers/AppleUsb4/`](drivers/AppleUsb4/), [`drivers/AppleUsb4Net/`](drivers/AppleUsb4Net/) | Hot-plug hardening, DP Alt-Mode, and bringing `AppleTypeC`/`AppleUsb4` to `j804`/`j313`/`j514s` |
+| **Hardware Video (MFT / DXVA)** | [`drivers/AppleAvd/`](drivers/AppleAvd/), [`drivers/AppleAve/`](drivers/AppleAve/) | Media Foundation & DXVA decode/encode integration |
+| **Modern Standby (Sleep)** | `AppleCpuFreqPep`, `AuroraPlatformPower`, `aura` / `mu` | S0ix power transitions across EL2, ACPI, and KMDs (`#91` / `mu#60`) |
+| **Portable Core Host Tests** | `drivers/*/tests/run-host-tests.sh`, `tests/` | **No Mac or WDK required** — runs on any Linux or macOS host |
 
-### Before Opening a Pull Request
+### PR Checklist
 
-1. Read [`CONTRIBUTING.md`](CONTRIBUTING.md) and ensure every new source file carries `SPDX-License-Identifier: MIT` (no proprietary Apple binaries, macOS symbols, personal paths, or leaked code).
-2. Run `python3 tests/check-kernel-safety.py` and `tools/driver test all` (or your affected driver's `tests/run-host-tests.sh`).
-3. Include **`Tested:`** and **`Risk: two-way`** (or **`Risk: one-way`**) lines in your PR description.
+1. Follow [`CONTRIBUTING.md`](CONTRIBUTING.md) and include `SPDX-License-Identifier: MIT` on new files (no proprietary binaries, macOS symbols, personal paths, or leaked code).
+2. Run `python3 tests/check-kernel-safety.py` and `tools/driver test all` (or the affected driver's `tests/run-host-tests.sh`).
+3. Include **`Tested:`** and **`Risk: two-way`** (or **`Risk: one-way`**) lines in the PR description.
 
 ---
 
-## Security, Provenance, Licensing, & Trademarks
+## Security, Licensing & Legal
 
 - **Security:** Report kernel-driver or firmware-parsing vulnerabilities privately via GitHub Security Advisories — see [`SECURITY.md`](SECURITY.md).
-- **Licensing:** All Glass drivers (including Borealis GPU drivers) and original contributions are licensed under the **MIT License** (with select files dual-licensed `GPL-2.0-only OR MIT` or `BSD-2-Clause-Patent OR MIT`, usable under MIT, and Apache-2.0 for `auroradbg/native/vdm`). Per-file `SPDX-License-Identifier` headers and [`LICENSE`](LICENSE) / [`LICENSES.md`](LICENSES.md) govern each file.
-- **Provenance:** Acceptable inputs include Asahi/Aurora Linux sources, upstream `aura`/Mu/Mesa work, public Arm/ACPI/UEFI/HID/WDK documentation, and hardware traces from project-owned Macs. Leaked source, private Apple documentation, internal binaries, and proprietary blobs are never accepted.
-- **Project Relationship & Trademarks:** Glass & Borealis Drivers (Aurora Silicon) are independent experimental work, not an official Asahi Linux or NT-for-ASi product, and are not affiliated with, endorsed by, or sponsored by Apple Inc. or Microsoft Corporation. Apple, Mac, MacBook Air, MacBook Pro, Apple Silicon, ProMotion, and FaceTime are trademarks of Apple Inc. Windows, Direct3D, and DirectX are trademarks of Microsoft Corporation.
+- **Licensing:** Glass drivers and original contributions are licensed under the **MIT License** (select files are dual-licensed `GPL-2.0-only OR MIT` or `BSD-2-Clause-Patent OR MIT`, usable under MIT; `auroradbg/native/vdm` is Apache-2.0). See [`LICENSE`](LICENSE) and [`LICENSES.md`](LICENSES.md).
+- **Provenance:** Only cleanroom implementations, Asahi/Aurora Linux sources, upstream `aura`/Mu/Mesa work, public Arm/ACPI/UEFI/WDK specifications, and project-owned hardware traces are accepted.
+- **Trademarks:** Glass and Borealis Drivers (Aurora Silicon) are independent experimental software, not affiliated with or endorsed by Apple Inc., Microsoft Corporation, Asahi Linux, or NT-for-ASi. Apple, Mac, MacBook Air, MacBook Pro, Apple Silicon, ProMotion, and FaceTime are trademarks of Apple Inc. Windows, Direct3D, and DirectX are trademarks of Microsoft Corporation.
 
-Thanks to Asahi Linux, NT-for-ASi, Aura, Project Mu, TianoCore, Mesa, and all contributors testing hardware, traces, and reviews.
+Thanks to Asahi Linux, NT-for-ASi, Aura, Project Mu, TianoCore, Mesa, and all contributors.
