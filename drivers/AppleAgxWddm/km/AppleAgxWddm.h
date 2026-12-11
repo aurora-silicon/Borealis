@@ -4299,6 +4299,20 @@ typedef struct _AGXW_ADAPTER {
     /* Non-primary, non-scanout, CPU-visible live shadow page count (DeviceLock). */
     ULONG NonPrimaryCpuVisibleShadowCount;
     ULONG NonPrimaryCpuVisibleShadowPad;
+    /* AgxwScanoutPrimaryOnly (driver key DWORD, default 1). Which allocations
+     * DCP may be pointed at. Only a primary (direct-scanout or standard) is
+     * tight-linear BGRA whose bytes the display path can prove; an ordinary
+     * shared texture is optimal/twiddled, possibly lossless-compressed, and
+     * its GPU writes live in shadow pages the display does not resolve.
+     *   0  old behaviour: MPO accepts any full-screen BGRA allocation.
+     *   1  the MPO checks (2.1, 2, 3) accept primaries only.
+     *   2  as 1, and a SetVidPnSourceAddress naming a non-primary is mapped
+     *      as an unscannable view (the flip completes retained or drops, as
+     *      any unscannable view does) -- diagnostic only.
+     * DisplayNonPrimaryScanoutCount counts flips that named a non-primary,
+     * whatever the policy. */
+    volatile LONG TunableScanoutPrimaryOnly;
+    volatile LONG DisplayNonPrimaryScanoutCount;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 static __forceinline VOID AgxwBumpUatMutationGenerationLocked(PAGXW_ADAPTER Adapter)
@@ -4719,8 +4733,10 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x5bf10 (+0x18) for PagingSinglePageFallback* telemetry (5b0fdbdb);
  * -> 0x5c028 (+0x118) for T6000/G13S unified-windows fields (PR #76);
  * -> 0x5c038 (+0x10) for CpuAuthShadowHead/AllocCount/PageCount;
- * -> 0x5c040 (+0x08) for NonPrimaryCpuVisibleShadowCount/Pad. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5c040u,
+ * -> 0x5c040 (+0x08) for NonPrimaryCpuVisibleShadowCount/Pad;
+ * -> 0x5c048 for TunableScanoutPrimaryOnly (4 B) and
+ *    DisplayNonPrimaryScanoutCount (4 B) appended at 0x5c040. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5c048u,
                "AGXW_ADAPTER crash snapshot size");
 /* ARM64 64-bit interlocked operations need natural alignment. */
 _Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitNewestFence) == 0x5baf8u &&
