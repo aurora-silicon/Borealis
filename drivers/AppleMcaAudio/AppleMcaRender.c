@@ -363,7 +363,7 @@ NTSTATUS AppleMcaRenderSyncAudibleT8103(PNTASI_MCA_ADAPTER Adapter)
 
     WdfSpinLockAcquire(Adapter->CaptureLock);
     WdfSpinLockAcquire(Adapter->HwLock);
-    if (Adapter->Render.Running && Adapter->RenderPermitted &&
+    if (Adapter->Render.Running && Adapter->AcxRenderStreamRunning && Adapter->RenderPermitted &&
         Adapter->Atsp.initialised && !Adapter->Safety.tripped &&
         Adapter->Telemetry.AmpsSenseArmed) {
         want_audible = (BOOLEAN)ntasi_sgv2_audible_permitted(

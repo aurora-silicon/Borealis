@@ -324,6 +324,14 @@ static NTSTATUS AppleMcaEvtRenderStreamReleaseHardware(ACXSTREAM Stream)
     return STATUS_SUCCESS;
 }
 
+/* Caller holds CaptureLock. Publish demand against amplifier activation. */
+static VOID AppleMcaSetRenderDemandLocked(PNTASI_MCA_ADAPTER Adapter, BOOLEAN Running)
+{
+    WdfSpinLockAcquire(Adapter->HwLock);
+    Adapter->AcxRenderStreamRunning = Running;
+    WdfSpinLockRelease(Adapter->HwLock);
+}
+
 static NTSTATUS AppleMcaEvtRenderStreamRun(ACXSTREAM Stream)
 {
     PNTASI_MCA_RENDER_STREAM_CONTEXT ctx = AppleMcaGetRenderStreamContext(Stream);
@@ -348,14 +356,14 @@ static NTSTATUS AppleMcaEvtRenderStreamRun(ACXSTREAM Stream)
     ctx->EosPacket = 0;
     ctx->EosLength = 0;
     ctx->Running = TRUE;
-    ctx->Adapter->AcxRenderStreamRunning = TRUE;
+    AppleMcaSetRenderDemandLocked(ctx->Adapter, TRUE);
     WdfSpinLockRelease(ctx->Adapter->CaptureLock);
 
     status = AppleMcaRenderStart(ctx->Adapter, ctx->SampleRate);
     if (!NT_SUCCESS(status)) {
         WdfSpinLockAcquire(ctx->Adapter->CaptureLock);
         ctx->Running = FALSE;
-        ctx->Adapter->AcxRenderStreamRunning = FALSE;
+        AppleMcaSetRenderDemandLocked(ctx->Adapter, FALSE);
         WdfSpinLockRelease(ctx->Adapter->CaptureLock);
         return status;
     }
@@ -372,7 +380,7 @@ static NTSTATUS AppleMcaEvtRenderStreamPause(ACXSTREAM Stream)
 
     WdfSpinLockAcquire(ctx->Adapter->CaptureLock);
     ctx->Running = FALSE;
-    ctx->Adapter->AcxRenderStreamRunning = FALSE;
+    AppleMcaSetRenderDemandLocked(ctx->Adapter, FALSE);
     WdfSpinLockRelease(ctx->Adapter->CaptureLock);
 
     AppleMcaRenderStop(ctx->Adapter);
@@ -675,7 +683,7 @@ static VOID AppleMcaEvtRenderStreamCleanup(WDFOBJECT Object)
     ctx->Running = FALSE;
     if (ctx->Adapter->AcxRenderStreamContext == ctx) {
         ctx->Adapter->AcxRenderStreamContext = NULL;
-        ctx->Adapter->AcxRenderStreamRunning = FALSE;
+        AppleMcaSetRenderDemandLocked(ctx->Adapter, FALSE);
     }
     if (irql != PASSIVE_LEVEL) {
         AppleMcaDmaStopRender(ctx->Adapter);

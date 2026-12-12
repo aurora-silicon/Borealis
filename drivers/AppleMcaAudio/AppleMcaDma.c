@@ -1280,7 +1280,7 @@ NTSTATUS AppleMcaDmaConnectRenderPortT8103(PNTASI_MCA_ADAPTER Adapter)
     WdfSpinLockAcquire(Adapter->CaptureLock);
     WdfSpinLockAcquire(Adapter->HwLock);
     clusters = Adapter->Mapped[NTASI_MCA_RES_MCA_CLUSTERS];
-    if (!ren->Running || ren->Desc == NULL || clusters == NULL) {
+    if (!ren->Running || !Adapter->AcxRenderStreamRunning || ren->Desc == NULL || clusters == NULL) {
         status = STATUS_DEVICE_NOT_READY;
     } else if (Adapter->IsT8103 && Adapter->HardwareReady && Adapter->RenderPermitted &&
                Adapter->Atsp.initialised && !Adapter->Safety.tripped &&

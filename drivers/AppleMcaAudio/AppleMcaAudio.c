@@ -323,11 +323,8 @@ static VOID AppleMcaReadAcpiRenderOptIn(PNTASI_MCA_ADAPTER Adapter)
     WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(
         &options, WDF_REL_TIMEOUT_IN_SEC(NTASI_MCA_ACPI_EVAL_TIMEOUT_SECONDS));
 
-    /* Internal, not public: IOCTL_ACPI_EVAL_METHOD is an internal device
-     * control and the target is the ACPI-enumerated PDO below us.  A bounded
-     * timeout so a wedged ACPI path fails the read rather than hanging
-     * PrepareHardware. */
-    status = WdfIoTargetSendInternalIoctlSynchronously(
+    /* The ACPI PDO handles this request as IRP_MJ_DEVICE_CONTROL. */
+    status = WdfIoTargetSendIoctlSynchronously(
         WdfDeviceGetIoTarget(Adapter->Device), NULL, IOCTL_ACPI_EVAL_METHOD,
         &inputDescriptor, &outputDescriptor, &options, &returned);
     if (!NT_SUCCESS(status))
@@ -766,6 +763,8 @@ NTSTATUS AppleMcaEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesRaw,
 
     UNREFERENCED_PARAMETER(ResourcesRaw);
 
+    AppleMcaReadAcpiRenderOptIn(adapter);
+    AppleMcaReadRegistryRenderOptIn(adapter);
     status = AppleMcaMapResources(adapter, ResourcesTranslated);
     if (NT_SUCCESS(status))
         status = AppleMcaIdentifyResources(adapter);
@@ -898,9 +897,13 @@ static NTSTATUS AppleMcaBringUpHardware(PNTASI_MCA_ADAPTER adapter)
         goto fail_amps;
     }
 
+    WdfSpinLockAcquire(adapter->HwLock);
     adapter->HardwareReady = TRUE;
-
     AppleMcaSafetyPollAmps(adapter);
+    adapter->RenderPermitted = (BOOLEAN)(adapter->AcpiRenderOptIn &&
+        adapter->RegistryRenderOptIn && !adapter->Safety.tripped && !adapter->Sgv2.hard_fault);
+    adapter->Telemetry.RenderPermitted = adapter->RenderPermitted;
+    WdfSpinLockRelease(adapter->HwLock);
     return STATUS_SUCCESS;
 
 fail_amps:
@@ -1538,11 +1541,13 @@ VOID AppleMcaEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request, size_t Outpu
             ((reqCopy.Flags & NTASI_MCA_SGV2_LEASE_FLAG_AUDIBLE) != 0u) ? true : false,
             reqCopy.ParamsCrc, reqCopy.CeilingCentiDb);
         status = AppleMcaSgv2StatusToNt(rc);
-        if (adapter->IsT8103 && NT_SUCCESS(status) &&
+        if (adapter->IsT8103 && adapter->HardwareReady && adapter->AcxRenderStreamRunning &&
+            NT_SUCCESS(status) &&
             ntasi_sgv2_audible_permitted(&adapter->Sgv2, now))
             status = AppleMcaAmpApplyT8103CeilingLocked(adapter);
         if (adapter->IsT8103 && adapter->HardwareReady &&
-            !ntasi_sgv2_audible_permitted(&adapter->Sgv2, AppleMcaSafetyNow())) {
+            (!adapter->AcxRenderStreamRunning ||
+             !ntasi_sgv2_audible_permitted(&adapter->Sgv2, AppleMcaSafetyNow()))) {
             NTSTATUS muteStatus = AppleMcaAmpMuteT8103Locked(adapter);
 
             if (NT_SUCCESS(status))

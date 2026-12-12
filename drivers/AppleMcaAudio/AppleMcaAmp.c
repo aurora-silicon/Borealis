@@ -542,7 +542,8 @@ NTSTATUS AppleMcaAmpOutputEnableT8103(PNTASI_MCA_ADAPTER Adapter)
     UCHAR dvc;
 
     WdfSpinLockAcquire(Adapter->HwLock);
-    if (!Adapter->IsT8103 || !Adapter->HardwareReady || !Adapter->Atsp.initialised ||
+    if (!Adapter->IsT8103 || !Adapter->HardwareReady || !Adapter->AcxRenderStreamRunning ||
+        !Adapter->Atsp.initialised ||
         !Adapter->Telemetry.AmpsSenseArmed || !Adapter->Telemetry.RenderPortConnected ||
         Adapter->Safety.tripped ||
         !ntasi_sgv2_audible_permitted(&Adapter->Sgv2, AppleMcaSafetyNow())) {
